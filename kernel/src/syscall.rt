@@ -12,7 +12,9 @@ use crate::space;
 use crate::trap::TrapContext;
 
 ghost { from Rattle.kernel.types use frame-Frames as Allocator };
-ghost { from Rattle.kernel.specs.Space use Space, Lent, Step };
+ghost { from Rattle.kernel.specs.Space use Space, Lent, Step, TimeVal };
+ghost { from Rattle.kernel.specs.Syscall use Answer, Traced, Sbrk };
+ghost { from native.List use get_elem?, set };
 
 pub const SYSCALL_WRITE: u64 = 64;
 pub const SYSCALL_EXIT: u64 = 93;
@@ -27,17 +29,29 @@ const FD_STDOUT: u64 = 1;
 /// -1 as a register value.
 const FAIL: u64 = u64::MAX;
 
-fn status(ok: bool) -> u64 {
+fn status(ok: bool) -> u64
+    ensures { (ok ≡ true × result ≡ 0) ⊎ (ok ≡ false × result ≡ 18446744073709551615) }
+{
     if ok { 0 } else { FAIL }
 }
 
 /// Carries out the system call in `ctx`: counts it, resumes after the `ecall`, and puts the result
-/// in a0 for the calls that return to the task.
+/// in a0 for the calls that return to the task. `exit` ends the task and `yield` returns 0.
 pub fn dispatch<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, ctx: &mut TrapContext) -> Outcome
     requires { Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old) }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
     ensures task { task.new.root ≡ task.old.root × task.new.trap_frame ≡ task.old.trap_frame }
+    ensures answer {
+        (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
+            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+            (id ≡ 93 → result ≡ types.Exit)
+            × (id ≡ 124 → result ≡ types.Yield × ctx.new.x ≡ set ctx.old.x 10 0)
+            × (id ≢ 93 → id ≢ 124 →
+                 (r : ℕ) × (result ≡ types.Resume) × (ctx.new.x ≡ set ctx.old.x 10 r)
+                 × Answer (H-Hal.mem h.old) (H-Hal.mem h.new) (H-Hal.clock h.old) task.old task.new id a0 a1 a2 r)
+            × (ctx.new.sepc ≡ ctx.old.sepc + 4)
+    }
     ensures context {
         ctx.new.sstatus ≡ ctx.old.sstatus × ctx.new.kernel_satp ≡ ctx.old.kernel_satp × ctx.new.kernel_sp ≡ ctx.old.kernel_sp
         × ctx.new.trap_handler ≡ ctx.old.trap_handler
@@ -62,7 +76,7 @@ pub fn dispatch<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, ctx: &m
         SYSCALL_TRACE => trace(h, task, a0, a1, a2),
         SYSCALL_MMAP => status(space::mmap(h, frames, task.root, a0, a1, a2)),
         SYSCALL_MUNMAP => status(space::munmap(h, frames, task.root, a0, a1)),
-        SYSCALL_SBRK => sbrk(h, frames, task, a0 as u32 as i32),
+        SYSCALL_SBRK => sbrk(h, frames, task, a0),
         _ => FAIL,
     };
     ctx.x[10] = result;
@@ -79,15 +93,20 @@ fn get_time<H: Hal>(h: &mut H, task: &Task, ts: u64) -> u64
         (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
             Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
     }
+    ensures answer {
+        (result ≡ 0 × TimeVal (H-Hal.mem h.new) task.now.root ts (H-Hal.clock h.old / 10)) ⊎ result ≡ 18446744073709551615
+    }
 {
     let us = h.time() / (CLOCK_FREQ / 1_000_000);
-    let sec = us / 1_000_000;
-    let usec = us % 1_000_000;
+    let mut sec = us / 1_000_000;
+    let mut usec = us % 1_000_000;
     let mut bytes = [0u8; 16];
     let mut i: usize = 0;
     while i < 8 {
-        bytes[i] = (sec >> (8 * i)) as u8;
-        bytes[8 + i] = (usec >> (8 * i)) as u8;
+        bytes[i] = sec as u8;
+        bytes[8 + i] = usec as u8;
+        sec >>= 8;
+        usec >>= 8;
         i += 1;
     }
     status(space::write_user(h, task.root, ts, &bytes))
@@ -104,6 +123,7 @@ fn trace<H: Hal>(h: &mut H, task: &Task, request: u64, id: u64, data: u64) -> u6
         (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
             Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
     }
+    ensures answer { Traced (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root task.now.calls request id «data» result }
 {
     match request {
         0 => match space::user_pa(h, task.root, id, R) {
@@ -118,19 +138,21 @@ fn trace<H: Hal>(h: &mut H, task: &Task, request: u64, id: u64, data: u64) -> u6
     }
 }
 
-/// Moves the program break by `size` bytes and returns the old one; fails below the heap's bottom.
-fn sbrk<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, size: i32) -> u64
+/// Moves the program break by the i32 in the low 32 bits of `a0` and returns the old one; fails
+/// below the heap's bottom.
+fn sbrk<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, a0: u64) -> u64
     requires { Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old) }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
-    ensures task { task.new.root ≡ task.old.root × task.new.trap_frame ≡ task.old.trap_frame }
+    ensures task {
+        task.new.root ≡ task.old.root × task.new.trap_frame ≡ task.old.trap_frame
+        × task.new.heap_bottom ≡ task.old.heap_bottom × task.new.calls ≡ task.old.calls
+    }
+    ensures answer { Sbrk (H-Hal.mem h.old) (H-Hal.mem h.new) task.old task.new a0 result }
 {
     let old = task.brk;
-    let new = if size >= 0 {
-        old.checked_add(size as u64)
-    } else {
-        old.checked_sub((-(size as i64)) as u64)
-    };
+    let size = a0 % (1 << 32);
+    let new = if size < 1 << 31 { old.checked_add(size) } else { old.checked_sub((1 << 32) - size) };
     match new {
         Some(new) if new >= task.heap_bottom && space::move_break(h, frames, task.root, old, new) => {
             task.brk = new;

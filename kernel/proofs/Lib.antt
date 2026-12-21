@@ -25,7 +25,8 @@ from Rattle.kernel.crate.needs use
     loader-load-returns-then-owns-clause-fresh-goal, loader-load-returns-then-owns-clause-loaded-goal,
     loader-load-returns-clause-fresh-goal, syscall-get_time-returns-clause-step-goal,
     loader-map_segment-returns-clause-high-goal, loader-fill-returns-clause-nouser-goal,
-    space-write_user-user_pa-pa-requires-goal, space-write_user-returns-clause-wrote-goal, page_table-map-leaf_at-requires-goal, page_table-unmap-leaf_at-requires-goal,
+    space-write_user-user_pa-pa-requires-goal, space-write_user-returns-clause-wrote-goal,
+    syscall-get_time-loop-i-preserved-goal, syscall-get_time-returns-clause-answer-goal, syscall-trace-returns-clause-answer-goal, page_table-map-leaf_at-requires-goal, page_table-unmap-leaf_at-requires-goal,
     syscall-trace-returns-clause-step-goal, syscall-dispatch-returns-clause-step-goal,
     kernel-load_task-returns-else-load-clause-isolated-goal, kernel-load_task-returns-clause-isolated-goal,
     kernel-trap-returns-clause-isolated-goal, kernel-reap-returns-clause-isolated-goal, kernel-trap-returns-clause-others-goal
@@ -39,16 +40,17 @@ from Rattle.kernel.specs.Space use
     lent_high_same, unmap_fresh_some, unmap_fresh_none, map_fresh_undo, map_fresh_step, map_fresh_fail_iter, local_same,
     took_lent, lent_tab, lent_kept, range_mono, Lent, InPool, bool_split, local_map_foreign, local_map_fail,
     copy_step, map_then_copy, local_chain4, fresh_of, fresh_destroy, step_refl, step_user,
-    high_trans, high_of, high_kernel_kept, high_kernel_fill, high_kernel_none, wrote_step, lent_user, lent_off, lent_high
+    high_trans, high_of, high_kernel_kept, high_kernel_fill, high_kernel_none, wrote_step, checked_one, user_read, lent_user, lent_off, lent_high
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 
 from Rattle.kernel.specs use exited_unless
 from Rattle.kernel.types use kernel-Task
 from Rattle.kernel.specs.Isolation use Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
-from Rattle.kernel.specs.Paging use Same
+from Rattle.kernel.specs.Paging use Same, octet, octet_first, octet_next
+from native.List use length, get_elem?, length-set
 from native.List use set, replicate
 from Rattle.kernel.specs.Paging use none_set
-from RattleGenerated.Prelude use None, Some, false, true, inl, inr, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use None, Some, false, true, inl, inr, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌
 
 pub ruleset default_tactic = (auto, at_set_same, at_set_other, lengths, exited_unless, none_set)
 
@@ -595,7 +597,7 @@ loader-load-returns-clause-fresh gen known =
 -- System calls: each one is a step of the calling task's space.
 pub syscall-get_time-returns-clause-step {𝓁} : syscall-get_time-returns-clause-step-goal {𝓁}
 syscall-get_time-returns-clause-step gen known fr sp le =
-  step_user _ _ fr _ _ _ _ sp le (rw (known.time.ensures.value.0) at known.write_user.ensures.writes)
+  step_user _ _ fr _ _ _ _ sp le (rw (known.time.ensures.value.1) at known.write_user.ensures.writes)
 
 pub syscall-trace-returns-clause-step {𝓁} : syscall-trace-returns-clause-step-goal {𝓁}
 syscall-trace-returns-clause-step gen known fr sp le =
@@ -762,3 +764,88 @@ kernel-reap-returns-clause-isolated gen _ known =
       let r3 = re.0.3 in
       let lives : known.borrow-reap.new.live ≡ known.args.k.old.sched.live = rw (rn) at r3 in
       rw (known.end-k, lives, way.k-tasks-is, way.k-frames-is, way.end-h) (iso, refl, refl, λ b. refl) ]
+
+-- get_time: the loop puts the lowest byte of what is left in place, then shifts it out.
+pub syscall-get_time-loop-i-preserved {𝓁} : syscall-get_time-loop-i-preserved-goal {𝓁}
+syscall-get_time-loop-i-preserved gen known =
+  let inv = known.loop-i.invariant in
+  let i = known.loop-i.i in
+  let b = known.loop-i.bytes in
+  let x = known.loop-i.sec % 2 ^ 8 in
+  let y = known.loop-i.usec % 2 ^ 8 in
+  let len : length (set b i x) ≡ 16 = grind (length-set b i x, known.ranges-loop-i.bytes-length) in
+  let at_i : get_elem? (set (set b i x) (8 + i) y) i ≡ Some x =
+    grind (at_set_other (set b i x) (8 + i) i y (λ e. absurd (omega (e))),
+           at_set_same b i x (grind (known.ranges-loop-i.bytes-length, known.loop-i-test.is))) in
+  let at_8i : get_elem? (set (set b i x) (8 + i) y) (8 + i) ≡ Some y =
+    at_set_same (set b i x) (8 + i) y (grind (len, known.loop-i-test.is)) in
+  ( grind (known.i.is, known.loop-i-test.is)
+  , λ j lt. elim (same_or_not j i) [
+      | inl ji ↦
+          ( grind (ji, at_i, octet_first known.loop-i.sec, inv.2 0)
+          , grind (ji, at_8i, octet_first known.loop-i.usec, inv.3 0) )
+      | inr ne ↦
+          let old = inv.1 j (omega (lt, ne, known.i.is)) in
+          ( grind (old.0, at_set_other (set b i x) (8 + i) j y (λ e. absurd (omega (e, lt, known.i.is, known.loop-i-test.is))),
+                   at_set_other b i j x ne)
+          , grind (old.1, at_set_other (set b i x) (8 + i) (8 + j) y (λ e. ne (omega (e))),
+                   at_set_other b i (8 + j) x (λ e. absurd (omega (e, known.loop-i-test.is)))) ) ]
+  , λ k. grind (known.sec-2.is, octet_next known.loop-i.sec k, inv.2 (k + 1), known.i.is)
+  , λ k. grind (known.usec-2.is, octet_next known.loop-i.usec k, inv.3 (k + 1), known.i.is) )
+
+-- get_time: the bytes written are the TimeVal of the clock read.
+pub syscall-get_time-returns-clause-answer {𝓁} : syscall-get_time-returns-clause-answer-goal {𝓁}
+syscall-get_time-returns-clause-answer gen known =
+  let inv = known.loop-i.invariant in
+  let tv = known.time.ensures.value in
+  let us : known.us.result ≡ gen.H-Hal.clock known.args.h.old / 10 = grind (known.us.is, tv.0) in
+  elim known.status.ensures.value [
+  | inl ok ↦
+      let wrote = known.write_user.ensures.wrote ok.0 in
+      inl ( ok.1
+          , ( λ k lt. rw (← us, ← known.sec.is)
+              (wrote k (octet known.sec.result k) (inv.1 k (omega (lt, inv.0, known.loop-i-test.is))).0)
+          , λ k lt.
+              let e : known.args.ts + (8 + k) ≡ known.args.ts + 8 + k = omega in
+              rw (← us, ← known.usec.is, ← e)
+                (wrote (8 + k) (octet known.usec.result k) (inv.1 k (omega (lt, inv.0, known.loop-i-test.is))).1) ) )
+  | inr failed ↦ inr failed.1 ]
+
+-- trace: each request's value, read or written through the page's translation.
+pub syscall-trace-returns-clause-answer {𝓁} : syscall-trace-returns-clause-answer-goal {𝓁}
+syscall-trace-returns-clause-answer gen known =
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let r = known.args.task.now.root in
+  elim known.match-request.branch [
+  | inl way ↦
+      ( λ _. elim way.match-user_pa.branch [
+          | inl w ↦
+              let at = way.user_pa.ensures.found w.in-Some.field-0 w.in-Some.is in
+              inl ( checked_one mo r known.args.id 1 w.in-Some.field-0 at
+                  , rw (way.value-is, w.value-is, w.read_u8.ensures.value.0, way.user_pa.ensures.memory.0)
+                      (user_read mo r known.args.id 1 w.in-Some.field-0 at) )
+          | inr w ↦ inr (grind (way.value-is, w.value-is)) ]
+      , λ e. absurd (grind (e, way.in_0.is)), λ e. absurd (grind (e, way.in_0.is)), λ e. absurd (omega (e, way.in_0.is)) )
+  | inr rest ↦ elim rest [
+  | inl way ↦
+      ( λ e. absurd (grind (e, way.in_1.is))
+      , λ _. elim way.status.ensures.value [
+          | inl ok ↦
+              let byte0 = way.write_user.ensures.wrote ok.0 0 (known.args.data % 2 ^ 8) refl in
+              inl ( grind (way.value-is, ok.1)
+                  , way.write_user.ensures.checked ok.0
+                  , (byte0.0, byte0.1, grind (byte0.2), grind (byte0.3)) )
+          | inr failed ↦ inr (grind (way.value-is, failed.1)) ]
+      , λ e. absurd (grind (e, way.in_1.is)), λ e. absurd (omega (e, way.in_1.is)) )
+  | inr rest2 ↦ elim rest2 [
+  | inl way ↦
+      ( λ e. absurd (grind (e, way.in_2.is)), λ e. absurd (grind (e, way.in_2.is))
+      , λ _. elim way.if-id-truncating_cast.branch [
+          | inl w ↦
+              inl (w.if-id-truncating_cast.is,
+                   grind (way.value-is, w.value-is, w.element-task-calls.is, known.wide_words.address_space))
+          | inr w ↦ inr (w.if-id-truncating_cast.is, grind (way.value-is, w.value-is)) ]
+      , λ e. absurd (omega (e, way.in_2.is)) )
+  | inr way ↦
+      ( λ e. absurd (grind (e, way.in_default.is)), λ e. absurd (grind (e, way.in_default.is))
+      , λ e. absurd (grind (e, way.in_default.is)), λ _. grind (way.value-is) ) ] ] ]

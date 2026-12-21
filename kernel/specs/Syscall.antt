@@ -1,0 +1,63 @@
+-- What each system call returns in a0, stated with the definitions of Space.antt. A call that
+-- fails returns -1 as a register value, 2^64 - 1.
+
+from RattleGenerated.Prelude use
+    List, Some, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from Rattle.kernel.types use kernel-Task
+from Rattle.kernel.specs.Paging use Same
+from Rattle.kernel.specs.Space use
+    UserChecked, UserByte, TimeVal, Fills, Clears, Outside, UserMapped
+
+abbrev pub Failed : ℕ → Type 0
+Failed r = r ≡ 18446744073709551615
+
+-- sbrk's argument is an i32 in the low 32 bits of a0: the break moves up by it, or down by its
+-- magnitude.
+abbrev pub Shifted : ℕ → ℕ → ℕ → Type 0
+Shifted old a0 new =
+  ((a0 % 2 ^ 32 < 2 ^ 31) × (new ≡ old + a0 % 2 ^ 32))
+  ⊎ ((2 ^ 31 ≤ a0 % 2 ^ 32) × (new + (2 ^ 32 - a0 % 2 ^ 32) ≡ old))
+
+-- The heap's pages between the old and the new break are mapped readable and writable, or
+-- unmapped, and no other page's translation changed.
+abbrev pub Moved : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+Moved mo mn r old new =
+  (old ≤ new →
+     Fills mo mn r ((old + 4095) / 4096) ((new + 4095) / 4096) 11
+     × Outside mo mn r ((old + 4095) / 4096) ((new + 4095) / 4096))
+  × (new < old →
+     Clears mn r ((new + 4095) / 4096) ((old + 4095) / 4096)
+     × Outside mo mn r ((new + 4095) / 4096) ((old + 4095) / 4096))
+
+abbrev pub Sbrk : (ℕ → ℕ) → (ℕ → ℕ) → kernel-Task → kernel-Task → ℕ → ℕ → Type 0
+Sbrk mo mn t t' a0 r =
+  ((r ≡ t.brk) × Shifted t.brk a0 t'.brk × (t.heap_bottom ≤ t'.brk) × Moved mo mn t.root t.brk t'.brk)
+  ⊎ (Failed r × (t'.brk ≡ t.brk) × Same mo mn t.root)
+
+-- trace: request 0 reads the user byte at id, 1 writes the low byte of value there, 2 counts the calls
+-- of system call id, this one included.
+abbrev pub Traced : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Traced mo mn r calls req id value res =
+  (req ≡ 0 → (UserChecked mo r id 1 1 × UserByte mo r id res) ⊎ Failed res)
+  × (req ≡ 1 → ((res ≡ 0) × UserChecked mo r id 1 2 × UserByte mn r id (value % 256)) ⊎ Failed res)
+  × (req ≡ 2 → ((id < 500) × (get_elem? calls id ≡ Some res)) ⊎ ((500 ≤ id) × Failed res))
+  × (2 < req → Failed res)
+
+-- The value r that system call id leaves in a0, given its arguments a0, a1, a2. The task is t
+-- before the call and t' after it; the clock is the `time` CSR as the call starts.
+abbrev pub Answer : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → kernel-Task → kernel-Task → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Answer mo mn clock t t' id a0 a1 a2 r =
+  (id ≡ 64 → ((a0 ≡ 1) × (r ≡ a2) × UserChecked mo t.root a1 a2 1) ⊎ Failed r)
+  × (id ≡ 169 → ((r ≡ 0) × TimeVal mn t.root a0 (clock / 10)) ⊎ Failed r)
+  × (id ≡ 410 → Traced mo mn t.root t'.calls a0 a1 a2 r)
+  × (id ≡ 222 →
+       ((r ≡ 0) × Fills mo mn t.root (a0 / 4096) ((a0 + a1 + 4095) / 4096) (a2 + 8)
+          × Outside mo mn t.root (a0 / 4096) ((a0 + a1 + 4095) / 4096))
+       ⊎ (Failed r × Same mo mn t.root))
+  × (id ≡ 215 →
+       ((r ≡ 0) × Clears mn t.root (a0 / 4096) ((a0 + a1) / 4096)
+          × Outside mo mn t.root (a0 / 4096) ((a0 + a1) / 4096) × UserMapped mo t.root (a0 / 4096) ((a0 + a1) / 4096))
+       ⊎ (Failed r × Same mo mn t.root))
+  × (id ≡ 214 → Sbrk mo mn t t' a0 r)
+  × (id ≢ 64 → id ≢ 169 → id ≢ 410 → id ≢ 222 → id ≢ 215 → id ≢ 214 → Failed r)
