@@ -145,6 +145,31 @@ QEMU 用例没有构造这个情形：参考测例不调用跨页的 `get_time`�
 
 M4 的代码读数比 M3 多 13,817，其中 `Space.antt` 增加 6,053（字节内容、`Balanced`、`Kept` 与装载），`proofs/Lib.antt` 增加 4,730。其他读数多 1,499，其中反例表 1,368（新增反例和目标列），`mutants.sh` 131。
 
+## 审阅修订
+
+PR 5 的胶水审阅（对象是提交 `656a7fb`）列了 F1 到 F7。主人 12-22 决定修 F1 到 F6，F7（把 `lent` 做成运行时检查）不做。本轮从 12-22 06:30 开始，06:40 提交全部代码，之后在 FEVM 上跑反例、QEMU 和冷启动验证。
+
+**F1　四个内核字段的合约。** 审阅指出，跳板依赖 TrapContext 页里的 `sstatus`、`kernel_satp`、`kernel_sp`、`trap_handler`，而合约只保证当前任务在自己的 `trap` 里不改它们；`load_task` 写下的初值和经过 `reap` 时的保持都没有合约。按审阅的第 1 种改法，这一点现在由合约证明：
+
+- `kernel/specs/Isolation.antt` 新增 `Saved`：帧 `f` 的偏移 256 处的 `sstatus` 满足给定的条件，偏移 272、280、288 处分别是内核根的 `satp`、`kernel_stack_top` 和 `trap_handler`。`Entry` 要求每个活任务的页满足 `Saved`，其中 `sstatus` 的条件是 `UserMode`（SPP 位为 0）；`Initial` 要求 `sstatus` 就是 `user_sstatus`。`page_table::token` 补了合约，结果等于规格里的 `satp`。
+- HAL 的 `trap_context` 补了一条 ensures：借用结束时，这一帧的四个偏移处就是返回引用最终的四个字段值。Rattle 接受在 ensures 里引用返回的 `&mut` 的最终值，生成的已知事实里这个值由 `end-ctx` 给出，所以 `load_task` 能证明它写下的值确实到了 `mem` 里。A4 相应地写上了这一点。
+- `boot` 要求 `UserMode m.user_sstatus`（`rust_main` 清了 SPP，属于 A3），保证返回时 `Initial` 与 `Entry` 都成立；`load_task` 要求并保持 `Initial`（引理 `saved_fresh`、`saved_admit`：装载只写原先空闲的帧，新任务的帧原先空闲，所以不是任何活任务的帧）；`trap` 要求 `Entry`，它的新 `entry` 子句说，任何与返回时的 `mem` 只在当前任务的帧上不同、而这一帧的四个字段满足 `Entry` 的内存，都满足 `Inv` 与 `Entry`（引理 `trap_entry`，它还用到其他活任务的帧归各自的空间所有，`trap` 不碰它们）；`context` 子句加上了 `k.new.machine ≡ k.old.machine`；`reap` 要求 `Entry`，新的 `memory` 子句证明 `mem` 不变，`entry` 子句证明 `Entry` 仍成立。
+- 方案选择：我没有只给 `boot` 加 ensures，而是做成一条和 `Inv` 并列、由 `boot` 建立、由 `trap` 和 `reap` 保持的不变式 `Entry`。只给 `boot` 加 ensures 时，`trap` 和 `reap` 之后的保持仍要靠 TRUST.md 的文字拼接，这正是审阅指出的缺口。`Entry` 没有并进 `Inv` 的定义：`Inv` 就是 `Isolated`，`Isolation.antt` 的 `iso_*` 引理和 `proofs/Lib.antt` 里 8 处调用它们的答案都按 `Isolated` 的四元组构造或拆开它，并进去要改写这些证明，而分开写的两条不变式在每个入口的合约里同时出现，效果相同。`sstatus` 在 `Entry` 里只要求 SPP 为 0，因为跳板在每次陷入时用硬件的 `sstatus` 覆盖这个字段，硬件值的其他位不一定等于 `user_sstatus`；首次运行前的精确值由 `Initial` 给出。证明成本是代码读数增加约 4,300，其中 `Isolation.antt` 约 2,200（七条引理），`proofs/Lib.antt` 约 1,700（`load_task` 两个返回点和 `trap` 五种陷入原因的答案）。`boot` 的循环不变式、`boot` 的 `entry` 子句、`reap` 的两个新子句都由默认策略证明。
+- 新增反例 5 个，都在写明的目标上失败：`load_task` 置 SPP、`load_task` 给错内核栈、`load_task` 把 `kernel_satp` 写成 0，失败在 `kernel-load_task-returns-clause-initial`；`reap` 写下一个任务的 TrapContext 页，失败在 `kernel-reap-returns-clause-memory`；装载任务时改写任务 0 的 `kernel_sp` 字段，失败在同一个 `initial` 答案上。最后这个属于 M4 第 10 节说的第二类：插入的写入让答案里引用的内存名字对不上，但合约本身对它也不成立，因为任务 0 若是活的，它的 `kernel_sp` 字段不再是内核栈顶。前三个是语义不符（`grind` 找不到证明）。
+- A3 改写为四种情况分别由哪条合约保证：首次运行由 `load_task` 的 `initial` 与 `boot` 的 `entry` 子句；当前任务由 `trap` 的 `context` 与 `entry` 子句，胶水层只需保证借出的 `ctx` 在进入时就是这一页的内容；其他活任务由 `trap` 的 `entry` 子句；经过 `reap` 由它的 `memory` 与 `entry` 子句。两次调用之间跳板与用户态的写入仍由胶水层保证，A3 写明了跳板只写通用寄存器、`sstatus`（SPP 为 0）和 `sepc`。
+
+**F2　SAFETY 注释。** 改成 "every HAL method that takes a physical address requires another frame (A4)"。
+
+**F3　A9 的引用。** `KERNEL` 的注释和 SAFETY 注释都引用了 A1、A2、A9；A9 正文把 `PLATFORM` 也列上了。
+
+**F4　`mem` 的范围。** `hal.rt` 的文档注释改成与 A4 相同的说法：`mem` 描述内核映像之后的帧区，合约不使用其他地址。
+
+**F5　`scause` 的异常码。** TRUST.md 的转写清单改为"异常码 8、2、1、5、7、12、13、15"。`main.rs` 的 `decode` 本来就含 1，文件里没有另外的清单，所以只改了 TRUST.md。
+
+**F6　其他注释。** `user_sstatus` 的注释照 `main.rs` 写全（SPP、SIE、FS、VS 清零，SPIE 置位）；"`pa` lies in a frame the allocator handed out" 改成 "`pa` lies in the frames after the kernel image, which `Platform::check` enforces"。
+
+**结果。** 胶水层只改了 `os/src/main.rs` 的两处注释（+5 −3 行，文件 254 行，胶水登记表已更新）；TRUST.md 改了 5 行（A3、A4、A9、转写清单的 `scause` 一行、胶水登记表的 `main.rs` 一行）。全部验证通过，85 个反例全部在写明的目标上失败（本轮新增 5 个），共 671 秒；冷启动验证 9.6 秒；`scripts/rt2rs-check.sh` 通过。QEMU 检查器 ch2b 5/5、ch3b 4/4、ch4b 5/5、ch4 16/16，内核栈实测最大深度仍是 776 字节。预算：代码 105,673 / 200,000（52.8%），其他 9,189 / 20,000（45.9%）；比本轮开始时代码多 4,305，其他多 246（全部来自 5 个新反例）。本轮代理墙钟约 10 分钟写代码和文档，机器时间见上。
+
 ## 全实验总结
 
 ### 实测耗时
