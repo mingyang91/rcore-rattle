@@ -13,6 +13,9 @@ How a file is counted:
                                      one token
   .md                                documents, not counted
 Code is .rs, .rt and .antt, against [cap] code_tokens; the rest is against [cap] other_tokens.
+So tools/rt2rs, written in Rust, counts as code, and the mutant tables (mutants/*.tsv) count as
+other. The .rs files that rt2rs generates are not tracked, so they are not counted. The owner
+confirmed these rules on 2026-12-21.
 
 With --base, the files of that commit are counted too, and the summary gets the old readings.
 The summary is a TSV with the columns scope, key, old, new, delta and limit.
