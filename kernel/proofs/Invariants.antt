@@ -4,13 +4,14 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.kernel.crate.given use
     fmt-push_hex-given, fmt-push_bytes-given, frame-impl-Frames-alloc-given, frame-impl-Frames-in_use-given,
     kernel-boot-given, page_table-is_empty-given, page_table-map-given, page_table-map_top-given,
-    page_table-map_mid-given, page_table-map_leaf-given, page_table-unmap_leaf-given, page_table-prune-given, page_table-destroy-given,
+    page_table-map_mid-given, page_table-map_leaf-given, page_table-unmap_leaf-given, page_table-prune-given, page_table-destroy-given, space-print_user-given, space-write_user-given, space-map_fresh-given, space-unmap_fresh-given, space-munmap-given, space-identity-given,
     sched-pick-given
 from Rattle.kernel.specs use Idle, hex_digit
 from Rattle.kernel.specs.Paging use entry, index, valid, t1, t0
-from Rattle.kernel.specs.Space use FreedOwned
+from Rattle.kernel.specs.Space use FreedOwned, UserChecked, WriteInv, LentHigh, MapFreshInv, UnmapFreshInv, UserMapped
+from Rattle.kernel.specs.Paging use Good
 from Rattle.kernel.types use Ready
-from RattleGenerated.Prelude use Some, false, length, min, true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use None, Some, false, length, min, true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
 
 -- The digits before i are written, and every byte outside them is the line's on entry.
@@ -140,4 +141,54 @@ page_table-destroy gen = record {
     × FreedOwned (gen.H-Hal.mem now.args.h.old) now.args.frames.old now.frames.old now.root
     × (now.i < 512) × (now.j < 512) × (now.k ≤ 512) × (t1 (gen.H-Hal.mem now.args.h.old) now.root now.i ≡ Some now.p)
     × (t0 (gen.H-Hal.mem now.args.h.old) now.root now.i now.j ≡ Some now.g);
+}
+
+-- print_user: memory stays, and the bytes from va up to at lie on user pages readable by the user.
+abbrev pub space-print_user {𝓁} : (generics : _) → space-print_user-given {𝓁, _} generics
+space-print_user gen = record {
+  loop-at = λ now.
+    (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × (now.va ≤ now.at) × (now.at ≤ now.end) × (now.end ≡ now.va + now.len)
+    × UserChecked (gen.H-Hal.mem now.args.h.old) now.root now.va (now.at - now.va) 1;
+}
+
+-- write_user: the bytes before i are written, each on a user page writable by the user, and only
+-- their frames changed.
+abbrev pub space-write_user {𝓁} : (generics : _) → space-write_user-given {𝓁, _} generics
+space-write_user gen = record {
+  loop-i = λ now.
+    (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (now.i ≤ length now.bytes.now)
+    × WriteInv (gen.H-Hal.mem now.args.h.old) (gen.H-Hal.mem now.h.old) now.root now.va now.i;
+}
+
+-- map_fresh: the pages from start to vpn each map a frame of their own, and nothing else changed.
+abbrev pub space-map_fresh {𝓁} : (generics : _) → space-map_fresh-given {𝓁, _} generics
+space-map_fresh gen = record {
+  loop-vpn = λ now.
+    (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × MapFreshInv (gen.H-Hal.mem now.args.h.old) now.args.frames.old (gen.H-Hal.mem now.h.old) now.frames.old now.root (gen.H-Hal.lent now.args.h.old)
+        now.start now.end now.flags now.vpn;
+}
+
+-- unmap_fresh: the pages from start to vpn map nothing, and nothing else changed.
+abbrev pub space-unmap_fresh {𝓁} : (generics : _) → space-unmap_fresh-given {𝓁, _} generics
+space-unmap_fresh gen = record {
+  loop-vpn = λ now.
+    (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × UnmapFreshInv (gen.H-Hal.mem now.args.h.old) now.args.frames.old (gen.H-Hal.mem now.h.old) now.frames.old now.root (gen.H-Hal.lent now.args.h.old)
+        now.start now.end now.vpn;
+}
+
+-- munmap: memory stays, and the pages from first to vpn are mapped for user mode.
+abbrev pub space-munmap {𝓁} : (generics : _) → space-munmap-given {𝓁, _} generics
+space-munmap gen = record {
+  loop-vpn = λ now.
+    (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (now.frames.old ≡ now.args.frames.old)
+    × (now.first ≤ now.vpn) × UserMapped (gen.H-Hal.mem now.args.h.old) now.root now.first now.vpn;
+}
+
+-- identity: the kernel's tree stays good, and nothing is lent.
+abbrev pub space-identity {𝓁} : (generics : _) → space-identity-given {𝓁, _} generics
+space-identity gen = record {
+  loop-vpn = λ now. Good (gen.H-Hal.mem now.h.old) now.frames.old now.root × (gen.H-Hal.lent now.h.old ≡ None);
 }
