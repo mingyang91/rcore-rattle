@@ -29,7 +29,7 @@ declaration() {
 failing() {
   awk '/^error: `[^`]*` has goals/ { split($0, a, "`"); fn = a[2] }
        /^    goal / { g = $2; sub(/,$/, "", g); print fn "-" g }' "$log"
-  grep -o -- '--> kernel/proofs/[A-Za-z]*\.antt:[0-9]*' "$log" | while read -r _ at; do
+  { grep -o -- '--> kernel/proofs/[A-Za-z]*\.antt:[0-9]*' "$log" || true; } | while read -r _ at; do
     declaration "${at%%:*}" "${at##*:}"
   done
 }
@@ -47,7 +47,7 @@ for list in "${files[@]}"; do
     elif bazel build //kernel > "$log" 2>&1; then
       echo "SURVIVED: $breaks ($file: $expression)" >&2
       survivors=$((survivors + 1))
-    elif failed=$(failing | sort -u) && ! grep -qxF -- "$goal" <<< "$failed"; then
+    elif failed=$(failing | sort -u); ! grep -qxF -- "$goal" <<< "$failed"; then
       echo "WRONG GOAL: $breaks: $goal did not fail; failed: $(tr '\n' ' ' <<< "$failed")" >&2
       survivors=$((survivors + 1))
     else
