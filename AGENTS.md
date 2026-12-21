@@ -10,9 +10,9 @@
 
 `.rt`（Rattle 的 Rust 方言加合约）是唯一源码。`kernel/` 是整个内核的 Rattle crate。`tools/rt2rs` 擦除合约和 ghost，生成部署用的 `.rs`；生成物放在 `target/gen`，不提交、不手改。只有平台垫片 `os/src`（汇编、链接脚本、SBI 与 CSR 胶水、HAL 的实现、陷入路径）手写，它们属于 `TRUST.md` 的第四条，登记在那里的胶水登记表中，改动后交给独立审阅。
 
-内核模块分两种方言。`fmt`、`sched`、`frame`、`page_table`、`space` 用普通 Rattle，溢出和越界都是证明目标；其余模块在文件开头写 `#![dialect(Rust)]`，溢出和越界在运行时 panic，内存安全自动证明，它们同样可以带合约（`loader`、`syscall`、`kernel` 都带）。生成的代码因此用 `-C overflow-checks=on` 编译。
+内核模块分两种方言。`fmt`、`sched`、`frame`、`page_table`、`space` 用普通 Rattle，溢出和越界都是证明目标；其余模块在文件开头写 `#![dialect(Rust)]`，溢出和越界在运行时 panic，内存安全自动证明，它们同样可以带合约（`elf`、`loader`、`syscall`、`kernel` 都带）。生成的代码因此用 `-C overflow-checks=on` 编译。
 
-规格只有一份：合约用到的 AnTT 定义写在 `kernel/specs/` 里（分页、帧分配器和 HAL 的内存模型在 `Paging.antt`，地址空间在 `Space.antt`，各任务之间的隔离不变式在 `Isolation.antt`），引理也陈述在这同一组定义上。不另建可能与代码漂移的独立模型。页表的每一步是一次写入，它的引理在 `Paging.antt` 里，`proofs/Lib.antt` 只把引理套到代码上。
+规格只有一份：合约用到的 AnTT 定义写在 `kernel/specs/` 里（分页、帧分配器和 HAL 的内存模型在 `Paging.antt`，地址空间和用户内存的内容在 `Space.antt`，各任务之间的隔离不变式在 `Isolation.antt`，系统调用的返回值在 `Syscall.antt`，ELF 的字段在 `Elf.antt`），引理也陈述在这同一组定义上。不另建可能与代码漂移的独立模型。页表的每一步是一次写入，它的引理在 `Paging.antt` 里，`proofs/Lib.antt` 只把引理套到代码上。
 
 ## 可信边界
 
@@ -29,7 +29,7 @@
 1. `scripts/fetch-toolchain.sh download DIR`、`source DIR`、`install DIR` 下载、校验并安装二进制和预验证标准库（`checked.tar.gz`）。
 2. `python3 -I scripts/prefetch-bazel.py DIR/upstream/rattle CACHE` 按上游锁定的哈希准备 Bazel 的下载缓存，网络慢的机器可以整体拷过去。
 3. 把 `third_party/rattle` 链到 `DIR/upstream/rattle`，在 `user.bazelrc` 里写本机的 `--repository_cache`、`--repo_env=CC=...` 和并行度（这两个路径都在 `.gitignore` 里）。
-4. `bazel build //kernel` 验证内核，构建通过即证明通过；`.bazelrc` 固定了 `--define checked=take`。`scripts/mutants.sh` 套用 `mutants/*.tsv` 里的每个反例，每个都必须验证失败。
+4. `bazel build //kernel` 验证内核，构建通过即证明通过；`.bazelrc` 固定了 `--define checked=take`。`scripts/mutants.sh` 套用 `mutants/*.tsv` 里的每个反例，每个都必须验证失败，并且失败的目标里要有这一行写明的那个。
 5. `scripts/rt2rs-check.sh` 擦除、做往返检查并把内核 crate 编到 `riscv64gc-unknown-none-elf`。
 6. `scripts/run-qemu.sh WORKDIR` 按固定提交号取参考测例和检查器、离线构建测例（需要 `nightly-2024-05-02` 和 riscv 目标）、构建内核映像，在系统的 `qemu-system-riscv64 -machine virt -bios default` 上启动，再用检查器的 ch2b、ch3b、ch4b、ch4 模式核对串口输出。CI 的 `qemu` 工作流做同样的事。
 
