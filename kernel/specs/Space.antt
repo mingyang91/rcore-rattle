@@ -42,9 +42,25 @@ Space mem fr r =
        b % 2 ^ 27 ≡ b' % 2 ^ 27)
   × ((b f p : ℕ) → translate mem r b ≡ Some (f, p) → b % 2 ^ 27 < 2 ^ 26 → InPool fr f)
 
--- One operation on the space r: it writes only frames of the space or frames that were free,
+-- A change confined to the space r: it writes only frames of the space or frames that were free,
 -- frees only frames of the space, takes in only frames that were free or the space's already,
 -- keeps the allocator's range, and leaves a space.
+abbrev pub Touch : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → Type 0
+Touch mo fo mn fn r =
+  ((a : ℕ) → (Owned mo fo r (a / 4096) → ⊥) → taken fo (a / 4096) ≡ true → mn a ≡ mo a)
+  × ((f : ℕ) → taken fo f ≡ true → taken fn f ≡ false → Owned mo fo r f)
+  × ((f : ℕ) → Owned mn fn r f → Owned mo fo r f ⊎ (taken fo f ≡ false))
+  × (fn.base ≡ fo.base) × (fn.count ≡ fo.count)
+  × Space mn fn r
+
+-- No frame leaks: each frame the space owned is still its own or free again, and each frame taken
+-- from the allocator is now the space's.
+abbrev pub Balanced : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → Type 0
+Balanced mo fo mn fn r =
+  ((f : ℕ) → Owned mo fo r f → Owned mn fn r f ⊎ (taken fn f ≡ false))
+  × ((f : ℕ) → taken fo f ≡ false → taken fn f ≡ true → Owned mn fn r f)
+
+-- One operation on the space r: a confined change that leaks no frame.
 abbrev pub Local : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → Type 0
 Local mo fo mn fn r =
   ((a : ℕ) → (Owned mo fo r (a / 4096) → ⊥) → taken fo (a / 4096) ≡ true → mn a ≡ mo a)
@@ -52,6 +68,14 @@ Local mo fo mn fn r =
   × ((f : ℕ) → Owned mn fn r f → Owned mo fo r f ⊎ (taken fo f ≡ false))
   × (fn.base ≡ fo.base) × (fn.count ≡ fo.count)
   × Space mn fn r
+  × Balanced mo fo mn fn r
+
+pub touch : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r : ℕ) → Local mo fo mn fn r → Touch mo fo mn fn r
+touch mo mn fo fn r loc = (loc.0, loc.1, loc.2, loc.3, loc.4, loc.5)
+
+pub local_of : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r : ℕ) → Touch mo fo mn fn r → Balanced mo fo mn fn r →
+    Local mo fo mn fn r
+local_of mo mn fo fn r t b = (t.0, t.1, t.2, t.3, t.4, t.5, b)
 
 -- The lent frame, if any, is handed out, is no table of the space, and only pages at or above
 -- 2^26 map it: the TrapContext page, which user memory never reaches.
@@ -95,18 +119,20 @@ pub translate_same : (m : ℕ → ℕ) (r b b' : ℕ) → b % 2 ^ 27 ≡ b' % 2 
 translate_same m r b b' e = grind (translate_mod m r b, translate_mod m r b', e)
 
 -- A frame that was taken and is no frame of the space stays taken.
-pub stays : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r f : ℕ) → Local mo fo mn fn r → taken fo f ≡ true →
+pub stays : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r f : ℕ) → Touch mo fo mn fn r → taken fo f ≡ true →
     (Owned mo fo r f → ⊥) → taken fn f ≡ true
 stays mo mn fo fn r f loc tk away = elim (bool_split (taken fn f)) [
   | inl held ↦ held
   | inr lost ↦ absurd (away (loc.1 f tk lost)) ]
 
 pub local_refl : (m : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Space m fr r → Local m fr m fr r
-local_refl m fr r sp = (λ x _ _. refl, λ f tk lost. absurd (grind (tk, lost)), λ f own. inl own, refl, refl, sp)
+local_refl m fr r sp =
+  (λ x _ _. refl, λ f tk lost. absurd (grind (tk, lost)), λ f own. inl own, refl, refl, sp
+  , (λ f own. inl own, λ f free held. absurd (grind (free, held))))
 
-pub local_trans : (m0 m1 m2 : ℕ → ℕ) (f0 f1 f2 : frame-Frames) (r : ℕ) →
-    Local m0 f0 m1 f1 r → Local m1 f1 m2 f2 r → Local m0 f0 m2 f2 r
-local_trans m0 m1 m2 f0 f1 f2 r a b =
+pub touch_trans : (m0 m1 m2 : ℕ → ℕ) (f0 f1 f2 : frame-Frames) (r : ℕ) →
+    Touch m0 f0 m1 f1 r → Touch m1 f1 m2 f2 r → Touch m0 f0 m2 f2 r
+touch_trans m0 m1 m2 f0 f1 f2 r a b =
   ( λ x away tk.
       let away1 : Owned m1 f1 r (x / 4096) → ⊥ = λ own. elim (a.2 (x / 4096) own) [
         | inl o ↦ away o
@@ -123,6 +149,21 @@ local_trans m0 m1 m2 f0 f1 f2 r a b =
   , grind (b.3, a.3), grind (b.4, a.4)
   , b.5 )
 
+pub local_trans : (m0 m1 m2 : ℕ → ℕ) (f0 f1 f2 : frame-Frames) (r : ℕ) →
+    Local m0 f0 m1 f1 r → Local m1 f1 m2 f2 r → Local m0 f0 m2 f2 r
+local_trans m0 m1 m2 f0 f1 f2 r a b =
+  local_of m0 m2 f0 f2 r (touch_trans m0 m1 m2 f0 f1 f2 r (touch m0 m1 f0 f1 r a) (touch m1 m2 f1 f2 r b))
+  ( λ f own. elim (a.6.0 f own) [
+      | inl o1 ↦ b.6.0 f o1
+      | inr free1 ↦ elim (bool_split (taken f2 f)) [
+        | inr lost ↦ inr lost
+        | inl held ↦ inl (b.6.1 f free1 held) ] ]
+  , λ f free0 held2. elim (bool_split (taken f1 f)) [
+      | inr free1 ↦ b.6.1 f free1 held2
+      | inl held1 ↦ elim (b.6.0 f (a.6.1 f free0 held1)) [
+        | inl o ↦ o
+        | inr lost ↦ absurd (grind (lost, held2)) ] ] )
+
 -- Another tree, none of whose tables the space owns, is left alone by a local change of the space.
 pub kept_by : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r q : ℕ) → Good mo fo q → Local mo fo mn fn r →
     ((f : ℕ) → IsTable mo q f → Owned mo fo r f → ⊥) → Unread mo mn q
@@ -136,7 +177,7 @@ pub good_kept : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r q : ℕ) → Goo
 good_kept mo mn fo fn r q good loc apart =
   let un : Unread mo mn q = kept_by mo mn fo fn r q good loc apart in
   ( ( un.4, un.5 q good.1
-    , λ f tab. let old : IsTable mo q f = (un.3 f).0 tab in stays mo mn fo fn r f loc (good.2 f old) (apart f old) )
+    , λ f tab. let old : IsTable mo q f = (un.3 f).0 tab in stays mo mn fo fn r f (touch mo mn fo fn r loc) (good.2 f old) (apart f old) )
   , un.3 )
 
 -- A tree whose tables were not written stays a space, owns no new frame, and translates as before,
@@ -163,7 +204,7 @@ pub space_kept : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r q : ℕ) → Sp
     Space mn fn q × ((f : ℕ) → Owned mn fn q f → Owned mo fo q f) × Same mo mn q
 space_kept mo mn fo fn r q sp loc apart =
   space_unread mo mn fo fn q sp (kept_by mo mn fo fn r q sp.0 loc (λ f tab. apart f (inl tab))) loc.3 loc.4
-    (λ f own. stays mo mn fo fn r f loc (owned_taken mo fo q f sp own) (apart f own))
+    (λ f own. stays mo mn fo fn r f (touch mo mn fo fn r loc) (owned_taken mo fo q f sp own) (apart f own))
 
 -- The allocator gave back frame p.
 abbrev pub Freed : frame-Frames → frame-Frames → ℕ → Type 0
@@ -177,6 +218,22 @@ owned_pool m fo fn r f eb ec own = elim own [
   | inl tab ↦ inl tab
   | inr d ↦ inr (d.0, d.1, d.2, pool_move fo fn f eb ec d.3) ]
 
+pub owned_back : (m : ℕ → ℕ) (fo fn : frame-Frames) (r f : ℕ) → fn.base ≡ fo.base → fn.count ≡ fo.count →
+    Owned m fo r f → Owned m fn r f
+owned_back m fo fn r f eb ec own = elim own [
+  | inl tab ↦ inl tab
+  | inr d ↦ inr (d.0, d.1, d.2, pool_back fo fn f eb ec d.3) ]
+
+-- What the page table's Tracked says about the space's tables: kept, or given back.
+pub tables_kept : (m1 m2 : ℕ → ℕ) (f1 f2 : frame-Frames) (r f : ℕ) → Tracked m1 f1 m2 f2 r → IsTable m1 r f →
+    Owned m2 f2 r f ⊎ (taken f2 f ≡ false)
+tables_kept m1 m2 f1 f2 r f tr tab = elim (tr.3 f tab) [ | inl t ↦ inl (inl t) | inr free ↦ inr free ]
+
+-- A data frame whose page translates as before stays the space's.
+pub data_kept : (m1 m2 : ℕ → ℕ) (f1 f2 : frame-Frames) (r b f p : ℕ) → translate m1 r b ≡ Some (f, p) →
+    translate m2 r b ≡ translate m1 r b → InPool f1 f → f2.base ≡ f1.base → f2.count ≡ f1.count → Owned m2 f2 r f
+data_kept m1 m2 f1 f2 r b f p e same pool eb ec = inr (b, p, grind (same, e), pool_back f1 f2 f eb ec pool)
+
 pub took_keeps : (f0 f1 : frame-Frames) (m0 m1 : ℕ → ℕ) (g f : ℕ) → Took f0 f1 m0 m1 g → taken f0 f ≡ true →
     taken f1 f ≡ true
 took_keeps f0 f1 m0 m1 g f tk held = elim (same_or_not f g) [
@@ -186,7 +243,8 @@ took_keeps f0 f1 m0 m1 g f tk held = elim (same_or_not f g) [
 -- Taking a free frame: nothing of the space changes, so the space is as it was.
 pub local_took : (m0 m1 : ℕ → ℕ) (f0 f1 : frame-Frames) (r g : ℕ) → Space m0 f0 r → Took f0 f1 m0 m1 g →
     f1.base ≡ f0.base → f1.count ≡ f0.count →
-    Local m0 f0 m1 f1 r × ((f : ℕ) → Owned m1 f1 r f → Owned m0 f0 r f) × Same m0 m1 r
+    Touch m0 f0 m1 f1 r × ((f : ℕ) → Owned m1 f1 r f → Owned m0 f0 r f) × Same m0 m1 r
+    × ((f : ℕ) → Owned m0 f0 r f → Owned m1 f1 r f)
 local_took m0 m1 f0 f1 r g sp tk eb ec =
   let fresh : Good m1 f1 r × Loose m1 r g × Unread m0 m1 r = fresh_ok m0 m1 f0 f1 r g sp.0 tk in
   let un : Unread m0 m1 r = fresh.2 in
@@ -207,7 +265,10 @@ local_took m0 m1 f0 f1 r g sp tk eb ec =
       , λ b f p e pool tab. sp.2 b f p (old b f p e) (back f pool) ((un.3 f).0 tab)
       , λ b b' f p p' e e' pool. sp.3 b b' f p p' (old b f p e) (old b' f p' e') (back f pool)
       , λ b f p e low. pool_back f0 f1 f eb ec (sp.4 b f p (old b f p e) low) ) )
-  , strict, un.2 )
+  , strict, un.2
+  , λ f own. elim own [
+      | inl tab ↦ inl ((un.3 f).1 tab)
+      | inr d ↦ data_kept m0 m1 f0 f1 r d.0 f d.1 d.2 (un.2 d.0) d.3 eb ec ] )
 
 -- Where a page b stands to the page v that map or unmap worked on.
 pub page_split : (b v : ℕ) → (b % 2 ^ 27 ≡ v % 2 ^ 27) ⊎ (b % 2 ^ 27 ≢ v % 2 ^ 27)
@@ -264,11 +325,12 @@ space_map_fresh m1 m2 f1 f2 r v p fl sp pown tkp mp eb ec =
   , ok.0, ok.1, core.2 )
 
 -- The same as one operation from the start m0, where p was free or already the space's.
-pub local_map_fresh : (m0 m1 m2 : ℕ → ℕ) (f0 f1 f2 : frame-Frames) (r v p fl : ℕ) → Local m0 f0 m1 f1 r →
+pub local_map_fresh : (m0 m1 m2 : ℕ → ℕ) (f0 f1 f2 : frame-Frames) (r v p fl : ℕ) → Touch m0 f0 m1 f1 r →
+    ((f : ℕ) → Owned m0 f0 r f → Owned m1 f1 r f) → ((f : ℕ) → taken f0 f ≡ false → taken f1 f ≡ true → f ≡ p) →
     (taken f0 p ≡ true → Owned m0 f0 r p) → (Owned m1 f1 r p → ⊥) → taken f1 p ≡ true →
     Mapped m1 f1 m2 f2 r v p fl true → f2.base ≡ f1.base → f2.count ≡ f1.count →
     Local m0 f0 m2 f2 r × (translate m2 r v ≡ Some (p, fl)) × (translate m1 r v ≡ None) × Others m1 m2 r v
-local_map_fresh m0 m1 m2 f0 f1 f2 r v p fl loc prior pown tkp mp eb ec =
+local_map_fresh m0 m1 m2 f0 f1 f2 r v p fl loc grow only prior pown tkp mp eb ec =
   let core = mp.0 in
   let sm = space_map_fresh m1 m2 f1 f2 r v p fl loc.5 pown tkp mp eb ec in
   let back : (f : ℕ) → InPool f2 f → InPool f1 f = λ f pool. pool_move f1 f2 f eb ec pool in
@@ -296,7 +358,17 @@ local_map_fresh m0 m1 m2 f0 f1 f2 r v p fl loc prior pown tkp mp eb ec =
               | inr lost0 ↦ inr (grind (fp, lost0)) ]
           | inr other ↦ loc.2 f (inr (d.0, d.1, grind (d.2, core.2 d.0 other), back f d.3)) ] ]
     , grind (eb, loc.3), grind (ec, loc.4)
-    , sm.0 )
+    , sm.0
+    , ( λ f own0. elim (grow f own0) [
+          | inl tab ↦ tables_kept m1 m2 f1 f2 r f core.1 tab
+          | inr d ↦ elim (page_split d.0 v) [
+            | inl same ↦ absurd (grind (d.2, translate_same m1 r d.0 v same, sm.2))
+            | inr other ↦ inl (data_kept m1 m2 f1 f2 r d.0 f d.1 d.2 (core.2 d.0 other) d.3 eb ec) ] ]
+      , λ f free0 held2. elim (bool_split (taken f1 f)) [
+          | inr free1 ↦ inl (core.1.0 f free1 held2)
+          | inl held1 ↦
+              let fp : f ≡ p = only f free0 held1 in
+              inr (v, fl, grind (fp, sm.1), pool_back f1 f2 f eb ec (taken_pool f1 f held1)) ] ) )
   , sm.1, sm.2, sm.3 )
 
 -- A map that failed: nothing of the space changed, though a table may have come and gone.
@@ -321,13 +393,17 @@ local_map_fail m1 m2 f1 f2 r v p fl sp mp eb ec =
           | inl t1 ↦ sp.2 b f q (old b f q e) (back f pool) t1
           | inr free ↦ grind (free, sp.1 b f q (old b f q e) (back f pool)) ]
       , λ b b' f q q' e e' pool. sp.3 b b' f q q' (old b f q e) (old b' f q' e') (back f pool)
-      , λ b f q e low. pool_back f1 f2 f eb ec (sp.4 b f q (old b f q e) low) ) )
+      , λ b f q e low. pool_back f1 f2 f eb ec (sp.4 b f q (old b f q e) low) )
+    , ( λ f own. elim own [
+          | inl tab ↦ tables_kept m1 m2 f1 f2 r f core.1 tab
+          | inr d ↦ inl (data_kept m1 m2 f1 f2 r d.0 f d.1 d.2 (failed.0 d.0) d.3 eb ec) ]
+      , λ f free held. absurd (grind (failed.1 f, free, held)) ) )
   , failed.0 )
 
 -- Unmapping page v: one operation on the space, which then maps nothing at v.
 pub local_unmap : (m1 m2 : ℕ → ℕ) (f1 f2 : frame-Frames) (r v : ℕ) (res : Option (ℕ × ℕ)) → Space m1 f1 r →
     Unmapped m1 f1 m2 f2 r v res → f2.base ≡ f1.base → f2.count ≡ f1.count →
-    Local m1 f1 m2 f2 r × Others m1 m2 r v × (translate m2 r v ≡ None) × (res ≡ translate m1 r v)
+    Touch m1 f1 m2 f2 r × Others m1 m2 r v × (translate m2 r v ≡ None) × (res ≡ translate m1 r v)
 local_unmap m1 m2 f1 f2 r v res sp um eb ec =
   let core = um.0 in
   let back : (f : ℕ) → InPool f2 f → InPool f1 f = λ f pool. pool_move f1 f2 f eb ec pool in
@@ -355,8 +431,8 @@ local_unmap m1 m2 f1 f2 r v res sp um eb ec =
   , core.2, core.4, core.3 )
 
 -- Freeing a frame p that the space no longer owns, and that was free or the space's at the start.
-pub local_free : (m0 m1 : ℕ → ℕ) (f0 f1 f2 : frame-Frames) (r p : ℕ) → Local m0 f0 m1 f1 r →
-    (taken f0 p ≡ true → Owned m0 f0 r p) → (Owned m1 f1 r p → ⊥) → Freed f1 f2 p → Local m0 f0 m1 f2 r
+pub local_free : (m0 m1 : ℕ → ℕ) (f0 f1 f2 : frame-Frames) (r p : ℕ) → Touch m0 f0 m1 f1 r →
+    (taken f0 p ≡ true → Owned m0 f0 r p) → (Owned m1 f1 r p → ⊥) → Freed f1 f2 p → Touch m0 f0 m1 f2 r
 local_free m0 m1 f0 f1 f2 r p loc prior pown fr =
   let sp = loc.5 in
   let back : (f : ℕ) → InPool f2 f → InPool f1 f = λ f pool. pool_move f1 f2 f fr.3 fr.4 pool in
@@ -389,7 +465,7 @@ band_split b = omega
 
 -- A local change that keeps the high pages keeps the lent frame where it was.
 pub lent_kept : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r : ℕ) (l : Option ℕ) → Space mo fo r → Lent mo fo r l →
-    Local mo fo mn fn r → High mo mn r → Lent mn fn r l
+    Touch mo fo mn fn r → High mo mn r → Lent mn fn r l
 lent_kept mo mn fo fn r l sp le loc high = λ f e.
   let lo = le f e in
   let poolo : InPool fo f = taken_pool fo f lo.0 in
@@ -455,7 +531,7 @@ pub lent_step : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r e : ℕ) (l : Op
     Local mo fo mn fn r → LentRange l e → (e ≤ 2 ^ 26 → High mo mn r) → Lent mn fn r l
 lent_step mo mn fo fn r e l sp le loc range high = elim range [
   | inl none ↦ subst (λ x. Lent mn fn r x) (sym none) (lent_none mn fn r)
-  | inr small ↦ lent_kept mo mn fo fn r l sp le loc (high small) ]
+  | inr small ↦ lent_kept mo mn fo fn r l sp le (touch mo mn fo fn r loc) (high small) ]
 
 -- map_fresh: each page of [s, e) gets a frame of its own, taken from the allocator.
 
@@ -476,7 +552,10 @@ pub map_fresh_step : (mo m1 m2 m3 : ℕ → ℕ) (fo f1 f2 f3 : frame-Frames) (r
 map_fresh_step mo m1 m2 m3 fo f1 f2 f3 r l s e fl vpn p inv more range took eb2 ec2 mp eb3 ec3 =
   let sp1 = inv.0.5 in
   let tk = local_took m1 m2 f1 f2 r p sp1 took eb2 ec2 in
-  let step = local_map_fresh m1 m2 m3 f1 f2 f3 r vpn p fl tk.0 (λ held. absurd (grind (held, took.1)))
+  let only : (f : ℕ) → taken f1 f ≡ false → taken f2 f ≡ true → f ≡ p = λ f free held. elim (same_or_not f p) [
+    | inl e ↦ e
+    | inr ne ↦ absurd (grind (took.3 f ne, free, held)) ] in
+  let step = local_map_fresh m1 m2 m3 f1 f2 f3 r vpn p fl tk.0 tk.3 only (λ held. absurd (grind (held, took.1)))
                (λ own. grind (owned_taken m1 f1 r p sp1 (tk.1 p own), took.1)) took.2 mp eb3 ec3 in
   let none1 : translate m1 r vpn ≡ None = grind (tk.2 vpn, step.2) in
   let notin : InRange vpn s vpn → ⊥ = λ w.
@@ -545,15 +624,22 @@ high_step m1 m2 r e vpn more others small = λ b up.
 
 pub unmap_fresh_none : (mo m1 m2 : ℕ → ℕ) (fo f1 f2 : frame-Frames) (r : ℕ) (l : Option ℕ) (s e vpn : ℕ)
     (res : Option (ℕ × ℕ)) → UnmapFreshInv mo fo m1 f1 r l s e vpn → vpn < e → LentRange l e →
-    Unmapped m1 f1 m2 f2 r vpn res → f2.base ≡ f1.base → f2.count ≡ f1.count →
+    Unmapped m1 f1 m2 f2 r vpn res → f2.base ≡ f1.base → f2.count ≡ f1.count → res ≡ None →
     UnmapFreshInv mo fo m2 f2 r l s e (vpn + 1)
-unmap_fresh_none mo m1 m2 fo f1 f2 r l s e vpn res inv more range um eb ec =
-  let lu = local_unmap m1 m2 f1 f2 r vpn res inv.0.5 um eb ec in
-  ( local_trans mo m1 m2 fo f1 f2 r inv.0 lu.0
-  , lent_step m1 m2 f1 f2 r e l inv.0.5 inv.1 lu.0 range (high_step m1 m2 r e vpn more lu.1)
+unmap_fresh_none mo m1 m2 fo f1 f2 r l s e vpn res inv more range um eb ec rn =
+  let lu0 = local_unmap m1 m2 f1 f2 r vpn res inv.0.5 um eb ec in
+  let lu : Local m1 f1 m2 f2 r = local_of m1 m2 f1 f2 r lu0.0
+    ( λ f own. elim own [
+        | inl tab ↦ tables_kept m1 m2 f1 f2 r f um.0.1 tab
+        | inr d ↦ elim (page_split d.0 vpn) [
+          | inl same ↦ absurd (grind (d.2, translate_same m1 r d.0 vpn same, lu0.3, rn))
+          | inr other ↦ inl (data_kept m1 m2 f1 f2 r d.0 f d.1 d.2 (lu0.1 d.0 other) d.3 eb ec) ] ]
+    , λ f free held. inl (um.0.1.0 f free held) ) in
+  ( local_trans mo m1 m2 fo f1 f2 r inv.0 lu
+  , lent_step m1 m2 f1 f2 r e l inv.0.5 inv.1 lu range (high_step m1 m2 r e vpn more lu0.1)
   , omega (inv.2), omega (more)
-  , outside_step mo m1 m2 r s vpn inv.2 inv.4 lu.1
-  , clears_step m1 m2 r s vpn inv.5 lu.1 lu.2 )
+  , outside_step mo m1 m2 r s vpn inv.2 inv.4 lu0.1
+  , clears_step m1 m2 r s vpn inv.5 lu0.1 lu0.2 )
 
 pub unmap_fresh_some : (mo m1 m2 : ℕ → ℕ) (fo f1 f2 f3 : frame-Frames) (r : ℕ) (l : Option ℕ) (s e vpn p x : ℕ)
     (res : Option (ℕ × ℕ)) → UnmapFreshInv mo fo m1 f1 r l s e vpn → vpn < e → LentRange l e →
@@ -572,8 +658,22 @@ unmap_fresh_some mo m1 m2 fo f1 f2 f3 r l s e vpn p x res inv more range um eb e
       | inr other ↦
           let e1' : translate m1 r d.0 ≡ Some (p, d.1) = grind (d.2, um.0.2 d.0 other) in
           other (sp1.3 d.0 vpn p d.1 x e1' e1 poolp1) ] ] in
-  let lf : Local m1 f1 m2 f3 r =
-    local_free m1 m2 f1 f2 f3 r p lu.0 (λ held. inr (vpn, x, e1, taken_pool f1 p held)) pown fr in
+  let eb3 : f3.base ≡ f1.base = grind (fr.3, eb) in
+  let ec3 : f3.count ≡ f1.count = grind (fr.4, ec) in
+  let lf : Local m1 f1 m2 f3 r = local_of m1 m2 f1 f3 r
+    (local_free m1 m2 f1 f2 f3 r p lu.0 (λ held. inr (vpn, x, e1, taken_pool f1 p held)) pown fr)
+    ( λ f own. elim (same_or_not f p) [
+        | inl fp ↦ inr (grind (fp, fr.1))
+        | inr ne ↦ elim own [
+          | inl tab ↦ elim (um.0.1.3 f tab) [
+            | inl t ↦ inl (inl t)
+            | inr free ↦ inr (grind (fr.2 f ne, free)) ]
+          | inr d ↦ elim (page_split d.0 vpn) [
+            | inl same ↦ absurd (ne (grind (d.2, translate_same m1 r d.0 vpn same, e1)))
+            | inr other ↦ inl (data_kept m1 m2 f1 f3 r d.0 f d.1 d.2 (um.0.2 d.0 other) d.3 eb3 ec3) ] ] ]
+    , λ f free held3. elim (same_or_not f p) [
+        | inl fp ↦ absurd (grind (fp, fr.1, held3))
+        | inr ne ↦ owned_back m2 f2 f3 r f fr.3 fr.4 (inl (um.0.1.0 f free (grind (fr.2 f ne, held3)))) ] ) in
   ( local_trans mo m1 m2 fo f1 f3 r inv.0 lf
   , lent_step m1 m2 f1 f3 r e l sp1 inv.1 lf range (high_step m1 m2 r e vpn more lu.1)
   , omega (inv.2), omega (more)
@@ -613,7 +713,11 @@ local_data mo mn fr r sp only =
       , λ b g q e pool. sp.1 b g q (old b g q e) pool
       , λ b g q e pool tab. sp.2 b g q (old b g q e) pool ((un.3 g).0 tab)
       , λ b b' g q q' e e' pool. sp.3 b b' g q q' (old b g q e) (old b' g q' e') pool
-      , λ b g q e lw. sp.4 b g q (old b g q e) lw ) )
+      , λ b g q e lw. sp.4 b g q (old b g q e) lw )
+    , ( λ g own. inl (elim own [
+          | inl tab ↦ inl ((un.3 g).1 tab)
+          | inr d2 ↦ data_kept mo mn fr fr r d2.0 g d2.1 d2.2 (un.2 d2.0) d2.3 refl refl ])
+      , λ g free held. absurd (grind (free, held)) ) )
   , un.2 )
 
 -- The frames of low pages are data frames, since low pages map only the allocator's frames.
@@ -715,7 +819,9 @@ local_same m mn fr fn r sp e same eb ec =
       , λ b f q e2 pool. grind (same f, sp.1 b f q e2 (back f pool))
       , λ b f q e2 pool. sp.2 b f q e2 (back f pool)
       , λ b b' f q q' e2 e3 pool. sp.3 b b' f q q' e2 e3 (back f pool)
-      , λ b f q e2 low. pool_back fr fn f eb ec (sp.4 b f q e2 low) ) )
+      , λ b f q e2 low. pool_back fr fn f eb ec (sp.4 b f q e2 low) )
+    , ( λ f own. inl (owned_back m fr fn r f eb ec own)
+      , λ f free held. absurd (grind (same f, free, held)) ) )
   , λ b. refl )
 
 -- Mapping a high page v to a frame outside the allocator's range, like the trampoline's.
@@ -750,7 +856,13 @@ local_map_foreign m1 m2 f1 f2 r v p fl sp away up mp eb ec =
     , λ b b' f q q' e e' pool. sp.3 b b' f q q' (old b f q e pool) (old b' f q' e' pool) (back f pool)
     , λ b f q e low. elim (page_split b v) [
         | inl same ↦ absurd (omega (same, up, low))
-        | inr other ↦ pool_back f1 f2 f eb ec (sp.4 b f q (grind (e, core.2 b other)) low) ] ) )
+        | inr other ↦ pool_back f1 f2 f eb ec (sp.4 b f q (grind (e, core.2 b other)) low) ] )
+  , ( λ f own. elim own [
+        | inl tab ↦ tables_kept m1 m2 f1 f2 r f core.1 tab
+        | inr d ↦ elim (page_split d.0 v) [
+          | inl same ↦ absurd (grind (d.2, translate_same m1 r d.0 v same, ok.1))
+          | inr other ↦ inl (data_kept m1 m2 f1 f2 r d.0 f d.1 d.2 (core.2 d.0 other) d.3 eb ec) ] ]
+    , λ f free held. inl (core.1.0 f free held) ) )
 
 -- One iteration of map_fresh that took a frame, failed to map it, and gave it back.
 pub map_fresh_fail_iter : (m1 m2 m3 : ℕ → ℕ) (f1 f2 f3 f4 : frame-Frames) (r v p fl : ℕ) → Space m1 f1 r →
@@ -760,11 +872,21 @@ pub map_fresh_fail_iter : (m1 m2 m3 : ℕ → ℕ) (f1 f2 f3 f4 : frame-Frames) 
 map_fresh_fail_iter m1 m2 m3 f1 f2 f3 f4 r v p fl sp took eb2 ec2 mp eb3 ec3 fr =
   let tk = local_took m1 m2 f1 f2 r p sp took eb2 ec2 in
   let fail = local_map_fail m2 m3 f2 f3 r v p fl tk.0.5 mp eb3 ec3 in
-  let l13 = local_trans m1 m2 m3 f1 f2 f3 r tk.0 fail.0 in
+  let l13 : Touch m1 f1 m3 f3 r = touch_trans m1 m2 m3 f1 f2 f3 r tk.0 (touch m2 m3 f2 f3 r fail.0) in
   let pown : Owned m3 f3 r p → ⊥ = λ own. elim (fail.0.2 p own) [
     | inl o2 ↦ grind (owned_taken m1 f1 r p sp (tk.1 p o2), took.1)
     | inr free ↦ grind (free, took.2) ] in
-  ( local_free m1 m3 f1 f3 f4 r p l13 (λ held. absurd (grind (held, took.1))) pown fr
+  let eb4 : f4.base ≡ f3.base = fr.3 in
+  let ec4 : f4.count ≡ f3.count = fr.4 in
+  ( local_of m1 m3 f1 f4 r (local_free m1 m3 f1 f3 f4 r p l13 (λ held. absurd (grind (held, took.1))) pown fr)
+      ( λ f own. elim (fail.0.6.0 f (tk.3 f own)) [
+          | inl o3 ↦ inl (owned_back m3 f3 f4 r f eb4 ec4 o3)
+          | inr free3 ↦ inr (elim (same_or_not f p) [
+              | inl fp ↦ grind (fp, fr.1)
+              | inr ne ↦ grind (fr.2 f ne, free3) ]) ]
+      , λ f free1 held4. absurd (elim (same_or_not f p) [
+          | inl fp ↦ grind (fp, fr.1, held4)
+          | inr ne ↦ grind (fr.2 f ne, held4, mp.0.4 refl, took.3 f ne, free1) ]) )
   , λ b. grind (fail.1 b, tk.2 b) )
 
 -- Building a new space: a root taken from the allocator, then local changes of that space. Only
@@ -883,7 +1005,7 @@ pub step_low : (m mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) (l : Option �
     LowWrites m mn r → Step m fr mn fr r l
 step_low m mn fr r l sp le low =
   let lo = local_of_low m mn fr r sp low in
-  (lo.0, lent_kept m mn fr fr r l sp le lo.0 (λ b _. lo.1 b), λ b _. lo.1 b)
+  (lo.0, lent_kept m mn fr fr r l sp le (touch m mn fr fr r lo.0) (λ b _. lo.1 b), λ b _. lo.1 b)
 
 pub step_user : (m mn : ℕ → ℕ) (fr : frame-Frames) (r va len : ℕ) (l : Option ℕ) → Space m fr r → Lent m fr r l →
     UserWrites m mn r va len → Step m fr mn fr r l
@@ -926,7 +1048,7 @@ pub lent_user : (mo m : ℕ → ℕ) (fr : frame-Frames) (r va i : ℕ) (l : Opt
     UserWrites mo m r va i → Lent m fr r l
 lent_user mo m fr r va i l sp le uw =
   let lo = local_of_low mo m fr r sp (low_of_user mo m r va i uw) in
-  lent_kept mo m fr fr r l sp le lo.0 (λ b _. lo.1 b)
+  lent_kept mo m fr fr r l sp le (touch mo m fr fr r lo.0) (λ b _. lo.1 b)
 
 -- What user memory holds: the byte at user address va is x if va's page maps a frame whose byte at
 -- va's offset is x.
