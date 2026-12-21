@@ -68,17 +68,23 @@ impl Kernel {
 }
 
 /// The `satp` value of the kernel's address space.
-pub fn kernel_satp(k: &Kernel) -> u64 {
+pub fn kernel_satp(k: &Kernel) -> u64
+    ensures { result ≡ specs.paging.satp k.now.kernel_root }
+{
     page_table::token(k.kernel_root)
 }
 
 /// The `satp` value of task `task`'s address space.
-pub fn satp(k: &Kernel, task: usize) -> u64 {
+pub fn satp(k: &Kernel, task: usize) -> u64
+    ensures { (t : TaskState) → get_elem? k.now.tasks task ≡ Some t → result ≡ specs.paging.satp t.root }
+{
     page_table::token(k.tasks[task].root)
 }
 
 /// The physical address of the current task's TrapContext page.
-pub fn current_trap_frame(k: &Kernel) -> u64 {
+pub fn current_trap_frame(k: &Kernel) -> u64
+    ensures { (t : TaskState) → get_elem? k.now.tasks k.now.sched.current ≡ Some t → result ≡ t.trap_frame * 4096 }
+{
     k.tasks[k.sched.current].trap_frame * PAGE_SIZE
 }
 
@@ -127,6 +133,10 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize)
     ensures { specs.Idle k.new.sched }
     ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None }
     ensures initial { Initial (H-Hal.mem h.new) k.new × k.new.machine ≡ k.old.machine × k.new.kernel_root ≡ k.old.kernel_root }
+    ensures start {
+        Live k.new.sched.live i → (t : TaskState) → get_elem? k.new.tasks i ≡ Some t →
+            H-Hal.mem h.new (t.trap_frame * 4096 + 16) ≡ t.heap_bottom
+    }
     ensures others { (j : ℕ) → j ≢ i → get_elem? k.new.sched.live j ≡ get_elem? k.old.sched.live j }
 {
     let data = h.app(i);
@@ -175,6 +185,9 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     ensures context {
         ctx.new.sstatus ≡ ctx.old.sstatus × ctx.new.kernel_satp ≡ ctx.old.kernel_satp × ctx.new.kernel_sp ≡ ctx.old.kernel_sp
         × ctx.new.trap_handler ≡ ctx.old.trap_handler × k.new.machine ≡ k.old.machine
+    }
+    ensures resume {
+        (cause ≡ types.UserEcall → ctx.new.sepc ≡ ctx.old.sepc + 4) × (cause ≢ types.UserEcall → ctx.new.sepc ≡ ctx.old.sepc)
     }
     ensures entry {
         (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
@@ -231,6 +244,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ H-Hal.lent h.old
         × k.new.kernel_root ≡ k.old.kernel_root × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
+        × k.new.machine ≡ k.old.machine
     }
 {
     if let Some(task) = sched::reap(&mut k.sched) {
