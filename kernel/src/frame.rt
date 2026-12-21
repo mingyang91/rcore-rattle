@@ -1,73 +1,132 @@
-//! The frame allocator: one bit for each frame from the end of the kernel image to the end of
-//! memory. A frame is zeroed when it is handed out.
+//! The frame allocator: one flag for each frame from the end of the kernel image to the end of
+//! memory. A frame is zeroed when it is handed out. Clauses see the allocator through
+//! `specs.paging.taken`.
 
-#![dialect(Rust)]
-
-use crate::config::MAX_FRAMES;
 use crate::hal::Hal;
 
+ghost { from Rattle.kernel.specs.Paging use taken, clear, Exhausted, SameTaken };
+ghost { from native.List use get_elem? };
+
+/// The frames the allocator can track: 128 MiB of 4 KiB pages.
+pub const MAX_FRAMES: u64 = 32768;
+
+#[derive(Drop)]
 pub struct Frames {
-    /// The first frame's physical page number.
-    base: u64,
-    /// How many frames there are, at most MAX_FRAMES.
+    /// The first frame's physical page number. It has 32 bits, so every frame's page number fits
+    /// in Sv39's 44.
+    base: u32,
+    /// How many frames there are; only the first MAX_FRAMES count.
     count: u64,
-    /// Bit i of word w is set if frame base + 64 * w + i is in use.
-    used: [u64; 512],
+    /// `used[i]` is set if frame `base + i` is handed out.
+    used: [bool; 32768],
     /// Where the next search starts.
     hint: u64,
 }
 
 impl Frames {
-    pub const EMPTY: Frames = Frames { base: 0, count: 0, used: [0; 512], hint: 0 };
+    pub const EMPTY: Frames = Frames { base: 0, count: 0, used: [false; 32768], hint: 0 };
 
-    /// Takes the frames from `first` up to `end`, both physical page numbers.
-    pub fn init(&mut self, first: u64, end: u64) {
-        self.base = first;
-        self.count = if end - first < MAX_FRAMES { end - first } else { MAX_FRAMES };
-        self.used = [0; 512];
-        self.hint = 0;
+    /// Takes the frames from `first` up to `end`, both physical page numbers, at most MAX_FRAMES
+    /// of them. None is handed out. A `first` past 32 bits leaves the allocator empty.
+    pub fn init(&mut self, first: u64, end: u64)
+        ensures { (f : ℕ) → taken self.new f ≡ false }
+    {
+        if first < end && first <= u32::MAX as u64 {
+            let count = if end - first < MAX_FRAMES { end - first } else { MAX_FRAMES };
+            *self = Frames { base: first as u32, count, used: [false; 32768], hint: 0 };
+        } else {
+            *self = Frames { base: 0, count: 0, used: [false; 32768], hint: 0 };
+        }
+    }
+
+    /// How many frames count: `count`, at most MAX_FRAMES.
+    #[total]
+    fn limit(&self) -> u64
+        ensures { result ≡ min self.now.count 32768 }
+    {
+        if self.count < MAX_FRAMES { self.count } else { MAX_FRAMES }
     }
 
     /// Whether `ppn` is one of the allocator's frames.
-    pub fn owns(&self, ppn: u64) -> bool {
-        ppn >= self.base && ppn - self.base < self.count
+    #[total]
+    pub fn owns(&self, ppn: u64) -> bool
+        ensures { result ≡ (leb self.now.base ppn && ltb ppn (self.now.base + min self.now.count 32768)) }
+    {
+        ppn >= (self.base as u64) && ppn - (self.base as u64) < self.limit()
     }
 
-    /// A free frame, zeroed, if one is left.
-    pub fn alloc<H: Hal>(&mut self, h: &mut H) -> Option<u64> {
-        let mut tried: u64 = 0;
-        while tried < self.count {
-            let i = (self.hint + tried) % self.count;
-            let word = (i / 64) as usize;
-            let bit = 1u64 << (i % 64);
-            if self.used[word] & bit == 0 {
-                self.used[word] |= bit;
-                self.hint = (i + 1) % self.count;
-                h.zero_page(self.base + i);
-                return Some(self.base + i);
+    /// A free frame, zeroed, if one is left. It looks from `hint` to the end, then from the start.
+    #[total]
+    pub fn alloc<H: Hal>(&mut self, h: &mut H) -> Option<u64>
+        ensures got {
+            (g : ℕ) → result ≡ Some g →
+                (g < 2 ^ 44) × (taken self.old g ≡ false) × (taken self.new g ≡ true)
+                × ((f : ℕ) → f ≢ g → taken self.new f ≡ taken self.old f)
+                × (H-Hal.mem h.new ≡ clear (H-Hal.mem h.old) g)
+        }
+        ensures none {
+            result ≡ None → Exhausted self.new × SameTaken self.old self.new × H-Hal.mem h.new ≡ H-Hal.mem h.old
+        }
+    {
+        let limit = self.limit();
+        let mut i = self.hint;
+        while i < limit {
+            if !self.used[i as usize] {
+                return Some(self.take(h, i));
             }
-            tried += 1;
+            i += 1;
+        }
+        let mut j: u64 = 0;
+        while j < self.hint && j < limit {
+            if !self.used[j as usize] {
+                return Some(self.take(h, j));
+            }
+            j += 1;
         }
         None
     }
 
+    /// Hands out frame `base + i`, which is free.
+    #[total]
+    fn take<H: Hal>(&mut self, h: &mut H, i: u64) -> u64
+        requires { i < min self.old.count 32768 × get_elem? self.old.used i ≡ Some false }
+        ensures {
+            (result ≡ self.old.base + i) × (result < 2 ^ 44)
+            × (taken self.old result ≡ false) × (taken self.new result ≡ true)
+            × ((f : ℕ) → f ≢ result → taken self.new f ≡ taken self.old f)
+            × (H-Hal.mem h.new ≡ clear (H-Hal.mem h.old) result)
+        }
+    {
+        self.used[i as usize] = true;
+        self.hint = i + 1;
+        let ppn = self.base as u64 + i;
+        h.zero_page(ppn);
+        ppn
+    }
+
     /// Gives back a frame that `alloc` handed out.
-    pub fn free(&mut self, ppn: u64) {
+    pub fn free(&mut self, ppn: u64)
+        ensures {
+            (taken self.old ppn ≡ true) × (taken self.new ppn ≡ false)
+            × ((f : ℕ) → f ≢ ppn → taken self.new f ≡ taken self.old f)
+        }
+    {
         assert!(self.owns(ppn), "freeing a frame the allocator does not own");
-        let i = ppn - self.base;
-        let word = (i / 64) as usize;
-        let bit = 1u64 << (i % 64);
-        assert!(self.used[word] & bit != 0, "freeing a free frame");
-        self.used[word] &= !bit;
+        let i = ppn - self.base as u64;
+        assert!(self.used[i as usize], "freeing a free frame");
+        self.used[i as usize] = false;
     }
 
     /// How many frames are in use.
+    #[total]
     pub fn in_use(&self) -> u64 {
         let mut total: u64 = 0;
-        let mut w: usize = 0;
-        while w < 512 {
-            total += self.used[w].count_ones() as u64;
-            w += 1;
+        let mut i: usize = 0;
+        while i < 32768 {
+            if self.used[i] {
+                total += 1;
+            }
+            i += 1;
         }
         total
     }

@@ -1,0 +1,191 @@
+-- Paging: physical memory as the HAL's ghost member `mem` sees it, the frame allocator, and Sv39
+-- page tables (RISC-V privileged specification, the Sv39 section). The contracts of hal.rt,
+-- frame.rt and page_table.rt are stated with these definitions, and the lemmas below are about
+-- the same definitions.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, leb, ltb, min, not, true, ℕ, ⊤,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, replicate
+from std.Logic use inl, inr
+from std.Path use refl, sym
+from Rattle.kernel.types use frame-Frames
+
+-- Memory: the u64 at each 8-aligned physical address, little-endian like RISC-V.
+
+abbrev pub store : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+store mem pa v a = cond (eqb a pa) v (mem a)
+
+-- Memory after the frame `f` is zeroed.
+abbrev pub clear : (ℕ → ℕ) → ℕ → ℕ → ℕ
+clear mem f a = cond (leb (f * 4096) a && ltb a (f * 4096 + 4096)) 0 (mem a)
+
+-- The byte at address a, in the u64 at a - a % 8.
+abbrev pub byte : (ℕ → ℕ) → ℕ → ℕ
+byte mem a = mem (a - a % 8) / 2 ^ (8 * (a % 8)) % 256
+
+abbrev pub store_byte : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+store_byte mem pa v a =
+  store mem (pa - pa % 8) (mem (pa - pa % 8) - byte mem pa * 2 ^ (8 * (pa % 8)) + v * 2 ^ (8 * (pa % 8))) a
+
+-- The frame allocator: whether it has handed out frame f. It owns the frames from `base` on,
+-- `count` of them but at most 32768.
+
+abbrev pub taken : frame-Frames → ℕ → Bool
+taken fr f = cond (leb fr.base f && ltb f (fr.base + min fr.count 32768))
+  (elim (get_elem? fr.used (f - fr.base)) [ | Some b ↦ b | None ↦ false ]) false
+
+abbrev pub Exhausted : frame-Frames → Type 0
+Exhausted fr = (f : ℕ) → fr.base ≤ f → f < fr.base + min fr.count 32768 → taken fr f ≡ true
+
+abbrev pub SameTaken : frame-Frames → frame-Frames → Type 0
+SameTaken old new = (f : ℕ) → taken new f ≡ taken old f
+
+-- A list of `false` has no `true` in it: an allocator with such flags has handed out nothing.
+pub none_set : (n k : ℕ) → elim (get_elem? (replicate n false) k) [ | Some b ↦ b | None ↦ false ] ≡ false
+unfolding replicate
+none_set zero _ = refl
+none_set (suc _) zero = refl
+none_set (suc n) (suc k) = none_set n k
+
+-- Sv39 PTEs: bit 0 is V, bits 1 to 4 are R, W, X and U, bits 6 and 7 are A and D, and bits 10 to
+-- 53 are the PPN. A valid PTE with R, W and X all clear points to the next level's table.
+
+abbrev pub valid : ℕ → Bool
+valid pte = eqb (pte % 2) 1
+
+abbrev pub leaf : ℕ → Bool
+leaf pte = not (eqb (pte / 2 % 8) 0)
+
+abbrev pub ppn : ℕ → ℕ
+ppn pte = pte / 2 ^ 10 % 2 ^ 44
+
+-- R, W, X and U as bits 0 to 3.
+abbrev pub perm : ℕ → ℕ
+perm pte = pte / 2 % 16
+
+-- The leaf PTE that map writes. A and D are set, so the hardware never writes a PTE.
+abbrev pub leaf_pte : ℕ → ℕ → ℕ
+leaf_pte p r = p * 2 ^ 10 + 192 + r * 2 + 1
+
+-- The PTE that points to table g.
+abbrev pub pointer : ℕ → ℕ
+pointer g = g * 2 ^ 10 + 1
+
+-- The index into the table at `level` (2, 1 or 0) of a virtual page number. Only the low 27 bits
+-- of the page number count.
+abbrev pub index : ℕ → ℕ → ℕ
+index level vpn = vpn / 2 ^ (9 * level) % 512
+
+-- Slot i of the table in frame f.
+abbrev pub slot : ℕ → ℕ → ℕ
+slot f i = f * 4096 + i * 8
+
+abbrev pub entry : (ℕ → ℕ) → ℕ → ℕ → ℕ
+entry mem f i = mem (slot f i)
+
+abbrev pub next : ℕ → Option ℕ
+next pte = cond (valid pte && not (leaf pte)) (Some (ppn pte)) None
+
+abbrev pub down : (ℕ → ℕ) → ℕ → ℕ → Option ℕ
+down mem f i = next (entry mem f i)
+
+-- The level-1 table under slot i of the root, and the level-0 table under its slot j.
+abbrev pub t1 : (ℕ → ℕ) → ℕ → ℕ → Option ℕ
+t1 mem root i = down mem root i
+
+abbrev pub t0 : (ℕ → ℕ) → ℕ → ℕ → ℕ → Option ℕ
+t0 mem root i j = elim (t1 mem root i) [ | Some f ↦ down mem f j | None ↦ None ]
+
+-- What a level-0 PTE translates to: its PPN and its permissions, if it is a valid leaf.
+abbrev pub as_leaf : ℕ → Option (ℕ × ℕ)
+as_leaf pte = cond (valid pte && leaf pte) (Some (ppn pte, perm pte)) None
+
+abbrev pub walk : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+walk mem root i j k = elim (t0 mem root i j) [ | Some f ↦ as_leaf (entry mem f k) | None ↦ None ]
+
+-- The Sv39 translation of virtual page `vpn` from the root table `root`. A leaf at level 2 or 1
+-- (a superpage) ends the walk with no translation; the kernel's tables have none.
+abbrev pub translate : (ℕ → ℕ) → ℕ → ℕ → Option (ℕ × ℕ)
+translate mem root vpn = walk mem root (index 2 vpn) (index 1 vpn) (index 0 vpn)
+
+-- The tables of the tree: the root and every table that a walk reaches.
+abbrev pub IsTable : (ℕ → ℕ) → ℕ → ℕ → Type 0
+IsTable mem root f =
+  (f ≡ root)
+  ⊎ (((i : ℕ) × (i < 512) × (t1 mem root i ≡ Some f))
+     ⊎ ((i : ℕ) × (j : ℕ) × (i < 512) × (j < 512) × (t0 mem root i j ≡ Some f)))
+
+-- The shape of a tree: each table is reached by one route only, the levels are apart, and no
+-- level-2 or level-1 entry is a leaf.
+abbrev pub Shape : (ℕ → ℕ) → ℕ → Type 0
+Shape mem root =
+  (root < 2 ^ 44)
+  × ((i i' f : ℕ) → i < 512 → i' < 512 → t1 mem root i ≡ Some f → t1 mem root i' ≡ Some f → i ≡ i')
+  × ((i j i' j' f : ℕ) → i < 512 → j < 512 → i' < 512 → j' < 512 →
+       t0 mem root i j ≡ Some f → t0 mem root i' j' ≡ Some f → (i ≡ i') × (j ≡ j'))
+  × ((i f : ℕ) → i < 512 → t1 mem root i ≡ Some f → f ≢ root)
+  × ((i j f : ℕ) → i < 512 → j < 512 → t0 mem root i j ≡ Some f → f ≢ root)
+  × ((i i' j' f : ℕ) → i < 512 → i' < 512 → j' < 512 → t1 mem root i ≡ Some f → t0 mem root i' j' ≢ Some f)
+  × ((i : ℕ) → i < 512 → valid (entry mem root i) ≡ true → leaf (entry mem root i) ≡ false)
+  × ((i j f : ℕ) → i < 512 → j < 512 → t1 mem root i ≡ Some f →
+       valid (entry mem f j) ≡ true → leaf (entry mem f j) ≡ false)
+
+-- Every table below the root has a valid entry: unmap frees a table as soon as it is empty.
+abbrev pub NoEmpty : (ℕ → ℕ) → ℕ → Type 0
+NoEmpty mem root =
+  ((i f : ℕ) → i < 512 → t1 mem root i ≡ Some f → (j : ℕ) × (j < 512) × (valid (entry mem f j) ≡ true))
+  × ((i j f : ℕ) → i < 512 → j < 512 → t0 mem root i j ≡ Some f →
+       (k : ℕ) × (k < 512) × (valid (entry mem f k) ≡ true))
+
+-- Every table of the tree is a frame that the allocator handed out.
+abbrev pub Covered : (ℕ → ℕ) → frame-Frames → ℕ → Type 0
+Covered mem fr root = (f : ℕ) → IsTable mem root f → taken fr f ≡ true
+
+abbrev pub Good : (ℕ → ℕ) → frame-Frames → ℕ → Type 0
+Good mem fr root = Shape mem root × NoEmpty mem root × Covered mem fr root
+
+-- The allocator and the tree change together: a frame that the allocator hands out or takes back
+-- is a table that the tree gains or loses, and a table that the tree gains or loses is a frame that
+-- the allocator hands out or takes back.
+abbrev pub Tracked : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → Type 0
+Tracked mo fo mn fn root =
+  ((f : ℕ) → taken fo f ≡ false → taken fn f ≡ true → IsTable mn root f)
+  × ((f : ℕ) → taken fo f ≡ true → taken fn f ≡ false → IsTable mo root f × (IsTable mn root f → ⊥))
+  × ((f : ℕ) → IsTable mn root f → IsTable mo root f ⊎ (taken fo f ≡ false))
+  × ((f : ℕ) → IsTable mo root f → IsTable mn root f ⊎ (taken fn f ≡ false))
+
+-- No translation but those of the page `vpn` (modulo 2^27) changed.
+abbrev pub Others : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Others mo mn root vpn = (b : ℕ) → b % 2 ^ 27 ≢ vpn % 2 ^ 27 → translate mn root b ≡ translate mo root b
+
+abbrev pub Same : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
+Same mo mn root = (b : ℕ) → translate mn root b ≡ translate mo root b
+
+-- Arguments that map refuses: a PPN past Sv39's 44 bits, or permissions that are no leaf's.
+abbrev pub BadLeaf : ℕ → ℕ → Type 0
+BadLeaf p r = (2 ^ 44 ≤ p) ⊎ ((16 ≤ r) ⊎ (r % 8 ≡ 0))
+
+-- What map does to a good tree: on success the page `vpn` translates to `p` with permissions `r`;
+-- on failure nothing changes, and the page was mapped, no frame was free, or the arguments were
+-- bad. The tree stays good, and no other page's translation changes.
+abbrev pub Mapped : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → ℕ → ℕ → Bool → Type 0
+Mapped mo fo mn fn root vpn p r ok =
+  Good mn fn root
+  × Tracked mo fo mn fn root
+  × Others mo mn root vpn
+  × (ok ≡ true → translate mn root vpn ≡ Some (p, r))
+  × (ok ≡ false →
+       Same mo mn root × SameTaken fo fn
+       × ((translate mo root vpn ≢ None) ⊎ (Exhausted fn ⊎ BadLeaf p r)))
+
+-- What unmap does to a good tree: it returns the page's old translation and removes it. The tree
+-- stays good, so a table that the removal left empty is freed, and no other translation changes.
+abbrev pub Unmapped : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → Option (ℕ × ℕ) → Type 0
+Unmapped mo fo mn fn root vpn result =
+  Good mn fn root
+  × Tracked mo fo mn fn root
+  × Others mo mn root vpn
+  × (result ≡ translate mo root vpn)
+  × (translate mn root vpn ≡ None)

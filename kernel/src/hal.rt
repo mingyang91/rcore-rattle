@@ -24,22 +24,38 @@ pub struct Machine {
     pub user_sstatus: u64,
 }
 
+/// The platform. Its ghost member `mem` is physical memory as the kernel sees it: the u64 at each
+/// 8-aligned physical address (TRUST.md A4). The contracts below are what the glue promises; the
+/// methods that touch memory in ways these do not describe, such as `copy_to` and
+/// `trap_context`, say nothing of `mem` afterwards.
 pub trait Hal {
+    ghost mem: { Self → ℕ → ℕ };
+
     /// Writes bytes of kernel memory to the console (SBI DBCN).
-    fn console_write(&mut self, bytes: &[u8]);
+    fn console_write(&mut self, bytes: &[u8])
+        ensures { mem self.new ≡ mem self.old };
     /// Writes `len` bytes of physical memory at `pa` to the console (SBI DBCN).
-    fn console_write_phys(&mut self, pa: u64, len: u64);
+    fn console_write_phys(&mut self, pa: u64, len: u64)
+        ensures { mem self.new ≡ mem self.old };
     /// The `time` CSR.
-    fn time(&mut self) -> u64;
+    fn time(&mut self) -> u64
+        ensures { mem self.new ≡ mem self.old };
     /// Asks for a timer interrupt at `deadline` (SBI TIME).
-    fn set_timer(&mut self, deadline: u64);
+    fn set_timer(&mut self, deadline: u64)
+        ensures { mem self.new ≡ mem self.old };
     /// Reads and writes physical memory. `pa` lies in a frame the allocator handed out.
-    fn read_u64(&mut self, pa: u64) -> u64;
-    fn write_u64(&mut self, pa: u64, value: u64);
-    fn read_u8(&mut self, pa: u64) -> u8;
-    fn write_u8(&mut self, pa: u64, value: u8);
+    fn read_u64(&mut self, pa: u64) -> u64
+        ensures { result ≡ mem self.old pa × mem self.new ≡ mem self.old };
+    fn write_u64(&mut self, pa: u64, value: u64)
+        ensures { mem self.new ≡ specs.paging.store (mem self.old) pa value };
+    fn read_u8(&mut self, pa: u64) -> u8
+        ensures { result ≡ specs.paging.byte (mem self.old) pa × mem self.new ≡ mem self.old };
+    fn write_u8(&mut self, pa: u64, value: u8)
+        ensures { mem self.new ≡ specs.paging.store_byte (mem self.old) pa value };
     fn copy_to(&mut self, pa: u64, bytes: &[u8]);
-    fn zero_page(&mut self, ppn: u64);
+    /// Zeroes the frame `ppn`.
+    fn zero_page(&mut self, ppn: u64)
+        ensures { mem self.new ≡ specs.paging.clear (mem self.old) ppn };
     /// The TrapContext in the page at `pa`.
     fn trap_context(&mut self, pa: u64) -> &mut TrapContext;
     /// The ELF images that the glue links into the kernel.

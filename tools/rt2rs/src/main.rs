@@ -16,8 +16,9 @@
 //! - clauses `requires`, `ensures`, `total_if` and `panics_only_if`, each with an optional name and
 //!   its braced proposition;
 //! - `prove! { .. };`;
-//! - ghost code: `ghost { .. };`, a ghost field `[pub] ghost NAME: { .. },`, a ghost member
-//!   `ghost NAME = { .. };` and a ghost parameter, the clause `ghost NAME: { .. }` of a signature
+//! - ghost code: `ghost { .. };`, a ghost field `[pub] ghost NAME: { .. },`, a trait's ghost
+//!   member `ghost NAME: { .. };`, an impl's ghost member `ghost NAME = { .. };` and a ghost
+//!   parameter, the clause `ghost NAME: { .. }` of a signature
 //!   (calls pass no ghost argument in code, so a call has nothing to erase);
 //! - models: an `impl Model for T { .. }` (with generics too) and a `use` of `..::marker::Model;`;
 //! - `Drop` in a `#[derive(..)]`, with one comma beside it, or the whole attribute if it derives
@@ -222,12 +223,12 @@ fn ghost(tokens: &[Token], at: usize) -> Result<(usize, usize), String> {
         let past = group_end(tokens, at + 1)?;
         return if punct(tokens, past, ";") { Ok((first, past + 1)) } else { Err(format!("ghost block at byte {byte} does not end with `;`")) };
     }
-    // `ghost NAME: { .. },` and `ghost NAME = { .. };`
+    // `ghost NAME: { .. },`, `ghost NAME: { .. };` and `ghost NAME = { .. };`
     let named = tokens.get(at + 1).is_some_and(|t| t.kind == Kind::Ident);
     if named && (punct(tokens, at + 2, ":") || punct(tokens, at + 2, "=")) && punct(tokens, at + 3, "{") {
         let past = group_end(tokens, at + 3)?;
         let ends = if punct(tokens, at + 2, ":") { "," } else { ";" };
-        if punct(tokens, past, ends) {
+        if punct(tokens, past, ends) || (ends == "," && punct(tokens, past, ";")) {
             return Ok((first, past + 1));
         }
         if ends == "," && punct(tokens, past, "}") {
@@ -293,8 +294,9 @@ fn derive_drop(tokens: &[Token], at: usize) -> Result<Option<(usize, usize)>, St
     Ok(Some((drop - 1, drop + 1)))
 }
 
-/// Deletes the byte ranges of the annotations. A line that holds nothing else is deleted whole,
-/// and a space is left where the deletion would join two words.
+/// Deletes the byte ranges of the annotations. A line that holds nothing else is deleted whole, a
+/// clause before a `;` takes the space before it along, and a space is left where the deletion
+/// would join two words.
 fn erase(source: &str, tokens: &[Token], spans: &[(usize, usize)]) -> String {
     let mut out = String::with_capacity(source.len());
     let mut kept = 0;
@@ -306,6 +308,9 @@ fn erase(source: &str, tokens: &[Token], spans: &[(usize, usize)]) -> String {
         if source[line_start..start].trim().is_empty() && source[end..line_end].trim().is_empty() {
             start = line_start;
             end = (line_end + 1).min(source.len());
+        } else if source[end..].trim_start_matches([' ', '\t']).starts_with(';') {
+            // A clause that ends a declaration: its `;` joins the signature again.
+            start = kept.max(source[..start].trim_end().len());
         }
         out.push_str(&source[kept..start.max(kept)]);
         if out.ends_with(['(', '[', '<']) {
@@ -421,6 +426,12 @@ mod tests {
     fn erases_ghost_parameters() {
         let source = "pub fn below(value: u8) -> u8\n    ghost limit: { ℕ }\n    requires { value < limit }\n{\n    value\n}\n";
         assert_eq!(erased(source), "pub fn below(value: u8) -> u8\n{\n    value\n}\n");
+    }
+
+    #[test]
+    fn erases_trait_ghost_members() {
+        let source = "pub trait Hal {\n    ghost mem: { Self → ℕ → ℕ };\n\n    fn time(&mut self) -> u64\n        ensures { mem self.new ≡ mem self.old };\n}\n";
+        assert_eq!(erased(source), "pub trait Hal {\n\n    fn time(&mut self) -> u64;\n}\n");
     }
 
     #[test]
