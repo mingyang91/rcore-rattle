@@ -2,12 +2,12 @@
 -- fails returns -1 as a register value, 2^64 - 1.
 
 from RattleGenerated.Prelude use
-    List, Some, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    List, Some, ℕ, ◌*◌, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
 from Rattle.kernel.types use kernel-Task
-from Rattle.kernel.specs.Paging use Same
+from Rattle.kernel.specs.Paging use Same, translate, byte, octet
 from Rattle.kernel.specs.Space use
-    UserChecked, UserByte, TimeVal, Fills, Clears, Outside, UserMapped
+    UserChecked, UserByte, TimeVal, Fills, Clears, Outside, UserMapped, OnlyBytes
 
 abbrev pub Failed : ℕ → Type 0
 Failed r = r ≡ 18446744073709551615
@@ -50,6 +50,7 @@ abbrev pub Answer : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → kernel-Task → 
 Answer mo mn clock t t' id a0 a1 a2 r =
   (id ≡ 64 → ((a0 ≡ 1) × (r ≡ a2) × UserChecked mo t.root a1 a2 1) ⊎ Failed r)
   × (id ≡ 169 → ((r ≡ 0) × TimeVal mn t.root a0 (clock / 10)) ⊎ Failed r)
+  × (id ≡ 169 → OnlyBytes mo mn t.root a0 16)
   × (id ≡ 410 → Traced mo mn t.root t'.calls a0 a1 a2 r)
   × (id ≡ 222 →
        ((r ≡ 0) × Fills mo mn t.root (a0 / 4096) ((a0 + a1 + 4095) / 4096) (a2 + 8)
@@ -61,3 +62,31 @@ Answer mo mn clock t t' id a0 a1 a2 r =
        ⊎ (Failed r × Same mo mn t.root))
   × (id ≡ 214 → Sbrk mo mn t t' a0 r)
   × (id ≢ 64 → id ≢ 169 → id ≢ 410 → id ≢ 222 → id ≢ 215 → id ≢ 214 → Failed r)
+
+-- The checkpoint of a TimeVal written across a page boundary: from page offset 4090, the first six
+-- bytes of the seconds go to the frame of the first page, the other two and the eight bytes of the
+-- microseconds to the frame of the next page, whichever frames the two pages map.
+pub timeval_split : (m : ℕ → ℕ) (r va us f1 p1 f2 p2 : ℕ) → va % 4096 ≡ 4090 →
+    translate m r (va / 4096) ≡ Some (f1, p1) → translate m r (va / 4096 + 1) ≡ Some (f2, p2) → TimeVal m r va us →
+    ((k : ℕ) → k < 6 → byte m (f1 * 4096 + 4090 + k) ≡ octet (us / 1000000) k)
+    × ((k : ℕ) → k < 2 → byte m (f2 * 4096 + k) ≡ octet (us / 1000000) (6 + k))
+    × ((k : ℕ) → k < 8 → byte m (f2 * 4096 + 2 + k) ≡ octet (us % 1000000) k)
+timeval_split m r va us f1 p1 f2 p2 off e1 e2 tv =
+  ( λ k lt.
+      let b = tv.0 k (omega (lt)) in
+      let pg : (va + k) / 4096 ≡ va / 4096 = omega (off, lt) in
+      let ok : (va + k) % 4096 ≡ 4090 + k = omega (off, lt) in
+      let ff : b.0 ≡ f1 = grind (b.2, pg, e1) in
+      grind (b.3, ff, ok)
+  , λ k lt.
+      let b = tv.0 (6 + k) (omega (lt)) in
+      let pg : (va + (6 + k)) / 4096 ≡ va / 4096 + 1 = omega (off, lt) in
+      let ok : (va + (6 + k)) % 4096 ≡ k = omega (off, lt) in
+      let ff : b.0 ≡ f2 = grind (b.2, pg, e2) in
+      grind (b.3, ff, ok)
+  , λ k lt.
+      let b = tv.1 k lt in
+      let pg : (va + 8 + k) / 4096 ≡ va / 4096 + 1 = omega (off, lt) in
+      let ok : (va + 8 + k) % 4096 ≡ 2 + k = omega (off, lt) in
+      let ff : b.0 ≡ f2 = grind (b.2, pg, e2) in
+      grind (b.3, ff, ok) )
