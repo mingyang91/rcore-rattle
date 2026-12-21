@@ -10,13 +10,14 @@ elf_dir=$(cd "${1:?ELFDIR}" && pwd)
 
 scripts/rt2rs-check.sh
 
-apps=()
-for elf in "$elf_dir"/*.elf; do apps+=("$elf"); done
+shopt -s nullglob
+apps=("$elf_dir"/*.elf)
+[ ${#apps[@]} -gt 0 ] || { echo "no applications in $elf_dir" >&2; exit 1; }
+# _num_app, then the start and the end of each application, as u64 values.
 link_app=$PWD/target/riscv/link_app.S
 {
   printf '    .section .data\n    .align 3\n    .global _num_app\n_num_app:\n    .quad %d\n' "${#apps[@]}"
-  for i in "${!apps[@]}"; do printf '    .quad app_%d_start\n' "$i"; done
-  printf '    .quad app_%d_end\n' "$((${#apps[@]} - 1))"
+  for i in "${!apps[@]}"; do printf '    .quad app_%d_start, app_%d_end\n' "$i" "$i"; done
   for i in "${!apps[@]}"; do
     printf '    .align 3\napp_%d_start:\n    .incbin "%s"\napp_%d_end:\n' "$i" "${apps[$i]}" "$i"
   done
@@ -24,6 +25,6 @@ link_app=$PWD/target/riscv/link_app.S
 
 RCORE_LINK_APP=$link_app rustc --edition 2024 --crate-type bin --crate-name os \
   --target riscv64gc-unknown-none-elf -O -C overflow-checks=on -C panic=abort -D warnings \
-  -C link-arg=-Tos/src/linker.ld --extern kernel=target/riscv/libkernel.rlib -L target/riscv \
+  -C link-arg=-Tos/src/linker.ld -C link-arg=--orphan-handling=error --extern kernel=target/riscv/libkernel.rlib -L target/riscv \
   -o target/riscv/os os/src/main.rs
 echo "kernel image: target/riscv/os, with ${#apps[@]} applications"

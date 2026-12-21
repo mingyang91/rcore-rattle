@@ -49,7 +49,16 @@ SECTIONS
     ebss = .;
     ekernel = .;
 
+    /* The sections that are not loaded. The build links with --orphan-handling=error, so a
+       section that no rule names stops the build instead of landing somewhere unplanned. */
+    .comment 0 : { *(.comment) }
+    .riscv.attributes 0 : { *(.riscv.attributes) }
+    .symtab 0 : { *(.symtab) }
+    .strtab 0 : { *(.strtab) }
+    .shstrtab 0 : { *(.shstrtab) }
+
     /DISCARD/ : {
         *(.eh_frame)
+        *(.debug*)
     }
 }

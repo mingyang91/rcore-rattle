@@ -41,7 +41,7 @@ impl Hal for Platform {
     fn time(&mut self) -> u64 {
         let time: u64;
         // SAFETY: reads the time CSR, which has no side effect.
-        unsafe { asm!("csrr {}, time", out(reg) time) };
+        unsafe { asm!("csrr {}, time", out(reg) time, options(nomem, nostack)) };
         time
     }
 
@@ -95,18 +95,25 @@ impl Hal for Platform {
     }
 
     fn app_count(&self) -> usize {
-        _num_app as usize
+        // SAFETY: reads the first u64 of the table.
+        unsafe { table().read() as usize }
     }
 
     fn app(&self, index: usize) -> &'static [u8] {
         assert!(index < self.app_count());
-        let table = &raw const _num_app;
-        // SAFETY: link_app.S places after _num_app the start of each application and the end of
-        // the last, as num_app + 1 u64 values, and the images themselves in .data.
+        // SAFETY: link_app.S places after _num_app the start and the end of each application, as
+        // 2 * num_app u64 values, and the images themselves in .data, which nothing writes.
         unsafe {
-            let start = table.add(1 + index).read();
-            let end = table.add(2 + index).read();
+            let start = table().add(1 + 2 * index).read();
+            let end = table().add(2 + 2 * index).read();
             core::slice::from_raw_parts(start as *const u8, (end - start) as usize)
         }
     }
+}
+
+/// The table that link_app.S writes at _num_app. It is longer than the one u64 that the extern
+/// declaration names, so the pointer is made from the address, not from the declaration.
+fn table() -> *const u64 {
+    let address = (&raw const _num_app).expose_provenance();
+    core::ptr::with_exposed_provenance::<u64>(address)
 }

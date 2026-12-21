@@ -62,3 +62,6 @@ __restore:
     # back to the user stack, and to user mode
     ld sp, 2*8(sp)
     sret
+    .globl __trampoline_end
+__trampoline_end:
+.noaltmacro

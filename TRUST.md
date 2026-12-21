@@ -20,15 +20,15 @@ T6. 社区构建的 `rattle`、`antt`、`antt-core`（`suryarajendhran/rattle-bu
 
 | 文件 | 行数 | 做什么 |
 | --- | --- | --- |
-| `os/src/entry.S` | 23 | `_start`：把 `sp` 设为 `boot_stack_top` 后调用 `rust_main`；定义 64 KiB 的内核栈；`__kernel_trap`：内核态陷入入口，4 字节对齐，跳到 `trap_from_kernel` |
-| `os/src/trap.S` | 64 | 跳板 `__alltraps`、`__restore`：保存和恢复用户寄存器到 TrapContext 页，切换 `satp`，`sret` |
-| `os/src/linker.ld` | 55 | 内核映像布局：加载到 `0x80200000`，跳板独占一页，内核栈在 BSS 开头 |
-| `os/src/main.rs` | 232 | 唯一的 `Kernel` 全局对象与 `Platform`；`rust_main` 清 BSS、探测 SBI 扩展、调用 `kernel::boot`、打开分页；`trap_handler` 读 `scause` 和 `stval`、借出当前任务的 TrapContext 页、依次调用 `kernel::trap` 和 `kernel::reap`；`trap_return`；panic 处理 |
-| `os/src/platform.rs` | 112 | `hal::Hal` 的实现：经裸指针读写物理内存（每次访问检查落在内核映像之后的帧区内），DBCN 写控制台，读 `time`，TIME 设定时器，读 `link_app.S` 放进映像的应用 |
-| `os/src/sbi.rs` | 60 | SBI 调用：BASE 探测扩展、DBCN 写控制台、TIME 设定时器、SRST 关机；不用 legacy 扩展 |
-| `scripts/build-kernel.sh` 中生成 `link_app.S` 的部分 | 9 | 按名字排序把用户测例 `.incbin` 进映像，并写出 `_num_app` 表 |
+| `os/src/entry.S` | 32 | `_start`：先关 S 态中断（清 `sstatus.SIE`）、关浮点和向量单元（`FS`、`VS` 置 Off）、把 `stvec` 指向 `__kernel_trap`，再把 `sp` 设为 `boot_stack_top` 后调用 `rust_main`；定义 64 KiB、按页对齐的内核栈；`__kernel_trap`：内核态陷入入口，4 字节对齐，跳到 `trap_from_kernel` |
+| `os/src/trap.S` | 67 | 跳板 `__alltraps`、`__restore`：保存和恢复用户寄存器到 TrapContext 页，切换 `satp`，`sret`；`__trampoline_end` 标出跳板结尾，供 `rust_main` 断言跳板不超过一页 |
+| `os/src/linker.ld` | 64 | 内核映像布局：加载到 `0x80200000`，跳板独占一页，内核栈在 BSS 开头；不装载的段逐个列出，构建用 `--orphan-handling=error` 链接，未列出的段让构建失败 |
+| `os/src/main.rs` | 250 | 唯一的 `Kernel` 全局对象与 `Platform`；`rust_main` 清 BSS、探测 SBI 扩展、断言跳板的位置和长度、算出进入用户态用的 `sstatus`（清 SPP、SIE、FS、VS，置 SPIE）、调用 `kernel::boot`、打开分页；`trap_handler` 读 `scause` 和 `stval`、借出当前任务的 TrapContext 页、依次调用 `kernel::trap` 和 `kernel::reap`；`trap_return` 在一个 `asm!` 块里设 `stvec` 并跳到 `__restore`；panic 和内核态陷入经 DBCN 打印完整消息后关机 |
+| `os/src/platform.rs` | 119 | `hal::Hal` 的实现：经裸指针读写物理内存（每次访问检查落在内核映像之后的帧区内），DBCN 写控制台，读 `time`，TIME 设定时器，读 `link_app.S` 放进映像的应用 |
+| `os/src/sbi.rs` | 65 | SBI 调用：BASE 探测扩展、DBCN 写控制台、TIME 设定时器、SRST 关机；不用 legacy 扩展 |
+| `scripts/build-kernel.sh` 中生成 `link_app.S` 的部分 | 12 | 按名字排序把用户测例 `.incbin` 进映像，写出 `_num_app` 表（数量，再是每个应用的起点和终点）；没有应用时构建失败 |
 
-栈的上界：启动栈和内核栈是同一块，64 KiB（`entry.S` 的 `.space 4096 * 16`）。`rust_main` 在它上面运行，之后每次陷入都从栈顶重新开始（run-to-completion，单内核栈）。内核和胶水层都没有递归函数。胶水层在启动时把栈涂上固定花纹，关机时报告用过的最大深度；在 ch4 全部测例的一次运行中，实测最大深度为 616 字节（`0x268`），不到上界的 1%。这个数字是实测值，不是静态分析得出的上界。OpenSBI 使用自己的栈，不占内核栈。
+栈的上界：启动栈和内核栈是同一块，64 KiB（`entry.S` 的 `.space 4096 * 16`）。`rust_main` 在它上面运行，之后每次陷入都从栈顶重新开始（run-to-completion，单内核栈）。内核和胶水层都没有递归函数。胶水层在启动时把栈涂上固定花纹，关机时报告用过的最大深度；在 ch4 全部测例的运行中（FEVM 上按审阅意见修改前后各一次，以及 CI 上一次），实测最大深度都是 616 字节，不到上界的 1%。这个数字是实测值，不是静态分析得出的上界。OpenSBI 使用自己的栈，不占内核栈。
 
 ## 转写清单（T5）
 
@@ -49,8 +49,10 @@ T6. 社区构建的 `rattle`、`antt`、`antt-core`（`suryarajendhran/rattle-bu
 
 | 编号 | 内容 | 位置 | 属于 |
 | --- | --- | --- | --- |
-| A1 | 内核态关中断：陷入时硬件把 `sstatus.SIE` 清零，胶水层从不置位它；`sie.STIE` 只让用户态被时钟打断，因为高特权级的中断在低特权级运行时总是开着的 | `os/src/main.rs` 的 `rust_main`；`kernel/src/kernel.rt` 开头 | T1（规范行为）与 T4（胶水层不置位 SIE） |
+| A1 | 内核态关中断：`entry.S` 在第一条指令就清 `sstatus.SIE`，不依赖固件留下的值（实测 OpenSBI 1.8.1 进入内核时 `sstatus = 0x8000000200006000`，SIE 已是 0）；此后每次陷入硬件都把 SIE 清零，进入用户态用的 `sstatus` 也清了 SIE，胶水层从不置位它；`sie.STIE` 只让用户态被时钟打断，因为高特权级的中断在低特权级运行时总是开着的 | `os/src/entry.S`、`os/src/main.rs` 的 `rust_main` | T1（规范行为）与 T4（胶水层不置位 SIE） |
 | A2 | 内核代码运行时不引发异常，所以 trap 不重入。Rattle 证明内核没有未定义行为；它经 HAL 访问的物理内存由 `Platform::check` 限制在内核映像之后的帧区，而内核地址空间把这片内存按原地址映射为可读写。若仍有内核态陷入，`__kernel_trap` 让内核报告后关机 | `os/src/platform.rs`、`os/src/entry.S`、`os/src/main.rs` | T4 |
 | A3 | 胶水层按协议调用内核：`KERNEL` 初值为 `Kernel::EMPTY`（其中 `Sched::EMPTY` 满足 `specs.Idle`），`kernel::boot` 只调一次；此后每次陷入先调 `kernel::trap`，把当前任务的 TrapContext 页作为 `&mut TrapContext` 借给它，返回后再调 `kernel::reap`，最后按返回的 `Next` 恢复任务或关机。`kernel::reap` 的 ghost 参数 `next` 就是这次 `trap` 的返回值 | `kernel/src/kernel.rt` 的 `requires`；`os/src/main.rs` | T4 |
 | A4 | HAL 的实现照 `kernel/src/hal.rt` 的说明行事。M1 的合约只用到内存安全和调度状态，不依赖 HAL 的读写语义；控制台、定时器和物理内存的效果都在 Rattle 的模型之外 | `kernel/src/hal.rt`、`os/src/platform.rs` | T4（HAL 的实现）与 T2（它调用的 SBI） |
 | A5 | 部署代码按 `scripts/build-kernel.sh` 组装：生成的 kernel crate 编成库，胶水层编成可执行文件并链接它 | `scripts/build-kernel.sh` | T3 |
+| A6 | `kernel::trap` 运行期间，内核不经 HAL 写当前任务的 TrapContext 页，所以胶水层借给它的 `&mut TrapContext` 与 HAL 的裸指针写不会落在同一页上。kernel crate 的合约在 M1 里没有证明这一点，HAL 也还没有物理内存的 ghost 模型。它目前靠下面的结构成立：这一页只映射在 `TRAP_CONTEXT_BASE`，没有 U 位，而经 HAL 写用户内存的路径（`space::user_pa`、`write_user`、`munmap`、`move_break`）都要求 U 位，`mmap` 只映射新分配的帧，帧分配器只把空闲帧交出去并清零。M3 给 HAL 加上物理内存的模型后，把它改成合约 | `os/src/main.rs` 的 `trap_handler`；`kernel/src/space.rt` | T4 |
+| A7 | 浮点和向量单元关闭：内核和用户态都在 `FS = VS = Off` 下运行，陷入路径不保存浮点寄存器。实测 21 个 ch4 用户测例和内核映像里都没有浮点指令；QEMU virt 默认 CPU 的 ISA 字符串是 `rv64imafdch_…`，没有 V 扩展。用到浮点的用户程序会收到非法指令陷入并被杀掉，内核里出现浮点指令会经 `__kernel_trap` 报告后关机 | `os/src/entry.S`、`os/src/main.rs` | T1 与 T4 |

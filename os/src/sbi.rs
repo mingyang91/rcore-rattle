@@ -36,7 +36,9 @@ pub fn has_all() -> bool {
 }
 
 /// Writes `len` bytes of physical memory at `pa` to the console. DBCN may write fewer bytes than
-/// asked, so this calls it until all are written; it stops if the firmware reports an error.
+/// asked, so this calls it until all are written; it stops if the firmware reports an error. A
+/// firmware that kept reporting success with no byte written would keep this loop going; OpenSBI
+/// writes to its UART before it returns, so it always makes progress.
 pub fn console_write(pa: usize, len: usize) {
     let mut done = 0;
     while done < len {
@@ -56,5 +58,8 @@ pub fn set_timer(deadline: u64) {
 /// Shuts the machine down (SRST function 0: type 0 shutdown, reason 0 none or 1 system failure).
 pub fn shutdown(failure: bool) -> ! {
     call(EID_SRST, 0, 0, failure as usize, 0);
-    loop {}
+    loop {
+        // SAFETY: waits for an interrupt; with S-mode interrupts off, it may also return at once.
+        unsafe { asm!("wfi", options(nomem, nostack)) };
+    }
 }
