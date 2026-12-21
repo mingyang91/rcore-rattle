@@ -1,9 +1,14 @@
 //! rt2rs: erases Rattle's contracts and ghost code from a `.rt` file, leaving Rust.
 //!
 //! Usage:
-//!   rt2rs erase IN.rt OUT.rs   write the erased file
-//!   rt2rs check IN.rt OUT.rs   check that OUT.rs has exactly the tokens of IN.rt that are not
-//!                              annotations, in order (comments and layout are not compared)
+//!   rt2rs erase [--root] IN.rt OUT.rs   write the erased file
+//!   rt2rs check [--root] IN.rt OUT.rs   check that OUT.rs has exactly the tokens of IN.rt that are
+//!                                       not annotations, in order (comments and layout are not
+//!                                       compared)
+//!
+//! With `--root`, IN.rt is a crate's root. Rattle refuses `#![no_std]` in a `.rt` file, since the
+//! build decides which library crates a crate sees, so `erase` writes `#![no_std]` first, and
+//! `check` expects exactly those tokens before the rest.
 //!
 //! What is erased, and nothing else:
 //! - inner attributes `#![dialect(..)]`, `#![targets(..)]`, `#![total]`, `#![never_panics]`,
@@ -11,8 +16,12 @@
 //! - clauses `requires`, `ensures`, `total_if` and `panics_only_if`, each with an optional name and
 //!   its braced proposition;
 //! - `prove! { .. };`;
-//! - ghost code: `ghost { .. };`, a ghost field `[pub] ghost NAME: { .. },` and a ghost member
-//!   `ghost NAME = { .. };`.
+//! - ghost code: `ghost { .. };`, a ghost field `[pub] ghost NAME: { .. },`, a ghost member
+//!   `ghost NAME = { .. };` and a ghost parameter, the clause `ghost NAME: { .. }` of a signature
+//!   (calls pass no ghost argument in code, so a call has nothing to erase);
+//! - models: an `impl Model for T { .. }` (with generics too) and a `use` of `..::marker::Model;`;
+//! - `Drop` in a `#[derive(..)]`, with one comma beside it, or the whole attribute if it derives
+//!   only `Drop`: Rust types may be dropped without it.
 //! Any other use of `ghost` is refused, as is an annotation that does not have one of these forms.
 
 use std::process::ExitCode;
@@ -184,6 +193,12 @@ fn annotations(tokens: &[Token]) -> Result<Vec<(usize, usize)>, String> {
             Some((at, past + 1))
         } else if is(tokens, at, Kind::Ident, "ghost") {
             Some(ghost(tokens, at)?)
+        } else if is(tokens, at, Kind::Ident, "impl") {
+            model_impl(tokens, at)?
+        } else if is(tokens, at, Kind::Ident, "use") {
+            model_use(tokens, at)
+        } else if is(tokens, at, Kind::Ident, "derive") && punct(tokens, at + 1, "(") && at >= 2 && punct(tokens, at - 1, "[") {
+            derive_drop(tokens, at)?
         } else {
             None
         };
@@ -218,13 +233,68 @@ fn ghost(tokens: &[Token], at: usize) -> Result<(usize, usize), String> {
         if ends == "," && punct(tokens, past, "}") {
             return Ok((first, past));
         }
+        // A ghost parameter is a clause of a signature, followed by another clause or the body.
+        if ends == "," && first == at {
+            return Ok((at, past));
+        }
         return Err(format!("ghost item at byte {byte} does not end with `{ends}`"));
     }
     Err(format!("unsupported use of `ghost` at byte {byte}"))
 }
 
+/// `impl Model for T { .. }` or `impl<..> Model for T<..> { .. }`, which only clauses read.
+fn model_impl(tokens: &[Token], at: usize) -> Result<Option<(usize, usize)>, String> {
+    let mut trait_at = at + 1;
+    if punct(tokens, trait_at, "<") {
+        let mut depth = 0;
+        while trait_at < tokens.len() {
+            match tokens[trait_at].text.as_str() {
+                "<" if tokens[trait_at].kind == Kind::Punct => depth += 1,
+                ">" if tokens[trait_at].kind == Kind::Punct => depth -= 1,
+                _ => {}
+            }
+            trait_at += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    if !is(tokens, trait_at, Kind::Ident, "Model") || !is(tokens, trait_at + 1, Kind::Ident, "for") {
+        return Ok(None);
+    }
+    let open = (trait_at + 2..tokens.len())
+        .find(|&i| punct(tokens, i, "{"))
+        .ok_or_else(|| format!("`impl Model` at byte {} has no body", tokens[at].start))?;
+    Ok(Some((at, group_end(tokens, open)?)))
+}
+
+/// `use ..::marker::Model;`, an import that only `impl Model` needs.
+fn model_use(tokens: &[Token], at: usize) -> Option<(usize, usize)> {
+    let end = (at + 1..tokens.len()).find(|&i| punct(tokens, i, ";"))?;
+    let path: Vec<&str> = tokens[at + 1..end].iter().map(|t| t.text.as_str()).collect();
+    path.ends_with(&["marker", ":", ":", "Model"]).then_some((at, end + 1))
+}
+
+/// `Drop` in the list of `#[derive(..)]` at `at`.
+fn derive_drop(tokens: &[Token], at: usize) -> Result<Option<(usize, usize)>, String> {
+    let close = group_end(tokens, at + 1)? - 1;
+    let items: Vec<usize> = (at + 2..close).collect();
+    let Some(&drop) = items.iter().find(|&&i| is(tokens, i, Kind::Ident, "Drop")) else {
+        return Ok(None);
+    };
+    if items.len() == 1 {
+        let hash = at - 2;
+        let open = if punct(tokens, hash, "#") { hash } else { return Err(format!("odd derive at byte {}", tokens[at].start)) };
+        return Ok(Some((open, close + 2)));
+    }
+    if punct(tokens, drop + 1, ",") {
+        return Ok(Some((drop, drop + 2)));
+    }
+    Ok(Some((drop - 1, drop + 1)))
+}
+
 /// Deletes the byte ranges of the annotations. A line that holds nothing else is deleted whole,
-/// and a space is left where the deletion would join two tokens.
+/// and a space is left where the deletion would join two words.
 fn erase(source: &str, tokens: &[Token], spans: &[(usize, usize)]) -> String {
     let mut out = String::with_capacity(source.len());
     let mut kept = 0;
@@ -238,8 +308,12 @@ fn erase(source: &str, tokens: &[Token], spans: &[(usize, usize)]) -> String {
             end = (line_end + 1).min(source.len());
         }
         out.push_str(&source[kept..start.max(kept)]);
-        let before = out.chars().last().is_some_and(|c| !c.is_whitespace());
-        let after = source[end..].chars().next().is_some_and(|c| !c.is_whitespace());
+        if out.ends_with(['(', '[', '<']) {
+            end += source[end..].len() - source[end..].trim_start_matches([' ', '\t']).len();
+        }
+        let joins = |c: char| c.is_alphanumeric() || c == '_';
+        let before = out.chars().last().is_some_and(joins);
+        let after = source[end..].chars().next().is_some_and(joins);
         if before && after {
             out.push(' ');
         }
@@ -260,21 +334,35 @@ fn without_annotations(tokens: &[Token], spans: &[(usize, usize)]) -> Vec<(Kind,
     left
 }
 
+/// What `erase --root` puts first in a crate's root.
+const ROOT_HEADER: &str = "#![no_std]\n";
+
 fn run(args: &[String]) -> Result<(), String> {
-    let [command, input, output] = args else {
-        return Err("usage: rt2rs erase|check IN.rt OUT.rs".to_string());
+    let (root, rest) = match args {
+        [command, flag, rest @ ..] if flag == "--root" => (true, [&[command.clone()][..], rest].concat()),
+        _ => (false, args.to_vec()),
+    };
+    let [command, input, output] = &rest[..] else {
+        return Err("usage: rt2rs erase|check [--root] IN.rt OUT.rs".to_string());
     };
     let source = std::fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
     let tokens = lex(&source).map_err(|e| format!("{input}: {e}"))?;
     let spans = annotations(&tokens).map_err(|e| format!("{input}: {e}"))?;
     match command.as_str() {
         "erase" => {
-            let header = format!("// Generated by tools/rt2rs from {input}. Do not edit.\n\n");
+            let header = format!(
+                "// Generated by tools/rt2rs from {input}. Do not edit.\n{}\n",
+                if root { ROOT_HEADER } else { "" }
+            );
             let text = header + &erase(&source, &tokens, &spans);
             std::fs::write(output, text).map_err(|e| format!("{output}: {e}"))
         }
         "check" => {
-            let expected = without_annotations(&tokens, &spans);
+            let mut expected = without_annotations(&tokens, &spans);
+            if root {
+                let header = lex(ROOT_HEADER)?.into_iter().map(|t| (t.kind, t.text));
+                expected = header.chain(expected).collect();
+            }
             let generated = std::fs::read_to_string(output).map_err(|e| format!("{output}: {e}"))?;
             let actual: Vec<(Kind, String)> =
                 lex(&generated).map_err(|e| format!("{output}: {e}"))?.into_iter().map(|t| (t.kind, t.text)).collect();
@@ -326,6 +414,26 @@ mod tests {
     #[test]
     fn keeps_tokens_apart() {
         assert_eq!(erased("fn f() -> u8 ensures { result ≡ 1 }{ 1 }"), "fn f() -> u8 { 1 }");
+        assert_eq!(erased("fn f() -> u8 requires { true }where u8: Copy {}"), "fn f() -> u8 where u8: Copy {}");
+    }
+
+    #[test]
+    fn erases_ghost_parameters() {
+        let source = "pub fn below(value: u8) -> u8\n    ghost limit: { ℕ }\n    requires { value < limit }\n{\n    value\n}\n";
+        assert_eq!(erased(source), "pub fn below(value: u8) -> u8\n{\n    value\n}\n");
+    }
+
+    #[test]
+    fn erases_models() {
+        let source = "use core::marker::Model;\nstruct E {\n    n: u8,\n}\nimpl Model for E {\n    ghost Value = { ℕ };\n    ghost E = { λ n. n };\n}\nimpl<T> Model for W<T> {\n    ghost Value = { T };\n}\nimpl E {}\n";
+        assert_eq!(erased(source), "struct E {\n    n: u8,\n}\nimpl E {}\n");
+    }
+
+    #[test]
+    fn erases_derived_drop() {
+        assert_eq!(erased("#[derive(Drop)]\nstruct A;\n"), "struct A;\n");
+        assert_eq!(erased("#[derive(Clone, Drop)]\nstruct B;\n"), "#[derive(Clone)]\nstruct B;\n");
+        assert_eq!(erased("#[derive(Drop, Clone)]\nstruct C;\n"), "#[derive(Clone)]\nstruct C;\n");
     }
 
     #[test]

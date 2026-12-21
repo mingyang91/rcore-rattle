@@ -1,0 +1,75 @@
+//! The parts of an ELF64 file that loading a static RISC-V executable needs: the entry point and
+//! the loadable program headers (System V ABI, ELF-64 Object File Format 1.5).
+
+#![dialect(Rust)]
+
+pub const PF_X: u32 = 1;
+pub const PF_W: u32 = 2;
+pub const PF_R: u32 = 4;
+
+const PT_LOAD: u32 = 1;
+const EM_RISCV: u16 = 243;
+
+/// A loadable segment: `memsz` bytes at `vaddr`, of which the first `filesz` come from the file
+/// at `offset`, and the rest are zero.
+#[derive(Clone, Copy)]
+pub struct Segment {
+    pub vaddr: u64,
+    pub memsz: u64,
+    pub offset: u64,
+    pub filesz: u64,
+    pub flags: u32,
+}
+
+fn byte(data: &[u8], at: u64) -> Option<u64> {
+    if at < data.len() as u64 { Some(data[at as usize] as u64) } else { None }
+}
+
+fn le(data: &[u8], at: u64, size: u64) -> Option<u64> {
+    let mut value: u64 = 0;
+    let mut i: u64 = 0;
+    while i < size {
+        value |= byte(data, at.checked_add(i)?)? << (8 * i);
+        i += 1;
+    }
+    Some(value)
+}
+
+/// The entry point, if `data` is a little-endian ELF64 executable for RISC-V.
+pub fn entry(data: &[u8]) -> Option<u64> {
+    let magic = le(data, 0, 4)?;
+    let class = byte(data, 4)?;
+    let endian = byte(data, 5)?;
+    let machine = le(data, 18, 2)? as u16;
+    if magic != 0x464c_457f || class != 2 || endian != 1 || machine != EM_RISCV {
+        return None;
+    }
+    le(data, 24, 8)
+}
+
+/// How many program headers there are.
+pub fn segment_count(data: &[u8]) -> Option<u64> {
+    le(data, 56, 2)
+}
+
+/// Program header `i`, if it is a loadable segment whose file bytes lie in `data`.
+pub fn segment(data: &[u8], i: u64) -> Option<Segment> {
+    let table = le(data, 32, 8)?;
+    let size = le(data, 54, 2)?;
+    let at = table.checked_add(i.checked_mul(size)?)?;
+    if le(data, at, 4)? as u32 != PT_LOAD {
+        return None;
+    }
+    let segment = Segment {
+        flags: le(data, at + 4, 4)? as u32,
+        offset: le(data, at + 8, 8)?,
+        vaddr: le(data, at + 16, 8)?,
+        filesz: le(data, at + 32, 8)?,
+        memsz: le(data, at + 40, 8)?,
+    };
+    let end = segment.offset.checked_add(segment.filesz)?;
+    if end > data.len() as u64 || segment.filesz > segment.memsz {
+        return None;
+    }
+    Some(segment)
+}

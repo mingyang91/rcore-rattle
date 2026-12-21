@@ -1,0 +1,112 @@
+//! The system calls of ch4. Each works on the calling task's memory and its TrapContext page.
+
+#![dialect(Rust)]
+
+use crate::config::{CLOCK_FREQ, MAX_SYSCALL};
+use crate::frame::Frames;
+use crate::hal::Hal;
+use crate::kernel::Task;
+use crate::page_table::{R, W};
+use crate::sched::Outcome;
+use crate::space;
+use crate::trap::TrapContext;
+
+pub const SYSCALL_WRITE: u64 = 64;
+pub const SYSCALL_EXIT: u64 = 93;
+pub const SYSCALL_YIELD: u64 = 124;
+pub const SYSCALL_GET_TIME: u64 = 169;
+pub const SYSCALL_SBRK: u64 = 214;
+pub const SYSCALL_MUNMAP: u64 = 215;
+pub const SYSCALL_MMAP: u64 = 222;
+pub const SYSCALL_TRACE: u64 = 410;
+
+const FD_STDOUT: u64 = 1;
+/// -1 as a register value.
+const FAIL: u64 = u64::MAX;
+
+fn status(ok: bool) -> u64 {
+    if ok { 0 } else { FAIL }
+}
+
+/// Carries out the system call in `ctx`: counts it, resumes after the `ecall`, and puts the result
+/// in a0 for the calls that return to the task.
+pub fn dispatch<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, ctx: &mut TrapContext) -> Outcome {
+    let id = ctx.x[17];
+    let (a0, a1, a2) = (ctx.x[10], ctx.x[11], ctx.x[12]);
+    if id < MAX_SYSCALL as u64 {
+        task.calls[id as usize] += 1;
+    }
+    ctx.sepc += 4;
+    let result = match id {
+        SYSCALL_EXIT => return Outcome::Exit,
+        SYSCALL_YIELD => {
+            ctx.x[10] = 0;
+            return Outcome::Yield;
+        }
+        SYSCALL_WRITE => {
+            if a0 == FD_STDOUT && space::print_user(h, task.root, a1, a2) { a2 } else { FAIL }
+        }
+        SYSCALL_GET_TIME => get_time(h, task, a0),
+        SYSCALL_TRACE => trace(h, task, a0, a1, a2),
+        SYSCALL_MMAP => status(space::mmap(h, frames, task.root, a0, a1, a2)),
+        SYSCALL_MUNMAP => status(space::munmap(h, frames, task.root, a0, a1)),
+        SYSCALL_SBRK => sbrk(h, frames, task, a0 as u32 as i32),
+        _ => FAIL,
+    };
+    ctx.x[10] = result;
+    Outcome::Resume
+}
+
+/// Writes the time as a `TimeVal { sec, usec }` of two u64 at user address `ts`.
+fn get_time<H: Hal>(h: &mut H, task: &Task, ts: u64) -> u64 {
+    let us = h.time() / (CLOCK_FREQ / 1_000_000);
+    let sec = us / 1_000_000;
+    let usec = us % 1_000_000;
+    let mut bytes = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 8 {
+        bytes[i] = (sec >> (8 * i)) as u8;
+        bytes[8 + i] = (usec >> (8 * i)) as u8;
+        i += 1;
+    }
+    status(space::write_user(h, task.root, ts, &bytes))
+}
+
+/// Request 0 reads the user byte at `id`, request 1 writes `data` there, and request 2 counts the
+/// task's calls of system call `id`, this one included.
+fn trace<H: Hal>(h: &mut H, task: &Task, request: u64, id: u64, data: u64) -> u64 {
+    match request {
+        0 => match space::user_pa(h, task.root, id, R) {
+            Some(pa) => h.read_u8(pa) as u64,
+            None => FAIL,
+        },
+        1 => match space::user_pa(h, task.root, id, W) {
+            Some(pa) => {
+                h.write_u8(pa, data as u8);
+                0
+            }
+            None => FAIL,
+        },
+        2 => {
+            if id < MAX_SYSCALL as u64 { task.calls[id as usize] as u64 } else { FAIL }
+        }
+        _ => FAIL,
+    }
+}
+
+/// Moves the program break by `size` bytes and returns the old one; fails below the heap's bottom.
+fn sbrk<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, size: i32) -> u64 {
+    let old = task.brk;
+    let new = if size >= 0 {
+        old.checked_add(size as u64)
+    } else {
+        old.checked_sub((-(size as i64)) as u64)
+    };
+    match new {
+        Some(new) if new >= task.heap_bottom && space::move_break(h, frames, task.root, old, new) => {
+            task.brk = new;
+            old
+        }
+        _ => FAIL,
+    }
+}

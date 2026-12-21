@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Build the ch4 user tests and their checker from the reference repositories, at pinned commits.
+#
+# Usage: scripts/build-user.sh WORKDIR
+#
+# WORKDIR/user and WORKDIR/checker are clones of the two repositories; the script clones them if
+# they are missing and checks out the pinned commits. It then builds the tests offline, with the
+# crates and Cargo.lock that the checker ships, and leaves:
+#   WORKDIR/elf/NAME.elf   the ch2, ch3 and ch4 tests (what the checker's `make test CHAPTER=4` runs)
+#   WORKDIR/check/         the checker's patterns, with ch4.py the one for this chapter
+# As the checker does, every "OK" and "passed" in the tests and patterns gets a random suffix, so
+# that a kernel cannot print them itself.
+set -euo pipefail
+
+USER_REPO=https://github.com/LearningOS/rCore-Tutorial-Test-2025S.git
+USER_COMMIT=e9dc7d5b9d23c959a96ab23079b896a272bc8be3
+CHECKER_REPO=https://github.com/LearningOS/rCore-Tutorial-Checker-2025S.git
+CHECKER_COMMIT=56e1e716421302fd8f2b165172095b0a42276a91
+TOOLCHAIN=nightly-2024-05-02
+TARGET=riscv64gc-unknown-none-elf
+
+work=$(cd "${1:?WORKDIR}" && pwd)
+
+checkout() { # <repository> <commit> <dir>
+  [ -d "$3/.git" ] || git clone -q "$1" "$3"
+  git -C "$3" checkout -q --force "$2"
+  [ "$(git -C "$3" rev-parse HEAD)" = "$2" ]
+}
+checkout "$USER_REPO" "$USER_COMMIT" "$work/user"
+checkout "$CHECKER_REPO" "$CHECKER_COMMIT" "$work/checker"
+
+# A fresh copy of the tests, so that the clone stays at its commit.
+build=$work/build
+rm -rf "$build" "$work/elf" "$work/check"
+mkdir -p "$build" "$work/elf"
+cp -r "$work/user/." "$build/"
+rm -rf "$build/.git"
+cp -r "$work/checker/vendor/user-vendor" "$build/vendor"
+cp "$work/checker/overwrite/user-Cargo.lock" "$build/Cargo.lock"
+cat "$work/checker/overwrite/user-config.toml" >> "$build/.cargo/config.toml"
+cp -r "$work/checker/check" "$work/check"
+
+suffix=$((RANDOM * 2 + RANDOM % 2))
+find "$build/src/bin" "$work/check" -type f \( -name '*.rs' -o -name '*.py' \) \
+  -exec sed -i -e "s/OK/OK$suffix/g" -e "s/passed/passed$suffix/g" {} +
+
+(cd "$build" && cargo "+$TOOLCHAIN" build --quiet --release --offline)
+
+for source in "$build"/src/bin/ch[234]*.rs; do
+  name=$(basename "$source" .rs)
+  cp "$build/target/$TARGET/release/$name" "$work/elf/$name.elf"
+done
+echo "built $(ls "$work/elf" | wc -l) tests into $work/elf"

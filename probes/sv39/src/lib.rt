@@ -36,16 +36,17 @@ pub fn next_table(pte: u64) -> Option<usize>
 /// Takes a free frame for a new table and zeroes it. No walk reaches the frame, so no translation
 /// changes.
 #[total]
-pub fn alloc_table(phys: &mut Phys, _root: usize) -> Option<usize>
-    requires { _root < 8 × specs.Tree phys.old.frames phys.old.used _root }
+pub fn alloc_table(phys: &mut Phys) -> Option<usize>
+    ghost root: { ℕ }
+    requires { root < 8 × specs.Tree phys.old.frames phys.old.used root }
     ensures fresh {
         (g : ℕ) → result ≡ Some g →
-            (g < 8) × specs.Fresh phys.new.frames _root g × (get_elem? phys.new.used g ≡ Some true)
+            (g < 8) × specs.Fresh phys.new.frames root g × (get_elem? phys.new.used g ≡ Some true)
             × (phys.new.frames ≡ set phys.old.frames g (replicate 512 0))
     }
-    ensures same { specs.Same phys.old.frames phys.new.frames _root }
-    ensures walks { specs.SameWalks phys.old.frames phys.new.frames _root }
-    ensures tree { specs.Tree phys.new.frames phys.new.used _root }
+    ensures same { specs.Same phys.old.frames phys.new.frames root }
+    ensures walks { specs.SameWalks phys.old.frames phys.new.frames root }
+    ensures tree { specs.Tree phys.new.frames phys.new.used root }
 {
     let mut f: usize = 0;
     while f < NFRAME {
@@ -62,7 +63,7 @@ pub fn alloc_table(phys: &mut Phys, _root: usize) -> Option<usize>
 /// Points the root's slot for `vpn` at the fresh table `g`. The slot held no valid PTE, so no walk
 /// through it had a translation, and none has one now, since `g` is zeroed.
 #[total]
-pub fn link_root(phys: &mut Phys, root: usize, vpn: u64, g: usize)
+pub fn linkroot(phys: &mut Phys, root: usize, vpn: u64, g: usize)
     requires {
         root < 8 × vpn < 2 ^ 27 × g < 8 × specs.Tree phys.old.frames phys.old.used root
         × specs.Fresh phys.old.frames root g × (get_elem? phys.old.used g ≡ Some true)
@@ -76,20 +77,21 @@ pub fn link_root(phys: &mut Phys, root: usize, vpn: u64, g: usize)
     phys.frames[root][((vpn >> 18) % 512) as usize] = (g as u64) * 1024 + 1;
 }
 
-/// Points the slot for `vpn` in its level-1 table `parent` at the fresh table `g`, as `link_root`
+/// Points the slot for `vpn` in its level-1 table `parent` at the fresh table `g`, as `linkroot`
 /// does one level up.
 #[total]
-pub fn link_mid(phys: &mut Phys, _root: usize, vpn: u64, parent: usize, g: usize)
+pub fn link_mid(phys: &mut Phys, vpn: u64, parent: usize, g: usize)
+    ghost root: { ℕ }
     requires {
-        _root < 8 × vpn < 2 ^ 27 × parent < 8 × g < 8 × specs.Tree phys.old.frames phys.old.used _root
-        × specs.Fresh phys.old.frames _root g × (get_elem? phys.old.used g ≡ Some true)
-        × (specs.table1 phys.old.frames _root vpn ≡ Some parent)
+        root < 8 × vpn < 2 ^ 27 × parent < 8 × g < 8 × specs.Tree phys.old.frames phys.old.used root
+        × specs.Fresh phys.old.frames root g × (get_elem? phys.old.used g ≡ Some true)
+        × (specs.table1 phys.old.frames root vpn ≡ Some parent)
         × specs.Invalid phys.old.frames parent (specs.index 1 vpn)
     }
-    ensures same { specs.Same phys.old.frames phys.new.frames _root }
+    ensures same { specs.Same phys.old.frames phys.new.frames root }
     ensures used { phys.new.used ≡ phys.old.used }
-    ensures tree { specs.Tree phys.new.frames phys.new.used _root }
-    ensures linked { specs.table0 phys.new.frames _root vpn ≡ Some g }
+    ensures tree { specs.Tree phys.new.frames phys.new.used root }
+    ensures linked { specs.table0 phys.new.frames root vpn ≡ Some g }
 {
     phys.frames[parent][((vpn >> 9) % 512) as usize] = (g as u64) * 1024 + 1;
 }
@@ -141,11 +143,11 @@ pub fn map(phys: &mut Phys, root: usize, vpn: u64, pte: u64) -> bool
             if phys.frames[root][i2] % 2 == 1 {
                 return false;
             }
-            let g = match alloc_table(phys, root) {
+            let g = match alloc_table(phys) {
                 Some(g) => g,
                 None => return false,
             };
-            link_root(phys, root, vpn, g);
+            linkroot(phys, root, vpn, g);
             g
         }
     };
@@ -156,11 +158,11 @@ pub fn map(phys: &mut Phys, root: usize, vpn: u64, pte: u64) -> bool
             if phys.frames[l1][i1] % 2 == 1 {
                 return false;
             }
-            let g = match alloc_table(phys, root) {
+            let g = match alloc_table(phys) {
                 Some(g) => g,
                 None => return false,
             };
-            link_mid(phys, root, vpn, l1, g);
+            link_mid(phys, vpn, l1, g);
         }
     }
     set_leaf(phys, root, vpn, pte)

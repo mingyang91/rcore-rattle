@@ -1,0 +1,174 @@
+//! Sv39 page tables in physical memory, read and written through the HAL. A table that `unmap`
+//! leaves empty is freed at once, so a table never outlives its last mapping.
+
+#![dialect(Rust)]
+
+use crate::config::PAGE_SIZE;
+use crate::frame::Frames;
+use crate::hal::Hal;
+
+pub const V: u64 = 1 << 0;
+pub const R: u64 = 1 << 1;
+pub const W: u64 = 1 << 2;
+pub const X: u64 = 1 << 3;
+pub const U: u64 = 1 << 4;
+
+const PPN_MASK: u64 = (1 << 44) - 1;
+
+pub fn ppn_of(pte: u64) -> u64 {
+    (pte >> 10) & PPN_MASK
+}
+
+fn is_valid(pte: u64) -> bool {
+    pte & V != 0
+}
+
+fn is_leaf(pte: u64) -> bool {
+    pte & (R | W | X) != 0
+}
+
+/// The index into the table at `level` (2, 1 or 0) of virtual page number `vpn`.
+fn index(vpn: u64, level: u64) -> u64 {
+    (vpn >> (9 * level)) & 511
+}
+
+fn slot(table: u64, i: u64) -> u64 {
+    table * PAGE_SIZE + i * 8
+}
+
+/// The value of `satp` for the table with root `root`: Sv39 mode and the root's page number.
+pub fn token(root: u64) -> u64 {
+    (8 << 60) | root
+}
+
+/// A new, empty root table.
+pub fn new_root<H: Hal>(h: &mut H, frames: &mut Frames) -> Option<u64> {
+    frames.alloc(h)
+}
+
+/// The physical address of the level-0 PTE of `vpn`, if the tables down to it exist.
+fn leaf_slot<H: Hal>(h: &mut H, root: u64, vpn: u64) -> Option<u64> {
+    let mut table = root;
+    let mut level: u64 = 2;
+    while level > 0 {
+        let pte = h.read_u64(slot(table, index(vpn, level)));
+        if !is_valid(pte) || is_leaf(pte) {
+            return None;
+        }
+        table = ppn_of(pte);
+        level -= 1;
+    }
+    Some(slot(table, index(vpn, 0)))
+}
+
+/// The leaf PTE of `vpn`, if it is mapped.
+pub fn translate<H: Hal>(h: &mut H, root: u64, vpn: u64) -> Option<u64> {
+    let pa = leaf_slot(h, root, vpn)?;
+    let pte = h.read_u64(pa);
+    if is_valid(pte) { Some(pte) } else { None }
+}
+
+/// Maps `vpn` to `ppn` with `flags`, taking a zeroed table for each missing level. Fails if `vpn`
+/// is mapped already, a superpage is in the way, or no frame is free.
+pub fn map<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, vpn: u64, ppn: u64, flags: u64) -> bool {
+    let mut table = root;
+    let mut level: u64 = 2;
+    while level > 0 {
+        let at = slot(table, index(vpn, level));
+        let pte = h.read_u64(at);
+        if is_valid(pte) {
+            if is_leaf(pte) {
+                return false;
+            }
+            table = ppn_of(pte);
+        } else {
+            let Some(next) = frames.alloc(h) else {
+                return false;
+            };
+            h.write_u64(at, (next << 10) | V);
+            table = next;
+        }
+        level -= 1;
+    }
+    let at = slot(table, index(vpn, 0));
+    if is_valid(h.read_u64(at)) {
+        return false;
+    }
+    h.write_u64(at, (ppn << 10) | flags | V);
+    true
+}
+
+fn is_empty<H: Hal>(h: &mut H, table: u64) -> bool {
+    let mut i: u64 = 0;
+    while i < 512 {
+        if is_valid(h.read_u64(slot(table, i))) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Unmaps `vpn` and returns its old leaf PTE, if it was mapped. The tables on its walk that are
+/// left empty are freed, except the root.
+pub fn unmap<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, vpn: u64) -> Option<u64> {
+    let slot2 = slot(root, index(vpn, 2));
+    let pte2 = h.read_u64(slot2);
+    if !is_valid(pte2) || is_leaf(pte2) {
+        return None;
+    }
+    let table1 = ppn_of(pte2);
+    let slot1 = slot(table1, index(vpn, 1));
+    let pte1 = h.read_u64(slot1);
+    if !is_valid(pte1) || is_leaf(pte1) {
+        return None;
+    }
+    let table0 = ppn_of(pte1);
+    let slot0 = slot(table0, index(vpn, 0));
+    let leaf = h.read_u64(slot0);
+    if !is_valid(leaf) {
+        return None;
+    }
+    h.write_u64(slot0, 0);
+    if is_empty(h, table0) {
+        h.write_u64(slot1, 0);
+        frames.free(table0);
+        if is_empty(h, table1) {
+            h.write_u64(slot2, 0);
+            frames.free(table1);
+        }
+    }
+    Some(leaf)
+}
+
+/// Frees every table of the address space and every frame that its leaves map, if the allocator
+/// owns it. The trampoline's frame is part of the kernel image, so it is not freed.
+pub fn destroy<H: Hal>(h: &mut H, frames: &mut Frames, root: u64) {
+    let mut i2: u64 = 0;
+    while i2 < 512 {
+        let pte2 = h.read_u64(slot(root, i2));
+        if is_valid(pte2) && !is_leaf(pte2) {
+            let table1 = ppn_of(pte2);
+            let mut i1: u64 = 0;
+            while i1 < 512 {
+                let pte1 = h.read_u64(slot(table1, i1));
+                if is_valid(pte1) && !is_leaf(pte1) {
+                    let table0 = ppn_of(pte1);
+                    let mut i0: u64 = 0;
+                    while i0 < 512 {
+                        let leaf = h.read_u64(slot(table0, i0));
+                        if is_valid(leaf) && frames.owns(ppn_of(leaf)) {
+                            frames.free(ppn_of(leaf));
+                        }
+                        i0 += 1;
+                    }
+                    frames.free(table0);
+                }
+                i1 += 1;
+            }
+            frames.free(table1);
+        }
+        i2 += 1;
+    }
+    frames.free(root);
+}

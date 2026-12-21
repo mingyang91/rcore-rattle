@@ -1,0 +1,129 @@
+//! The task table's scheduling state, from probe 2 (M0): which task runs, which are ready or have
+//! exited, and which exited task's memory waits to be freed. Freeing waits until the trap that
+//! ended the task has returned, since that trap borrows the task's TrapContext page.
+
+ghost { from native.List use get_elem? };
+
+#[derive(Clone, Copy)]
+pub enum Status {
+    Ready,
+    Running,
+    Exited,
+}
+
+#[derive(Clone, Copy)]
+pub enum Next {
+    Run(usize),
+    Shutdown,
+}
+
+/// What a trap asks of the scheduler: resume the task, let others run first, or end it.
+#[derive(Clone, Copy)]
+pub enum Outcome {
+    Resume,
+    Yield,
+    Exit,
+}
+
+#[derive(Drop)]
+pub struct Sched {
+    pub status: [Status; 32],
+    /// Whether the task's memory (its address space and TrapContext page) is allocated.
+    pub live: [bool; 32],
+    pub current: usize,
+    /// The task that exited in this trap, whose memory is freed after the trap returns.
+    pub reaping: Option<usize>,
+}
+
+impl Sched {
+    pub const EMPTY: Sched = Sched {
+        status: [Status::Exited; 32],
+        live: [false; 32],
+        current: 0,
+        reaping: None,
+    };
+}
+
+/// The first ready task after `from`, in round-robin order, if any task is ready.
+#[total]
+pub fn pick(status: &[Status; 32], from: usize) -> Option<usize>
+    requires { from < 32 }
+    ensures some { (n : ℕ) → result ≡ Some n → n < 32 × get_elem? status.now n ≡ Some types.Ready }
+    ensures none { result ≡ None → (i : ℕ) → i < 32 → get_elem? status.now i ≢ Some types.Ready }
+{
+    let mut step: usize = 1;
+    while step <= 32 {
+        let i = (from + step) % 32;
+        if let Status::Ready = status[i] {
+            return Some(i);
+        }
+        step += 1;
+    }
+    None
+}
+
+/// Marks the loaded task `i` ready to run.
+#[total]
+pub fn admit(s: &mut Sched, i: usize)
+    requires { i < 32 × specs.Idle s.old }
+    ensures { specs.Idle s.new × get_elem? s.new.status i ≡ Some types.Ready }
+{
+    s.status[i] = Status::Ready;
+    s.live[i] = true;
+}
+
+/// Runs the first ready task, if there is one.
+#[total]
+pub fn start(s: &mut Sched) -> Next
+    requires { specs.Idle s.old }
+    ensures { specs.Resumable s.new result }
+{
+    match pick(&s.status, 31) {
+        Some(next) => {
+            s.status[next] = Status::Running;
+            s.current = next;
+            Next::Run(next)
+        }
+        None => Next::Shutdown,
+    }
+}
+
+/// Carries out what the trap of the current task asks, and names the task to run next.
+#[total]
+pub fn switch(s: &mut Sched, outcome: Outcome) -> Next
+    requires { specs.AtTrap s.old }
+    ensures { specs.Switched s.old s.new outcome result }
+{
+    let current = s.current;
+    match outcome {
+        Outcome::Resume => return Next::Run(current),
+        Outcome::Yield => s.status[current] = Status::Ready,
+        Outcome::Exit => {
+            s.status[current] = Status::Exited;
+            s.reaping = Some(current);
+        }
+    }
+    match pick(&s.status, current) {
+        Some(next) => {
+            s.status[next] = Status::Running;
+            s.current = next;
+            Next::Run(next)
+        }
+        None => Next::Shutdown,
+    }
+}
+
+/// Marks the memory of the task that exited in the last trap as freed, and names that task, so
+/// that the caller frees it.
+#[total]
+pub fn reap(s: &mut Sched) -> Option<usize>
+    requires { specs.Reapable s.old }
+    ensures { specs.Reaped s.old s.new × result ≡ s.old.reaping }
+{
+    let gone = s.reaping;
+    if let Some(task) = gone {
+        s.live[task] = false;
+        s.reaping = None;
+    }
+    gone
+}

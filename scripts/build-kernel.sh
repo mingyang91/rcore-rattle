@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Build the kernel image: the erased kernel crate (scripts/rt2rs-check.sh), the user tests that
+# link_app.S places in the image, and the glue in os/src.
+#
+# Usage: scripts/build-kernel.sh ELFDIR   (ELFDIR/NAME.elf from scripts/build-user.sh)
+# Leaves the kernel ELF at target/riscv/os.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+elf_dir=$(cd "${1:?ELFDIR}" && pwd)
+
+scripts/rt2rs-check.sh
+
+apps=()
+for elf in "$elf_dir"/*.elf; do apps+=("$elf"); done
+link_app=$PWD/target/riscv/link_app.S
+{
+  printf '    .section .data\n    .align 3\n    .global _num_app\n_num_app:\n    .quad %d\n' "${#apps[@]}"
+  for i in "${!apps[@]}"; do printf '    .quad app_%d_start\n' "$i"; done
+  printf '    .quad app_%d_end\n' "$((${#apps[@]} - 1))"
+  for i in "${!apps[@]}"; do
+    printf '    .align 3\napp_%d_start:\n    .incbin "%s"\napp_%d_end:\n' "$i" "${apps[$i]}" "$i"
+  done
+} > "$link_app"
+
+RCORE_LINK_APP=$link_app rustc --edition 2024 --crate-type bin --crate-name os \
+  --target riscv64gc-unknown-none-elf -O -C overflow-checks=on -C panic=abort -D warnings \
+  -C link-arg=-Tos/src/linker.ld --extern kernel=target/riscv/libkernel.rlib -L target/riscv \
+  -o target/riscv/os os/src/main.rs
+echo "kernel image: target/riscv/os, with ${#apps[@]} applications"

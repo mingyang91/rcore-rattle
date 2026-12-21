@@ -1,0 +1,190 @@
+//! The kernel object, which holds all of the kernel's state, and the three entry points that the
+//! glue calls: `boot` once, then `trap` and `reap` for each trap.
+
+#![dialect(Rust)]
+
+use crate::config::{CLOCK_FREQ, MAX_APP, MEMORY_END, PAGE_SIZE, TICKS_PER_SEC};
+use crate::frame::Frames;
+use crate::hal::{Hal, Machine};
+use crate::log::Message;
+use crate::page_table;
+use crate::sched::{self, Next, Outcome, Sched};
+use crate::space;
+use crate::syscall;
+use crate::trap::{Cause, TrapContext};
+
+ghost { from Rattle.kernel.specs use AtTrap, Handled, Picked, Reapable, LiveUnlessExited, Resumable };
+
+/// A task's memory and accounting.
+#[derive(Clone, Copy)]
+pub struct Task {
+    /// The root of its page table.
+    pub root: u64,
+    /// The frame of its TrapContext page.
+    pub trap_frame: u64,
+    pub heap_bottom: u64,
+    pub brk: u64,
+    /// How many times it made each system call.
+    pub calls: [u32; 500],
+}
+
+pub struct Kernel {
+    pub sched: Sched,
+    pub tasks: [Task; 32],
+    pub frames: Frames,
+    pub kernel_root: u64,
+    pub machine: Machine,
+}
+
+const NO_TASK: Task = Task { root: 0, trap_frame: 0, heap_bottom: 0, brk: 0, calls: [0; 500] };
+
+impl Kernel {
+    pub const EMPTY: Kernel = Kernel {
+        sched: Sched::EMPTY,
+        tasks: [NO_TASK; 32],
+        frames: Frames::EMPTY,
+        kernel_root: 0,
+        machine: Machine {
+            stext: 0,
+            etext: 0,
+            srodata: 0,
+            erodata: 0,
+            sdata: 0,
+            edata: 0,
+            sbss_with_stack: 0,
+            ebss: 0,
+            ekernel: 0,
+            strampoline: 0,
+            kernel_stack_top: 0,
+            trap_handler: 0,
+            user_sstatus: 0,
+        },
+    };
+}
+
+/// The `satp` value of the kernel's address space.
+pub fn kernel_satp(k: &Kernel) -> u64 {
+    page_table::token(k.kernel_root)
+}
+
+/// The `satp` value of task `task`'s address space.
+pub fn satp(k: &Kernel, task: usize) -> u64 {
+    page_table::token(k.tasks[task].root)
+}
+
+/// The physical address of the current task's TrapContext page.
+pub fn current_trap_frame(k: &Kernel) -> u64 {
+    k.tasks[k.sched.current].trap_frame * PAGE_SIZE
+}
+
+fn arm_timer<H: Hal>(h: &mut H) {
+    let now = h.time();
+    h.set_timer(now + CLOCK_FREQ / TICKS_PER_SEC);
+}
+
+/// Builds the kernel's address space, loads every application into a task of its own and starts
+/// the first. Runs with paging off; the glue then switches to the kernel's address space.
+pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
+    requires { specs.Idle k.old.sched }
+    ensures { Resumable k.new.sched result }
+{
+    Message::new().text(b"[kernel] Hello, world!").send(h);
+    k.machine = m;
+    k.frames.init(m.ekernel.div_ceil(PAGE_SIZE), MEMORY_END / PAGE_SIZE);
+    match space::kernel_space(h, &mut k.frames, &m) {
+        Some(root) => k.kernel_root = root,
+        None => panic!("no memory for the kernel's page table"),
+    }
+    let count = h.app_count();
+    let mut i: usize = 0;
+    while i < count && i < MAX_APP {
+        load_task(k, h, i);
+        i += 1;
+    }
+    Message::new().text(b"[kernel] loaded applications: ").hex(i as u64).send(h);
+    arm_timer(h);
+    sched::start(&mut k.sched)
+}
+
+/// Loads application `i` into task `i` and marks it ready, or reports why it could not.
+fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize)
+    requires { i < 32 × specs.Idle k.old.sched }
+    ensures { specs.Idle k.new.sched }
+{
+    let data = h.app(i);
+    let Some(image) = space::load(h, &mut k.frames, data, &k.machine) else {
+        Message::new().text(b"[kernel] cannot load application ").hex(i as u64).send(h);
+        return;
+    };
+    k.tasks[i] = Task {
+        root: image.root,
+        trap_frame: image.trap_frame,
+        heap_bottom: image.stack_top,
+        brk: image.stack_top,
+        calls: [0; 500],
+    };
+    let kernel_satp = page_table::token(k.kernel_root);
+    let ctx = h.trap_context(image.trap_frame * PAGE_SIZE);
+    *ctx = TrapContext {
+        x: [0; 32],
+        sstatus: k.machine.user_sstatus,
+        sepc: image.entry,
+        kernel_satp,
+        kernel_sp: k.machine.kernel_stack_top,
+        trap_handler: k.machine.trap_handler,
+    };
+    ctx.x[2] = image.stack_top;
+    sched::admit(&mut k.sched, i);
+}
+
+/// Handles a trap of the current task, whose TrapContext page `ctx` the glue lends in place, and
+/// names the task to run next. An exited task's memory is freed by `reap`, after this returns.
+pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cause, stval: u64) -> Next
+    requires { AtTrap k.old.sched }
+    ensures { Handled k.old.sched k.new.sched result }
+{
+    let current = k.sched.current;
+    let outcome = match cause {
+        Cause::UserEcall => syscall::dispatch(h, &mut k.frames, &mut k.tasks[current], ctx),
+        Cause::Timer => {
+            arm_timer(h);
+            Outcome::Yield
+        }
+        Cause::PageFault => {
+            Message::new()
+                .text(b"[kernel] PageFault in application, bad addr = ")
+                .hex(stval)
+                .text(b", bad instruction = ")
+                .hex(ctx.sepc)
+                .text(b", kernel killed it.")
+                .send(h);
+            Outcome::Exit
+        }
+        Cause::IllegalInstruction => {
+            Message::new().text(b"[kernel] IllegalInstruction in application, kernel killed it.").send(h);
+            Outcome::Exit
+        }
+        Cause::Other => {
+            Message::new().text(b"[kernel] Unsupported trap in application, kernel killed it.").send(h);
+            Outcome::Exit
+        }
+    };
+    let next = sched::switch(&mut k.sched, outcome);
+    if let Next::Shutdown = next {
+        Message::new().text(b"[kernel] All applications completed! Frames in use: ").hex(k.frames.in_use()).send(h);
+    }
+    next
+}
+
+/// Frees the memory of the task that exited in the last trap, now that no borrow of its
+/// TrapContext page is left. `next` is what that trap returned.
+pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
+    ghost next: { types.sched-Next }
+    requires { Picked k.old.sched next × LiveUnlessExited k.old.sched × Reapable k.old.sched }
+    ensures { Resumable k.new.sched next }
+{
+    if let Some(task) = sched::reap(&mut k.sched) {
+        page_table::destroy(h, &mut k.frames, k.tasks[task].root);
+        k.tasks[task] = NO_TASK;
+    }
+}

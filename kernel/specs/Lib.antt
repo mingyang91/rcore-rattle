@@ -1,0 +1,107 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, false, length, ltb, true, ℕ, ⊤,
+    ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, set
+from std.Logic use inl, inr
+from std.Path use refl
+from Rattle.kernel.types use
+    sched-Sched, sched-Status, Ready, Running, Exited, sched-Next, Run, Shutdown,
+    sched-Outcome, Resume, Yield, Exit
+
+-- fmt: ASCII '0' to '9', then 'a' to 'f'.
+abbrev pub hex_char : ℕ → ℕ
+hex_char d = cond (ltb d 10) (48 + d) (97 + (d - 10))
+
+-- fmt: the j-th of the 16 hex digits of a 64-bit value, counting from the most significant.
+abbrev pub hex_digit : ℕ → ℕ → ℕ
+hex_digit value j = hex_char (value / 2 ^ (60 - 4 * j) % 16)
+
+-- sched: every task that has not exited still has its memory.
+abbrev pub LiveUnlessExited : sched-Sched → Type 0
+LiveUnlessExited s = (i : ℕ) → i < 32 → get_elem? s.status i ≢ Some Exited → get_elem? s.live i ≡ Some true
+
+-- sched: before the first task runs, no task runs and no memory waits to be freed.
+abbrev pub Idle : sched-Sched → Type 0
+Idle s =
+  ((i : ℕ) → i < 32 → get_elem? s.status i ≢ Some Running)
+  × LiveUnlessExited s
+  × s.reaping ≡ None
+
+-- sched: as the glue enters a trap of the current task, it alone runs, and no memory waits.
+abbrev pub AtTrap : sched-Sched → Type 0
+AtTrap s =
+  s.current < 32
+  × get_elem? s.status s.current ≡ Some Running
+  × ((i : ℕ) → i < 32 → i ≢ s.current → get_elem? s.status i ≢ Some Running)
+  × LiveUnlessExited s
+  × s.reaping ≡ None
+
+-- sched: the memory that waits to be freed, if any, is an exited task's and is still allocated.
+abbrev pub Reapable : sched-Sched → Type 0
+Reapable s = elim s.reaping [
+  | Some gone ↦ gone < 32 × get_elem? s.status gone ≡ Some Exited × get_elem? s.live gone ≡ Some true
+  | None ↦ ⊤ ]
+
+abbrev pub AllExited : sched-Sched → Type 0
+AllExited s = (i : ℕ) → i < 32 → get_elem? s.status i ≡ Some Exited
+
+-- sched: an exited task stays exited, so it is never picked again.
+abbrev pub StaysExited : sched-Sched → sched-Sched → Type 0
+StaysExited old new = (i : ℕ) → get_elem? old.status i ≡ Some Exited → get_elem? new.status i ≡ Some Exited
+
+-- sched: the task to run next runs alone; or no task is left.
+abbrev pub Picked : sched-Sched → sched-Next → Type 0
+Picked s (Run n) =
+  n < 32 × s.current ≡ n
+  × get_elem? s.status n ≡ Some Running
+  × ((i : ℕ) → i < 32 → i ≢ n → get_elem? s.status i ≢ Some Running)
+Picked s Shutdown = AllExited s
+
+-- sched: what the outcome does to the task that trapped.
+abbrev pub Effect : sched-Sched → sched-Sched → sched-Outcome → Type 0
+Effect old new Resume = new ≡ old
+Effect old new Yield = (get_elem? new.status old.current ≢ Some Exited) × (new.reaping ≡ None)
+Effect old new Exit = (get_elem? new.status old.current ≡ Some Exited) × (new.reaping ≡ Some old.current)
+
+-- sched: after a trap, before its exited task's memory is freed.
+abbrev pub Handled : sched-Sched → sched-Sched → sched-Next → Type 0
+Handled old new next =
+  StaysExited old new
+  × new.live ≡ old.live
+  × LiveUnlessExited new
+  × Reapable new
+  × Picked new next
+
+abbrev pub Switched : sched-Sched → sched-Sched → sched-Outcome → sched-Next → Type 0
+Switched old new outcome next = Effect old new outcome × Handled old new next
+
+-- sched: `reap` frees the waiting memory, if any, and changes nothing else that AtTrap reads.
+abbrev pub Reaped : sched-Sched → sched-Sched → Type 0
+Reaped old new =
+  new.status ≡ old.status
+  × new.current ≡ old.current
+  × new.reaping ≡ None
+  × elim old.reaping [
+    | Some gone ↦ new.live ≡ set old.live gone false
+    | None ↦ new.live ≡ old.live ]
+
+-- sched: the state in which the glue may run the task that `next` names, or shut down.
+abbrev pub Resumable : sched-Sched → sched-Next → Type 0
+Resumable s (Run n) = AtTrap s × s.current ≡ n
+Resumable s Shutdown = AllExited s
+
+pub status_cases : (x : sched-Status) → (x ≡ Ready) ⊎ ((x ≡ Running) ⊎ (x ≡ Exited))
+status_cases Ready = inl refl
+status_cases Running = inr (inl refl)
+status_cases Exited = inr (inr refl)
+
+-- sched: a task that is neither ready nor running has exited.
+pub exited_unless : (st : List sched-Status) (i : ℕ) → i < length st →
+    get_elem? st i ≢ Some Ready → get_elem? st i ≢ Some Running → get_elem? st i ≡ Some Exited
+exited_unless st i below not_ready not_running =
+  let found : get_elem? st i ≡ Some (get_or st i Exited) = get_elem?-eq-get_or st Exited {n = i} below in
+  elim (status_cases (get_or st i Exited)) [
+  | inl ready ↦ absurd (not_ready (grind (found, ready)))
+  | inr rest ↦ elim rest [
+    | inl running ↦ absurd (not_running (grind (found, running)))
+    | inr exited ↦ grind (found, exited) ] ]

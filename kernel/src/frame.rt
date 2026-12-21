@@ -1,0 +1,74 @@
+//! The frame allocator: one bit for each frame from the end of the kernel image to the end of
+//! memory. A frame is zeroed when it is handed out.
+
+#![dialect(Rust)]
+
+use crate::config::MAX_FRAMES;
+use crate::hal::Hal;
+
+pub struct Frames {
+    /// The first frame's physical page number.
+    base: u64,
+    /// How many frames there are, at most MAX_FRAMES.
+    count: u64,
+    /// Bit i of word w is set if frame base + 64 * w + i is in use.
+    used: [u64; 512],
+    /// Where the next search starts.
+    hint: u64,
+}
+
+impl Frames {
+    pub const EMPTY: Frames = Frames { base: 0, count: 0, used: [0; 512], hint: 0 };
+
+    /// Takes the frames from `first` up to `end`, both physical page numbers.
+    pub fn init(&mut self, first: u64, end: u64) {
+        self.base = first;
+        self.count = if end - first < MAX_FRAMES { end - first } else { MAX_FRAMES };
+        self.used = [0; 512];
+        self.hint = 0;
+    }
+
+    /// Whether `ppn` is one of the allocator's frames.
+    pub fn owns(&self, ppn: u64) -> bool {
+        ppn >= self.base && ppn - self.base < self.count
+    }
+
+    /// A free frame, zeroed, if one is left.
+    pub fn alloc<H: Hal>(&mut self, h: &mut H) -> Option<u64> {
+        let mut tried: u64 = 0;
+        while tried < self.count {
+            let i = (self.hint + tried) % self.count;
+            let word = (i / 64) as usize;
+            let bit = 1u64 << (i % 64);
+            if self.used[word] & bit == 0 {
+                self.used[word] |= bit;
+                self.hint = (i + 1) % self.count;
+                h.zero_page(self.base + i);
+                return Some(self.base + i);
+            }
+            tried += 1;
+        }
+        None
+    }
+
+    /// Gives back a frame that `alloc` handed out.
+    pub fn free(&mut self, ppn: u64) {
+        assert!(self.owns(ppn), "freeing a frame the allocator does not own");
+        let i = ppn - self.base;
+        let word = (i / 64) as usize;
+        let bit = 1u64 << (i % 64);
+        assert!(self.used[word] & bit != 0, "freeing a free frame");
+        self.used[word] &= !bit;
+    }
+
+    /// How many frames are in use.
+    pub fn in_use(&self) -> u64 {
+        let mut total: u64 = 0;
+        let mut w: usize = 0;
+        while w < 512 {
+            total += self.used[w].count_ones() as u64;
+            w += 1;
+        }
+        total
+    }
+}
