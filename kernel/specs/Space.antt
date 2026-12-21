@@ -17,7 +17,7 @@ from Rattle.kernel.specs.Paging use
     taken, translate, IsTable, Good, Shape, NoEmpty, NoEmptyBut, Covered, entry, slot, index, t1, t0, walk,
     Unread, unread_by, Same, SameTables, option_split, Took, Mapped, Unmapped, Others, Tracked, SameTaken,
     fresh_ok, clear_away, not_free, Loose, store_byte, LentTab, LentTaken, clear_same, down, next, valid, leaf,
-    as_leaf, ppn, perm
+    as_leaf, ppn, perm, MapCore
 
 -- The frames that the allocator manages, whether handed out or not.
 abbrev pub InPool : frame-Frames → ℕ → Type 0
@@ -939,3 +939,40 @@ step_low m mn fr r l sp le low =
 pub step_user : (m mn : ℕ → ℕ) (fr : frame-Frames) (r va len : ℕ) (l : Option ℕ) → Space m fr r → Lent m fr r l →
     UserWrites m mn r va len → Step m fr mn fr r l
 step_user m mn fr r va len l sp le uw = step_low m mn fr r l sp le (low_of_user m mn r va len uw)
+
+-- No page at or above 2^26 is open to user mode: there the space maps only the kernel's pages, the
+-- trampoline and the TrapContext page. U is bit 3 of the permissions, so they are below 8.
+abbrev pub HighKernel : (ℕ → ℕ) → ℕ → Type 0
+HighKernel mem r = (b f p : ℕ) → translate mem r b ≡ Some (f, p) → 2 ^ 26 ≤ b % 2 ^ 27 → p < 8
+
+pub high_kernel_kept : (mo mn : ℕ → ℕ) (r : ℕ) → HighKernel mo r → High mo mn r → HighKernel mn r
+high_kernel_kept mo mn r hk high = λ b f p e up. hk b f p (grind (high b up, e)) up
+
+pub high_kernel_same : (mo mn : ℕ → ℕ) (r : ℕ) → HighKernel mo r → Same mo mn r → HighKernel mn r
+high_kernel_same mo mn r hk same = λ b f p e up. hk b f p (grind (same b, e)) up
+
+pub high_kernel_none : (m : ℕ → ℕ) (r : ℕ) → ((b : ℕ) → translate m r b ≡ None) → HighKernel m r
+high_kernel_none m r none = λ b f p e up. absurd (grind (none b, e))
+
+-- Mapping one page for the kernel only keeps it.
+pub high_kernel_map : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (root vpn p r : ℕ) (ok : Bool) →
+    HighKernel mo root → MapCore mo fo mn fn root vpn p r ok → r < 8 → HighKernel mn root
+high_kernel_map mo mn fo fn root vpn p r ok hk mc small = λ b f q e up. elim (page_split b vpn) [
+  | inr apart ↦ hk b f q (grind (mc.2 b apart, e)) up
+  | inl same ↦ elim (bool_split ok) [
+      | inl held ↦ grind (translate_same mn root b vpn same, (mc.3 held).0, e, small)
+      | inr failed ↦ hk b f q (grind ((mc.4 failed).0 b, e)) up ] ]
+
+-- Mapping fresh frames for the kernel only keeps it.
+pub high_kernel_fill : (mo mn : ℕ → ℕ) (r s e fl : ℕ) (ok : Bool) → HighKernel mo r → Outside mo mn r s e →
+    (ok ≡ true → Fills mo mn r s e fl) → (ok ≡ false → Same mo mn r) → fl < 8 → HighKernel mn r
+high_kernel_fill mo mn r s e fl ok hk out fills same small = λ b f q eb up. elim (range_split b s e) [
+  | inr away ↦ hk b f q (grind (out b away, eb)) up
+  | inl w ↦ elim (bool_split ok) [
+      | inl held ↦
+          let fv = (fills held w.0 w.1 w.2).1 in
+          grind (translate_same mn r b w.0 w.3, fv.1, eb, small)
+      | inr failed ↦ hk b f q (grind (same failed b, eb)) up ] ]
+
+pub high_trans : (m0 m1 m2 : ℕ → ℕ) (r : ℕ) → High m0 m1 r → High m1 m2 r → High m0 m2 r
+high_trans m0 m1 m2 r a b = λ x up. grind (a x up, b x up)

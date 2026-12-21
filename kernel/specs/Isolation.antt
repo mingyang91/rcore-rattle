@@ -14,19 +14,22 @@ from Rattle.kernel.types use frame-Frames, kernel-Task, kernel-Kernel
 from Rattle.kernel.specs.Paging use taken, translate, IsTable, Good, Same, Unread, unread_by, slot
 from Rattle.kernel.specs.Space use
     InPool, Owned, Space, Lent, Step, Fresh, FreedOwned, bool_split, owned_taken, pool_move, pool_back,
-    owned_pool, kept_by, good_kept, space_kept, local_frame_write, lent_none
+    owned_pool, kept_by, good_kept, space_kept, local_frame_write, lent_none, HighKernel, high_kernel_kept,
+    high_kernel_same
 
 -- The page number of the TrapContext page, TRAP_CONTEXT_BASE / 4096, lies in the high band.
 pub trap_high : 2 ^ 26 ≤ 4503599627370494 % 2 ^ 27
 trap_high = omega
 
 -- A task's space maps its TrapContext page, readable and writable by the kernel only, to a frame
--- of the allocator's.
+-- of the allocator's, and opens no page at or above 2^26 to user mode. So user mode reaches only
+-- pages below 2^26, which map frames of the allocator's that the space owns.
 abbrev pub Home : (ℕ → ℕ) → frame-Frames → kernel-Task → Type 0
 Home mem fr t =
   Space mem fr t.root
   × translate mem t.root 4503599627370494 ≡ Some (t.trap_frame, 3)
   × InPool fr t.trap_frame
+  × HighKernel mem t.root
 
 -- Task i's memory is allocated.
 abbrev pub Live : List Bool → ℕ → Type 0
@@ -114,14 +117,16 @@ iso_step mo mn fo fn kr ek c live tasks tasks' t t' l iso lc tc st tc' er et oth
         | inl s ↦
             ( ( subst (λ y. Space mn fn y) (sym s.1) loc.5
               , grind (s.1, s.2, st.2 4503599627370494 trap_high, cur.0.1)
-              , subst (λ y. InPool fn y) (sym s.2) (pool_back fo fn t.trap_frame loc.3 loc.4 cur.0.2) )
+              , subst (λ y. InPool fn y) (sym s.2) (pool_back fo fn t.trap_frame loc.3 loc.4 cur.0.2)
+              , subst (λ y. HighKernel mn y) (sym s.1) (high_kernel_kept mo mn t.root cur.0.3 st.2) )
             , λ f tab own. elim (mine f u s.1 own) [
                 | inl o ↦ cur.1 f ((gk.1 f).0 tab) o
                 | inr free ↦ absurd (grind (free, iso.0.2 f ((gk.1 f).0 tab))) ] )
         | inr o ↦
             let ot = other i u o.0 li o.1 in
             let old = iso.2 i u li o.1 in
-            ( (ot.0, grind (ot.2 4503599627370494, old.0.1), pool_back fo fn u.trap_frame loc.3 loc.4 old.0.2)
+            ( ( ot.0, grind (ot.2 4503599627370494, old.0.1), pool_back fo fn u.trap_frame loc.3 loc.4 old.0.2
+              , high_kernel_same mo mn u.root old.0.3 ot.2 )
             , λ f tab own. old.1 f ((gk.1 f).0 tab) (ot.1 f own) ) ]
     , λ i j u v ne li lj ui vj f ou ov. elim (which i u ui) [
         | inl si ↦ elim (which j v vj) [
@@ -202,7 +207,7 @@ iso_reap m fo fn kr ek g live tasks t x iso lg tg freed eb ec =
         let apart : (f : ℕ) → Owned m fo u.root f → Owned m fo t.root f → ⊥ = iso.3 i g u t s.0 s.1 lg ui tg in
         ( ( space_freed m fo fn u.root old.0.0 eb ec
               (λ f own. kept f (owned_taken m fo u.root f old.0.0 own) (apart f own))
-          , old.0.1, pool_back fo fn u.trap_frame eb ec old.0.2 )
+          , old.0.1, pool_back fo fn u.trap_frame eb ec old.0.2, old.0.3 )
         , λ f tab own. old.1 f tab (owned_pool m fo fn u.root f eb ec own) )
     , λ i j u v ne li lj ui vj f ou ov.
         iso.3 i j u v ne (still i li).1 (still j lj).1 ui vj f (owned_pool m fo fn u.root f eb ec ou)
@@ -242,7 +247,8 @@ iso_fresh mo mn fo fn kr ek live tasks iso fr =
   , λ i u li ui.
       let old = iso.2 i u li ui in
       let sf = space_fresh mo mn fo fn u.root old.0.0 fr in
-      ( (sf.0, grind (sf.2 4503599627370494, old.0.1), pool_back fo fn u.trap_frame fr.2 fr.3 old.0.2)
+      ( ( sf.0, grind (sf.2 4503599627370494, old.0.1), pool_back fo fn u.trap_frame fr.2 fr.3 old.0.2
+        , high_kernel_same mo mn u.root old.0.3 sf.2 )
       , λ f tab own. old.1 f ((un.3 f).0 tab) (sf.1 f own) )
   , λ i j u v ne li lj ui vj f ou ov.
       iso.3 i j u v ne li lj ui vj f

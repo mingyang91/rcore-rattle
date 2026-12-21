@@ -13,7 +13,7 @@ use crate::space;
 
 ghost { from Rattle.kernel.types use loader-Image as Loaded };
 ghost { from Rattle.kernel.specs.Paging use translate, taken };
-ghost { from Rattle.kernel.specs.Space use Space, Local, Fresh, Owned, InPool, LowWrites };
+ghost { from Rattle.kernel.specs.Space use Space, Local, Fresh, Owned, InPool, LowWrites, High, HighKernel };
 
 /// The page of the TrapContext, TRAP_CONTEXT_BASE / 4096.
 const TRAP_PAGE: u64 = TRAP_CONTEXT_BASE / PAGE_SIZE;
@@ -41,6 +41,7 @@ pub fn load<H: Hal>(h: &mut H, frames: &mut Frames, data: &[u8], m: &Machine) ->
             × ((f : ℕ) → Owned (H-Hal.mem h.new) frames.new img.root f → taken frames.old f ≡ false)
             × translate (H-Hal.mem h.new) img.root 4503599627370494 ≡ Some (img.trap_frame, 3)
             × InPool frames.new img.trap_frame
+            × HighKernel (H-Hal.mem h.new) img.root
     }
 {
     let entry = elf::entry(data)?;
@@ -63,6 +64,9 @@ fn fill<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8], m: &Mach
     ensures trap {
         (top tf : ℕ) → result ≡ Some (top, tf) → translate (H-Hal.mem h.new) root 4503599627370494 ≡ Some (tf, 3)
     }
+    ensures nouser {
+        HighKernel (H-Hal.mem h.old) root → (top tf : ℕ) → result ≡ Some (top, tf) → HighKernel (H-Hal.mem h.new) root
+    }
 {
     if !space::map_trampoline(h, frames, root, m) {
         return None;
@@ -70,6 +74,9 @@ fn fill<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8], m: &Mach
     let end_vpn = map_segments(h, frames, root, data)?;
     let stack_bottom = (end_vpn + 1) * PAGE_SIZE;
     let stack_top = stack_bottom + USER_STACK_SIZE;
+    if stack_top > USER_END {
+        return None;
+    }
     if !space::map_fresh(h, frames, root, space::floor(stack_bottom), space::floor(stack_top), R + W + U) {
         return None;
     }
@@ -105,6 +112,7 @@ fn map_segments<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8]) 
     ensures lent { H-Hal.lent h.new ≡ None }
     ensures local { Local (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root }
     ensures bound { (e : ℕ) → result ≡ Some e → e ≤ 2 ^ 26 }
+    ensures high { (e : ℕ) → result ≡ Some e → High (H-Hal.mem h.old) (H-Hal.mem h.new) root }
 {
     let count = match elf::segment_count(data) {
         Some(count) => count,
@@ -131,6 +139,7 @@ fn map_segment<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8], s
     ensures lent { H-Hal.lent h.new ≡ None }
     ensures local { Local (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root }
     ensures bound { (e : ℕ) → result ≡ Some e → e ≤ 2 ^ 26 }
+    ensures high { (e : ℕ) → result ≡ Some e → High (H-Hal.mem h.old) (H-Hal.mem h.new) root }
 {
     if segment.vaddr >= USER_END || segment.memsz >= USER_END {
         return None;

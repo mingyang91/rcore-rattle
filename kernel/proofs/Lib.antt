@@ -24,6 +24,7 @@ from Rattle.kernel.crate.needs use
     loader-fill-returns-then-perm-add-clause-local-goal, loader-fill-returns-clause-local-goal,
     loader-load-returns-then-owns-clause-fresh-goal, loader-load-returns-then-owns-clause-loaded-goal,
     loader-load-returns-clause-fresh-goal, syscall-get_time-returns-clause-step-goal,
+    loader-map_segment-returns-clause-high-goal, loader-fill-returns-clause-nouser-goal,
     syscall-trace-returns-clause-step-goal, syscall-dispatch-returns-clause-step-goal,
     kernel-load_task-returns-else-load-clause-isolated-goal, kernel-load_task-returns-clause-isolated-goal,
     kernel-trap-returns-clause-isolated-goal, kernel-reap-returns-clause-isolated-goal, kernel-trap-returns-clause-others-goal
@@ -36,7 +37,8 @@ from Rattle.kernel.specs.Space use
     freed_step, leaf_data, Owned, UserAt, LentHigh, read_step, write_step, user_not_lent, local_of_low, low_of_user,
     lent_high_same, unmap_fresh_some, unmap_fresh_none, map_fresh_undo, map_fresh_step, map_fresh_fail_iter, local_same,
     took_lent, lent_tab, lent_kept, range_mono, Lent, InPool, bool_split, local_map_foreign, local_map_fail,
-    copy_step, map_then_copy, local_chain4, fresh_of, fresh_destroy, step_refl, step_user
+    copy_step, map_then_copy, local_chain4, fresh_of, fresh_destroy, step_refl, step_user,
+    high_trans, high_of, high_kernel_kept, high_kernel_fill, high_kernel_none
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 
 from Rattle.kernel.specs use exited_unless
@@ -445,6 +447,34 @@ loader-copy_segment-loop-done-preserved gen known =
       (λ a apart. grind (cp.0 a (λ e. apart (grind (e, known.in_page.is))), tr.memory))
   , grind (cp.1, tr.lent, inv.1) )
 
+-- The loader maps no page at or above 2^26 for user mode.
+pub loader-map_segment-returns-clause-high {𝓁} : loader-map_segment-returns-clause-high-goal {𝓁}
+loader-map_segment-returns-clause-high gen known e _ =
+  let post = known.map_fresh.ensures.post in
+  let mid = gen.H-Hal.mem known.borrow-map_fresh.new in
+  high_trans (gen.H-Hal.mem known.args.h.old) mid (gen.H-Hal.mem known.args.h.new) known.args.root
+    (high_of (gen.H-Hal.mem known.args.h.old) mid known.args.root known.floor-start.result known.ceil-end.result post.2
+      (grind (known.if-end-floor.is, known.floor.ensures.value)))
+    (λ b _. (local_of_low mid (gen.H-Hal.mem known.args.h.new) known.args.frames.new known.args.root post.0.5
+      known.copy_segment.ensures.writes).1 b)
+
+pub loader-fill-returns-clause-nouser {𝓁} : loader-fill-returns-clause-nouser-goal {𝓁}
+loader-fill-returns-clause-nouser gen known hk top tf _ =
+  let r = known.args.root in
+  let m1 = gen.H-Hal.mem known.borrow-map_trampoline-2.new in
+  let m2 = gen.H-Hal.mem known.borrow-map_segments.new in
+  let m3 = gen.H-Hal.mem known.borrow-map_fresh.new in
+  let m4 = gen.H-Hal.mem known.borrow-map_fresh-3.new in
+  let hk1 = known.map_trampoline.ensures.nouser known.requires.0.0 hk in
+  let hk2 = high_kernel_kept m1 m2 r hk1
+      (known.map_segments-end_vpn.ensures.high known.in_ok-end_vpn.field-0 (grind (known.in_ok-end_vpn.is))) in
+  let hk3 = high_kernel_kept m2 m3 r hk2
+      (high_of m2 m3 r known.floor.result known.floor-2.result known.map_fresh.ensures.post.2
+        (grind (known.floor-2.ensures.value, known.if-stack_top-gt274877906944.is))) in
+  let p2 = known.map_fresh-2.ensures.post in
+  rw (known.translate-frame.ensures.memory)
+    (high_kernel_fill m3 m4 r 4503599627370494 known.floor-3.result (1 + 2) known.map_fresh-2.result hk3 p2.2 p2.3 p2.4 omega)
+
 pub loader-map_segment-returns-clause-local {𝓁} : loader-map_segment-returns-clause-local-goal {𝓁}
 loader-map_segment-returns-clause-local gen known =
   map_then_copy _ _ _ known.args.frames.old known.args.frames.new _ _ _ _ _ _ known.map_fresh.ensures.post known.copy_segment.ensures.writes
@@ -501,7 +531,9 @@ loader-load-returns-then-owns-clause-loaded gen known =
     rw (er, et, known.end-h, known.end-frames)
     ( known.fill.ensures.local.5, fr.1
     , known.fill.ensures.trap known.in-Some.field-0.0 known.in-Some.field-0.1 (grind (known.in-Some.is))
-    , grind (known.owns.ensures.value, known.if-owns.is) )
+    , grind (known.owns.ensures.value, known.if-owns.is)
+    , known.fill.ensures.nouser (high_kernel_none (gen.H-Hal.mem known.borrow-new_root-2.new) known.in_ok-root.field-0 got.1)
+        known.in-Some.field-0.0 known.in-Some.field-0.1 (grind (known.in-Some.is)) )
 
 pub loader-load-returns-clause-fresh {𝓁} : loader-load-returns-clause-fresh-goal {𝓁}
 loader-load-returns-clause-fresh gen known =
@@ -579,7 +611,7 @@ kernel-load_task-returns-clause-isolated gen known =
   let tasks = known.args.k.old.tasks in
   let t : kernel-Task = record { root = img.root; trap_frame = img.trap_frame; heap_bottom = img.stack_top; brk = img.stack_top; calls = replicate 500 0 } in
   let ad = iso_admit (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) known.args.k.old.frames known.borrow-load.new
-      known.args.k.old.kernel_root known.args.k.old.machine.ekernel i live tasks t known.requires.2 le.fresh (ld.0, ld.2, ld.3) ld.1 in
+      known.args.k.old.kernel_root known.args.k.old.machine.ekernel i live tasks t known.requires.2 le.fresh (ld.0, ld.2, ld.3, ld.4) ld.1 in
   let tc = known.trap_context-ctx.ensures.value in
   let wr = iso_trap_write (gen.H-Hal.mem known.borrow-load-2.new) (gen.H-Hal.mem known.args.h.new) known.borrow-load.new
       known.args.k.old.kernel_root known.args.k.old.machine.ekernel i (set live i true) (set tasks i t) t ad
