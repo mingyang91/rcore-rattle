@@ -22,13 +22,63 @@ store mem pa v a = cond (eqb a pa) v (mem a)
 abbrev pub clear : (ℕ → ℕ) → ℕ → ℕ → ℕ
 clear mem f a = cond (leb (f * 4096) a && ltb a (f * 4096 + 4096)) 0 (mem a)
 
--- The byte at address a, in the u64 at a - a % 8.
+-- Byte j of the value w, counting from the least significant: w / 256^j % 256.
+pub octet : ℕ → ℕ → ℕ
+octet w zero = w % 256
+octet w (suc j) = octet (w / 256) j
+
+-- w with byte k replaced by v.
+pub put : ℕ → ℕ → ℕ → ℕ
+put w zero v = w - w % 256 + v
+put w (suc k) v = w % 256 + 256 * put (w / 256) k v
+
+-- The byte at address a, byte a % 8 of the u64 at a - a % 8.
 abbrev pub byte : (ℕ → ℕ) → ℕ → ℕ
-byte mem a = mem (a - a % 8) / 2 ^ (8 * (a % 8)) % 256
+byte mem a = octet (mem (a - a % 8)) (a % 8)
 
 abbrev pub store_byte : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
-store_byte mem pa v a =
-  store mem (pa - pa % 8) (mem (pa - pa % 8) - byte mem pa * 2 ^ (8 * (pa % 8)) + v * 2 ^ (8 * (pa % 8))) a
+store_byte mem pa v a = store mem (pa - pa % 8) (put (mem (pa - pa % 8)) (pa % 8) v) a
+
+pub octet_zero : (j : ℕ) → octet 0 j ≡ 0
+unfolding octet
+octet_zero zero = refl
+octet_zero (suc j) = octet_zero j
+
+pub octet_put_same : (w k v : ℕ) → v < 256 → octet (put w k v) k ≡ v
+unfolding octet put
+octet_put_same w zero v small = grind (small)
+octet_put_same w (suc k) v small =
+  let e : (w % 256 + 256 * put (w / 256) k v) / 256 ≡ put (w / 256) k v = omega in
+  rw (e) (octet_put_same (w / 256) k v small)
+
+pub octet_put_other : (w k j v : ℕ) → j ≢ k → v < 256 → octet (put w k v) j ≡ octet w j
+unfolding octet put
+octet_put_other w zero zero v ne small = absurd (ne refl)
+octet_put_other w (suc k) zero v ne small = grind
+octet_put_other w zero (suc j) v ne small =
+  let e : (w - w % 256 + v) / 256 ≡ w / 256 = omega (small) in
+  grind (e)
+octet_put_other w (suc k) (suc j) v ne small =
+  let e : (w % 256 + 256 * put (w / 256) k v) / 256 ≡ put (w / 256) k v = omega in
+  rw (e) (octet_put_other (w / 256) k j v (λ x. ne (grind (x))) small)
+
+-- Storing a byte sets that byte and keeps every other.
+pub byte_store_same : (m : ℕ → ℕ) (pa v : ℕ) → v < 256 → byte (store_byte m pa v) pa ≡ v
+byte_store_same m pa v small = grind (octet_put_same (m (pa - pa % 8)) (pa % 8) v small)
+
+pub byte_store_other : (m : ℕ → ℕ) (pa v a : ℕ) → a ≢ pa → v < 256 → byte (store_byte m pa v) a ≡ byte m a
+byte_store_other m pa v a ne small = elim (same_or_not (a - a % 8) (pa - pa % 8)) [
+  | inl same ↦
+      let off : a % 8 ≢ pa % 8 = λ e. ne (omega (same, e)) in
+      grind (same, octet_put_other (m (pa - pa % 8)) (pa % 8) (a % 8) v off small)
+  | inr apart ↦ grind (apart) ]
+
+-- A zeroed frame holds zero bytes.
+pub byte_clear : (m : ℕ → ℕ) (f a : ℕ) → a / 4096 ≡ f → byte (clear m f) a ≡ 0
+byte_clear m f a e =
+  let lo : f * 4096 ≤ a - a % 8 = omega (e) in
+  let hi : a - a % 8 < f * 4096 + 4096 = omega (e) in
+  grind (lo, hi, octet_zero (a % 8))
 
 -- The frame allocator: whether it has handed out frame f. It owns the frames from `base` on,
 -- `count` of them but at most 32768.
