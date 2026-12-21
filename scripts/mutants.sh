@@ -47,8 +47,8 @@ for list in "${files[@]}"; do
     elif bazel build //kernel > "$log" 2>&1; then
       echo "SURVIVED: $breaks ($file: $expression)" >&2
       survivors=$((survivors + 1))
-    elif ! failing | grep -qxF -- "$goal"; then
-      echo "WRONG GOAL: $breaks: $goal did not fail; failed: $(failing | sort -u | tr '\n' ' ')" >&2
+    elif failed=$(failing | sort -u) && ! grep -qxF -- "$goal" <<< "$failed"; then
+      echo "WRONG GOAL: $breaks: $goal did not fail; failed: $(tr '\n' ' ' <<< "$failed")" >&2
       survivors=$((survivors + 1))
     else
       echo "killed at $goal: $breaks"

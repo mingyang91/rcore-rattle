@@ -1,0 +1,186 @@
+# M4 回报：系统调用的返回值、用户内存的内容、ELF 装载，以及全实验总结
+
+日期 2026-12-22。分支 `mingyang91/m4-syscalls-elf`，PR 5。工具链仍是社区构建的 `rattle-3237c1496`。
+
+时间分两种记录：代理墙钟是从开始做这一项到它完成的时间（没有人参与编码）；机器墙钟是命令本身的耗时。M4 从 12-21 23:40 开始，12-22 00:53 提交全部代码，之后跑反例和 QEMU、写文档。各项交织进行，下面的代理墙钟按提交时间和构建记录估出，误差在两三分钟以内。M4 期间共跑了约 75 次内核验证，单次 5 到 40 秒；冷启动验证见第 6 节。
+
+## 总览
+
+原任务书的六项和两次补充的五项都通过。没有碰到 Rattle 表达不了的地方，也没有碰到步数上限。两项预算分别是 50.7% 和 44.6%，都低于 80% 的停止线。胶水层改了两个文件，见"汇编与胶水层"一节，已可审阅。
+
+| 项 | 结果 | 代理墙钟 | 机器墙钟 | 代码 | 提交 |
+| --- | --- | --- | --- | --- | --- |
+| 1 胶水审阅 F1 到 F9 | 通过：F1、F2 改成合约，F3 到 F9 改文档和注释 | 约 12 分钟（F1、F2 7 分钟，文档 5 分钟） | 约 5 次验证，合计约 1 分钟 | `kernel/src/hal.rt`、`page_table.rt`、`space.rt`、`syscall.rt`、`kernel.rt`；`TRUST.md`；`os/src/main.rs` | `c900ade`、`0edae89` |
+| 2 系统调用写回 a0 的值 | 通过 | 约 10 分钟 | 约 8 次验证，合计约 1 分钟 | `kernel/specs/Syscall.antt`、`kernel/src/syscall.rt` | `bd93d07` |
+| 3 经翻译读写用户内存 | 通过 | 约 14 分钟（字节模型 4 分钟，`write_user` 写了什么 3 分钟，`get_time` 7 分钟） | 约 12 次验证，合计约 1.5 分钟 | `kernel/specs/Paging.antt`、`Space.antt`、`kernel/src/space.rt`、`syscall.rt` | `2851f19`、`dd5f62b`、`bd93d07` |
+| 4 ELF 解析与装载内容 | 通过 | 约 17 分钟 | 约 20 次验证，合计约 2.5 分钟 | `kernel/specs/Elf.antt`、`kernel/src/elf.rt`、`loader.rt`、`Space.antt` | `cfbd73d` 到 `0379540` |
+| 5 新合约的反例 | 通过：80 个反例全部在写明的目标上失败，其中 26 个是 M4 新增的 | 约 8 分钟 | 见第 10 项 | `mutants/kernel.tsv` | `2851f19`、`bd93d07`、`a643946`、`73fc813`、`2c439a5` |
+| 6 QEMU 与参考检查器，CI | 通过：ch2b 5/5、ch3b 4/4、ch4b 5/5、ch4 16/16；CI 见 PR 5 | 约 3 分钟 | `scripts/run-qemu.sh` 全程 5 秒（用户测例已构建） | 无新代码 | `0edae89` |
+| 7 删死引理 | 通过：删 19 条；第 20 条 `lent_high` 已被 F1 的证明用到，保留 | 约 2 分钟 | 2 次验证 | `kernel/specs/` | `c82b42c` |
+| 8 合并重复引理 | 通过：做了两对，其余没做，原因见第 8 节 | 约 3 分钟 | 1 次验证 | `Space.antt`、`Isolation.antt` | `157b02a` |
+| 9 不泄漏帧推到地址空间层 | 通过 | 约 8 分钟 | 约 7 次验证 | `Space.antt`、`proofs/Lib.antt` | `a643946` |
+| 10 反例写明必须失败的目标 | 通过 | 约 15 分钟 | 收集各反例的失败目标 80 个共约 11 分钟；全表检查见第 10 节 | `scripts/mutants.sh`、`mutants/kernel.tsv` | `1e539e6` |
+| 11 get_time 跨页写入 | 通过：合约覆盖，另有检查点引理和两个反例 | 约 8 分钟 | 2 次验证 | `Space.antt`、`Syscall.antt`、`space.rt`、`syscall.rt` | `2c439a5` |
+
+## 1. 胶水审阅 F1 到 F9
+
+**F1　HAL 的读方法。** `read_u64`、`read_u8` 要求读的帧不是 `lent`；`console_write_phys` 要求不跨页，也不读 `lent` 那一帧。调用点的证明义务这样完成：页表的读取（`read_entry`、`down_of`、`is_empty`、`leaf_at`、`prune`、`translate`）要求被读的表不是 `lent`，依据是新定义 `LentOff`（`lent` 不是这棵树的表），它由 `Lent` 推出（`lent_off`）；`map`、`unmap` 读第 0 级表的两个新目标用 `LentTab` 证明。用户缓冲区的读取（`trace` 的 `read_u8`、`print_user` 的 `console_write_phys`）用已有的 `user_not_lent`。`write_user` 的前提从 `LentHigh` 加强为 `Lent`，因为它在每轮循环里要先读页表。`reap` 要求 `lent ≡ None`，`destroy` 也要求，这样 `destroy` 读页表有了依据。SAFETY 注释和 A4 都改成"每个访问内存的方法"。反例：`trace` 经 HAL 读借出的 TrapContext 页、`write` 打印时越过页尾一个字节、`write` 一次打印跨页的缓冲区、`reap` 在有借出页时运行，都在对应的前提上失败。
+
+**F2　`ctx` 的内核字段。** `dispatch` 和 `trap` 都加了 `ensures context`：`ctx` 的 `sstatus`、`kernel_satp`、`kernel_sp`、`trap_handler` 不变。A3 写明了胶水层依赖这四个字段。反例：系统调用置 SPP、系统调用把用户栈当内核栈、时钟陷入改写 `trap_handler`，都在 `context` 子句上失败。
+
+**F3　`lent` 由胶水层在每次调用入口给定。** A3 写明：`boot` 和 `reap` 时为 `None`，`trap` 时为当前任务的帧；内核函数 `ensures` 里关于 `lent` 的部分只在一次调用内部使用。`reap` 的 `requires` 也写出了 `lent ≡ None`。
+
+**F4　两次调用之间 `mem` 的变化。** A3 列出三种：`kernel::trap` 经 `&mut TrapContext` 的写入、跳板写 TrapContext 页、用户态经 U 页的写入，前两种引用 `iso_trap_write`，第三种引用 `step_low` 与 `iso_step`。A4 写明 `mem` 描述内核映像之后的帧区，其余地址的值合约不使用。
+
+**F5　TLB 刷新。** A3 加了一句：跳板在每次写 `satp` 后执行不带参数的 `sfence.vma`，`rust_main` 打开分页时也执行，所有 `satp` 的 ASID 都是 0；"属于"一栏加上 T4。
+
+**F6　SAFETY 注释。** 按审阅建议的写法改成 4 行，讲清指针有效（页对齐、在帧区内、已初始化、没有别的 Rust 引用）、不别名（`lent` 与 A4）、陷入不嵌套（A1、A2），以及 `ctx` 在 `kernel::trap` 之后不再使用。胶水登记表里 `main.rs` 的行数改为 252。
+
+**F7　Sv39 合规地址。** 转写清单写明：合规地址（第 63 到 39 位等于第 38 位）的翻译只取决于页号的低 27 位，其余地址引起缺页；模型对所有页号都取低 27 位，比硬件多给出翻译，所以硬件完成的每次访问，翻译都等于模型在同一页号上的翻译。
+
+**F8　`requires` 注明出处。** `boot`、`trap`、`reap` 的文档注释和 `LentCurrent` 的注释都写上了 "TRUST.md A3"。
+
+**F9　单 hart。** 新增 A9：只有启动 hart 进入内核，胶水层不调用 SBI HSM，`run-qemu.sh` 不给 `-smp`。
+
+**审阅末尾三处"无法判断"。** 第一处，Rattle 对 `&mut` 的建模：从生成的已知事实看，`&mut` 参数是一对值 `old` 和 `new`，`new` 是借用结束时（对参数来说就是函数返回时）的值，例如 `trap` 的目标里 `args.ctx.new` 由 `end-ctx` 给出；`trap_context` 返回的引用也有自己的 `old` 和 `new`，`new` 在借用结束处确定（`load_task` 里的 `end-ctx`），而 HAL 的 `mem` 在这次调用之后的值只由 `trap_context` 的 `ensures` 给出，经这个引用的写入不进 `mem`。这与 A4 的表述一致：`mem` 与借出的那一帧在借用期间脱钩，而那一帧不是任何页表。第二处，LTO：`scripts/build-kernel.sh` 用 `rustc -O` 分别编译两个 crate，没有 `-C lto`；但内核的入口 `boot`、`trap`、`reap` 都对 `H: Hal` 泛型，它们在胶水 crate 里单态化，所以内核代码和胶水代码实际上在同一个代码生成单元里，内联会发生。F1 修好以后，这一点不再影响结论。第三处，Tree Borrows 对受保护引用遇到外来读的处理，我没有查清；F1 修好以后，按合约内核不经 HAL 读借出的帧，这个问题也就不再出现。
+
+## 2. 系统调用写回 a0 的值
+
+`kernel/specs/Syscall.antt` 的 `Answer` 说明每个系统调用写回 a0 的值 `r`，`dispatch` 的 `answer` 子句保证：`exit` 返回 `Exit`；`yield` 返回 `Yield`，a0 写 0；其余调用返回 `Resume`，a0 写 `r`，`sepc` 加 4。`r` 的含义是：`write` 在 fd 为 1 且整个缓冲区都经检查是用户可读时返回长度，否则 −1；`get_time` 成功返回 0 并写入 `TimeVal`，否则 −1；`trace` 由 `Traced` 给出（读请求返回读到的字节并说明那一页是用户可读的，写请求返回 0 并说明写入的字节，计数请求返回包括这一次在内的调用次数，`id ≥ 500` 或请求号大于 2 时 −1）；`mmap` 和 `munmap` 成功返回 0 并给出映射的变化，失败返回 −1 且没有翻译改变；`sbrk` 由 `Sbrk` 给出（成功返回旧断点，新断点等于旧断点加上 a0 低 32 位里的 i32，不低于堆底，堆页按 R、W、U 映射或撤销；失败返回 −1，断点和翻译都不变）；其他调用号返回 −1。
+
+为了让 `sbrk` 的参数在合约里可以表述，`sbrk` 改为接收 a0 本身，在函数里用 u64 运算解释低 32 位的 i32，不再用 `as i32` 转换；行为不变。`dispatch` 的 `answer` 子句和 `sbrk` 的 `answer` 子句都由默认策略证明。
+
+## 3. 经翻译读写用户内存
+
+先小范围试了表述方式，第一版就能用，没有碰到步数上限。关键是字节模型：M2 的 `byte` 用 `mem (a − a % 8) / 2^(8·(a % 8)) % 256` 定义，证明"写一个字节、其余字节不变"需要非线性算术。M4 把它改成按字节递归的 `octet w k`（`w` 的第 `k` 个字节）和 `put w k v`（把第 `k` 个字节换成 `v`），`store_byte` 用 `put` 定义。三条引理 `octet_put_same`、`octet_put_other`、`octet_zero` 各自几行就由 `grind` 证明，之后的字节推理只用 `byte_store_same`、`byte_store_other`、`byte_clear`。
+
+用户内存的内容用 `UserByte m r va x` 表述：用户地址 `va` 所在的页映射到某一帧，这一帧在 `va` 的页内偏移处的字节是 `x`。`write_user` 的合约新增两条：成功时缓冲区的每个字节都在对应的用户地址上（`UserBytes`），以及除了缓冲区各地址经翻译得到的物理字节之外，内存的每个字节都不变（`OnlyBytes`，第 11 项要求的"其余字节不变"，按字节而不是按帧）。
+
+`get_time` 的合约是：成功时 a0 为 0，用户地址 `ts` 起的 16 个字节是 `TimeVal`，即秒数和微秒数两个小端 u64，微秒数是调用开始时 `time` CSR 的值除以 10（10 MHz）；而且只改这 16 个字节。HAL 为此加了 ghost 成员 `clock`，`time` 返回它（A4）。`get_time` 的循环原先每轮按 `8 * i` 右移，现在改成每轮取最低字节再右移 8 位，循环不变式因此只说"已写的字节是原值的前 `i` 个字节，剩下的值是原值从第 `i` 个字节起的部分"，不需要乘方的算术。
+
+## 4. ELF 解析与装载内容
+
+`kernel/specs/Elf.antt` 用 `le d at n`（文件 `d` 从 `at` 起 `n` 个字节的小端数）表述字段。`elf.rt` 的合约是：`le` 返回的值就是 `le d at n`，返回 `None` 当且仅当越界；`entry` 成功时文件头合法（魔数、64 位、小端、RISC-V）且返回入口字段；`segment_count` 返回程序头数；`segment` 成功时 `SegmentAt d i s`（程序头 `i` 是可装载段，各字段等于文件里的值，文件字节都在文件里，文件大小不超过内存大小），返回 `None` 时没有这样的段。为了让这两个方向都成立，代码有三处改动：`le` 改成从最高字节往下累加，循环不变式因此是线性的；`segment` 先检查文件至少有 64 字节的文件头，规格 `SegmentAt` 也要求这一点；`map_segments` 在读不到程序头数时装载失败，原先把它当作 0。`PF_*` 和段的 `flags` 改成 u64，免去一次转换。
+
+装载器的合约是：`load` 成功时，入口等于文件头里的入口字段，并且对每个 `k < 程序头数` 和每个满足 `SegmentAt d k s` 的段 `s`，`Loaded mem root d s` 成立。`Loaded` 说三件事：段的末尾不超过 2^38；文件字节 `j < filesz` 都在用户地址 `vaddr + j` 上；段的各页里，文件字节之外的每个字节都是 0（这包括 `.bss` 部分，以及第一页在 `vaddr` 之前、最后一页在段尾之后的部分）。
+
+证明分四层。`copy_segment` 原先经 `copy_to` 按页成块复制，现在改成逐字节 `write_u8`，合约 `Copied` 说文件字节已到位，`Outwith` 说范围外的字节不变；HAL 因此删去了 `copy_to`，胶水层少了一个 `unsafe` 方法。`map_fresh` 新增 `Grows`（原先映射的页仍映射同一帧，帧里的内容不变）和 `Zeroed`（新映射的页都指向已清零的帧）。`map_segment` 由这两者加上 `Copied`、`Outwith` 推出 `Loaded`，并推出 `Kept`（原先映射的页及其字节不变）。`map_segments` 的循环不变式说前 `i` 个程序头里的每个可装载段都已到位；后面的段用 `Kept` 保住前面的段；同一个程序头下标只能对应一个段（`segment_same`）。`fill` 再映射栈和 TrapContext 页，用 `Grows` 推出的 `Kept` 保住所有段。
+
+## 5. 反例
+
+见第 10 节的表。M4 新增 26 个：F1、F2 各 3 个，系统调用返回值 6 个，不泄漏帧 3 个，ELF 与装载 8 个，`reap` 的 `lent` 1 个，跨页写入 2 个；另替换了 2 个旧反例。
+
+## 6. QEMU 与参考检查器
+
+FEVM 上的系统 QEMU 10.2.1，`-bios default` 取 OpenSBI 1.8.1，与 M3 相同。`scripts/run-qemu.sh` 的结果是 ch2b 5/5、ch3b 4/4、ch4b 5/5、ch4 16/16。关机时仍有 84 个帧在用，正好是内核页表本身。内核栈实测最大深度从 640 字节变为 776 字节，已更新进 `TRUST.md`；增加的原因可能是逐字节复制和新的 `le` 循环，我没有逐函数测量。`scripts/rt2rs-check.sh` 通过。冷启动验证（`bazel clean` 之后）的读数见 PR 5 的说明。
+
+## 7. 删死引理
+
+审阅列了 20 条。先删一条构建通过，确认 `auto` 只用 `default_tactic` 里登记的引理，然后全删。实际删了 19 条：Paging 6 条（`noempty_fill`、`prune_keep_ok`、`prune_mid_ok`、`writes_same`、`writes_prune_mid`、`writes_prune_both`），Space 9 条（`lent_taken`、`map_fresh_init`、`map_fresh_done`、`unmap_fresh_init`、`unmap_fresh_done`、`write_init`、`writes_widen`、`space_empty`、`high_kernel_map`），Isolation 4 条（`free_unowned`、`image_unowned`、`home_lent`、`iso_empty`）。审阅列的 Space 第 10 条 `lent_high` 在 M4 开始时已被 F1 的证明用到（`write_user` 的 `write_u8` 前提），所以保留。代码读数从 93,733 降到 91,081，减少 2,652。
+
+审阅指出，M3 回报第 1 节把 `home_lent` 和 `iso_empty` 写成 `trap` 和 `boot` 的依据，这不准确：`trap` 调用 `dispatch` 的前提和启动循环的不变式都由默认策略直接证明，这两条引理没有被任何目标用到，M4 删去了它们。M3 回报第 4 节"引理 `home_lent` 从不变式推出这一帧满足 `Lent`"这句话说的事实仍然成立，但证明里起作用的是默认策略，而不是这条引理。
+
+## 8. 合并重复引理
+
+做了两对。`space_kept` 与 `space_fresh` 合并成通用的 `space_unread`（树的表没被写、分配器保留这个空间拥有的帧，则仍是空间、拥有的帧不增加、翻译不变），两者各剩一行适配。`local_frame_write` 与 `local_of_low` 合并成 `local_data`（写入只落在本空间的数据帧上，前提记作 `DataWrites`），`local_of_low` 剩三行，`local_frame_write` 删去，`iso_trap_write` 直接用 `local_data`。代码读数从 91,081 降到 90,450，减少 631，比审阅估计的 800 少，因为 `space_unread` 要多带一个"分配器保留拥有的帧"的前提。
+
+其余没做，原因逐条如下。通用的 Space 保持引理：第 9 项给 `Local` 加了 `Balanced` 分量，那几条引理的形状都变了，在形状稳定之前再抽一层，收益不确定。`put_leaf_ok` 与 `unread_by` 共用 Shape 重建：审阅估计约 500，属于 M2 的页表证明，M4 没有改动那部分，我没有冒改动已稳定证明的风险。`trap` 的 `others` 并入 `isolated`：Rattle 为每个子句各生成一个目标，合并成一个子句后答案仍要写出同样的五路分支，节省主要来自少写一次 `iso_step` 的调用，约 450，我把时间优先给了新合约。装载器的重复目标：Rattle 按返回点生成目标，要合并就得改代码只留一个返回点，这会让 `fill` 的可读性变差。隐式参数：抽查 `local_chain4` 的经验表明帧参数推断不出来，逐处试验的成本高于收益。
+
+## 9. 不泄漏帧推到地址空间层
+
+`Local` 拆成两部分：原来的六个分量改名为 `Touch`（改动只限于这个空间），新增 `Balanced`：这个空间原来拥有的帧，要么仍归它所有，要么已经还给分配器；分配器新交出的帧都归这个空间所有。`Local` 是两者之和，所以 `Step`、`MapFreshPost`、`UnmapFreshPost`，以及 mmap、munmap、sbrk 和所有系统调用的合约都自动包含了它。证明的主要变化是：`local_took`、`local_unmap`、`local_free` 只给出 `Touch`，`Balanced` 在 `map_fresh` 和 `unmap_fresh` 的每一步补上，页表层的 `Tracked` 第 0、3 分量（审阅第 4 节说下游没有用到的那两个）在这里被用上了。反例：munmap 和收缩的 sbrk 撤销映射却不释放帧、mmap 映射失败后不还回帧、mmap 多拿一个帧却不映射，都被拒绝。
+
+## 10. 反例写明必须失败的目标
+
+`mutants/kernel.tsv` 加了一列，写这个反例必须失败的目标。`scripts/mutants.sh` 从构建输出里收集两类失败：Rattle 报告没证出来的目标（"`函数` has goals …"之后的每个 `goal 名字`），以及 `proofs/` 里不再通过检查的答案或循环不变式（按错误所在行找到它所在的声明）。写明的目标不在其中时，这个反例算作失败。全表 80 个反例的检查结果见第 5 项与 PR 5。
+
+收集时有 58 个反例落在 Rattle 报告的未证目标上，写明的目标都是合约子句或调用前提。另外 22 个落在手写答案或循环不变式上，我逐个看了失败的原因，分成三类。
+
+第一类是语义不符，共 15 个：答案里的某一步不再成立。例如要求的权限从 W 变成 R（"写缓冲区时只检查 R""只在第一页检查 W"），`grind` 找不到证明（"`trace` 多算一次调用""`get_time` 把秒写成微秒""字段的字节读错位置"），或者推出的值与合约要求的值不同（"叶子的权限位错位""第二页按第一页的帧连续写""段的清零尾部没有映射"）。这些答案证明的就是对应的合约子句或循环不变式，所以写明的目标就是这个答案。
+
+第二类是答案引用的事实因为代码改动而消失（Rattle 报 "has no field"），共 6 个："map 覆盖已映射的页""失败时不还回新表""unmap 不回收空表""不检查用户栈是否超出用户内存""munmap 和收缩的 sbrk 不释放帧""mmap 映射失败后不还回帧"。它们仍然有效，因为对应的合约子句本身不成立，换一个证明也证不出来：覆盖已映射的页违反 `mapped` 里"原来没有映射"；不还回新表违反失败时的 `SameTaken`；不回收空表违反 `Good` 的 `NoEmpty`；不检查栈顶时栈页可能落在 2^26 以上并带 U 位，违反 `nouser`；后两个不释放帧，违反 `Balanced`。
+
+第三类是 ghost 参数的取值失效，共 1 个："第 1 级表还在根上就被释放"删掉了 `unlink_top` 调用，`Invariants.antt` 里给 `prune` 的 ghost 记录引用了这次调用，所以失败在 `page_table-prune` 这条记录上。合约同样不成立：根仍指向已释放的帧，违反 `Good` 的 `Covered`。
+
+调整过的反例有四个。"`get_time` 把用户地址当物理地址写"原来用 `copy_to`，M4 删去了 `copy_to`，改为直接 `write_u8(ts, …)`，现在失败在 `only` 子句上。"mmap 多拿一个帧却不映射"原来在循环里多分配一次，只让下一次分配的前提证不出来，那是证明能力而不是合约的问题；现在改成循环结束后多分配一次，失败在 `post` 子句（`Balanced`）上。"munmap 检查 U 时把 99 当 0"在 M3 已换成"检查 R 而不是 U"。"reap 在有借出页时运行"原来的 sed 表达式跨行，GNU sed 不会匹配，现在改成按 `reap` 的行范围替换，失败在 `destroy` 的前提上。
+
+## 11. get_time 跨页写入
+
+`write_user` 和 `get_time` 的合约是按字节、按各自页的翻译表述的，所以跨页的情形已经包含在内：`TimeVal` 的每个字节 `ts + k` 都落在 `(ts + k) / 4096` 那一页映射的帧里，偏移是 `(ts + k) % 4096`，两页映射到哪两个帧、是否相邻都不要紧；`OnlyBytes` 说其余每个字节都不变。为了把这个检查点写成可以核对的形式，`Syscall.antt` 里有一条引理 `timeval_split`：若 `ts % 4096 = 4090`，第一页映射到帧 `f1`，下一页映射到帧 `f2`，`TimeVal` 成立，则 `f1` 的偏移 4090 到 4095 是秒数的第 0 到 5 字节，`f2` 的偏移 0、1 是秒数的第 6、7 字节，偏移 2 到 9 是微秒数的 8 个字节。它对任意 `f1`、`f2` 成立，所以包括不相邻的情形。两个反例"跨页时第二页按第一页的帧连续写"和"只在第一页检查 W"都被拒绝。
+
+QEMU 用例没有构造这个情形：参考测例不调用跨页的 `get_time`，要构造就得改动固定提交号的参考测例或另写一个用户程序并加入构建，我判断不划算。宿主测试也没有：内核 crate 只编到 riscv 目标，没有宿主上的 HAL 实现。
+
+## 汇编与胶水层
+
+改了两个文件，已可审阅：
+
+- `os/src/main.rs`：`trap_handler` 的 SAFETY 注释从 2 行改为 4 行（F6），文件 252 行。
+- `os/src/platform.rs`：删去 `copy_to` 的实现（7 行，含一个 `unsafe` 块），文件 112 行。
+
+其余 `os/src` 文件和 `scripts/build-kernel.sh` 中生成 `link_app.S` 的部分都与 main 相同。`Hal` trait 的签名有两处变化：删去 `copy_to`；新增的 ghost 成员 `clock` 和新的 `requires` 由 rt2rs 擦除，不影响胶水层。
+
+## TRUST.md 的变化
+
+- **A3**：`lent` 由胶水层在每次调用入口给定（F3）；`reap` 时没有借出的页；两次调用之间 `mem` 的三种变化及其依据（F4）；跳板依赖 `ctx` 的四个字段，`trap` 的 `context` 子句保证它们不变（F2）；`sfence.vma` 与 ASID（F5），"属于"一栏加上 T4。
+- **A4**：`mem` 只描述帧区（F4）；每个访问内存的方法都要求它访问的帧不是 `lent`，`console_write_phys` 还要求不跨页（F1）；`copy_to` 删去；新增 ghost 成员 `clock`，`time` 返回它；`read_u8` 返回字节的定义改用 `octet`。
+- **A9**（新增）：只有启动 hart 进入内核（F9）。
+- **转写清单**：Sv39 合规地址的说明（F7）；ELF 字段的偏移逐个列出，并加上文件头 64 字节；新增一行，列出系统调用写回 a0 的值和 `TimeVal` 的布局。
+- **胶水登记表**：`main.rs` 252 行，`platform.rs` 112 行。
+- 内核栈的实测深度加上 M4 的 776 字节。
+
+## 预算读数（bca 2.6.0）
+
+代码 101,368 / 200,000（50.7%）；其他 8,926 / 20,000（44.6%）。计数口径与前几个里程碑相同。删减前后：M4 开始时代码 87,551；删死引理之前（系统调用合约写完时）93,733；删死引理之后 91,081（−2,652）；合并两对引理之后 90,450（−631）；之后的新合约使读数升到 101,368。
+
+| 类别 | 文件与读数 | 小计 |
+| --- | --- | --- |
+| 代码：内核源码 | `page_table.rt` 5,327，`space.rt` 3,529，`loader.rt` 2,085，`syscall.rt` 1,995，`kernel.rt` 1,967，`frame.rt` 1,110，`elf.rt` 724，`sched.rt` 730，`hal.rt` 688，`fmt.rt` 426，`log.rt` 288，`config.rt` 88，`trap.rt` 77，`lib.rt` 62 | 19,096 |
+| 代码：规格与证明 | `specs/Space.antt` 23,425，`specs/Paging.antt` 22,542，`specs/Isolation.antt` 4,522，`specs/Syscall.antt` 1,388，`specs/Elf.antt` 951，`specs/Lib.antt` 992，`proofs/Lib.antt` 17,634，`proofs/Invariants.antt` 3,649 | 75,103 |
+| 代码：胶水层 Rust | `os/src/main.rs` 1,521，`platform.rs` 669，`sbi.rs` 323 | 2,513 |
+| 代码：rt2rs | `tools/rt2rs/src/main.rs` | 4,656 |
+| 其他：汇编与链接脚本 | 与 M3 相同 | 670 |
+| 其他：脚本 | `budget.py` 1,439，`prefetch-bazel.py` 880，`fetch-toolchain.sh` 510，`mutants.sh` 365，`build-user.sh` 350，`rt2rs-check.sh` 195，`build-kernel.sh` 193，`run-qemu.sh` 97 | 4,029 |
+| 其他：反例表 | `mutants/kernel.tsv` | 3,676 |
+| 其他：CI 与构建配置 | 与 M3 相同 | 551 |
+
+M4 的代码读数比 M3 多 13,817，其中 `Space.antt` 增加 6,053（字节内容、`Balanced`、`Kept` 与装载），`proofs/Lib.antt` 增加 4,730。其他读数多 1,482，其中反例表 1,368（新增反例和目标列），`mutants.sh` 114。
+
+## 全实验总结
+
+### 实测耗时
+
+| 里程碑 | 代理墙钟（开始到最后一次代码提交） | 主要内容 |
+| --- | --- | --- |
+| M0 | 约 74 分钟 | 三个探针、rt2rs 最小版、工具链 |
+| M1 | 约 41 分钟 | 整个 ch4 内核改写成 Rattle，内存安全，QEMU 通过 |
+| M2 | 约 41 分钟 | HAL 的物理内存模型，页表的功能正确性 |
+| M3 | 约 105 分钟 | 地址空间、全局隔离不变式、A6 变成合约 |
+| M4 | 约 73 分钟 | 系统调用返回值、用户内存内容、ELF 装载、胶水审阅、审计清理、不泄漏帧、反例目标 |
+| 合计 | 约 5 小时 34 分钟 | |
+
+这些数字不含写报告、等待 CI 和独立审阅的时间。机器时间一直很少：单次增量验证几秒到几十秒，全表反例从 M1 的 56 秒增长到 M4 的约 10 分钟。M0 时我估计 M1 到 M4 要 8.5 到 13.5 天，M1 时估计 M2 到 M4 要 7 到 14 小时，实际 M1 到 M4 约 4 小时 20 分钟。
+
+### 最终的可信边界
+
+结论是：在 `TRUST.md` 的前提成立时，部署的 Rust 内核满足 `.rt` 里的合约，并且没有未定义行为。前提包括六条可信条目（T1 RISC-V 指令集，T2 SBI，T3 rt2rs 与 rustc，T4 经审阅的汇编与胶水层，T5 规范的转写，T6 社区构建的工具链与 Rattle、AnTT 本身），以及具体的公理 A1 到 A5、A7 到 A9（A6 在 M3 已由合约证明）。胶水层手写的部分是 `os/src` 下 6 个文件约 600 行，加上 `build-kernel.sh` 里生成 `link_app.S` 的 12 行。
+
+### 证明覆盖了什么
+
+- **内存安全与无未定义行为**：整个内核 crate；普通 Rattle 的模块（`fmt`、`sched`、`frame`、`page_table`、`space`）连溢出和越界也证明不会发生，Rust 方言的模块在溢出和越界时 panic。
+- **调度**：轮转选择、退出的任务不再运行、退出任务的内存在陷入返回后释放。
+- **帧分配器与页表**：分配器只交出空闲帧并清零；`map`、`unmap`、`translate` 的功能合约，空中间表立即回收，页表与分配器同步变化，每次写入只落在本树的表或空闲帧上。
+- **地址空间与隔离**：每个活任务的页表是一个空间，任务之间、任务与内核之间不共享帧，空闲帧不属于任何空间，每次陷入都不触及其他任务的翻译和帧，地址空间上的操作不泄漏帧，高半区没有用户可访问的页。
+- **借出的 TrapContext 页**：`kernel::trap` 运行期间，没有任何经 HAL 的读写落在这一页上；`trap` 不改变这一页里跳板依赖的四个字段。
+- **系统调用**：每个调用写回 a0 的值；mmap、munmap、sbrk 映射或撤销了哪些页、权限是什么，失败时什么都不变；用户缓冲区逐页翻译并检查 U 和 R 或 W；`write_user` 写入的就是给定的字节且不改别的字节；`get_time` 写入的是调用时时钟的 `TimeVal`。
+- **ELF 与装载**：文件头和程序头按小端字段解析；每个可装载段的文件字节都到了对应的用户地址，段内其余字节为零，入口等于文件头里的入口。
+
+### 还没有覆盖什么
+
+- **胶水层与汇编**：陷入入口、上下文保存与恢复、`satp` 切换都靠 T4 的审阅。
+- **硬件不写页表（A8）**：A 和 D 位不在合约里。
+- **控制台输出的内容**：`write` 打印的是不是那些字节、内核消息的格式，合约都不说；SBI 的 DBCN 在 T2 里。
+- **时间的语义**：`clock` 是 HAL 给的值，合约不说它单调或与真实时间一致；时钟中断的间隔也不在合约里。
+- **用户程序的行为**：用户态写内存只靠 MMU 和不变式隔离；用户程序本身是否正确不在范围内。
+- **规格本身是否就是想要的**：系统调用的语义（mmap 的 prot 位、sbrk 的下界、trace 的请求号）按参考实现转写，靠 T5 的审阅。
+- **活性**：合约说明每一步做对了什么，但没有证明所有任务最终都会结束，也没有证明调度是公平的。
+- **资源上界**：内核栈深度是实测值，不是静态分析得出的上界。
