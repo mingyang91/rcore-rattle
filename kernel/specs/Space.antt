@@ -139,28 +139,31 @@ good_kept mo mn fo fn r q good loc apart =
     , λ f tab. let old : IsTable mo q f = (un.3 f).0 tab in stays mo mn fo fn r f loc (good.2 f old) (apart f old) )
   , un.3 )
 
-pub space_kept : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r q : ℕ) → Space mo fo q → Local mo fo mn fn r →
-    ((f : ℕ) → Owned mo fo q f → Owned mo fo r f → ⊥) →
+-- A tree whose tables were not written stays a space, owns no new frame, and translates as before,
+-- if the allocator keeps its range and every frame the space owns.
+pub space_unread : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (q : ℕ) → Space mo fo q → Unread mo mn q →
+    fn.base ≡ fo.base → fn.count ≡ fo.count → ((f : ℕ) → Owned mo fo q f → taken fn f ≡ true) →
     Space mn fn q × ((f : ℕ) → Owned mn fn q f → Owned mo fo q f) × Same mo mn q
-space_kept mo mn fo fn r q sp loc apart =
-  let un : Unread mo mn q = kept_by mo mn fo fn r q sp.0 loc (λ f tab. apart f (inl tab)) in
-  let back : (f : ℕ) → InPool fn f → InPool fo f = λ f pool. pool_move fo fn f loc.3 loc.4 pool in
-  let fwd : (f : ℕ) → InPool fo f → InPool fn f = λ f pool. pool_back fo fn f loc.3 loc.4 pool in
+space_unread mo mn fo fn q sp un eb ec held =
+  let back : (f : ℕ) → InPool fn f → InPool fo f = λ f pool. pool_move fo fn f eb ec pool in
   let olddata : (b f p : ℕ) → translate mn q b ≡ Some (f, p) → translate mo q b ≡ Some (f, p) =
     λ b f p e. grind (un.2 b, e) in
-  ( ( ( un.4, un.5 q sp.0.1
-      , λ f tab. let old : IsTable mo q f = (un.3 f).0 tab in
-          stays mo mn fo fn r f loc (sp.0.2 f old) (apart f (inl old)) )
-    , λ b f p e pool.
-        let old = olddata b f p e in
-        stays mo mn fo fn r f loc (sp.1 b f p old (back f pool)) (apart f (inr (b, p, old, back f pool)))
+  ( ( ( un.4, un.5 q sp.0.1, λ f tab. held f (inl ((un.3 f).0 tab)) )
+    , λ b f p e pool. held f (inr (b, p, olddata b f p e, back f pool))
     , λ b f p e pool tab. sp.2 b f p (olddata b f p e) (back f pool) ((un.3 f).0 tab)
     , λ b b' f p p' e e' pool. sp.3 b b' f p p' (olddata b f p e) (olddata b' f p' e') (back f pool)
-    , λ b f p e low. fwd f (sp.4 b f p (olddata b f p e) low) )
+    , λ b f p e low. pool_back fo fn f eb ec (sp.4 b f p (olddata b f p e) low) )
   , λ f own. elim own [
       | inl tab ↦ inl ((un.3 f).0 tab)
       | inr d ↦ inr (d.0, d.1, olddata d.0 f d.1 d.2, back f d.3) ]
   , un.2 )
+
+pub space_kept : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r q : ℕ) → Space mo fo q → Local mo fo mn fn r →
+    ((f : ℕ) → Owned mo fo q f → Owned mo fo r f → ⊥) →
+    Space mn fn q × ((f : ℕ) → Owned mn fn q f → Owned mo fo q f) × Same mo mn q
+space_kept mo mn fo fn r q sp loc apart =
+  space_unread mo mn fo fn q sp (kept_by mo mn fo fn r q sp.0 loc (λ f tab. apart f (inl tab))) loc.3 loc.4
+    (λ f own. stays mo mn fo fn r f loc (owned_taken mo fo q f sp own) (apart f own))
 
 -- The allocator gave back frame p.
 abbrev pub Freed : frame-Frames → frame-Frames → ℕ → Type 0
@@ -577,29 +580,6 @@ unmap_fresh_some mo m1 m2 fo f1 f2 f3 r l s e vpn p x res inv more range um eb e
   , outside_step mo m1 m2 r s vpn inv.2 inv.4 lu.1
   , clears_step m1 m2 r s vpn inv.5 lu.1 lu.2 )
 
--- Writing one data frame of the space: no table changes, so no translation does.
-pub local_frame_write : (m mn : ℕ → ℕ) (fr : frame-Frames) (r f : ℕ) → Space m fr r → Data m fr r f →
-    ((a : ℕ) → a / 4096 ≢ f → mn a ≡ m a) → Local m fr mn fr r × Same m mn r
-local_frame_write m mn fr r f sp d only =
-  let notab : IsTable m r f → ⊥ = sp.2 d.0 f d.1 d.2 d.3 in
-  let un : Unread m mn r = unread_by m mn r sp.0.0 (λ t j tt hj.
-    let fa : slot t j / 4096 ≡ t = omega (hj) in
-    only (slot t j) (λ e2. notab (subst (λ y. IsTable m r y) (grind (fa, e2)) tt))) in
-  let old : (b g q : ℕ) → translate mn r b ≡ Some (g, q) → translate m r b ≡ Some (g, q) =
-    λ b g q e. grind (un.2 b, e) in
-  ( ( λ x away tk. only x (λ e2. away (subst (λ y. Owned m fr r y) (sym e2) (inr d)))
-    , λ g tk lost. absurd (grind (tk, lost))
-    , λ g own. inl (elim own [
-        | inl tab ↦ inl ((un.3 g).0 tab)
-        | inr d2 ↦ inr (d2.0, d2.1, old d2.0 g d2.1 d2.2, d2.3) ])
-    , refl, refl
-    , ( (un.4, un.5 r sp.0.1, λ t tt. sp.0.2 t ((un.3 t).0 tt))
-      , λ b g q e pool. sp.1 b g q (old b g q e) pool
-      , λ b g q e pool tab. sp.2 b g q (old b g q e) pool ((un.3 g).0 tab)
-      , λ b b' g q q' e e' pool. sp.3 b b' g q q' (old b g q e) (old b' g q' e') pool
-      , λ b g q e low. sp.4 b g q (old b g q e) low ) )
-  , un.2 )
-
 pub store_byte_away : (m : ℕ → ℕ) (pa v a : ℕ) → a / 4096 ≢ pa / 4096 → store_byte m pa v a ≡ m a
 store_byte_away m pa v a apart =
   let ne : a ≢ pa - pa % 8 = λ e. apart (omega (e)) in grind (ne)
@@ -611,17 +591,19 @@ abbrev pub LowWrites : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
 LowWrites mo mn r = (a : ℕ) →
   (((b : ℕ) × (p : ℕ) × (translate mo r b ≡ Some (a / 4096, p)) × (b % 2 ^ 27 < 2 ^ 26)) → ⊥) → mn a ≡ mo a
 
-pub local_of_low : (mo mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Space mo fr r → LowWrites mo mn r →
+-- Writing only data frames of the space: no table changes, so no translation does.
+abbrev pub DataWrites : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → Type 0
+DataWrites mo fr mn r = (a : ℕ) → (Data mo fr r (a / 4096) → ⊥) → mn a ≡ mo a
+
+pub local_data : (mo mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Space mo fr r → DataWrites mo fr mn r →
     Local mo fr mn fr r × Same mo mn r
-local_of_low mo mn fr r sp low =
+local_data mo mn fr r sp only =
   let un : Unread mo mn r = unread_by mo mn r sp.0.0 (λ t j tt hj.
     let fa : slot t j / 4096 ≡ t = omega (hj) in
-    low (slot t j) (λ w.
-      let e : translate mo r w.0 ≡ Some (t, w.1) = grind (w.2, fa) in
-      sp.2 w.0 t w.1 e (sp.4 w.0 t w.1 e w.3) tt)) in
+    only (slot t j) (λ d. let dt : Data mo fr r t = rw (fa) at d in sp.2 dt.0 t dt.1 dt.2 dt.3 tt)) in
   let old : (b g q : ℕ) → translate mn r b ≡ Some (g, q) → translate mo r b ≡ Some (g, q) =
     λ b g q e. grind (un.2 b, e) in
-  ( ( λ x away tk. low x (λ w. away (inr (w.0, w.1, w.2, sp.4 w.0 (x / 4096) w.1 w.2 w.3)))
+  ( ( λ x away tk. only x (λ d. away (inr d))
     , λ g tk lost. absurd (grind (tk, lost))
     , λ g own. inl (elim own [
         | inl tab ↦ inl ((un.3 g).0 tab)
@@ -633,6 +615,12 @@ local_of_low mo mn fr r sp low =
       , λ b b' g q q' e e' pool. sp.3 b b' g q q' (old b g q e) (old b' g q' e') pool
       , λ b g q e lw. sp.4 b g q (old b g q e) lw ) )
   , un.2 )
+
+-- The frames of low pages are data frames, since low pages map only the allocator's frames.
+pub local_of_low : (mo mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Space mo fr r → LowWrites mo mn r →
+    Local mo fr mn fr r × Same mo mn r
+local_of_low mo mn fr r sp low =
+  local_data mo mn fr r sp (λ a nod. low a (λ w. nod (w.0, w.1, w.2, sp.4 w.0 (a / 4096) w.1 w.2 w.3)))
 
 
 -- Copying into the frame of a low page b.
