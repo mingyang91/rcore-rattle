@@ -23,7 +23,8 @@ from Rattle.kernel.crate.needs use
     loader-fill-returns-then-not-map_fresh-2-clause-local-goal, loader-fill-returns-in_err-frame-clause-local-goal,
     loader-fill-returns-then-perm-add-clause-local-goal, loader-fill-returns-clause-local-goal,
     loader-load-returns-then-owns-clause-fresh-goal, loader-load-returns-then-owns-clause-loaded-goal,
-    loader-load-returns-clause-fresh-goal
+    loader-load-returns-clause-fresh-goal, syscall-get_time-returns-clause-step-goal,
+    syscall-trace-returns-clause-step-goal, syscall-dispatch-returns-clause-step-goal
 from Rattle.kernel.specs.Paging use
     link_top_ok, link_mid_ok, put_leaf_ok, unlink_mid_ok, unlink_top_ok, pointer, slot, store, Good, Shape,
     NoEmptyBut, PutLeaf, entry, index, leaf, t0, t1, valid, map_leaf_ok, map_mid_ok, map_top_ok, map_scarce_ok, unmap_ok, prune_both_ok,
@@ -33,7 +34,7 @@ from Rattle.kernel.specs.Space use
     freed_step, leaf_data, Owned, UserAt, LentHigh, read_step, write_step, user_not_lent, local_of_low, low_of_user,
     lent_high_same, unmap_fresh_some, unmap_fresh_none, map_fresh_undo, map_fresh_step, map_fresh_fail_iter, local_same,
     took_lent, lent_tab, lent_kept, range_mono, Lent, InPool, bool_split, local_map_foreign, local_map_fail,
-    copy_step, map_then_copy, local_chain4, fresh_of, fresh_destroy
+    copy_step, map_then_copy, local_chain4, fresh_of, fresh_destroy, step_refl, step_user
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 
 from Rattle.kernel.specs use exited_unless
@@ -506,3 +507,47 @@ loader-load-returns-clause-fresh gen known =
   rw (de.memory)
     (fresh_destroy (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-fill.new) known.args.frames.old known.borrow-fill-2.new
       known.args.frames.new known.in_ok-root.field-0 fr.0 fr.1 de.freed de.pool.0 de.pool.1)
+
+-- System calls: each one is a step of the calling task's space.
+pub syscall-get_time-returns-clause-step {𝓁} : syscall-get_time-returns-clause-step-goal {𝓁}
+syscall-get_time-returns-clause-step gen known fr sp le =
+  step_user _ _ fr _ _ _ _ sp le (rw (known.time.ensures.value.0) at known.write_user.ensures.writes)
+
+pub syscall-trace-returns-clause-step {𝓁} : syscall-trace-returns-clause-step-goal {𝓁}
+syscall-trace-returns-clause-step gen known fr sp le =
+  elim known.match-request.branch [
+  | inl way ↦
+      elim way.match-user_pa.branch [
+      | inl w ↦ rw (w.read_u8.ensures.value.1, way.user_pa.ensures.memory.0) (step_refl _ fr _ _ sp le)
+      | inr w ↦ rw (w.end-h, way.user_pa.ensures.memory.0) (step_refl _ fr _ _ sp le) ]
+  | inr rest ↦
+      elim rest [
+      | inl way ↦ step_user _ _ fr _ _ _ _ sp le way.write_user.ensures.writes
+      | inr rest2 ↦
+          elim rest2 [
+          | inl way ↦ rw (way.end-h) (step_refl _ fr _ _ sp le)
+          | inr way ↦ rw (way.end-h) (step_refl _ fr _ _ sp le) ] ] ]
+
+pub syscall-dispatch-returns-clause-step {𝓁} : syscall-dispatch-returns-clause-step-goal {𝓁}
+syscall-dispatch-returns-clause-step gen known =
+  let sp = known.requires.0 in
+  let le = known.requires.1 in
+  elim known.match-id.branch [
+  | inl way ↦
+      elim way.after-if-a0-eq1.branch [
+      | inl w ↦ rw (w.print_user.ensures.memory.0, way.end-frames) (step_refl _ known.args.frames.old _ _ sp le)
+      | inr w ↦
+          elim w.not-then-a0-eq1.branch [
+          | inl v ↦ rw (v.end-h, way.end-frames) (step_refl _ known.args.frames.old _ _ sp le)
+          | inr v ↦ rw (v.print_user.ensures.memory.0, way.end-frames) (step_refl _ known.args.frames.old _ _ sp le) ] ]
+  | inr r1 ↦ elim r1 [
+  | inl way ↦ rw (way.end-frames) (way.get_time-result.ensures.step known.args.frames.old sp le)
+  | inr r2 ↦ elim r2 [
+  | inl way ↦ rw (way.end-frames) (way.trace-result.ensures.step known.args.frames.old sp le)
+  | inr r3 ↦ elim r3 [
+  | inl way ↦ way.mmap.ensures.local
+  | inr r4 ↦ elim r4 [
+  | inl way ↦ way.munmap.ensures.local
+  | inr r5 ↦ elim r5 [
+  | inl way ↦ way.sbrk-result.ensures.step
+  | inr way ↦ rw (way.end-h, way.end-frames) (step_refl _ known.args.frames.old _ _ sp le) ] ] ] ] ] ]
