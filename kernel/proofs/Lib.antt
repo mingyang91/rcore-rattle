@@ -29,7 +29,9 @@ from Rattle.kernel.crate.needs use
     syscall-get_time-loop-i-preserved-goal, syscall-get_time-returns-clause-answer-goal, elf-le-loop-i-init-goal, elf-le-loop-i-preserved-goal, syscall-trace-returns-clause-answer-goal, page_table-map-leaf_at-requires-goal, page_table-unmap-leaf_at-requires-goal,
     syscall-trace-returns-clause-step-goal, syscall-dispatch-returns-clause-step-goal,
     kernel-load_task-returns-else-load-clause-isolated-goal, kernel-load_task-returns-clause-isolated-goal,
-    kernel-trap-returns-clause-isolated-goal, kernel-reap-returns-clause-isolated-goal, kernel-trap-returns-clause-others-goal
+    kernel-trap-returns-clause-isolated-goal, kernel-reap-returns-clause-isolated-goal,
+    kernel-load_task-returns-else-load-clause-initial-goal, kernel-load_task-returns-clause-initial-goal,
+    kernel-trap-returns-clause-entry-goal, kernel-trap-returns-clause-others-goal
 from Rattle.kernel.specs.Paging use
     link_top_ok, link_mid_ok, put_leaf_ok, unlink_mid_ok, unlink_top_ok, pointer, slot, store, Good, Shape,
     NoEmptyBut, PutLeaf, entry, index, leaf, t0, t1, valid, map_leaf_ok, map_mid_ok, map_top_ok, map_scarce_ok, unmap_ok, prune_both_ok,
@@ -45,7 +47,7 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 
 from Rattle.kernel.specs use exited_unless
 from Rattle.kernel.types use kernel-Task
-from Rattle.kernel.specs.Isolation use Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
+from Rattle.kernel.specs.Isolation use Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
 from Rattle.kernel.specs.Paging use Same, octet, octet_first, octet_next, store_byte
 from native.List use length, get_elem?, length-set, get_or, get_elem?-eq-get_or
 from Rattle.kernel.specs.Elf use le_zero, le_step, segment_same, bytes_kept
@@ -792,6 +794,109 @@ kernel-load_task-returns-clause-isolated gen known =
       (at_set_same tasks i t (grind (known.ranges.k-tasks-length, known.requires.0)))
       (λ a ne. tc.0 a (λ e. ne (grind (e)))) in
   rw (known.end-k, known.admit.ensures.value.2) (wr, grind (tc.1, le.lent))
+
+-- load_task: the load leaves every live task's frame alone, and the new task's page holds what
+-- load_task wrote.
+pub kernel-load_task-returns-else-load-clause-initial {𝓁} : kernel-load_task-returns-else-load-clause-initial-goal {𝓁}
+kernel-load_task-returns-else-load-clause-initial gen known =
+  let k = known.args.k.old in
+  rw (known.end-k, known.send.ensures.value.0)
+    ( saved_fresh (Is k.machine.user_sstatus) (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new)
+        k.frames known.borrow-load.new k.kernel_root k.machine.ekernel k.machine.kernel_stack_top k.machine.trap_handler
+        k.sched.live k.tasks known.requires.2 known.requires.5 known.load-image.ensures.fresh
+    , refl, refl )
+
+pub kernel-load_task-returns-clause-initial {𝓁} : kernel-load_task-returns-clause-initial-goal {𝓁}
+kernel-load_task-returns-clause-initial gen known =
+  let k = known.args.k.old in
+  let le = known.load-image.ensures in
+  let img = known.in-Some.field-0 in
+  let ld = le.loaded img (grind (known.in-Some.is)) in
+  let i = known.args.i in
+  let t : kernel-Task = record { root = img.root; trap_frame = img.trap_frame; heap_bottom = img.stack_top; brk = img.stack_top; calls = replicate 500 0 } in
+  let ok = Is k.machine.user_sstatus in
+  let m1 = gen.H-Hal.mem known.borrow-load-2.new in
+  let m2 = gen.H-Hal.mem known.args.h.new in
+  let s1 = saved_fresh ok (gen.H-Hal.mem known.args.h.old) m1 k.frames known.borrow-load.new k.kernel_root k.machine.ekernel
+      k.machine.kernel_stack_top k.machine.trap_handler k.sched.live k.tasks known.requires.2 known.requires.5 le.fresh in
+  let tc = known.trap_context-ctx.ensures.value in
+  let ec = known.end-ctx in
+  let cur : Saved ok m2 k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler t.trap_frame =
+    ( grind (tc.2, ec), grind (tc.3, ec, known.token-kernel_satp.ensures.value), grind (tc.4, ec), grind (tc.5, ec) ) in
+  rw (known.end-k, known.admit.ensures.value.2)
+    ( saved_admit ok (gen.H-Hal.mem known.args.h.old) m1 m2 k.frames k.kernel_root k.machine.ekernel k.machine.kernel_stack_top
+        k.machine.trap_handler i k.sched.live k.tasks t known.requires.2 s1
+        (ld.1 img.trap_frame (inr (4503599627370494, 3, ld.2, ld.3)))
+        (λ a ne. tc.0 a (λ e. ne (grind (e))))
+        cur
+    , refl, refl )
+
+-- trap: whatever the current task's page then holds, if it saves the kernel's fields, the memory
+-- is isolated and every live task's page is saved.
+pub kernel-trap-returns-clause-entry {𝓁} : kernel-trap-returns-clause-entry-goal {𝓁}
+kernel-trap-returns-clause-entry gen known t tc m agree cur =
+  let at = known.requires.0 in
+  let iso = known.requires.1 in
+  let k = known.args.k.old in
+  let c = k.sched.current in
+  let kr = k.kernel_root in
+  let ek = k.machine.ekernel in
+  let ks = k.machine.kernel_stack_top in
+  let kh = k.machine.trap_handler in
+  let live = k.sched.live in
+  let tasks = k.tasks in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let lc : Live live c = at.3 c at.0 (λ e. grind (e, at.1)) in
+  let fin : gen.H-Hal.mem known.args.h.new ≡ gen.H-Hal.mem known.match-cause.h =
+    elim known.after-match-next.branch [
+    | inl way ↦ way.send-in-Shutdown.ensures.value.0
+    | inr way ↦ rw (way.end-h) refl ] in
+  let agree' : (a : ℕ) → a / 4096 ≢ t.trap_frame → m a ≡ gen.H-Hal.mem known.match-cause.h a =
+    λ a ne. grind (agree a ne, fin) in
+  let cur' : Saved UserMode m kr ks kh t.trap_frame = rw (known.end-k) at cur in
+  let same : (mn : ℕ → ℕ) → mn ≡ mo → (i : ℕ) (u : kernel-Task) → i ≢ c → Live live i → get_elem? tasks i ≡ Some u →
+      (a : ℕ) → Owned mo k.frames u.root (a / 4096) → mn a ≡ mo a =
+    λ mn e i u ne li ui a own. grind (e) in
+  rw (known.end-k, known.switch-next.ensures.value.1.1)
+  (elim known.match-cause.branch [
+    | inl way ↦
+        let de = way.dispatch-outcome.ensures in
+        let nt = way.borrow-dispatch-in-UserEcall.new in
+        let tt : way.element-k-tasks.value ≡ t = grind (way.element-k-tasks.is, tc) in
+        let st = iso_step mo (gen.H-Hal.mem way.borrow-dispatch-in-UserEcall-3.new)
+            k.frames way.borrow-dispatch.new kr ek c live tasks (set tasks c nt) way.element-k-tasks.value nt
+            (gen.H-Hal.lent known.args.h.old) iso lc way.element-k-tasks.is de.step
+            (at_set_same tasks c nt (grind (known.ranges.k-tasks-length, at.0))) de.task.0 de.task.1
+            (λ i ne. at_set_other tasks c i nt ne) in
+        rw (way.k-tasks-is, way.k-frames-is)
+          (trap_entry UserMode mo (gen.H-Hal.mem way.borrow-dispatch-in-UserEcall-3.new) m k.frames way.borrow-dispatch.new
+            kr ek ks kh c live tasks (set tasks c nt) t nt iso st.0 known.requires.3 lc tc
+            (at_set_same tasks c nt (grind (known.ranges.k-tasks-length, at.0))) (grind (de.task.1, tt))
+            (λ i ne. at_set_other tasks c i nt ne) (λ i u ne li ui. (st.2 i u ne li ui).1)
+            (λ a ne. grind (agree' a ne, way.h-is)) cur')
+    | inr r1 ↦ elim r1 [
+    | inl way ↦
+        let e : gen.H-Hal.mem known.match-cause.h ≡ mo = grind (way.h-is, way.arm_timer.ensures.value.0) in
+        rw (way.k-tasks-is, way.k-frames-is)
+          (trap_entry UserMode mo mo m k.frames k.frames kr ek ks kh c live tasks tasks t t iso iso known.requires.3 lc tc tc refl
+            (λ i ne. refl) (same mo refl) (λ a ne. grind (agree' a ne, e)) cur')
+    | inr r2 ↦ elim r2 [
+    | inl way ↦
+        let e : gen.H-Hal.mem known.match-cause.h ≡ mo = grind (way.h-is, way.send.ensures.value.0) in
+        rw (way.k-tasks-is, way.k-frames-is)
+          (trap_entry UserMode mo mo m k.frames k.frames kr ek ks kh c live tasks tasks t t iso iso known.requires.3 lc tc tc refl
+            (λ i ne. refl) (same mo refl) (λ a ne. grind (agree' a ne, e)) cur')
+    | inr r3 ↦ elim r3 [
+    | inl way ↦
+        let e : gen.H-Hal.mem known.match-cause.h ≡ mo = grind (way.h-is, way.send-in-IllegalInstruction.ensures.value.0) in
+        rw (way.k-tasks-is, way.k-frames-is)
+          (trap_entry UserMode mo mo m k.frames k.frames kr ek ks kh c live tasks tasks t t iso iso known.requires.3 lc tc tc refl
+            (λ i ne. refl) (same mo refl) (λ a ne. grind (agree' a ne, e)) cur')
+    | inr way ↦
+        let e : gen.H-Hal.mem known.match-cause.h ≡ mo = grind (way.h-is, way.send-in-Other.ensures.value.0) in
+        rw (way.k-tasks-is, way.k-frames-is)
+          (trap_entry UserMode mo mo m k.frames k.frames kr ek ks kh c live tasks tasks t t iso iso known.requires.3 lc tc tc refl
+            (λ i ne. refl) (same mo refl) (λ a ne. grind (agree' a ne, e)) cur') ] ] ] ])
 
 pub kernel-trap-returns-clause-isolated {𝓁} : kernel-trap-returns-clause-isolated-goal {𝓁}
 kernel-trap-returns-clause-isolated gen known =

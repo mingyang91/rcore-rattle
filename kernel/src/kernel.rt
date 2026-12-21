@@ -16,7 +16,7 @@ use crate::trap::{Cause, TrapContext};
 
 ghost { from Rattle.kernel.specs use AtTrap, Handled, Picked, Reapable, LiveUnlessExited, Resumable };
 ghost { from Rattle.kernel.specs.Paging use Same };
-ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched };
+ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem? };
 
@@ -93,9 +93,12 @@ fn arm_timer<H: Hal>(h: &mut H)
 /// the first. Runs with paging off; the glue then switches to the kernel's address space. The glue
 /// calls it on `Kernel::EMPTY`, whose tasks are not live, with no TrapContext page lent (TRUST.md A3).
 pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
-    requires { specs.Idle k.old.sched × ((i : ℕ) → Live k.old.sched.live i → ⊥) × H-Hal.lent h.old ≡ None }
+    requires {
+        specs.Idle k.old.sched × ((i : ℕ) → Live k.old.sched.live i → ⊥) × H-Hal.lent h.old ≡ None × UserMode m.user_sstatus
+    }
     ensures { Resumable k.new.sched result }
     ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None }
+    ensures entry { Initial (H-Hal.mem h.new) k.new × Entry (H-Hal.mem h.new) k.new }
 {
     Message::new().text(b"[kernel] Hello, world!").send(h);
     k.machine = m;
@@ -119,10 +122,11 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
 fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize)
     requires {
         i < 32 × specs.Idle k.old.sched × Inv (H-Hal.mem h.old) k.old × (Live k.old.sched.live i → ⊥)
-        × H-Hal.lent h.old ≡ None
+        × H-Hal.lent h.old ≡ None × Initial (H-Hal.mem h.old) k.old
     }
     ensures { specs.Idle k.new.sched }
     ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None }
+    ensures initial { Initial (H-Hal.mem h.new) k.new × k.new.machine ≡ k.old.machine × k.new.kernel_root ≡ k.old.kernel_root }
     ensures others { (j : ℕ) → j ≢ i → get_elem? k.new.sched.live j ≡ get_elem? k.old.sched.live j }
 {
     let data = h.app(i);
@@ -156,7 +160,9 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize)
 /// The HAL's `lent` frame is that page, so no access through the HAL reaches it while `ctx` lives.
 /// The glue gives the invariant and the lent frame (TRUST.md A3), and relies on `ctx`'s kernel fields.
 pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cause, stval: u64) -> Next
-    requires { AtTrap k.old.sched × Inv (H-Hal.mem h.old) k.old × LentCurrent (H-Hal.lent h.old) k.old }
+    requires {
+        AtTrap k.old.sched × Inv (H-Hal.mem h.old) k.old × LentCurrent (H-Hal.lent h.old) k.old × Entry (H-Hal.mem h.old) k.old
+    }
     ensures { Handled k.old.sched k.new.sched result }
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ H-Hal.lent h.old
@@ -169,6 +175,12 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     ensures context {
         ctx.new.sstatus ≡ ctx.old.sstatus × ctx.new.kernel_satp ≡ ctx.old.kernel_satp × ctx.new.kernel_sp ≡ ctx.old.kernel_sp
         × ctx.new.trap_handler ≡ ctx.old.trap_handler
+    }
+    ensures entry {
+        (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
+        (m : ℕ → ℕ) → ((a : ℕ) → a / 4096 ≢ t.trap_frame → m a ≡ H-Hal.mem h.new a) →
+        Saved UserMode m k.new.kernel_root k.new.machine.kernel_stack_top k.new.machine.trap_handler t.trap_frame →
+            Inv m k.new × Entry m k.new
     }
 {
     let current = k.sched.current;
@@ -211,9 +223,11 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     ghost next: { types.sched-Next }
     requires {
         Picked k.old.sched next × LiveUnlessExited k.old.sched × Reapable k.old.sched × Inv (H-Hal.mem h.old) k.old
-        × H-Hal.lent h.old ≡ None
+        × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old
     }
     ensures { Resumable k.new.sched next }
+    ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old }
+    ensures entry { Entry (H-Hal.mem h.new) k.new }
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ H-Hal.lent h.old
         × k.new.kernel_root ≡ k.old.kernel_root × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
