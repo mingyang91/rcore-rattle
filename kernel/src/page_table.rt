@@ -13,7 +13,7 @@ ghost {
     from Rattle.kernel.specs.Paging use
         valid, leaf, ppn, perm, index, slot, entry, store, translate, leaf_pte, pointer, t1, t0, walk,
         as_leaf, down, taken, Shape, Empty, Loose, NoEmpty, NoEmptyBut, Good, Mapped, Unmapped,
-        LinkedTop, LinkedMid, PutLeaf, UnlinkedMid, UnlinkedTop, Covered, Pruned, LentTaken, LentTab, Took,
+        LinkedTop, LinkedMid, PutLeaf, UnlinkedMid, UnlinkedTop, Covered, Pruned, LentTaken, LentTab, LentOff, Took,
         SameTaken, Writes
 };
 
@@ -71,7 +71,7 @@ pub fn token(root: u64) -> u64 {
 
 #[total]
 fn read_entry<H: Hal>(h: &mut H, table: u64, i: u64) -> u64
-    requires { table < 2 ^ 44 × i < 512 }
+    requires { table < 2 ^ 44 × i < 512 × H-Hal.lent h.old ≢ Some table }
     ensures {
         result ≡ entry (H-Hal.mem h.old) table i × H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
     }
@@ -91,7 +91,7 @@ fn write_entry<H: Hal>(h: &mut H, table: u64, i: u64, value: u64)
 /// The table that slot `i` of `table` points to, if it holds a valid pointer.
 #[total]
 fn down_of<H: Hal>(h: &mut H, table: u64, i: u64) -> Option<u64>
-    requires { table < 2 ^ 44 × i < 512 }
+    requires { table < 2 ^ 44 × i < 512 × H-Hal.lent h.old ≢ Some table }
     ensures {
         result ≡ down (H-Hal.mem h.old) table i × H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
     }
@@ -120,6 +120,7 @@ pub fn new_root<H: Hal>(h: &mut H, frames: &mut Frames) -> Option<u64>
 /// The translation of `vpn`: its frame and its permissions, if it is mapped.
 #[total]
 pub fn translate<H: Hal>(h: &mut H, root: u64, vpn: u64) -> Option<(u64, u64)>
+    requires { LentOff (H-Hal.mem h.old) root (H-Hal.lent h.old) }
     ensures mapping { root < 2 ^ 44 → result ≡ translate (H-Hal.mem h.old) root vpn }
     ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
@@ -224,7 +225,7 @@ fn unlink_top<H: Hal>(h: &mut H, root: u64, i: u64)
 /// Whether the table in frame `table` holds no valid entry.
 #[total]
 fn is_empty<H: Hal>(h: &mut H, table: u64) -> bool
-    requires { table < 2 ^ 44 }
+    requires { table < 2 ^ 44 × H-Hal.lent h.old ≢ Some table }
     ensures empty { result ≡ true → Empty (H-Hal.mem h.old) table }
     ensures full {
         result ≡ false → (j : ℕ) × (j < 512) × (valid (entry (H-Hal.mem h.old) table j) ≡ true)
@@ -245,7 +246,7 @@ fn is_empty<H: Hal>(h: &mut H, table: u64) -> bool
 /// Whether slot `k` of the table `g` holds a valid leaf.
 #[total]
 fn leaf_at<H: Hal>(h: &mut H, g: u64, k: u64) -> bool
-    requires { g < 2 ^ 44 × k < 512 }
+    requires { g < 2 ^ 44 × k < 512 × H-Hal.lent h.old ≢ Some g }
     ensures {
         result ≡ (valid (entry (H-Hal.mem h.old) g k) && leaf (entry (H-Hal.mem h.old) g k)) × H-Hal.mem h.new ≡ H-Hal.mem h.old
         × H-Hal.lent h.new ≡ H-Hal.lent h.old
@@ -406,7 +407,10 @@ fn unmap_leaf<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, vpn: u64, p: u6
 /// After a level-0 entry under slots `i` and `j` is cleared: frees the level-0 table `g` if it is
 /// empty now, and then the level-1 table `p` above it if that is empty too.
 fn prune<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, i: u64, p: u64, j: u64, g: u64)
-    requires { i < 512 × j < 512 × p < 2 ^ 44 × g < 2 ^ 44 × root < 2 ^ 44 × H-Hal.lent h.old ≢ Some p × H-Hal.lent h.old ≢ Some root }
+    requires {
+        i < 512 × j < 512 × p < 2 ^ 44 × g < 2 ^ 44 × root < 2 ^ 44 × H-Hal.lent h.old ≢ Some p × H-Hal.lent h.old ≢ Some root
+        × H-Hal.lent h.old ≢ Some g
+    }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures pool { frames.new.base ≡ frames.old.base × frames.new.count ≡ frames.old.count }
     ensures writes { t1 (H-Hal.mem h.old) root i ≡ Some p → Writes (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) root }
@@ -431,6 +435,7 @@ fn prune<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, i: u64, p: u64, j: u
 /// Frees every table of the address space and every frame that its leaves map, if the allocator
 /// owns it. The trampoline's frame is part of the kernel image, so it is not freed.
 pub fn destroy<H: Hal>(h: &mut H, frames: &mut Frames, root: u64)
+    requires { H-Hal.lent h.old ≡ None }
     ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures pool { frames.new.base ≡ frames.old.base × frames.new.count ≡ frames.old.count }
