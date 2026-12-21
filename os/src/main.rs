@@ -33,6 +33,7 @@ const STACK_PAINT: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 /// Bits of sstatus (RISC-V privileged specification, the sstatus register).
 const SSTATUS_SIE: u64 = 1 << 1;
 const SSTATUS_SPIE: u64 = 1 << 5;
+const SSTATUS_UBE: u64 = 1 << 6;
 const SSTATUS_SPP: u64 = 1 << 8;
 const SSTATUS_VS: u64 = 3 << 9;
 const SSTATUS_FS: u64 = 3 << 13;
@@ -143,15 +144,18 @@ extern "C" fn rust_main() -> ! {
         strampoline: addr(&strampoline),
         kernel_stack_top: addr(&boot_stack_top),
         trap_handler: trap_handler as *const () as u64,
-        // sret enters user mode (SPP clear) with interrupts of S-mode off until the next trap
-        // (SIE clear, SPIE set), and with the floating-point and vector units off, since the trap
-        // path saves no such registers: a task that uses them gets an illegal instruction trap.
-        user_sstatus: (sstatus & !(SSTATUS_SPP | SSTATUS_SIE | SSTATUS_FS | SSTATUS_VS)) | SSTATUS_SPIE,
+        // SPP clear, so sret enters user mode; SIE clear, so the rest of __restore runs with S-mode
+        // interrupts off; SPIE set, which sret copies into SIE (user mode takes S-mode interrupts
+        // either way); UBE clear, so user mode accesses data little-endian; FS and VS off, since
+        // the trap path saves no such registers: a task that uses them gets an illegal instruction
+        // trap. The other bits keep the firmware's values.
+        user_sstatus: (sstatus & !(SSTATUS_SPP | SSTATUS_SIE | SSTATUS_UBE | SSTATUS_FS | SSTATUS_VS)) | SSTATUS_SPIE,
     };
     let next = k::boot(kernel(), platform(), machine);
     let satp = k::kernel_satp(kernel());
-    // SAFETY: the kernel's address space maps the kernel image and all frames to themselves, so
-    // the code keeps running after the switch; the timer interrupt is enabled only for user mode,
+    // SAFETY: satp is the kernel's address space (kernel_satp's contract), which maps the kernel
+    // image and all frames to themselves (KernelMap, TRUST.md A2), so the code keeps running after
+    // the switch; the timer interrupt is enabled only for user mode,
     // since sstatus.SIE stays clear in S-mode.
     unsafe {
         asm!("csrw satp, {}", "sfence.vma", in(reg) satp);
@@ -215,7 +219,8 @@ fn decode(scause: u64) -> Cause {
 fn trap_return(satp: u64) -> ! {
     let restore = code(__restore) - code(__alltraps) + TRAMPOLINE;
     // SAFETY: one block, so that no code runs between pointing stvec at the trampoline and leaving
-    // for it; __restore is mapped at the same address in every address space; fence.i makes the
+    // for it; __restore is mapped at the same address in the kernel's and every task's address
+    // space (specs.isolation.Inv: KernelMap and Home, TRUST.md A2); fence.i makes the
     // loaded user code visible to instruction fetch.
     unsafe {
         asm!(

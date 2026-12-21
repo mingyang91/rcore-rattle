@@ -51,7 +51,8 @@ impl Hal for Platform {
 
     fn read_u64(&mut self, pa: u64) -> u64 {
         self.check(pa, 8, 8);
-        // SAFETY: check() keeps pa inside the frames, which no Rust reference covers.
+        // SAFETY: check() keeps pa inside the frames; the kernel's contract keeps it off the lent
+        // frame, the only one a Rust reference covers (TRUST.md A4).
         unsafe { (pa as *const u64).read_volatile() }
     }
 
@@ -82,8 +83,9 @@ impl Hal for Platform {
 
     fn trap_context(&mut self, pa: u64) -> &mut TrapContext {
         self.check(pa, PAGE_SIZE, PAGE_SIZE);
-        // SAFETY: the page is a frame that holds a TrapContext and nothing else; the reference
-        // lives as long as this borrow of the platform.
+        // SAFETY: check() keeps the page inside the frames; the kernel's contract keeps it off the
+        // lent frame (TRUST.md A4); the reference borrows the platform, so no other HAL access
+        // reaches the page while it lives.
         unsafe { &mut *(pa as *mut TrapContext) }
     }
 
