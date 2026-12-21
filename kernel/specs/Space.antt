@@ -6,7 +6,7 @@
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, None, Option, Some, bit_and, false, min, true, ℕ, ⊤,
+    Bool, List, None, Option, Some, bit_and, false, min, true, ℕ, ⊤,
     ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌↔◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
@@ -17,7 +17,7 @@ from Rattle.kernel.specs.Paging use
     taken, translate, IsTable, Good, Shape, NoEmpty, NoEmptyBut, Covered, entry, slot, index, t1, t0, walk,
     Unread, unread_by, Same, SameTables, option_split, Took, Mapped, Unmapped, Others, Tracked, SameTaken,
     fresh_ok, clear_away, not_free, Loose, store_byte, LentTab, LentTaken, clear_same, down, next, valid, leaf,
-    as_leaf, ppn, perm, MapCore, LentOff
+    as_leaf, ppn, perm, MapCore, LentOff, byte, octet, byte_store_same, byte_store_other
 
 -- The frames that the allocator manages, whether handed out or not.
 abbrev pub InPool : frame-Frames → ℕ → Type 0
@@ -987,3 +987,61 @@ pub lent_user : (mo m : ℕ → ℕ) (fr : frame-Frames) (r va i : ℕ) (l : Opt
 lent_user mo m fr r va i l sp le uw =
   let lo = local_of_low mo m fr r sp (low_of_user mo m r va i uw) in
   lent_kept mo m fr fr r l sp le lo.0 (λ b _. lo.1 b)
+
+-- What user memory holds: the byte at user address va is x if va's page maps a frame whose byte at
+-- va's offset is x.
+abbrev pub UserByte : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+UserByte m r va x = (f : ℕ) × (p : ℕ) × (translate m r (va / 4096) ≡ Some (f, p)) × (byte m (f * 4096 + va % 4096) ≡ x)
+
+abbrev pub UserBytes : (ℕ → ℕ) → ℕ → ℕ → List ℕ → Type 0
+UserBytes m r va bytes = (i x : ℕ) → get_elem? bytes i ≡ Some x → UserByte m r (va + i) x
+
+-- The first i bytes are written.
+abbrev pub Wrote : (ℕ → ℕ) → ℕ → ℕ → List ℕ → ℕ → Type 0
+Wrote m r va bytes i = (j x : ℕ) → j < i → get_elem? bytes j ≡ Some x → UserByte m r (va + j) x
+
+-- The u64 w, little-endian, at user address va; a TimeVal of us microseconds at va.
+abbrev pub UserWord : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+UserWord m r va w = (k : ℕ) → k < 8 → UserByte m r (va + k) (octet w k)
+
+abbrev pub TimeVal : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+TimeVal m r va us = UserWord m r va (us / 1000000) × UserWord m r (va + 8) (us % 1000000)
+
+pub user_read : (m : ℕ → ℕ) (r va need pa : ℕ) → UserAt m r va need pa → UserByte m r va (byte m pa)
+user_read m r va need pa at = (at.0, at.1, at.2, grind (at.5))
+
+-- Two bytes of user memory at different addresses lie at different physical addresses: a frame of
+-- the allocator's is mapped by one page only.
+pub user_apart : (m : ℕ → ℕ) (fr : frame-Frames) (r a b f g p q : ℕ) → Space m fr r → a ≢ b →
+    translate m r (a / 4096) ≡ Some (f, p) → translate m r (b / 4096) ≡ Some (g, q) → a / 4096 < 2 ^ 26 → b / 4096 < 2 ^ 26 →
+    f * 4096 + a % 4096 ≢ g * 4096 + b % 4096
+user_apart m fr r a b f g p q sp ne ea eb la lb = λ e. elim (same_or_not f g) [
+  | inr fg ↦ fg (omega (e))
+  | inl fg ↦
+      let eb2 : translate m r (b / 4096) ≡ Some (f, q) = grind (eb, fg) in
+      let pool : InPool fr f = sp.4 (a / 4096) f p ea (omega (la)) in
+      let pages : a / 4096 % 2 ^ 27 ≡ b / 4096 % 2 ^ 27 = sp.3 (a / 4096) (b / 4096) f p q ea eb2 pool in
+      ne (omega (e, fg, pages, la, lb)) ]
+
+pub wrote_init : (m : ℕ → ℕ) (r va : ℕ) (bytes : List ℕ) → Wrote m r va bytes 0
+wrote_init m r va bytes = λ j x lt _. absurd (omega (lt))
+
+-- Writing byte i keeps the bytes before it, whose translations and places are unchanged.
+pub wrote_step : (mo m mn : ℕ → ℕ) (fr : frame-Frames) (r va i pa x : ℕ) (bytes : List ℕ) → Space mo fr r →
+    Same mo m r → Same mo mn r → UserAt m r (va + i) 2 pa → get_elem? bytes i ≡ Some x → x < 256 →
+    mn ≡ store_byte m pa x → Wrote m r va bytes i → Wrote mn r va bytes (i + 1)
+wrote_step mo m mn fr r va i pa x bytes sp sm sn at bi small eq wrote = λ j y lt bj.
+  let tn : translate mn r ((va + i) / 4096) ≡ Some (at.0, at.1) = grind (sn ((va + i) / 4096), sm ((va + i) / 4096), at.2) in
+  elim (same_or_not j i) [
+  | inl ji ↦
+      let xy : y ≡ x = grind (ji, bi, bj) in
+      ( at.0, at.1, grind (ji, tn)
+      , grind (ji, xy, eq, at.5, byte_store_same m pa x small) )
+  | inr ne ↦
+      let old = wrote j y (omega (lt, ne)) bj in
+      let to : translate mo r ((va + j) / 4096) ≡ Some (old.0, old.1) = grind (sm ((va + j) / 4096), old.2) in
+      let ti : translate mo r ((va + i) / 4096) ≡ Some (at.0, at.1) = grind (sm ((va + i) / 4096), at.2) in
+      let apart = user_apart mo fr r (va + j) (va + i) old.0 at.0 old.1 at.1 sp (λ e. ne (omega (e))) to ti
+          (omega (at.4, lt, ne)) at.4 in
+      ( old.0, old.1, grind (sn ((va + j) / 4096), to)
+      , grind (eq, old.3, byte_store_other m pa x (old.0 * 4096 + (va + j) % 4096) (λ e. apart (grind (e, at.5))) small) ) ]
