@@ -186,8 +186,8 @@ extern "C" fn trap_handler() -> ! {
     }
     let cause = decode(scause);
     let frame = k::current_trap_frame(kernel());
-    // SAFETY: the current task's TrapContext page. No contract of the kernel crate says that
-    // kernel::trap writes no HAL memory in this page; TRUST.md A6 records that as a premise.
+    // SAFETY: the current task's TrapContext page. This page is the HAL's lent frame while
+    // kernel::trap runs (TRUST.md A3), and no HAL write of kernel::trap may reach that frame.
     let ctx = unsafe { &mut *(frame as *mut TrapContext) };
     let next = k::trap(kernel(), platform(), ctx, cause, stval);
     k::reap(kernel(), platform());

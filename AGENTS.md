@@ -10,9 +10,9 @@
 
 `.rt`（Rattle 的 Rust 方言加合约）是唯一源码。`kernel/` 是整个内核的 Rattle crate。`tools/rt2rs` 擦除合约和 ghost，生成部署用的 `.rs`；生成物放在 `target/gen`，不提交、不手改。只有平台垫片 `os/src`（汇编、链接脚本、SBI 与 CSR 胶水、HAL 的实现、陷入路径）手写，它们属于 `TRUST.md` 的第四条，登记在那里的胶水登记表中，改动后交给独立审阅。
 
-内核模块分两种方言。带合约的模块（`fmt`、`sched`、`frame`、`page_table`）用普通 Rattle，溢出和越界都是证明目标；其余模块在文件开头写 `#![dialect(Rust)]`，溢出和越界在运行时 panic，内存安全自动证明。生成的代码因此用 `-C overflow-checks=on` 编译。
+内核模块分两种方言。`fmt`、`sched`、`frame`、`page_table`、`space` 用普通 Rattle，溢出和越界都是证明目标；其余模块在文件开头写 `#![dialect(Rust)]`，溢出和越界在运行时 panic，内存安全自动证明，它们同样可以带合约（`loader`、`syscall`、`kernel` 都带）。生成的代码因此用 `-C overflow-checks=on` 编译。
 
-规格只有一份：合约用到的 AnTT 定义写在 `kernel/specs/` 里（分页、帧分配器和 HAL 的内存模型在 `Paging.antt`），引理也陈述在这同一组定义上。不另建可能与代码漂移的独立模型。页表的每一步是一次写入，它的引理在 `Paging.antt` 里，`proofs/Lib.antt` 只把引理套到代码上。
+规格只有一份：合约用到的 AnTT 定义写在 `kernel/specs/` 里（分页、帧分配器和 HAL 的内存模型在 `Paging.antt`，地址空间在 `Space.antt`，各任务之间的隔离不变式在 `Isolation.antt`），引理也陈述在这同一组定义上。不另建可能与代码漂移的独立模型。页表的每一步是一次写入，它的引理在 `Paging.antt` 里，`proofs/Lib.antt` 只把引理套到代码上。
 
 ## 可信边界
 

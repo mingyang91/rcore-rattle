@@ -1,6 +1,6 @@
 # TRUST.md：可信边界
 
-本实验的结论是"在下列前提成立时，部署的 Rust 内核满足 `.rt` 里的合约，并且没有未定义行为"。下列前提由主人确认，本身不经证明。仓库里每条公理（垫片保证的前提、AnTT 中的 `axiom`、HAL 合约）都注明它属于哪一条。
+本实验的结论是"在下列前提成立时，部署的 Rust 内核满足 `.rt` 里的合约，并且没有未定义行为"。下列前提由主人确认，本身不经证明。仓库里每条公理（垫片保证的前提、AnTT 中的 `axiom`、HAL 合约）都注明它属于哪一条。公理的编号不复用，所以编号有空缺：A6 在 M3 已由 `kernel::trap` 的合约证明，不再是前提。
 
 ## 可信条目（主人 2026-12-21 确认）
 
@@ -28,7 +28,7 @@ T6. 社区构建的 `rattle`、`antt`、`antt-core`（`suryarajendhran/rattle-bu
 | `os/src/sbi.rs` | 65 | SBI 调用：BASE 探测扩展、DBCN 写控制台、TIME 设定时器、SRST 关机；不用 legacy 扩展 |
 | `scripts/build-kernel.sh` 中生成 `link_app.S` 的部分 | 12 | 按名字排序把用户测例 `.incbin` 进映像，写出 `_num_app` 表（数量，再是每个应用的起点和终点）；没有应用时构建失败 |
 
-栈的上界：启动栈和内核栈是同一块，64 KiB（`entry.S` 的 `.space 4096 * 16`）。`rust_main` 在它上面运行，之后每次陷入都从栈顶重新开始（run-to-completion，单内核栈）。内核和胶水层都没有递归函数。胶水层在启动时把栈涂上固定花纹，关机时报告用过的最大深度；在 ch4 全部测例的运行中，M1 的内核实测最大深度是 616 字节（FEVM 上按审阅意见修改前后各一次，以及 CI 上一次），M2 的内核是 624 字节，都不到上界的 1%。这个数字是实测值，不是静态分析得出的上界。OpenSBI 使用自己的栈，不占内核栈。
+栈的上界：启动栈和内核栈是同一块，64 KiB（`entry.S` 的 `.space 4096 * 16`）。`rust_main` 在它上面运行，之后每次陷入都从栈顶重新开始（run-to-completion，单内核栈）。内核和胶水层都没有递归函数。胶水层在启动时把栈涂上固定花纹，关机时报告用过的最大深度；在 ch4 全部测例的运行中，M1 的内核实测最大深度是 616 字节（FEVM 上按审阅意见修改前后各一次，以及 CI 上一次），M2 的内核是 624 字节，M3 的内核是 640 字节，都不到上界的 1%。这个数字是实测值，不是静态分析得出的上界。OpenSBI 使用自己的栈，不占内核栈。
 
 ## 转写清单（T5）
 
@@ -44,6 +44,7 @@ T6. 社区构建的 `rattle`、`antt`、`antt-core`（`suryarajendhran/rattle-bu
 | HAL 的物理内存模型：每个 8 字节对齐的物理地址上一个 u64，字节按小端排列（`store`、`clear`、`byte`、`store_byte`） | `kernel/specs/Paging.antt`、`kernel/src/hal.rt` | RISC-V 非特权规范的内存模型（小端） |
 | ELF64 文件头与程序头的字段偏移、`PT_LOAD`、`EM_RISCV = 243`、`PF_R/W/X` | `kernel/src/elf.rt` | System V ABI 的 ELF-64 Object File Format |
 | SBI 的扩展号与函数号：BASE `0x10`/3，TIME `0x54494D45`/0，SRST `0x53525354`/0，DBCN `0x4442434E`/0 | `os/src/sbi.rs` | SBI 规范 2.0 |
+| 地址空间的分区：用户内存是页号模 2^27 小于 2^26 的页（Sv39 的低半区，虚拟地址 0 到 2^38），TrapContext 页的页号是 `TRAP_CONTEXT_BASE / 4096 = 2^52 − 2`，它的权限是 R、W（`perm` 值 3），U 位是 `perm` 的第 3 位（值 8） | `kernel/specs/Space.antt`、`kernel/specs/Isolation.antt`、`kernel/src/loader.rt`、`kernel/src/space.rt` | 特权规范 Sv39 一节：虚拟地址只有低 39 位有效，翻译只读页号的低 27 位；`TRAP_CONTEXT_BASE` 取自 `kernel/src/config.rt`，与参考实现相同 |
 | QEMU virt 的常量：内存从 `0x80000000` 起 128 MiB（`MEMORY_END = 0x88000000`，对应 `-m 128M`），`time` 频率 10 MHz，内核加载地址 `0x80200000` | `kernel/src/config.rt`、`os/src/linker.ld` | QEMU virt 机器的设备树（`timebase-frequency`）与 OpenSBI `fw_dynamic` 的下一阶段地址 |
 
 ## 公理与垫片前提
@@ -52,9 +53,8 @@ T6. 社区构建的 `rattle`、`antt`、`antt-core`（`suryarajendhran/rattle-bu
 | --- | --- | --- | --- |
 | A1 | 内核态关中断：`entry.S` 在第一条指令就清 `sstatus.SIE`，不依赖固件留下的值（实测 OpenSBI 1.8.1 进入内核时 `sstatus = 0x8000000200006000`，SIE 已是 0）；此后每次陷入硬件都把 SIE 清零，进入用户态用的 `sstatus` 也清了 SIE，胶水层从不置位它；`sie.STIE` 只让用户态被时钟打断，因为高特权级的中断在低特权级运行时总是开着的 | `os/src/entry.S`、`os/src/main.rs` 的 `rust_main` | T1（规范行为）与 T4（胶水层不置位 SIE） |
 | A2 | 内核代码运行时不引发异常，所以 trap 不重入。Rattle 证明内核没有未定义行为；它经 HAL 访问的物理内存由 `Platform::check` 限制在内核映像之后的帧区，而内核地址空间把这片内存按原地址映射为可读写。若仍有内核态陷入，`__kernel_trap` 让内核报告后关机 | `os/src/platform.rs`、`os/src/entry.S`、`os/src/main.rs` | T4 |
-| A3 | 胶水层按协议调用内核：`KERNEL` 初值为 `Kernel::EMPTY`（其中 `Sched::EMPTY` 满足 `specs.Idle`），`kernel::boot` 只调一次；此后每次陷入先调 `kernel::trap`，把当前任务的 TrapContext 页作为 `&mut TrapContext` 借给它，返回后再调 `kernel::reap`，最后按返回的 `Next` 恢复任务或关机。`kernel::reap` 的 ghost 参数 `next` 就是这次 `trap` 的返回值 | `kernel/src/kernel.rt` 的 `requires`；`os/src/main.rs` | T4 |
-| A4 | HAL 的实现满足 `kernel/src/hal.rt` 里的合约。这些合约是公理：`Hal` 的 ghost 成员 `mem` 是物理内存，`read_u64` 返回 `mem` 在该地址的值，`write_u64`、`write_u8`、`zero_page` 按 `specs.paging` 的 `store`、`store_byte`、`clear` 改变 `mem`，`read_u8` 返回 `byte`，控制台、`time` 和定时器的调用不改变 `mem`。`copy_to` 和 `trap_context` 的合约不说 `mem` 之后是什么，所以内核在它们之后对 `mem` 一无所知。胶水层用裸指针实现它们，物理地址在帧区内按原地址映射 | `kernel/src/hal.rt`、`os/src/platform.rs` | T4（HAL 的实现）与 T2（它调用的 SBI） |
+| A3 | 胶水层按协议调用内核：`KERNEL` 初值为 `Kernel::EMPTY`（其中 `Sched::EMPTY` 满足 `specs.Idle`，没有任务的内存已分配），`kernel::boot` 只调一次，此时没有借出的页（HAL 的 `lent` 为 `None`）；此后每次陷入先调 `kernel::trap`，把当前任务的 TrapContext 页（物理地址 `kernel::current_trap_frame`）作为 `&mut TrapContext` 借给它，这期间 HAL 的 `lent` 就是这一页的帧号（`specs.isolation.LentCurrent`），返回后借用结束，再调 `kernel::reap`，最后按返回的 `Next` 恢复任务或关机。`kernel::reap` 的 ghost 参数 `next` 就是这次 `trap` 的返回值。隔离不变式 `specs.isolation.Inv` 由 `boot` 建立，由 `trap` 和 `reap` 保持；在两次调用之间，`mem` 只因用户态经 U 页的写入和跳板写 TrapContext 页而改变，这些写入落在当前任务空间的数据帧上，不变式证明这些帧都不是任何页表，所以下一次陷入时不变式仍然成立 | `kernel/src/kernel.rt` 的 `requires`；`os/src/main.rs`、`os/src/trap.S` | T4（调用协议）与 T1（MMU 按页表翻译和检查 U 位） |
+| A4 | HAL 的实现满足 `kernel/src/hal.rt` 里的合约。这些合约是公理：`Hal` 的 ghost 成员 `mem` 是物理内存，`read_u64` 返回 `mem` 在该地址的值，`write_u64`、`write_u8`、`zero_page` 按 `specs.paging` 的 `store`、`store_byte`、`clear` 改变 `mem`，`read_u8` 返回 `byte`，控制台、`time` 和定时器的调用不改变 `mem`；`copy_to` 和 `trap_context` 只改变目标所在那一帧。ghost 成员 `lent` 是胶水层此刻借出的 TrapContext 页的帧号，没有借出时为 `None`；每个方法都不改变 `lent`，每个写内存的方法都要求它写的帧不是 `lent`。经借出的 `&mut TrapContext` 写入的内容不进 `mem`，它们只落在 `lent` 那一帧，而不变式表明这一帧不是任何页表。胶水层用裸指针实现这些方法，物理地址在帧区内按原地址映射，`Platform::check` 把每次访问限制在内核映像之后的帧区 | `kernel/src/hal.rt`、`os/src/platform.rs` | T4（HAL 的实现）与 T2（它调用的 SBI） |
 | A5 | 部署代码按 `scripts/build-kernel.sh` 组装：生成的 kernel crate 编成库，胶水层编成可执行文件并链接它 | `scripts/build-kernel.sh` | T3 |
-| A6 | `kernel::trap` 运行期间，内核不经 HAL 写当前任务的 TrapContext 页，所以胶水层借给它的 `&mut TrapContext` 与 HAL 的裸指针写不会落在同一页上。kernel crate 的合约还没有证明这一点：M2 给 HAL 加了物理内存的 ghost 模型，但 `trap_context` 借出的引用与这个模型之间还没有关系。它目前靠下面的结构成立：这一页只映射在 `TRAP_CONTEXT_BASE`，没有 U 位，而经 HAL 写用户内存的路径（`space::user_pa`、`write_user`、`munmap`、`move_break`）都要求 U 位，`mmap` 只映射新分配的帧，帧分配器只把空闲帧交出去并清零。M3 把它改成合约 | `os/src/main.rs` 的 `trap_handler`；`kernel/src/space.rt` | T4 |
 | A7 | 浮点和向量单元关闭：内核和用户态都在 `FS = VS = Off` 下运行，陷入路径不保存浮点寄存器。实测 21 个 ch4 用户测例和内核映像里都没有浮点指令；QEMU virt 默认 CPU 的 ISA 字符串是 `rv64imafdch_…`，没有 V 扩展。用到浮点的用户程序会收到非法指令陷入并被杀掉，内核里出现浮点指令会经 `__kernel_trap` 报告后关机 | `os/src/entry.S`、`os/src/main.rs` | T1 与 T4 |
 | A8 | 硬件不写页表：`map` 写的每个叶子 PTE 都置了 A 和 D 位（`specs.paging.leaf_pte`），指向下一级的 PTE 不是叶子。按规范，硬件只在 A 或 D 为 0 时才把它们写成 1（Svadu），否则访问引起缺页（Svade），所以这些 PTE 在硬件眼里不会变，HAL 的 `mem` 模型与真实内存一致。M2 的合约不提 A、D 位。证明把叶子的值定为 `leaf_pte`，所以只从代码里去掉这两位会让证明失败；但若同时从 `leaf_pte` 里去掉，验证仍会通过，所以这一点靠这一条和审阅 | `kernel/src/page_table.rt`、`kernel/specs/Paging.antt` | T1 |

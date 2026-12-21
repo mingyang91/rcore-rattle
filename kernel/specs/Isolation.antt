@@ -47,6 +47,10 @@ Isolated mem fr kr ek live tasks =
 abbrev pub Inv : (ℕ → ℕ) → kernel-Kernel → Type 0
 Inv mem k = Isolated mem k.frames k.kernel_root k.machine.ekernel k.sched.live k.tasks
 
+-- Another task's space is untouched: no translation of it changed, nor any byte of a frame it owns.
+abbrev pub Untouched : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → Type 0
+Untouched mo fo mn r = Same mo mn r × ((a : ℕ) → Owned mo fo r (a / 4096) → mn a ≡ mo a)
+
 -- During a trap, the frame that the glue lends is the current task's TrapContext page.
 abbrev pub LentCurrent : Option ℕ → kernel-Kernel → Type 0
 LentCurrent l k = (t : kernel-Task) → get_elem? k.tasks k.sched.current ≡ Some t → l ≡ Some t.trap_frame
@@ -78,13 +82,15 @@ home_lent m fr t home = λ f e.
         let same : b % 2 ^ 27 ≡ 4503599627370494 % 2 ^ 27 = home.0.3 b 4503599627370494 t.trap_frame p 3 e2 home.1 home.2 in
         grind (same, trap_high) )
 
--- One step of task c's space keeps the invariant, and leaves the kernel's tree alone.
+-- One step of task c's space keeps the invariant, and leaves the kernel's tree and every other
+-- live task's space alone.
 pub iso_step : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr ek c : ℕ) (live : List Bool) (tasks tasks' : List kernel-Task)
     (t t' : kernel-Task) (l : Option ℕ) →
     Isolated mo fo kr ek live tasks → Live live c → get_elem? tasks c ≡ Some t → Step mo fo mn fn t.root l →
     get_elem? tasks' c ≡ Some t' → t'.root ≡ t.root → t'.trap_frame ≡ t.trap_frame →
     ((i : ℕ) → i ≢ c → get_elem? tasks' i ≡ get_elem? tasks i) →
     Isolated mn fn kr ek live tasks' × Same mo mn kr
+    × ((i : ℕ) (u : kernel-Task) → i ≢ c → Live live i → get_elem? tasks i ≡ Some u → Untouched mo fo mn u.root)
 iso_step mo mn fo fn kr ek c live tasks tasks' t t' l iso lc tc st tc' er et others =
   let loc = st.0 in
   let cur = iso.2 c t lc tc in
@@ -133,7 +139,11 @@ iso_step mo mn fo fn kr ek c live tasks tasks' t t' l iso lc tc st tc' er et oth
                 | inr free ↦ absurd (grind (free, owned_taken mo fo u.root f (iso.2 i u li oi.1).0.0 ouo)) ]
             | inr oj ↦
                 iso.3 i j u v ne li lj oi.1 oj.1 f ((other i u oi.0 li oi.1).1 f ou) ((other j v oj.0 lj oj.1).1 f ov) ] ] )
-  , un.2 )
+  , un.2
+  , λ i u ne li ui.
+      ( (other i u ne li ui).2
+      , λ a own. loc.0 a (λ oc. iso.3 c i t u (λ e. ne (sym e)) lc li tc ui (a / 4096) oc own)
+          (owned_taken mo fo u.root (a / 4096) (iso.2 i u li ui).0.0 own) ) )
 
 -- Writing only task i's TrapContext page keeps the invariant.
 pub iso_trap_write : (m mn : ℕ → ℕ) (fr : frame-Frames) (kr ek i : ℕ) (live : List Bool) (tasks : List kernel-Task)
