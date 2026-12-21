@@ -13,7 +13,7 @@ use crate::space;
 
 ghost { from Rattle.kernel.types use loader-Image as Loaded };
 ghost { from Rattle.kernel.specs.Paging use translate, taken };
-ghost { from Rattle.kernel.specs.Space use Space, Local, Fresh, Owned, InPool, LowWrites, High, HighKernel };
+ghost { from Rattle.kernel.specs.Space use Space, Local, Fresh, Owned, InPool, LowWrites, High, HighKernel, Outwith, Copied };
 
 /// The page of the TrapContext, TRAP_CONTEXT_BASE / 4096.
 const TRAP_PAGE: u64 = TRAP_CONTEXT_BASE / PAGE_SIZE;
@@ -158,11 +158,17 @@ fn map_segment<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8], s
     Some(end)
 }
 
-/// Copies the file bytes of `segment` into the frames that its pages, in user memory, map.
+/// Copies the file bytes of `segment`, one at a time, to its addresses in user memory.
 fn copy_segment<H: Hal>(h: &mut H, root: u64, data: &[u8], segment: &elf::Segment) -> bool
     requires { (fr : types.frame-Frames) × Space (H-Hal.mem h.old) fr root × H-Hal.lent h.old ≡ None }
     ensures lent { H-Hal.lent h.new ≡ None }
     ensures writes { LowWrites (H-Hal.mem h.old) (H-Hal.mem h.new) root }
+    ensures bytes {
+        Outwith (H-Hal.mem h.old) (H-Hal.mem h.new) root segment.now.vaddr (segment.now.vaddr + segment.now.filesz)
+    }
+    ensures copied {
+        result ≡ true → Copied (H-Hal.mem h.new) root segment.now.vaddr data.now segment.now.offset segment.now.filesz
+    }
 {
     let mut done: u64 = 0;
     while done < segment.filesz {
@@ -173,13 +179,8 @@ fn copy_segment<H: Hal>(h: &mut H, root: u64, data: &[u8], segment: &elf::Segmen
         let Some((ppn, _)) = page_table::translate(h, root, space::floor(va)) else {
             return false;
         };
-        let in_page = va % PAGE_SIZE;
-        let room = PAGE_SIZE - in_page;
-        let left = segment.filesz - done;
-        let n = if left < room { left } else { room };
-        let from = (segment.offset + done) as usize;
-        h.copy_to(ppn * PAGE_SIZE + in_page, &data[from..from + n as usize]);
-        done += n;
+        h.write_u8(ppn * PAGE_SIZE + va % PAGE_SIZE, data[(segment.offset + done) as usize]);
+        done += 1;
     }
     true
 }

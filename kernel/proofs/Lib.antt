@@ -18,12 +18,12 @@ from Rattle.kernel.crate.needs use
     space-map_fresh-map-requires-goal, space-map_fresh-unmap_fresh-then-not-map-requires-goal,
     space-map_fresh-returns-then-not-map-clause-post-goal, space-map_fresh-loop-vpn-preserved-goal,
     space-munmap-loop-vpn-preserved-goal, space-map_trampoline-returns-clause-space-goal,
-    loader-copy_segment-loop-done-preserved-goal, loader-map_segment-returns-clause-local-goal,
+    loader-map_segment-returns-clause-local-goal,
     loader-map_segment-returns-then-not-copy_segment-clause-local-goal,
     loader-fill-returns-then-not-map_fresh-2-clause-local-goal, loader-fill-returns-in_err-frame-clause-local-goal,
     loader-fill-returns-then-perm-add-clause-local-goal, loader-fill-returns-then-not-map_fresh-clause-local-goal, loader-fill-returns-clause-local-goal,
     loader-load-returns-then-owns-clause-fresh-goal, loader-load-returns-then-owns-clause-loaded-goal,
-    loader-load-returns-clause-fresh-goal, syscall-get_time-returns-clause-step-goal,
+    loader-load-returns-clause-fresh-goal, loader-copy_segment-loop-done-preserved-goal, syscall-get_time-returns-clause-step-goal,
     loader-map_segment-returns-clause-high-goal, loader-fill-returns-clause-nouser-goal,
     space-write_user-user_pa-pa-requires-goal, space-write_user-returns-clause-wrote-goal,
     syscall-get_time-loop-i-preserved-goal, syscall-get_time-returns-clause-answer-goal, elf-le-loop-i-init-goal, elf-le-loop-i-preserved-goal, syscall-trace-returns-clause-answer-goal, page_table-map-leaf_at-requires-goal, page_table-unmap-leaf_at-requires-goal,
@@ -40,13 +40,13 @@ from Rattle.kernel.specs.Space use
     lent_high_same, unmap_fresh_some, unmap_fresh_none, map_fresh_undo, map_fresh_step, map_fresh_fail_iter, local_same,
     took_lent, lent_tab, lent_kept, range_mono, Lent, InPool, bool_split, local_map_foreign, local_map_fail,
     copy_step, map_then_copy, local_chain4, fresh_of, fresh_destroy, step_refl, step_user,
-    high_trans, high_of, high_kernel_kept, high_kernel_fill, high_kernel_none, wrote_step, touch, local_trans, checked_one, user_read, lent_user, lent_off, lent_high
+    high_trans, high_of, high_kernel_kept, high_kernel_fill, high_kernel_none, wrote_step, touch, local_trans, copy_byte_step, LowWrites, store_byte_away, checked_one, user_read, lent_user, lent_off, lent_high
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 
 from Rattle.kernel.specs use exited_unless
 from Rattle.kernel.types use kernel-Task
 from Rattle.kernel.specs.Isolation use Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
-from Rattle.kernel.specs.Paging use Same, octet, octet_first, octet_next
+from Rattle.kernel.specs.Paging use Same, octet, octet_first, octet_next, store_byte
 from native.List use length, get_elem?, length-set, get_or, get_elem?-eq-get_or
 from Rattle.kernel.specs.Elf use le_zero, le_step
 from native.List use set, replicate
@@ -483,19 +483,38 @@ space-map_trampoline-returns-clause-space gen known sp =
         known.args.root known.floor.result known.floor-frame.result _ sp (rw (failed) at mp) me.pool.0 me.pool.1).0 ]
 
 -- The loader: copying a segment writes only frames of user pages.
+-- The loader: copying a segment writes its file bytes, one at a time, to user pages.
 pub loader-copy_segment-loop-done-preserved {𝓁} : loader-copy_segment-loop-done-preserved-goal {𝓁}
 loader-copy_segment-loop-done-preserved gen known =
   let inv = known.loop-done.invariant in
   let tr = known.translate-ppn.ensures in
-  let cp = known.copy_to.ensures.value in
-  let here : translate (gen.H-Hal.mem known.loop-done.h) known.args.root known.floor.result
-      ≡ Some (known.in-Some.field-0.0, known.in-Some.field-0.1) =
-    grind (tr.mapping known.requires.1.0.0.0, known.in-Some.is) in
-  ( copy_step (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.loop-done.h) (gen.H-Hal.mem known.borrow-copy_to.new) known.requires.0 known.args.root
-      known.floor.result known.in-Some.field-0.0 known.in-Some.field-0.1 known.requires.1 inv.0 here
-      (grind (known.floor.ensures.value, known.if-va-ge274877906944.is))
-      (λ a apart. grind (cp.0 a (λ e. apart (grind (e, known.in_page.is))), tr.memory))
-  , grind (cp.1, tr.lent, inv.1) )
+  let wv = known.write_u8.ensures.value in
+  let r = known.args.root in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let m = gen.H-Hal.mem known.loop-done.h in
+  let mn = gen.H-Hal.mem known.borrow-write_u8.new in
+  let lo = known.args.segment.now.vaddr in
+  let off = known.args.segment.now.offset in
+  let d = known.args.data.now in
+  let i = known.loop-done.done in
+  let f = known.in-Some.field-0.0 in
+  let p = known.in-Some.field-0.1 in
+  let here : translate m r ((lo + i) / 4096) ≡ Some (f, p) =
+    grind (tr.mapping known.requires.1.0.0.0, known.in-Some.is, known.floor.ensures.value, known.va.is) in
+  let low : (lo + i) / 4096 < 2 ^ 26 = omega (known.if-va-ge274877906944.is, known.va.is) in
+  let eq : mn ≡ store_byte m (f * 4096 + (lo + i) % 4096) known.element-data.value = grind (wv.0, tr.memory, known.va.is) in
+  let low2 : LowWrites mo mn r =
+    copy_step mo m mn known.requires.0 r ((lo + i) / 4096) f p known.requires.1 inv.0 here (omega (low))
+      (λ a apart. grind (eq, store_byte_away m (f * 4096 + (lo + i) % 4096) known.element-data.value a (λ e. apart (omega (e))))) in
+  let sm = (local_of_low mo m known.requires.0 r known.requires.1 inv.0).1 in
+  let sn = (local_of_low mo mn known.requires.0 r known.requires.1 low2).1 in
+  let bound : off + i < length d = grind (known.check_bound.ensures.value, known.wide_words.address_space, known.add-2.passed) in
+  let gx : get_or d (off + i) 0 ≡ known.element-data.value =
+    grind (known.element-data.is, get_elem?-eq-get_or d 0 {n = off + i} bound, known.wide_words.address_space) in
+  let step = copy_byte_step mo m mn known.requires.0 r lo i f p known.element-data.value off d known.requires.1 sm sn here low gx
+      known.ranges-data.value eq inv.3 inv.4 in
+  ( low2, grind (wv.1, tr.lent, inv.1), omega (known.done.is, known.loop-done-test.is)
+  , rw (known.done.is) step.0, rw (known.done.is) step.1 )
 
 -- The loader maps no page at or above 2^26 for user mode.
 pub loader-map_segment-returns-clause-high {𝓁} : loader-map_segment-returns-clause-high-goal {𝓁}

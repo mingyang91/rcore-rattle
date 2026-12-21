@@ -8,7 +8,7 @@ from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, bit_and, false, min, true, ℕ, ⊤,
     ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌↔◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.List use get_elem?
+from native.List use get_elem?, get_or
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym
@@ -1112,3 +1112,40 @@ pub checked_one : (m : ℕ → ℕ) (r va need pa : ℕ) → UserAt m r va need 
 checked_one m r va need pa at = λ x lo hi.
   let e : x ≡ va = omega (lo, hi) in
   (at.0, at.1, grind (e, at.2), at.3, grind (e, at.4))
+
+-- Copying file bytes to user memory: only the bytes of user pages in [lo, hi) changed, and the n
+-- bytes of d from off are at va.
+abbrev pub Outwith : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+Outwith mo mn r lo hi = (x f p : ℕ) → translate mo r (x / 4096) ≡ Some (f, p) → x / 4096 < 2 ^ 26 → (x < lo ⊎ hi ≤ x) →
+  byte mn (f * 4096 + x % 4096) ≡ byte mo (f * 4096 + x % 4096)
+
+abbrev pub Copied : (ℕ → ℕ) → ℕ → ℕ → List ℕ → ℕ → ℕ → Type 0
+Copied m r va d off n = (j : ℕ) → j < n → UserByte m r (va + j) (get_or d (off + j) 0)
+
+pub outwith_widen : (mo mn : ℕ → ℕ) (r lo hi hi' : ℕ) → Outwith mo mn r lo hi → hi ≤ hi' → Outwith mo mn r lo hi'
+outwith_widen mo mn r lo hi hi' ow le = λ x f p e low out. ow x f p e low (elim out [
+  | inl a ↦ inl a
+  | inr b ↦ inr (omega (b, le)) ])
+
+-- Copying byte i: the bytes before it and all bytes outside [lo, lo + i + 1) are as they were.
+pub copy_byte_step : (mo m mn : ℕ → ℕ) (fr : frame-Frames) (r lo i f p x off : ℕ) (d : List ℕ) → Space mo fr r →
+    Same mo m r → Same mo mn r → translate m r ((lo + i) / 4096) ≡ Some (f, p) → (lo + i) / 4096 < 2 ^ 26 →
+    get_or d (off + i) 0 ≡ x → x < 256 → mn ≡ store_byte m (f * 4096 + (lo + i) % 4096) x →
+    Outwith mo m r lo (lo + i) → Copied m r lo d off i → Outwith mo mn r lo (lo + (i + 1)) × Copied mn r lo d off (i + 1)
+copy_byte_step mo m mn fr r lo i f p x off d sp sm sn e low gx small eq ow cp =
+  let pa = f * 4096 + (lo + i) % 4096 in
+  let to : translate mo r ((lo + i) / 4096) ≡ Some (f, p) = grind (sm ((lo + i) / 4096), e) in
+  ( λ y g q ey ly out.
+      let apart = user_apart mo fr r y (lo + i) g f q p sp (λ e2. elim out [ | inl a ↦ omega (a, e2) | inr b ↦ omega (b, e2) ])
+          ey to ly low in
+      grind (eq, byte_store_other m pa x (g * 4096 + y % 4096) apart small,
+             ow y g q ey ly (elim out [ | inl a ↦ inl a | inr b ↦ inr (omega (b)) ]))
+  , λ j lt. elim (same_or_not j i) [
+      | inl ji ↦ (f, p, grind (ji, sn ((lo + i) / 4096), to), grind (ji, eq, gx, byte_store_same m pa x small))
+      | inr ne ↦
+          let old = cp j (omega (lt, ne)) in
+          let tj : translate mo r ((lo + j) / 4096) ≡ Some (old.0, old.1) = grind (sm ((lo + j) / 4096), old.2) in
+          let apart = user_apart mo fr r (lo + j) (lo + i) old.0 f old.1 p sp (λ e2. ne (omega (e2))) tj to
+              (omega (low, lt, ne)) low in
+          ( old.0, old.1, grind (sn ((lo + j) / 4096), tj)
+          , grind (eq, old.3, byte_store_other m pa x (old.0 * 4096 + (lo + j) % 4096) apart small) ) ] )

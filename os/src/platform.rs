@@ -73,13 +73,6 @@ impl Hal for Platform {
         unsafe { (pa as *mut u8).write_volatile(value) }
     }
 
-    fn copy_to(&mut self, pa: u64, bytes: &[u8]) {
-        self.check(pa, bytes.len() as u64, 1);
-        // SAFETY: the destination is inside the frames, the source is kernel memory, and the two
-        // cannot overlap, since the frames start after the kernel image.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), pa as *mut u8, bytes.len()) }
-    }
-
     fn zero_page(&mut self, ppn: u64) {
         let pa = ppn * PAGE_SIZE;
         self.check(pa, PAGE_SIZE, PAGE_SIZE);
