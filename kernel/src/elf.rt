@@ -3,12 +3,15 @@
 
 #![dialect(Rust)]
 
-pub const PF_X: u32 = 1;
-pub const PF_W: u32 = 2;
-pub const PF_R: u32 = 4;
+ghost { from native.List use length };
+ghost { from Rattle.kernel.types use elf-Segment as Loadable };
 
-const PT_LOAD: u32 = 1;
-const EM_RISCV: u16 = 243;
+pub const PF_X: u64 = 1;
+pub const PF_W: u64 = 2;
+pub const PF_R: u64 = 4;
+
+const PT_LOAD: u64 = 1;
+const EM_RISCV: u64 = 243;
 
 /// A loadable segment: `memsz` bytes at `vaddr`, of which the first `filesz` come from the file
 /// at `offset`, and the rest are zero.
@@ -18,29 +21,36 @@ pub struct Segment {
     pub memsz: u64,
     pub offset: u64,
     pub filesz: u64,
-    pub flags: u32,
+    pub flags: u64,
 }
 
-fn byte(data: &[u8], at: u64) -> Option<u64> {
-    if at < data.len() as u64 { Some(data[at as usize] as u64) } else { None }
-}
-
-fn le(data: &[u8], at: u64, size: u64) -> Option<u64> {
+/// The `size` bytes of `data` from `at`, as a little-endian number, if they lie in `data`. The
+/// bytes are taken from the last one down, so each step puts one more below the others.
+fn le(data: &[u8], at: u64, size: u64) -> Option<u64>
+    requires { size ≤ 8 }
+    ensures { (v : ℕ) → result ≡ Some v → at + size ≤ length data.now × v ≡ specs.elf.le data.now at size }
+{
+    let end = at.checked_add(size)?;
+    if end > data.len() as u64 {
+        return None;
+    }
     let mut value: u64 = 0;
     let mut i: u64 = 0;
     while i < size {
-        value |= byte(data, at.checked_add(i)?)? << (8 * i);
+        value = value * 256 + data[(end - 1 - i) as usize] as u64;
         i += 1;
     }
     Some(value)
 }
 
 /// The entry point, if `data` is a little-endian ELF64 executable for RISC-V.
-pub fn entry(data: &[u8]) -> Option<u64> {
+pub fn entry(data: &[u8]) -> Option<u64>
+    ensures { (e : ℕ) → result ≡ Some e → specs.elf.Header data.now × e ≡ specs.elf.le data.now 24 8 }
+{
     let magic = le(data, 0, 4)?;
-    let class = byte(data, 4)?;
-    let endian = byte(data, 5)?;
-    let machine = le(data, 18, 2)? as u16;
+    let class = le(data, 4, 1)?;
+    let endian = le(data, 5, 1)?;
+    let machine = le(data, 18, 2)?;
     if magic != 0x464c_457f || class != 2 || endian != 1 || machine != EM_RISCV {
         return None;
     }
@@ -48,28 +58,30 @@ pub fn entry(data: &[u8]) -> Option<u64> {
 }
 
 /// How many program headers there are.
-pub fn segment_count(data: &[u8]) -> Option<u64> {
+pub fn segment_count(data: &[u8]) -> Option<u64>
+    ensures { (c : ℕ) → result ≡ Some c → c ≡ specs.elf.le data.now 56 2 }
+{
     le(data, 56, 2)
 }
 
 /// Program header `i`, if it is a loadable segment whose file bytes lie in `data`.
-pub fn segment(data: &[u8], i: u64) -> Option<Segment> {
+pub fn segment(data: &[u8], i: u64) -> Option<Segment>
+    ensures { (s : Loadable) → result ≡ Some s → specs.elf.SegmentAt data.now i s }
+{
     let table = le(data, 32, 8)?;
     let size = le(data, 54, 2)?;
     let at = table.checked_add(i.checked_mul(size)?)?;
-    if le(data, at, 4)? as u32 != PT_LOAD {
+    if le(data, at, 4)? != PT_LOAD {
         return None;
     }
-    let segment = Segment {
-        flags: le(data, at + 4, 4)? as u32,
-        offset: le(data, at + 8, 8)?,
-        vaddr: le(data, at + 16, 8)?,
-        filesz: le(data, at + 32, 8)?,
-        memsz: le(data, at + 40, 8)?,
-    };
-    let end = segment.offset.checked_add(segment.filesz)?;
-    if end > data.len() as u64 || segment.filesz > segment.memsz {
+    let flags = le(data, at + 4, 4)?;
+    let offset = le(data, at + 8, 8)?;
+    let vaddr = le(data, at + 16, 8)?;
+    let filesz = le(data, at + 32, 8)?;
+    let memsz = le(data, at + 40, 8)?;
+    let end = offset.checked_add(filesz)?;
+    if end > data.len() as u64 || filesz > memsz {
         return None;
     }
-    Some(segment)
+    Some(Segment { vaddr, memsz, offset, filesz, flags })
 }
