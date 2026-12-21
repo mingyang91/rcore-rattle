@@ -24,7 +24,9 @@ from Rattle.kernel.crate.needs use
     loader-fill-returns-then-perm-add-clause-local-goal, loader-fill-returns-clause-local-goal,
     loader-load-returns-then-owns-clause-fresh-goal, loader-load-returns-then-owns-clause-loaded-goal,
     loader-load-returns-clause-fresh-goal, syscall-get_time-returns-clause-step-goal,
-    syscall-trace-returns-clause-step-goal, syscall-dispatch-returns-clause-step-goal
+    syscall-trace-returns-clause-step-goal, syscall-dispatch-returns-clause-step-goal,
+    kernel-load_task-returns-else-load-clause-isolated-goal, kernel-load_task-returns-clause-isolated-goal,
+    kernel-trap-returns-clause-isolated-goal, kernel-reap-returns-clause-isolated-goal
 from Rattle.kernel.specs.Paging use
     link_top_ok, link_mid_ok, put_leaf_ok, unlink_mid_ok, unlink_top_ok, pointer, slot, store, Good, Shape,
     NoEmptyBut, PutLeaf, entry, index, leaf, t0, t1, valid, map_leaf_ok, map_mid_ok, map_top_ok, map_scarce_ok, unmap_ok, prune_both_ok,
@@ -38,8 +40,13 @@ from Rattle.kernel.specs.Space use
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 
 from Rattle.kernel.specs use exited_unless
+from Rattle.kernel.types use kernel-Task
+from Rattle.kernel.specs.Isolation use Isolated, Live, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
+from Rattle.kernel.specs.Paging use Same
+from native.List use set, replicate
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other
 from Rattle.kernel.specs.Paging use none_set
-from RattleGenerated.Prelude use Some, false, inl, inr, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use None, Some, false, true, inl, inr, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌
 
 pub ruleset default_tactic = (auto, at_set_same, at_set_other, lengths, exited_unless, none_set)
 
@@ -551,3 +558,99 @@ syscall-dispatch-returns-clause-step gen known =
   | inr r5 ↦ elim r5 [
   | inl way ↦ way.sbrk-result.ensures.step
   | inr way ↦ rw (way.end-h, way.end-frames) (step_refl _ known.args.frames.old _ _ sp le) ] ] ] ] ] ]
+
+-- The kernel's entry points keep the isolation invariant (specs/Isolation.antt).
+pub kernel-load_task-returns-else-load-clause-isolated {𝓁} : kernel-load_task-returns-else-load-clause-isolated-goal {𝓁}
+kernel-load_task-returns-else-load-clause-isolated gen known =
+  let le = known.load-image.ensures in
+  rw (known.end-k, known.send.ensures.value.0, known.send.ensures.value.1)
+    ( iso_fresh (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) known.args.k.old.frames known.borrow-load.new
+        known.args.k.old.kernel_root known.args.k.old.machine.ekernel known.args.k.old.sched.live known.args.k.old.tasks
+        known.requires.2 le.fresh
+    , le.lent )
+
+pub kernel-load_task-returns-clause-isolated {𝓁} : kernel-load_task-returns-clause-isolated-goal {𝓁}
+kernel-load_task-returns-clause-isolated gen known =
+  let le = known.load-image.ensures in
+  let img = known.in-Some.field-0 in
+  let ld = le.loaded img (grind (known.in-Some.is)) in
+  let i = known.args.i in
+  let live = known.args.k.old.sched.live in
+  let tasks = known.args.k.old.tasks in
+  let t : kernel-Task = record { root = img.root; trap_frame = img.trap_frame; heap_bottom = img.stack_top; brk = img.stack_top; calls = replicate 500 0 } in
+  let ad = iso_admit (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) known.args.k.old.frames known.borrow-load.new
+      known.args.k.old.kernel_root known.args.k.old.machine.ekernel i live tasks t known.requires.2 le.fresh (ld.0, ld.2, ld.3) ld.1 in
+  let tc = known.trap_context-ctx.ensures.value in
+  let wr = iso_trap_write (gen.H-Hal.mem known.borrow-load-2.new) (gen.H-Hal.mem known.args.h.new) known.borrow-load.new
+      known.args.k.old.kernel_root known.args.k.old.machine.ekernel i (set live i true) (set tasks i t) t ad
+      (at_set_same live i true (grind (known.ranges.k-sched-live-length, known.requires.0)))
+      (at_set_same tasks i t (grind (known.ranges.k-tasks-length, known.requires.0)))
+      (λ a ne. tc.0 a (λ e. ne (grind (e)))) in
+  rw (known.end-k, known.admit.ensures.value.2) (wr, grind (tc.1, le.lent))
+
+pub kernel-trap-returns-clause-isolated {𝓁} : kernel-trap-returns-clause-isolated-goal {𝓁}
+kernel-trap-returns-clause-isolated gen known =
+  let at = known.requires.0 in
+  let iso = known.requires.1 in
+  let c = known.args.k.old.sched.current in
+  let kr = known.args.k.old.kernel_root in
+  let ek = known.args.k.old.machine.ekernel in
+  let live = known.args.k.old.sched.live in
+  let tasks = known.args.k.old.tasks in
+  let lc : Live live c = at.3 c at.0 (λ e. grind (e, at.1)) in
+  let mid : Isolated (gen.H-Hal.mem known.match-cause.h) known.match-cause.k-frames kr ek live known.match-cause.k-tasks
+      × (gen.H-Hal.lent known.match-cause.h ≡ gen.H-Hal.lent known.args.h.old)
+      × Same (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.match-cause.h) kr =
+    elim known.match-cause.branch [
+    | inl way ↦
+        let de = way.dispatch-outcome.ensures in
+        let nt = way.borrow-dispatch-in-UserEcall.new in
+        let st = iso_step (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem way.borrow-dispatch-in-UserEcall-3.new)
+            known.args.k.old.frames way.borrow-dispatch.new kr ek c live tasks (set tasks c nt) way.element-k-tasks.value nt
+            (gen.H-Hal.lent known.args.h.old) iso lc way.element-k-tasks.is de.step
+            (at_set_same tasks c nt (grind (known.ranges.k-tasks-length, at.0))) de.task.0 de.task.1
+            (λ i ne. at_set_other tasks c i nt ne) in
+        rw (way.k-tasks-is, way.k-frames-is, way.h-is) (st.0, de.lent, st.1)
+    | inr r1 ↦ elim r1 [
+    | inl way ↦
+        rw (way.k-tasks-is, way.k-frames-is, way.h-is, way.arm_timer.ensures.value.0, way.arm_timer.ensures.value.1) (iso, refl, λ b. refl)
+    | inr r2 ↦ elim r2 [
+    | inl way ↦
+        rw (way.k-tasks-is, way.k-frames-is, way.h-is, way.send.ensures.value.0, way.send.ensures.value.1) (iso, refl, λ b. refl)
+    | inr r3 ↦ elim r3 [
+    | inl way ↦
+        rw (way.k-tasks-is, way.k-frames-is, way.h-is, way.send-in-IllegalInstruction.ensures.value.0,
+            way.send-in-IllegalInstruction.ensures.value.1) (iso, refl, λ b. refl)
+    | inr way ↦
+        rw (way.k-tasks-is, way.k-frames-is, way.h-is, way.send-in-Other.ensures.value.0, way.send-in-Other.ensures.value.1)
+          (iso, refl, λ b. refl) ] ] ] ] in
+  let fin : (gen.H-Hal.mem known.args.h.new ≡ gen.H-Hal.mem known.match-cause.h)
+      × (gen.H-Hal.lent known.args.h.new ≡ gen.H-Hal.lent known.match-cause.h) =
+    elim known.after-match-next.branch [
+    | inl way ↦ way.send-in-Shutdown.ensures.value
+    | inr way ↦ rw (way.end-h) (refl, refl) ] in
+  rw (known.end-k, known.switch-next.ensures.value.1.1, fin.0, fin.1) (mid.0, mid.1, refl, mid.2)
+
+pub kernel-reap-returns-clause-isolated {𝓁} : kernel-reap-returns-clause-isolated-goal {𝓁}
+kernel-reap-returns-clause-isolated gen _ known =
+  let iso = known.requires.3 in
+  let re = known.reap.ensures.value in
+  elim known.after-match-reap.branch [
+  | inl way ↦
+      let g = way.in-Some.field-0 in
+      let rg : known.args.k.old.sched.reaping ≡ Some g = grind (re.1, way.in-Some.is) in
+      let r3 = re.0.3 in
+      let lives : known.borrow-reap.new.live ≡ set known.args.k.old.sched.live g false = rw (rg) at r3 in
+      let rq = known.requires.2 in
+      let ready : (g < 32) × _ × Live known.args.k.old.sched.live g = rw (rg) at rq in
+      let de = way.destroy.ensures in
+      rw (known.end-k, lives, way.k-tasks-is, way.k-frames-is, de.memory, de.lent)
+        ( iso_reap (gen.H-Hal.mem known.args.h.old) known.args.k.old.frames way.borrow-destroy.new known.args.k.old.kernel_root
+            known.args.k.old.machine.ekernel g known.args.k.old.sched.live known.args.k.old.tasks way.element-k-tasks.value
+            _ iso ready.2 way.element-k-tasks.is de.freed de.pool.0 de.pool.1
+        , refl, refl, λ b. refl )
+  | inr way ↦
+      let rn : known.args.k.old.sched.reaping ≡ None = grind (re.1, way.in-None.is) in
+      let r3 = re.0.3 in
+      let lives : known.borrow-reap.new.live ≡ known.args.k.old.sched.live = rw (rn) at r3 in
+      rw (known.end-k, lives, way.k-tasks-is, way.k-frames-is, way.end-h) (iso, refl, refl, λ b. refl) ]

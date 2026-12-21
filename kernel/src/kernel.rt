@@ -15,6 +15,9 @@ use crate::syscall;
 use crate::trap::{Cause, TrapContext};
 
 ghost { from Rattle.kernel.specs use AtTrap, Handled, Picked, Reapable, LiveUnlessExited, Resumable };
+ghost { from Rattle.kernel.specs.Paging use Same };
+ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent };
+ghost { from native.List use get_elem? };
 
 /// A task's memory and accounting.
 #[derive(Clone, Copy)]
@@ -78,16 +81,20 @@ pub fn current_trap_frame(k: &Kernel) -> u64 {
     k.tasks[k.sched.current].trap_frame * PAGE_SIZE
 }
 
-fn arm_timer<H: Hal>(h: &mut H) {
+fn arm_timer<H: Hal>(h: &mut H)
+    ensures { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+{
     let now = h.time();
     h.set_timer(now + CLOCK_FREQ / TICKS_PER_SEC);
 }
 
 /// Builds the kernel's address space, loads every application into a task of its own and starts
-/// the first. Runs with paging off; the glue then switches to the kernel's address space.
+/// the first. Runs with paging off; the glue then switches to the kernel's address space. The glue
+/// calls it on `Kernel::EMPTY`, whose tasks are not live, with no TrapContext page lent.
 pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
-    requires { specs.Idle k.old.sched }
+    requires { specs.Idle k.old.sched × ((i : ℕ) → Live k.old.sched.live i → ⊥) × H-Hal.lent h.old ≡ None }
     ensures { Resumable k.new.sched result }
+    ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None }
 {
     Message::new().text(b"[kernel] Hello, world!").send(h);
     k.machine = m;
@@ -109,8 +116,13 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
 
 /// Loads application `i` into task `i` and marks it ready, or reports why it could not.
 fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize)
-    requires { i < 32 × specs.Idle k.old.sched }
+    requires {
+        i < 32 × specs.Idle k.old.sched × Inv (H-Hal.mem h.old) k.old × (Live k.old.sched.live i → ⊥)
+        × H-Hal.lent h.old ≡ None
+    }
     ensures { specs.Idle k.new.sched }
+    ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None }
+    ensures others { (j : ℕ) → j ≢ i → get_elem? k.new.sched.live j ≡ get_elem? k.old.sched.live j }
 {
     let data = h.app(i);
     let Some(image) = loader::load(h, &mut k.frames, data, &k.machine) else {
@@ -140,9 +152,14 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize)
 
 /// Handles a trap of the current task, whose TrapContext page `ctx` the glue lends in place, and
 /// names the task to run next. An exited task's memory is freed by `reap`, after this returns.
+/// The HAL's `lent` frame is that page, so no write through the HAL reaches it while `ctx` lives.
 pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cause, stval: u64) -> Next
-    requires { AtTrap k.old.sched }
+    requires { AtTrap k.old.sched × Inv (H-Hal.mem h.old) k.old × LentCurrent (H-Hal.lent h.old) k.old }
     ensures { Handled k.old.sched k.new.sched result }
+    ensures isolated {
+        Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ H-Hal.lent h.old
+        × k.new.kernel_root ≡ k.old.kernel_root × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
+    }
 {
     let current = k.sched.current;
     let outcome = match cause {
@@ -181,8 +198,12 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
 /// TrapContext page is left. `next` is what that trap returned.
 pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     ghost next: { types.sched-Next }
-    requires { Picked k.old.sched next × LiveUnlessExited k.old.sched × Reapable k.old.sched }
+    requires { Picked k.old.sched next × LiveUnlessExited k.old.sched × Reapable k.old.sched × Inv (H-Hal.mem h.old) k.old }
     ensures { Resumable k.new.sched next }
+    ensures isolated {
+        Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ H-Hal.lent h.old
+        × k.new.kernel_root ≡ k.old.kernel_root × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
+    }
 {
     if let Some(task) = sched::reap(&mut k.sched) {
         page_table::destroy(h, &mut k.frames, k.tasks[task].root);
