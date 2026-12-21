@@ -2,10 +2,12 @@
 -- and of the program headers that loading a static RISC-V executable reads.
 
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use List, ℕ, ◌*◌, ◌+◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use List, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Logic use inl, inr
 from native.List use get_or, length
 from std.Path use refl
-from Rattle.kernel.types use elf-Segment
+from Rattle.kernel.types use elf-Segment, frame-Frames
+from Rattle.kernel.specs.Space use UserByte, Space, Kept, user_kept
 
 -- The n bytes of d from at, as a little-endian number.
 pub le : List ℕ → ℕ → ℕ → ℕ
@@ -32,3 +34,22 @@ SegmentAt d i s =
   × (s.flags ≡ le d (at + 4) 4) × (s.offset ≡ le d (at + 8) 8) × (s.vaddr ≡ le d (at + 16) 8)
   × (s.filesz ≡ le d (at + 32) 8) × (s.memsz ≡ le d (at + 40) 8)
   × (s.offset + s.filesz ≤ length d) × (s.filesz ≤ s.memsz)
+
+-- A segment in user memory: below its end, the file bytes at its start, and every other byte of
+-- its pages zero.
+abbrev pub Bytes : (ℕ → ℕ) → ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Bytes m r d va off fsz msz =
+  (va + msz ≤ 2 ^ 38) × (fsz ≤ msz)
+  × ((j : ℕ) → j < fsz → UserByte m r (va + j) (get_or d (off + j) 0))
+  × ((x : ℕ) → va / 4096 ≤ x / 4096 → x / 4096 < (va + msz + 4095) / 4096 → (x < va) ⊎ (va + fsz ≤ x) → UserByte m r x 0)
+
+abbrev pub Loaded : (ℕ → ℕ) → ℕ → List ℕ → elf-Segment → Type 0
+Loaded m r d s = Bytes m r d s.vaddr s.offset s.filesz s.memsz
+
+-- The segments loaded before stay loaded while the pages mapped before keep their bytes.
+pub bytes_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) (d : List ℕ) (va off fsz msz : ℕ) → Space m fr r →
+    Kept m fr mn r → Bytes m r d va off fsz msz → Bytes mn r d va off fsz msz
+bytes_kept m mn fr r d va off fsz msz sp kept b =
+  ( b.0, b.1
+  , λ j lt. user_kept m mn fr r (va + j) _ sp kept (omega (b.0, b.1, lt)) (b.2 j lt)
+  , λ x lo hi out. user_kept m mn fr r x 0 sp kept (omega (b.0, hi)) (b.3 x lo hi out) )

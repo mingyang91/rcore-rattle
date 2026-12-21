@@ -13,7 +13,7 @@ use crate::space;
 
 ghost { from Rattle.kernel.types use loader-Image as Loaded };
 ghost { from Rattle.kernel.specs.Paging use translate, taken };
-ghost { from Rattle.kernel.specs.Space use Space, Local, Fresh, Owned, InPool, LowWrites, High, HighKernel, Outwith, Copied };
+ghost { from Rattle.kernel.specs.Space use Space, Local, Fresh, Owned, InPool, LowWrites, High, HighKernel, Outwith, Copied, Kept };
 
 /// The page of the TrapContext, TRAP_CONTEXT_BASE / 4096.
 const TRAP_PAGE: u64 = TRAP_CONTEXT_BASE / PAGE_SIZE;
@@ -135,11 +135,17 @@ fn map_segments<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8]) 
 /// Maps one loadable segment, each page to a fresh frame, and copies its file bytes. Returns the
 /// page after it, which lies in user memory.
 fn map_segment<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8], segment: &elf::Segment) -> Option<u64>
-    requires { Space (H-Hal.mem h.old) frames.old root × H-Hal.lent h.old ≡ None }
+    requires {
+        Space (H-Hal.mem h.old) frames.old root × H-Hal.lent h.old ≡ None × segment.now.filesz ≤ segment.now.memsz
+    }
     ensures lent { H-Hal.lent h.new ≡ None }
     ensures local { Local (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root }
     ensures bound { (e : ℕ) → result ≡ Some e → e ≤ 2 ^ 26 }
     ensures high { (e : ℕ) → result ≡ Some e → High (H-Hal.mem h.old) (H-Hal.mem h.new) root }
+    ensures loaded {
+        (e : ℕ) → result ≡ Some e →
+            specs.elf.Loaded (H-Hal.mem h.new) root data.now segment.now × Kept (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) root
+    }
 {
     if segment.vaddr >= USER_END || segment.memsz >= USER_END {
         return None;
