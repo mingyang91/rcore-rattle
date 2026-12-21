@@ -32,7 +32,8 @@ from Rattle.kernel.crate.needs use
     kernel-trap-returns-clause-isolated-goal, kernel-reap-returns-clause-isolated-goal,
     kernel-load_task-returns-else-load-clause-initial-goal, kernel-load_task-returns-clause-initial-goal,
     kernel-trap-returns-clause-entry-goal, kernel-load_task-returns-clause-start-goal, space-identity-loop-vpn-preserved-goal,
-    space-kernel_space-returns-clause-mapped-goal, kernel-trap-returns-clause-others-goal
+    space-kernel_space-returns-clause-mapped-goal, loader-fill-returns-clause-trampoline-goal,
+    kernel-trap-dispatch-outcome-requires-goal, kernel-trap-returns-clause-others-goal
 from Rattle.kernel.specs.Paging use
     link_top_ok, link_mid_ok, put_leaf_ok, unlink_mid_ok, unlink_top_ok, pointer, slot, store, Good, Shape,
     NoEmptyBut, PutLeaf, entry, index, leaf, t0, t1, valid, map_leaf_ok, map_mid_ok, map_top_ok, map_scarce_ok, unmap_ok, prune_both_ok,
@@ -48,7 +49,7 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 
 from Rattle.kernel.specs use exited_unless
 from Rattle.kernel.types use kernel-Task
-from Rattle.kernel.specs.Isolation use Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
+from Rattle.kernel.specs.Isolation use home_lent, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
 from Rattle.kernel.specs.Paging use Same, octet, octet_first, octet_next, store_byte
 from native.List use length, get_elem?, length-set, get_or, get_elem?-eq-get_or, length-replicate
 from Rattle.kernel.specs.Elf use le_zero, le_step, segment_same, bytes_kept
@@ -554,6 +555,23 @@ loader-fill-returns-clause-nouser gen known hk top tf _ =
   rw (known.translate-frame.ensures.memory)
     (high_kernel_fill m3 m4 r 4503599627370494 known.floor-3.result (1 + 2) known.map_fresh-2.result hk3 p2.2 p2.3 p2.4 omega)
 
+-- fill: the pages mapped after the trampoline's lie below it, so its translation stays.
+pub loader-fill-returns-clause-trampoline {𝓁} : loader-fill-returns-clause-trampoline-goal {𝓁}
+loader-fill-returns-clause-trampoline gen known top tf _ =
+  let r = known.args.root in
+  let m1 = gen.H-Hal.mem known.borrow-map_trampoline-2.new in
+  let m2 = gen.H-Hal.mem known.borrow-map_segments.new in
+  let m3 = gen.H-Hal.mem known.borrow-map_fresh.new in
+  let m4 = gen.H-Hal.mem known.borrow-map_fresh-3.new in
+  let up : 2 ^ 26 ≤ 4503599627370495 % 2 ^ 27 = omega in
+  let t1 = (known.map_trampoline.ensures.trampoline known.requires.0.0 known.if-not-map_trampoline.is).0 in
+  let h12 = known.map_segments-end_vpn.ensures.high known.in_ok-end_vpn.field-0 (grind (known.in_ok-end_vpn.is)) in
+  let h23 = high_of m2 m3 r known.floor.result known.floor-2.result known.map_fresh.ensures.post.2
+      (grind (known.floor-2.ensures.value, known.if-stack_top-gt274877906944.is)) in
+  let o34 = known.map_fresh-2.ensures.post.2 4503599627370495
+      (λ w. absurd (omega (w.1, w.2, w.3, known.floor-3.ensures.value))) in
+  rw (known.translate-frame.ensures.memory) (grind (o34, h23 4503599627370495 up, h12 4503599627370495 up, t1))
+
 -- map_segment: the file bytes are copied, the rest of the fresh pages is zero, and the pages
 -- mapped before keep their bytes.
 pub loader-map_segment-returns-clause-loaded {𝓁} : loader-map_segment-returns-clause-loaded-goal {𝓁}
@@ -709,7 +727,8 @@ loader-load-returns-then-owns-clause-loaded gen known =
     , known.fill.ensures.nouser (high_kernel_none (gen.H-Hal.mem known.borrow-new_root-2.new) known.in_ok-root.field-0 got.1)
         known.in-Some.field-0.0 known.in-Some.field-0.1 (grind (known.in-Some.is))
     , hd.0, hd.1
-    , known.fill.ensures.segments known.in-Some.field-0.0 known.in-Some.field-0.1 (grind (known.in-Some.is)) )
+    , known.fill.ensures.segments known.in-Some.field-0.0 known.in-Some.field-0.1 (grind (known.in-Some.is))
+    , known.fill.ensures.trampoline known.in-Some.field-0.0 known.in-Some.field-0.1 (grind (known.in-Some.is)) )
 
 pub loader-load-returns-clause-fresh {𝓁} : loader-load-returns-clause-fresh-goal {𝓁}
 loader-load-returns-clause-fresh gen known =
@@ -773,7 +792,7 @@ kernel-load_task-returns-else-load-clause-isolated gen known =
   let le = known.load-image.ensures in
   rw (known.end-k, known.send.ensures.value.0, known.send.ensures.value.1)
     ( iso_fresh (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) known.args.k.old.frames known.borrow-load.new
-        known.args.k.old.kernel_root known.args.k.old.machine.ekernel known.args.k.old.sched.live known.args.k.old.tasks
+        known.args.k.old.kernel_root known.args.k.old.machine known.args.k.old.sched.live known.args.k.old.tasks
         known.requires.2 le.fresh
     , le.lent )
 
@@ -787,10 +806,10 @@ kernel-load_task-returns-clause-isolated gen known =
   let tasks = known.args.k.old.tasks in
   let t : kernel-Task = record { root = img.root; trap_frame = img.trap_frame; heap_bottom = img.stack_top; brk = img.stack_top; calls = replicate 500 0 } in
   let ad = iso_admit (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) known.args.k.old.frames known.borrow-load.new
-      known.args.k.old.kernel_root known.args.k.old.machine.ekernel i live tasks t known.requires.2 le.fresh (ld.0, ld.2, ld.3, ld.4) ld.1 in
+      known.args.k.old.kernel_root known.args.k.old.machine i live tasks t known.requires.2 le.fresh (ld.0, ld.2, ld.3, ld.4, ld.8) ld.1 in
   let tc = known.trap_context-ctx.ensures.value in
   let wr = iso_trap_write (gen.H-Hal.mem known.borrow-load-2.new) (gen.H-Hal.mem known.args.h.new) known.borrow-load.new
-      known.args.k.old.kernel_root known.args.k.old.machine.ekernel i (set live i true) (set tasks i t) t ad
+      known.args.k.old.kernel_root known.args.k.old.machine i (set live i true) (set tasks i t) t ad
       (at_set_same live i true (grind (known.ranges.k-sched-live-length, known.requires.0)))
       (at_set_same tasks i t (grind (known.ranges.k-tasks-length, known.requires.0)))
       (λ a ne. tc.0 a (λ e. ne (grind (e)))) in
@@ -803,7 +822,7 @@ kernel-load_task-returns-else-load-clause-initial gen known =
   let k = known.args.k.old in
   rw (known.end-k, known.send.ensures.value.0)
     ( saved_fresh (Is k.machine.user_sstatus) (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new)
-        k.frames known.borrow-load.new k.kernel_root k.machine.ekernel k.machine.kernel_stack_top k.machine.trap_handler
+        k.frames known.borrow-load.new k.kernel_root k.machine k.machine.kernel_stack_top k.machine.trap_handler
         k.sched.live k.tasks known.requires.2 known.requires.5 known.load-image.ensures.fresh
     , refl, refl )
 
@@ -818,14 +837,14 @@ kernel-load_task-returns-clause-initial gen known =
   let ok = Is k.machine.user_sstatus in
   let m1 = gen.H-Hal.mem known.borrow-load-2.new in
   let m2 = gen.H-Hal.mem known.args.h.new in
-  let s1 = saved_fresh ok (gen.H-Hal.mem known.args.h.old) m1 k.frames known.borrow-load.new k.kernel_root k.machine.ekernel
+  let s1 = saved_fresh ok (gen.H-Hal.mem known.args.h.old) m1 k.frames known.borrow-load.new k.kernel_root k.machine
       k.machine.kernel_stack_top k.machine.trap_handler k.sched.live k.tasks known.requires.2 known.requires.5 le.fresh in
   let tc = known.trap_context-ctx.ensures.value in
   let ec = known.end-ctx in
   let cur : Saved ok m2 k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler t.trap_frame =
     ( grind (tc.2, ec), grind (tc.3, ec, known.token-kernel_satp.ensures.value), grind (tc.4, ec), grind (tc.5, ec) ) in
   rw (known.end-k, known.admit.ensures.value.2)
-    ( saved_admit ok (gen.H-Hal.mem known.args.h.old) m1 m2 k.frames k.kernel_root k.machine.ekernel k.machine.kernel_stack_top
+    ( saved_admit ok (gen.H-Hal.mem known.args.h.old) m1 m2 k.frames k.kernel_root k.machine k.machine.kernel_stack_top
         k.machine.trap_handler i k.sched.live k.tasks t known.requires.2 s1
         (ld.1 img.trap_frame (inr (4503599627370494, 3, ld.2, ld.3)))
         (λ a ne. tc.0 a (λ e. ne (grind (e))))
@@ -844,6 +863,16 @@ kernel-load_task-returns-clause-start gen known _ t ti =
     let e = rw (known.end-k) at ti in (grind (e, at_set_same known.args.k.old.tasks known.args.i _ (grind (known.ranges.k-tasks-length, known.requires.0))), grind (e, at_set_same known.args.k.old.tasks known.args.i _ (grind (known.ranges.k-tasks-length, known.requires.0)))) in
   grind (tt.0, tt.1, xs, x2)
 
+-- trap: the current task's space is a space, and the lent frame is its TrapContext page.
+pub kernel-trap-dispatch-outcome-requires {𝓁} : kernel-trap-dispatch-outcome-requires-goal {𝓁}
+kernel-trap-dispatch-outcome-requires gen known =
+  let at = known.requires.0 in
+  let c = known.args.k.old.sched.current in
+  let t = known.element-k-tasks.value in
+  let lc : Live known.args.k.old.sched.live c = at.3 c at.0 (λ e. grind (e, at.1)) in
+  let home = (known.requires.1.2 c t lc known.element-k-tasks.is).0 in
+  (home.0, rw (known.requires.2 t known.element-k-tasks.is) (home_lent (gen.H-Hal.mem known.args.h.old) known.args.k.old.frames known.args.k.old.machine t home))
+
 -- trap: whatever the current task's page then holds, if it saves the kernel's fields, the memory
 -- is isolated and every live task's page is saved.
 pub kernel-trap-returns-clause-entry {𝓁} : kernel-trap-returns-clause-entry-goal {𝓁}
@@ -853,7 +882,7 @@ kernel-trap-returns-clause-entry gen known t tc m agree cur =
   let k = known.args.k.old in
   let c = k.sched.current in
   let kr = k.kernel_root in
-  let ek = k.machine.ekernel in
+  let ek = k.machine in
   let ks = k.machine.kernel_stack_top in
   let kh = k.machine.trap_handler in
   let live = k.sched.live in
@@ -917,7 +946,7 @@ kernel-trap-returns-clause-isolated gen known =
   let iso = known.requires.1 in
   let c = known.args.k.old.sched.current in
   let kr = known.args.k.old.kernel_root in
-  let ek = known.args.k.old.machine.ekernel in
+  let ek = known.args.k.old.machine in
   let live = known.args.k.old.sched.live in
   let tasks = known.args.k.old.tasks in
   let lc : Live live c = at.3 c at.0 (λ e. grind (e, at.1)) in
@@ -966,7 +995,7 @@ kernel-trap-returns-clause-others gen known i u ne li ui =
         let de = way.dispatch-outcome.ensures in
         let nt = way.borrow-dispatch-in-UserEcall.new in
         let st = iso_step mo (gen.H-Hal.mem way.borrow-dispatch-in-UserEcall-3.new)
-            known.args.k.old.frames way.borrow-dispatch.new known.args.k.old.kernel_root known.args.k.old.machine.ekernel c
+            known.args.k.old.frames way.borrow-dispatch.new known.args.k.old.kernel_root known.args.k.old.machine c
             known.args.k.old.sched.live tasks (set tasks c nt) way.element-k-tasks.value nt
             (gen.H-Hal.lent known.args.h.old) known.requires.1 (at.3 c at.0 (λ e. grind (e, at.1))) way.element-k-tasks.is de.step
             (at_set_same tasks c nt (grind (known.ranges.k-tasks-length, at.0))) de.task.0 de.task.1
@@ -1000,7 +1029,7 @@ kernel-reap-returns-clause-isolated gen _ known =
       let de = way.destroy.ensures in
       rw (known.end-k, lives, way.k-tasks-is, way.k-frames-is, de.memory, de.lent)
         ( iso_reap (gen.H-Hal.mem known.args.h.old) known.args.k.old.frames way.borrow-destroy.new known.args.k.old.kernel_root
-            known.args.k.old.machine.ekernel g known.args.k.old.sched.live known.args.k.old.tasks way.element-k-tasks.value
+            known.args.k.old.machine g known.args.k.old.sched.live known.args.k.old.tasks way.element-k-tasks.value
             _ iso ready.2 way.element-k-tasks.is de.freed de.pool.0 de.pool.1
         , refl, refl, λ b. refl, refl )
   | inr way ↦
