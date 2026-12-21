@@ -7,7 +7,7 @@ use crate::config::{PAGE_SIZE, MEMORY_END, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_E
 use crate::elf;
 use crate::frame::Frames;
 use crate::hal::{Hal, Machine};
-use crate::page_table::{self, R, U, W, X};
+use crate::page_table::{self, PERM_R as R, PERM_U as U, PERM_W as W, PERM_X as X};
 
 fn floor(va: u64) -> u64 {
     va / PAGE_SIZE
@@ -58,8 +58,8 @@ pub fn map_fresh<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, start: u64, 
 pub fn unmap_fresh<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, start: u64, end: u64) {
     let mut vpn = start;
     while vpn < end {
-        if let Some(leaf) = page_table::unmap(h, frames, root, vpn) {
-            frames.free(page_table::ppn_of(leaf));
+        if let Some((ppn, _)) = page_table::unmap(h, frames, root, vpn) {
+            frames.free(ppn);
         }
         vpn += 1;
     }
@@ -98,7 +98,7 @@ fn copy_segment<H: Hal>(h: &mut H, root: u64, data: &[u8], segment: &elf::Segmen
     let mut done: u64 = 0;
     while done < segment.filesz {
         let va = segment.vaddr + done;
-        let Some(leaf) = page_table::translate(h, root, floor(va)) else {
+        let Some((ppn, _)) = page_table::translate(h, root, floor(va)) else {
             return false;
         };
         let in_page = va % PAGE_SIZE;
@@ -106,7 +106,7 @@ fn copy_segment<H: Hal>(h: &mut H, root: u64, data: &[u8], segment: &elf::Segmen
         let left = segment.filesz - done;
         let n = if left < room { left } else { room };
         let from = (segment.offset + done) as usize;
-        h.copy_to(page_table::ppn_of(leaf) * PAGE_SIZE + in_page, &data[from..from + n as usize]);
+        h.copy_to(ppn * PAGE_SIZE + in_page, &data[from..from + n as usize]);
         done += n;
     }
     true
@@ -153,7 +153,7 @@ pub fn load<H: Hal>(h: &mut H, frames: &mut Frames, data: &[u8], m: &Machine) ->
         && map_fresh(h, frames, root, floor(stack_bottom), floor(stack_top), R | W | U)
         && map_fresh(h, frames, root, floor(TRAP_CONTEXT_BASE), floor(TRAMPOLINE), R | W);
     let trap_frame = match page_table::translate(h, root, floor(TRAP_CONTEXT_BASE)) {
-        Some(leaf) if ok => page_table::ppn_of(leaf),
+        Some((ppn, _)) if ok => ppn,
         _ => {
             page_table::destroy(h, frames, root);
             return None;
@@ -168,11 +168,11 @@ pub fn user_pa<H: Hal>(h: &mut H, root: u64, va: u64, need: u64) -> Option<u64> 
     if va >= USER_END {
         return None;
     }
-    let leaf = page_table::translate(h, root, floor(va))?;
-    if leaf & U == 0 || leaf & need != need {
+    let (ppn, perm) = page_table::translate(h, root, floor(va))?;
+    if perm & U == 0 || perm & need != need {
         return None;
     }
-    Some(page_table::ppn_of(leaf) * PAGE_SIZE + va % PAGE_SIZE)
+    Some(ppn * PAGE_SIZE + va % PAGE_SIZE)
 }
 
 /// Writes `bytes` to user memory from `va`; false, having written a prefix, if a page is not
@@ -212,7 +212,7 @@ pub fn print_user<H: Hal>(h: &mut H, root: u64, va: u64, len: u64) -> bool {
 }
 
 /// Maps the pages of [start, start + len) to fresh frames with the permissions `prot` (bit 0 R,
-/// bit 1 W, bit 2 X), for user mode. Refuses a misaligned start, other bits, no permission, a page
+/// bit 1 W, bit 2 X, as page_table's PERM_R, PERM_W and PERM_X), for user mode. Refuses a misaligned start, other bits, no permission, a page
 /// that is mapped already, or a range past user memory.
 pub fn mmap<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, start: u64, len: u64, prot: u64) -> bool {
     if prot & !7 != 0 || prot & 7 == 0 || start % PAGE_SIZE != 0 {
@@ -231,7 +231,7 @@ pub fn mmap<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, start: u64, len: 
         }
         vpn += 1;
     }
-    map_fresh(h, frames, root, floor(start), ceil(end), (prot << 1) | U)
+    map_fresh(h, frames, root, floor(start), ceil(end), prot | U)
 }
 
 /// Unmaps the pages of [start, start + len) and frees their frames. Refuses a misaligned start or
@@ -249,7 +249,7 @@ pub fn munmap<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, start: u64, len
     let mut vpn = floor(start);
     while vpn < floor(end) {
         match page_table::translate(h, root, vpn) {
-            Some(leaf) if leaf & U != 0 => {}
+            Some((_, perm)) if perm & U != 0 => {}
             _ => return false,
         }
         vpn += 1;

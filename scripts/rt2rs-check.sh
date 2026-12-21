@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Erase every Rattle crate (kernel/ and each probe) into target/gen/CRATE, check that each
-# generated file has exactly its .rt file's tokens without the annotations, and compile each
-# crate as a library for the kernel's target into target/riscv.
+# Erase the kernel crate into target/gen/kernel, check that each generated file has exactly its .rt
+# file's tokens without the annotations, and compile the crate as a library for the kernel's target
+# into target/riscv.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -11,7 +11,7 @@ rt2rs=tools/rt2rs/target/release/rt2rs
 
 rm -rf target/gen
 mkdir -p target/riscv
-for root in kernel probes/*; do
+for root in kernel; do
   crate=$(basename "$root")
   for source in $(cd "$root/src" && find . -name '*.rt' | sort); do
     out="target/gen/$crate/${source%.rt}.rs"

@@ -6,10 +6,11 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, None, Option, Some, cond, eqb, false, leb, ltb, min, not, true, ℕ, ⊤,
-    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌↔◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, replicate
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from std.Logic use inl, inr
-from std.Path use refl, sym
+from std.Path use refl, subst, sym
 from Rattle.kernel.types use frame-Frames
 
 -- Memory: the u64 at each 8-aligned physical address, little-endian like RISC-V.
@@ -38,6 +39,17 @@ taken fr f = cond (leb fr.base f && ltb f (fr.base + min fr.count 32768))
 
 abbrev pub Exhausted : frame-Frames → Type 0
 Exhausted fr = (f : ℕ) → fr.base ≤ f → f < fr.base + min fr.count 32768 → taken fr f ≡ true
+
+-- At most one frame of the allocator is free.
+abbrev pub Scarce : frame-Frames → Type 0
+Scarce fr = (f f' : ℕ) → fr.base ≤ f → f < fr.base + min fr.count 32768 → fr.base ≤ f' → f' < fr.base + min fr.count 32768 →
+  taken fr f ≡ false → taken fr f' ≡ false → f ≡ f'
+
+-- The allocator handed out the free frame g and zeroed it.
+abbrev pub Took : frame-Frames → frame-Frames → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
+Took fo fn mo mn g =
+  (g < 2 ^ 44) × (taken fo g ≡ false) × (taken fn g ≡ true)
+  × ((f : ℕ) → f ≢ g → taken fn f ≡ taken fo f) × (mn ≡ clear mo g)
 
 abbrev pub SameTaken : frame-Frames → frame-Frames → Type 0
 SameTaken old new = (f : ℕ) → taken new f ≡ taken old f
@@ -132,12 +144,40 @@ Shape mem root =
   × ((i j f : ℕ) → i < 512 → j < 512 → t1 mem root i ≡ Some f →
        valid (entry mem f j) ≡ true → leaf (entry mem f j) ≡ false)
 
--- Every table below the root has a valid entry: unmap frees a table as soon as it is empty.
-abbrev pub NoEmpty : (ℕ → ℕ) → ℕ → Type 0
-NoEmpty mem root =
-  ((i f : ℕ) → i < 512 → t1 mem root i ≡ Some f → (j : ℕ) × (j < 512) × (valid (entry mem f j) ≡ true))
+-- Frame f holds no valid entry.
+abbrev pub Empty : (ℕ → ℕ) → ℕ → Type 0
+Empty mem f = (j : ℕ) → j < 512 → valid (entry mem f j) ≡ false
+
+-- Frame f is no table of the tree and holds no valid entry: it can be linked in as a new table.
+abbrev pub Loose : (ℕ → ℕ) → ℕ → ℕ → Type 0
+Loose mem root f = (IsTable mem root f → ⊥) × Empty mem f × (f < 2 ^ 44)
+
+-- Every table below the root but `e` has a valid entry.
+abbrev pub NoEmptyBut : (ℕ → ℕ) → ℕ → ℕ → Type 0
+NoEmptyBut mem root e =
+  ((i f : ℕ) → i < 512 → t1 mem root i ≡ Some f → (f ≡ e) ⊎ ((j : ℕ) × (j < 512) × (valid (entry mem f j) ≡ true)))
   × ((i j f : ℕ) → i < 512 → j < 512 → t0 mem root i j ≡ Some f →
-       (k : ℕ) × (k < 512) × (valid (entry mem f k) ≡ true))
+       (f ≡ e) ⊎ ((k : ℕ) × (k < 512) × (valid (entry mem f k) ≡ true)))
+
+-- Every table below the root has a valid entry: unmap frees a table as soon as it is empty. The
+-- root is never a table below itself, so it stands for "no exception".
+abbrev pub NoEmpty : (ℕ → ℕ) → ℕ → Type 0
+NoEmpty mem root = NoEmptyBut mem root root
+
+-- Only the slots of frame x differ between the two memories.
+abbrev pub OnlyFrame : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
+OnlyFrame mo mn x = (f j : ℕ) → j < 512 → f ≢ x → entry mn f j ≡ entry mo f j
+
+-- The tables of the new tree are the old ones and `f`.
+abbrev pub Gains : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Gains mo mn root f = (g : ℕ) → IsTable mn root g ↔ (IsTable mo root g ⊎ (g ≡ f))
+
+-- The tables of the new tree are the old ones but `f`, which was one.
+abbrev pub Loses : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Loses mo mn root f = IsTable mo root f × ((g : ℕ) → IsTable mn root g ↔ (IsTable mo root g × (g ≢ f)))
+
+abbrev pub SameTables : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
+SameTables mo mn root = (g : ℕ) → IsTable mn root g ↔ IsTable mo root g
 
 -- Every table of the tree is a frame that the allocator handed out.
 abbrev pub Covered : (ℕ → ℕ) → frame-Frames → ℕ → Type 0
@@ -163,22 +203,27 @@ Others mo mn root vpn = (b : ℕ) → b % 2 ^ 27 ≢ vpn % 2 ^ 27 → translate 
 abbrev pub Same : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
 Same mo mn root = (b : ℕ) → translate mn root b ≡ translate mo root b
 
+-- What freeing the tables that an unmap left empty does: the tree is good again, and no
+-- translation changes.
+abbrev pub Pruned : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → Type 0
+Pruned mo fo mn fn root = Good mn fn root × Tracked mo fo mn fn root × Same mo mn root
+
 -- Arguments that map refuses: a PPN past Sv39's 44 bits, or permissions that are no leaf's.
 abbrev pub BadLeaf : ℕ → ℕ → Type 0
 BadLeaf p r = (2 ^ 44 ≤ p) ⊎ ((16 ≤ r) ⊎ (r % 8 ≡ 0))
 
--- What map does to a good tree: on success the page `vpn` translates to `p` with permissions `r`;
--- on failure nothing changes, and the page was mapped, no frame was free, or the arguments were
--- bad. The tree stays good, and no other page's translation changes.
+-- What map does to a good tree: on success the page `vpn` was not mapped and now translates to `p`
+-- with permissions `r`; on failure no translation and no frame of the allocator changes, and the page was mapped, at
+-- most one frame was free, or the arguments were bad. The tree stays good, and no other page's translation changes.
 abbrev pub Mapped : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → ℕ → ℕ → Bool → Type 0
 Mapped mo fo mn fn root vpn p r ok =
   Good mn fn root
   × Tracked mo fo mn fn root
   × Others mo mn root vpn
-  × (ok ≡ true → translate mn root vpn ≡ Some (p, r))
+  × (ok ≡ true → translate mn root vpn ≡ Some (p, r) × translate mo root vpn ≡ None)
   × (ok ≡ false →
        Same mo mn root × SameTaken fo fn
-       × ((translate mo root vpn ≢ None) ⊎ (Exhausted fn ⊎ BadLeaf p r)))
+       × ((translate mo root vpn ≢ None) ⊎ (Scarce fn ⊎ BadLeaf p r)))
 
 -- What unmap does to a good tree: it returns the page's old translation and removes it. The tree
 -- stays good, so a table that the removal left empty is freed, and no other translation changes.
@@ -189,3 +234,946 @@ Unmapped mo fo mn fn root vpn result =
   × Others mo mn root vpn
   × (result ≡ translate mo root vpn)
   × (translate mn root vpn ≡ None)
+
+-- Lemmas. First, one write to a slot changes no other slot.
+
+pub option_split : (o : Option ℕ) → (o ≡ None) ⊎ ((x : ℕ) × (o ≡ Some x))
+option_split None = inl refl
+option_split (Some x) = inr (x, refl)
+
+pub slot_apart : (f j f' j' : ℕ) → j < 512 → j' < 512 → (f ≢ f') ⊎ (j ≢ j') → slot f j ≢ slot f' j'
+slot_apart f j f' j' a b apart = λ e. elim apart [
+  | inl other ↦ other (omega (e, a, b))
+  | inr other ↦ other (omega (e, a, b)) ]
+
+pub entry_other : (mem : ℕ → ℕ) (f j f' j' v : ℕ) → j < 512 → j' < 512 → (f ≢ f') ⊎ (j ≢ j') →
+    entry (store mem (slot f' j') v) f j ≡ entry mem f j
+entry_other mem f j f' j' v a b apart = grind (slot_apart f j f' j' a b apart)
+
+pub entry_same : (mem : ℕ → ℕ) (f j v : ℕ) → entry (store mem (slot f j) v) f j ≡ v
+entry_same mem f j v = grind
+
+pub next_pointer : (f : ℕ) → f < 2 ^ 44 → next (pointer f) ≡ Some f
+next_pointer f below = grind
+
+pub leaf_pointer : (f : ℕ) → leaf (pointer f) ≡ false
+leaf_pointer f = grind
+
+pub index_below : (l b : ℕ) → index l b < 512
+index_below l b = omega
+
+pub next_invalid : (pte : ℕ) → valid pte ≡ false → next pte ≡ None
+next_invalid pte invalid = grind
+
+-- A write to slot i of the root changes no other level-2 slot, and nothing below another slot.
+
+pub root_t1 : (mo : ℕ → ℕ) (root i v i' : ℕ) → i < 512 → i' < 512 → i' ≢ i →
+    t1 (store mo (slot root i) v) root i' ≡ t1 mo root i'
+root_t1 mo root i v i' hi hi' apart = grind (entry_other mo root i' root i v hi' hi (inr apart))
+
+pub root_down : (mo : ℕ → ℕ) (root i v x j : ℕ) → i < 512 → j < 512 → x ≢ root →
+    down (store mo (slot root i) v) x j ≡ down mo x j
+root_down mo root i v x j hi hj apart = grind (entry_other mo x j root i v hj hi (inl apart))
+
+pub root_t0 : (mo : ℕ → ℕ) (root i v i' j' : ℕ) → Shape mo root → i < 512 → i' < 512 → j' < 512 → i' ≢ i →
+    t0 (store mo (slot root i) v) root i' j' ≡ t0 mo root i' j'
+root_t0 mo root i v i' j' shape hi hi' hj' apart =
+  let same1 : t1 (store mo (slot root i) v) root i' ≡ t1 mo root i' = root_t1 mo root i v i' hi hi' apart in
+  elim (option_split (t1 mo root i')) [
+  | inl none ↦ grind (same1, none)
+  | inr found ↦ grind (same1, found.1, root_down mo root i v found.0 j' hi hj' (shape.3 i' found.0 hi' found.1)) ]
+
+pub root_walk : (mo : ℕ → ℕ) (root i v i' j' k' : ℕ) → Shape mo root → i < 512 → i' < 512 → j' < 512 → k' < 512 →
+    i' ≢ i → walk (store mo (slot root i) v) root i' j' k' ≡ walk mo root i' j' k'
+root_walk mo root i v i' j' k' shape hi hi' hj' hk' apart =
+  let same0 : t0 (store mo (slot root i) v) root i' j' ≡ t0 mo root i' j' = root_t0 mo root i v i' j' shape hi hi' hj' apart in
+  elim (option_split (t0 mo root i' j')) [
+  | inl none ↦ grind (same0, none)
+  | inr found ↦ grind (same0, found.1, entry_other mo found.0 k' root i v hk' hi (inl (shape.4 i' j' found.0 hi' hj' found.1))) ]
+
+-- Every walk is a translation, so equal walks make equal translations.
+pub walks_same : (mo mn : ℕ → ℕ) (root : ℕ) →
+    ((i j k : ℕ) → i < 512 → j < 512 → k < 512 → walk mn root i j k ≡ walk mo root i j k) → Same mo mn root
+walks_same mo mn root same = λ b. same (index 2 b) (index 1 b) (index 0 b) (index_below 2 b) (index_below 1 b) (index_below 0 b)
+
+-- Linking an empty table that is no table of the tree under an invalid slot of the root.
+abbrev pub LinkedTop : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+LinkedTop mo mn root i f =
+  Shape mn root × NoEmptyBut mn root f × Same mo mn root × Gains mo mn root f
+  × (t1 mn root i ≡ Some f) × OnlyFrame mo mn root
+
+pub link_top_ok : (mo : ℕ → ℕ) (root i f : ℕ) → i < 512 → Shape mo root → NoEmpty mo root →
+    valid (entry mo root i) ≡ false → Loose mo root f → LinkedTop mo (store mo (slot root i) (pointer f)) root i f
+link_top_ok mo root i f hi shape ne invalid loose =
+  let froot : f ≢ root = λ e. loose.0 (inl e) in
+  let new_i : t1 (store mo (slot root i) (pointer f)) root i ≡ Some f =
+    grind (entry_same mo root i (pointer f), next_pointer f loose.2) in
+  let old_i : t1 mo root i ≡ None = next_invalid (entry mo root i) invalid in
+  let t1o : (a : ℕ) → a < 512 → a ≢ i → t1 (store mo (slot root i) (pointer f)) root a ≡ t1 mo root a =
+    λ a ha an. root_t1 mo root i (pointer f) a hi ha an in
+  let t0o : (a c : ℕ) → a < 512 → c < 512 → a ≢ i → t0 (store mo (slot root i) (pointer f)) root a c ≡ t0 mo root a c =
+    λ a c ha hc an. root_t0 mo root i (pointer f) a c shape hi ha hc an in
+  let t0i : (c : ℕ) → c < 512 → t0 (store mo (slot root i) (pointer f)) root i c ≡ None =
+    λ c hc. grind (new_i, root_down mo root i (pointer f) f c hi hc froot, next_invalid (entry mo f c) (loose.1 c hc)) in
+  let not_i : (a c x : ℕ) → c < 512 → t0 (store mo (slot root i) (pointer f)) root a c ≡ Some x → a ≢ i =
+    λ a c x hc found e. grind (t0i c hc, found, e) in
+  ( ( shape.0
+    , λ a b x ha hb ea eb. elim (same_or_not a i) [
+      | inl ai ↦ elim (same_or_not b i) [
+        | inl bi ↦ grind (ai, bi)
+        | inr bn ↦ absurd (loose.0 (inr (inl (b, hb, grind (t1o b hb bn, eb, ea, ai, new_i))))) ]
+      | inr an ↦ elim (same_or_not b i) [
+        | inl bi ↦ absurd (loose.0 (inr (inl (a, ha, grind (t1o a ha an, ea, eb, bi, new_i)))))
+        | inr bn ↦ shape.1 a b x ha hb (grind (t1o a ha an, ea)) (grind (t1o b hb bn, eb)) ] ]
+    , λ a c b d x ha hc hb hd ea eb.
+        shape.2 a c b d x ha hc hb hd
+          (grind (t0o a c ha hc (not_i a c x hc ea), ea)) (grind (t0o b d hb hd (not_i b d x hd eb), eb))
+    , λ a x ha ea. elim (same_or_not a i) [
+      | inl ai ↦ λ e. froot (grind (ai, ea, new_i, e))
+      | inr an ↦ shape.3 a x ha (grind (t1o a ha an, ea)) ]
+    , λ a c x ha hc ea. shape.4 a c x ha hc (grind (t0o a c ha hc (not_i a c x hc ea), ea))
+    , λ a b d x ha hb hd ea eb.
+        let old0 : t0 mo root b d ≡ Some x = grind (t0o b d hb hd (not_i b d x hd eb), eb) in
+        elim (same_or_not a i) [
+        | inl ai ↦ loose.0 (inr (inr (b, d, hb, hd, grind (old0, ea, ai, new_i))))
+        | inr an ↦ shape.5 a b d x ha hb hd (grind (t1o a ha an, ea)) old0 ]
+    , λ a ha valid_a. elim (same_or_not a i) [
+      | inl ai ↦ grind (ai, entry_same mo root i (pointer f), leaf_pointer f)
+      | inr an ↦
+          let same : entry (store mo (slot root i) (pointer f)) root a ≡ entry mo root a =
+            entry_other mo root a root i (pointer f) ha hi (inr an) in
+          grind (same, shape.6 a ha (grind (same, valid_a))) ]
+    , λ a c x ha hc ea valid_c. elim (same_or_not a i) [
+      | inl ai ↦
+          let xf : x ≡ f = grind (ai, ea, new_i) in
+          absurd (grind (xf, valid_c, entry_other mo f c root i (pointer f) hc hi (inl froot), loose.1 c hc))
+      | inr an ↦
+          let old1 : t1 mo root a ≡ Some x = grind (t1o a ha an, ea) in
+          let same : entry (store mo (slot root i) (pointer f)) x c ≡ entry mo x c =
+            entry_other mo x c root i (pointer f) hc hi (inl (shape.3 a x ha old1)) in
+          grind (same, shape.7 a c x ha hc old1 (grind (same, valid_c))) ] )
+  , ( λ a x ha ea. elim (same_or_not a i) [
+      | inl ai ↦ inl (grind (ai, ea, new_i))
+      | inr an ↦
+          let old1 : t1 mo root a ≡ Some x = grind (t1o a ha an, ea) in
+          elim (ne.0 a x ha old1) [
+          | inl xr ↦ absurd (shape.3 a x ha old1 xr)
+          | inr w ↦ inr (w.0, w.1, grind (entry_other mo x w.0 root i (pointer f) w.1 hi (inl (shape.3 a x ha old1)), w.2)) ] ]
+    , λ a c x ha hc ea.
+        let old0 : t0 mo root a c ≡ Some x = grind (t0o a c ha hc (not_i a c x hc ea), ea) in
+        elim (ne.1 a c x ha hc old0) [
+        | inl xr ↦ absurd (shape.4 a c x ha hc old0 xr)
+        | inr w ↦ inr (w.0, w.1, grind (entry_other mo x w.0 root i (pointer f) w.1 hi (inl (shape.4 a c x ha hc old0)), w.2)) ] )
+  , walks_same mo (store mo (slot root i) (pointer f)) root (λ a c d ha hc hd. elim (same_or_not a i) [
+      | inl ai ↦ grind (ai, t0i c hc, old_i)
+      | inr an ↦ root_walk mo root i (pointer f) a c d shape hi ha hc hd an ])
+  , λ g. ( λ table. elim table [
+           | inl r ↦ inl (inl r)
+           | inr rest ↦ elim rest [
+             | inl w ↦ elim (same_or_not w.0 i) [
+               | inl ai ↦ inr (grind (ai, w.2, new_i))
+               | inr an ↦ inl (inr (inl (w.0, w.1, grind (t1o w.0 w.1 an, w.2)))) ]
+             | inr w ↦ inl (inr (inr (w.0, w.1, w.2, w.3, grind (t0o w.0 w.1 w.2 w.3 (not_i w.0 w.1 g w.3 w.4), w.4)))) ] ]
+         , λ table. elim table [
+           | inl old ↦ elim old [
+             | inl r ↦ inl r
+             | inr rest ↦ elim rest [
+               | inl w ↦
+                   let an : w.0 ≢ i = λ e. grind (e, w.2, old_i) in
+                   inr (inl (w.0, w.1, grind (t1o w.0 w.1 an, w.2)))
+               | inr w ↦
+                   let an : w.0 ≢ i = λ e. grind (e, w.4, old_i) in
+                   inr (inr (w.0, w.1, w.2, w.3, grind (t0o w.0 w.1 w.2 w.3 an, w.4))) ] ]
+           | inr gf ↦ inr (inl (i, hi, grind (gf, new_i))) ] )
+  , new_i
+  , λ x j hj xn. entry_other mo x j root i (pointer f) hj hi (inl xn) )
+
+pub pair_split : (a c i j : ℕ) → ((a ≡ i) × (c ≡ j)) ⊎ ((a ≢ i) ⊎ (c ≢ j))
+pair_split a c i j = elim (same_or_not a i) [
+  | inl ai ↦ elim (same_or_not c j) [ | inl cj ↦ inl (ai, cj) | inr cn ↦ inr (inr cn) ]
+  | inr an ↦ inr (inl an) ]
+
+-- A write to slot j of the level-1 table p under slot i of the root changes no level-2 slot, and
+-- no walk through another level-1 slot.
+
+pub mid_t1 : (mo : ℕ → ℕ) (root i p j v a : ℕ) → Shape mo root → i < 512 → j < 512 → a < 512 →
+    t1 mo root i ≡ Some p → t1 (store mo (slot p j) v) root a ≡ t1 mo root a
+mid_t1 mo root i p j v a shape hi hj ha found =
+  grind (entry_other mo root a p j v ha hj (inl (λ e. shape.3 i p hi found (sym e))))
+
+pub mid_t0 : (mo : ℕ → ℕ) (root i p j v a c : ℕ) → Shape mo root → i < 512 → j < 512 → a < 512 → c < 512 →
+    t1 mo root i ≡ Some p → (a ≢ i) ⊎ (c ≢ j) → t0 (store mo (slot p j) v) root a c ≡ t0 mo root a c
+mid_t0 mo root i p j v a c shape hi hj ha hc found apart =
+  let same1 : t1 (store mo (slot p j) v) root a ≡ t1 mo root a = mid_t1 mo root i p j v a shape hi hj ha found in
+  elim (option_split (t1 mo root a)) [
+  | inl none ↦ grind (same1, none)
+  | inr x ↦
+      let differ : (x.0 ≢ p) ⊎ (c ≢ j) = elim apart [
+        | inl an ↦ inl (λ e. an (shape.1 a i x.0 ha hi x.1 (grind (e, found))))
+        | inr cn ↦ inr cn ] in
+      grind (same1, x.1, entry_other mo x.0 c p j v hc hj differ) ]
+
+pub mid_t0_same : (mo : ℕ → ℕ) (root i p j v : ℕ) → Shape mo root → i < 512 → j < 512 →
+    t1 mo root i ≡ Some p → t0 (store mo (slot p j) v) root i j ≡ next v
+mid_t0_same mo root i p j v shape hi hj found =
+  grind (mid_t1 mo root i p j v i shape hi hj hi found, found, entry_same mo p j v)
+
+pub mid_walk : (mo : ℕ → ℕ) (root i p j v a c d : ℕ) → Shape mo root → i < 512 → j < 512 → a < 512 → c < 512 →
+    d < 512 → t1 mo root i ≡ Some p → (a ≢ i) ⊎ (c ≢ j) →
+    walk (store mo (slot p j) v) root a c d ≡ walk mo root a c d
+mid_walk mo root i p j v a c d shape hi hj ha hc hd found apart =
+  let same0 : t0 (store mo (slot p j) v) root a c ≡ t0 mo root a c = mid_t0 mo root i p j v a c shape hi hj ha hc found apart in
+  elim (option_split (t0 mo root a c)) [
+  | inl none ↦ grind (same0, none)
+  | inr x ↦ grind (same0, x.1, entry_other mo x.0 d p j v hd hj (inl (λ e. shape.5 i a c p hi ha hc found (grind (e, x.1))))) ]
+
+-- Linking an empty table that is no table of the tree under an invalid slot of a level-1 table.
+abbrev pub LinkedMid : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+LinkedMid mo mn root i j p g =
+  Shape mn root × NoEmptyBut mn root g × Same mo mn root × Gains mo mn root g
+  × (t0 mn root i j ≡ Some g) × OnlyFrame mo mn p
+
+pub link_mid_ok : (mo : ℕ → ℕ) (root i j p g : ℕ) → i < 512 → j < 512 → Shape mo root → NoEmptyBut mo root p →
+    t1 mo root i ≡ Some p → valid (entry mo p j) ≡ false → Loose mo root g →
+    LinkedMid mo (store mo (slot p j) (pointer g)) root i j p g
+link_mid_ok mo root i j p g hi hj shape ne found invalid loose =
+  let gp : g ≢ p = λ e. loose.0 (inr (inl (i, hi, grind (e, found)))) in
+  let new_ij : t0 (store mo (slot p j) (pointer g)) root i j ≡ Some g =
+    grind (mid_t0_same mo root i p j (pointer g) shape hi hj found, next_pointer g loose.2) in
+  let old_ij : t0 mo root i j ≡ None = grind (found, next_invalid (entry mo p j) invalid) in
+  let t1s : (a : ℕ) → a < 512 → t1 (store mo (slot p j) (pointer g)) root a ≡ t1 mo root a =
+    λ a ha. mid_t1 mo root i p j (pointer g) a shape hi hj ha found in
+  let t0o : (a c : ℕ) → a < 512 → c < 512 → (a ≢ i) ⊎ (c ≢ j) →
+      t0 (store mo (slot p j) (pointer g)) root a c ≡ t0 mo root a c =
+    λ a c ha hc apart. mid_t0 mo root i p j (pointer g) a c shape hi hj ha hc found apart in
+  let gsame : (c : ℕ) → c < 512 → entry (store mo (slot p j) (pointer g)) g c ≡ entry mo g c =
+    λ c hc. entry_other mo g c p j (pointer g) hc hj (inl gp) in
+  ( ( shape.0
+    , λ a b x ha hb ea eb. shape.1 a b x ha hb (grind (t1s a ha, ea)) (grind (t1s b hb, eb))
+    , λ a c b d x ha hc hb hd ea eb. elim (pair_split a c i j) [
+      | inl ac ↦ elim (pair_split b d i j) [
+        | inl bd ↦ (grind (ac, bd), grind (ac, bd))
+        | inr bn ↦ absurd (loose.0 (inr (inr (b, d, hb, hd, grind (t0o b d hb hd bn, eb, ea, ac, new_ij))))) ]
+      | inr an ↦ elim (pair_split b d i j) [
+        | inl bd ↦ absurd (loose.0 (inr (inr (a, c, ha, hc, grind (t0o a c ha hc an, ea, eb, bd, new_ij)))))
+        | inr bn ↦ shape.2 a c b d x ha hc hb hd (grind (t0o a c ha hc an, ea)) (grind (t0o b d hb hd bn, eb)) ] ]
+    , λ a x ha ea. shape.3 a x ha (grind (t1s a ha, ea))
+    , λ a c x ha hc ea. elim (pair_split a c i j) [
+      | inl ac ↦ λ e. loose.0 (inl (grind (ac, ea, new_ij, e)))
+      | inr an ↦ shape.4 a c x ha hc (grind (t0o a c ha hc an, ea)) ]
+    , λ a b d x ha hb hd ea eb.
+        let old1 : t1 mo root a ≡ Some x = grind (t1s a ha, ea) in
+        elim (pair_split b d i j) [
+        | inl bd ↦ loose.0 (inr (inl (a, ha, grind (old1, eb, bd, new_ij))))
+        | inr bn ↦ shape.5 a b d x ha hb hd old1 (grind (t0o b d hb hd bn, eb)) ]
+    , λ a ha valid_a.
+        let same : entry (store mo (slot p j) (pointer g)) root a ≡ entry mo root a =
+          entry_other mo root a p j (pointer g) ha hj (inl (λ e. shape.3 i p hi found (sym e))) in
+        grind (same, shape.6 a ha (grind (same, valid_a)))
+    , λ a c x ha hc ea valid_c.
+        let old1 : t1 mo root a ≡ Some x = grind (t1s a ha, ea) in
+        elim (pair_split x c p j) [
+        | inl xc ↦ grind (xc, entry_same mo p j (pointer g), leaf_pointer g)
+        | inr xn ↦
+            let same : entry (store mo (slot p j) (pointer g)) x c ≡ entry mo x c = entry_other mo x c p j (pointer g) hc hj xn in
+            grind (same, shape.7 a c x ha hc old1 (grind (same, valid_c))) ] )
+  , ( λ a x ha ea.
+        let old1 : t1 mo root a ≡ Some x = grind (t1s a ha, ea) in
+        elim (ne.0 a x ha old1) [
+        | inl xp ↦ inr (j, hj, grind (xp, entry_same mo p j (pointer g)))
+        | inr w ↦ elim (same_or_not x p) [
+          | inl xp ↦ inr (j, hj, grind (xp, entry_same mo p j (pointer g)))
+          | inr xn ↦ inr (w.0, w.1, grind (entry_other mo x w.0 p j (pointer g) w.1 hj (inl xn), w.2)) ] ]
+    , λ a c x ha hc ea. elim (pair_split a c i j) [
+      | inl ac ↦ inl (grind (ac, ea, new_ij))
+      | inr an ↦
+          let old0 : t0 mo root a c ≡ Some x = grind (t0o a c ha hc an, ea) in
+          let xp : x ≢ p = λ e. shape.5 i a c p hi ha hc found (grind (e, old0)) in
+          elim (ne.1 a c x ha hc old0) [
+          | inl xe ↦ absurd (xp xe)
+          | inr w ↦ inr (w.0, w.1, grind (entry_other mo x w.0 p j (pointer g) w.1 hj (inl xp), w.2)) ] ] )
+  , walks_same mo (store mo (slot p j) (pointer g)) root (λ a c d ha hc hd. elim (pair_split a c i j) [
+      | inl ac ↦ grind (ac, new_ij, old_ij, gsame d hd, loose.1 d hd)
+      | inr an ↦ mid_walk mo root i p j (pointer g) a c d shape hi hj ha hc hd found an ])
+  , λ h. ( λ table. elim table [
+           | inl r ↦ inl (inl r)
+           | inr rest ↦ elim rest [
+             | inl w ↦ inl (inr (inl (w.0, w.1, grind (t1s w.0 w.1, w.2))))
+             | inr w ↦ elim (pair_split w.0 w.1 i j) [
+               | inl ac ↦ inr (grind (ac, w.4, new_ij))
+               | inr an ↦ inl (inr (inr (w.0, w.1, w.2, w.3, grind (t0o w.0 w.1 w.2 w.3 an, w.4)))) ] ] ]
+         , λ table. elim table [
+           | inl old ↦ elim old [
+             | inl r ↦ inl r
+             | inr rest ↦ elim rest [
+               | inl w ↦ inr (inl (w.0, w.1, grind (t1s w.0 w.1, w.2)))
+               | inr w ↦ elim (pair_split w.0 w.1 i j) [
+                 | inl ac ↦ absurd (grind (ac, w.4, old_ij))
+                 | inr an ↦ inr (inr (w.0, w.1, w.2, w.3, grind (t0o w.0 w.1 w.2 w.3 an, w.4))) ] ] ]
+           | inr hg ↦ inr (inr (i, j, hi, hj, grind (hg, new_ij))) ] )
+  , new_ij
+  , λ x c hc xn. entry_other mo x c p j (pointer g) hc hj (inl xn) )
+
+-- A write to slot k of the level-0 table g under slots i and j changes no table, and no walk but
+-- the one through that slot.
+
+pub leaf_t1 : (mo : ℕ → ℕ) (root i j g k v a : ℕ) → Shape mo root → i < 512 → j < 512 → k < 512 → a < 512 →
+    t0 mo root i j ≡ Some g → t1 (store mo (slot g k) v) root a ≡ t1 mo root a
+leaf_t1 mo root i j g k v a shape hi hj hk ha found =
+  grind (entry_other mo root a g k v ha hk (inl (λ e. shape.4 i j g hi hj found (sym e))))
+
+pub leaf_t0 : (mo : ℕ → ℕ) (root i j g k v a c : ℕ) → Shape mo root → i < 512 → j < 512 → k < 512 → a < 512 →
+    c < 512 → t0 mo root i j ≡ Some g → t0 (store mo (slot g k) v) root a c ≡ t0 mo root a c
+leaf_t0 mo root i j g k v a c shape hi hj hk ha hc found =
+  let same1 : t1 (store mo (slot g k) v) root a ≡ t1 mo root a = leaf_t1 mo root i j g k v a shape hi hj hk ha found in
+  elim (option_split (t1 mo root a)) [
+  | inl none ↦ grind (same1, none)
+  | inr x ↦ grind (same1, x.1, entry_other mo x.0 c g k v hc hk (inl (λ e. shape.5 a i j x.0 ha hi hj x.1 (grind (e, found))))) ]
+
+pub leaf_walk : (mo : ℕ → ℕ) (root i j g k v a c d : ℕ) → Shape mo root → i < 512 → j < 512 → k < 512 →
+    a < 512 → c < 512 → d < 512 → t0 mo root i j ≡ Some g → (a ≢ i) ⊎ ((c ≢ j) ⊎ (d ≢ k)) →
+    walk (store mo (slot g k) v) root a c d ≡ walk mo root a c d
+leaf_walk mo root i j g k v a c d shape hi hj hk ha hc hd found apart =
+  let same0 : t0 (store mo (slot g k) v) root a c ≡ t0 mo root a c = leaf_t0 mo root i j g k v a c shape hi hj hk ha hc found in
+  elim (option_split (t0 mo root a c)) [
+  | inl none ↦ grind (same0, none)
+  | inr x ↦
+      let differ : (x.0 ≢ g) ⊎ (d ≢ k) = elim apart [
+        | inl an ↦ inl (λ e. an (shape.2 a c i j g ha hc hi hj (grind (e, x.1)) found).0)
+        | inr rest ↦ elim rest [
+          | inl cn ↦ inl (λ e. cn (shape.2 a c i j g ha hc hi hj (grind (e, x.1)) found).1)
+          | inr dn ↦ inr dn ] ] in
+      grind (same0, x.1, entry_other mo x.0 d g k v hd hk differ) ]
+
+-- Writing a level-0 entry: the tables stay, and only the walk through that slot changes.
+abbrev pub PutLeaf : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+PutLeaf mo mn root i j k g v =
+  Shape mn root
+  × (valid v ≡ true → NoEmpty mn root)
+  × NoEmptyBut mn root g
+  × SameTables mo mn root
+  × (t1 mn root i ≡ t1 mo root i)
+  × (t0 mn root i j ≡ Some g)
+  × (walk mn root i j k ≡ as_leaf v)
+  × ((a c d : ℕ) → a < 512 → c < 512 → d < 512 → (a ≢ i) ⊎ ((c ≢ j) ⊎ (d ≢ k)) → walk mn root a c d ≡ walk mo root a c d)
+  × ((d : ℕ) → d < 512 → d ≢ k → entry mn g d ≡ entry mo g d)
+
+pub put_leaf_ok : (mo : ℕ → ℕ) (root i j k g v : ℕ) → i < 512 → j < 512 → k < 512 → Shape mo root →
+    NoEmptyBut mo root g → t0 mo root i j ≡ Some g → PutLeaf mo (store mo (slot g k) v) root i j k g v
+put_leaf_ok mo root i j k g v hi hj hk shape ne found =
+  let t1s : (a : ℕ) → a < 512 → t1 (store mo (slot g k) v) root a ≡ t1 mo root a =
+    λ a ha. leaf_t1 mo root i j g k v a shape hi hj hk ha found in
+  let t0s : (a c : ℕ) → a < 512 → c < 512 → t0 (store mo (slot g k) v) root a c ≡ t0 mo root a c =
+    λ a c ha hc. leaf_t0 mo root i j g k v a c shape hi hj hk ha hc found in
+  let other1 : (a x c : ℕ) → a < 512 → c < 512 → t1 mo root a ≡ Some x →
+      entry (store mo (slot g k) v) x c ≡ entry mo x c =
+    λ a x c ha hc ex. entry_other mo x c g k v hc hk (inl (λ e. shape.5 a i j x ha hi hj ex (grind (e, found)))) in
+  let nonempty0 : (a c x : ℕ) → a < 512 → c < 512 → t0 mo root a c ≡ Some x →
+      (x ≡ g) ⊎ ((d : ℕ) × (d < 512) × (valid (entry (store mo (slot g k) v) x d) ≡ true)) =
+    λ a c x ha hc ex. elim (same_or_not x g) [
+    | inl xg ↦ inl xg
+    | inr xn ↦ elim (ne.1 a c x ha hc ex) [
+      | inl xg ↦ absurd (xn xg)
+      | inr w ↦ inr (w.0, w.1, grind (entry_other mo x w.0 g k v w.1 hk (inl xn), w.2)) ] ] in
+  let nonempty1 : (a x : ℕ) → a < 512 → t1 mo root a ≡ Some x →
+      (d : ℕ) × (d < 512) × (valid (entry (store mo (slot g k) v) x d) ≡ true) =
+    λ a x ha ex. elim (ne.0 a x ha ex) [
+    | inl xg ↦ absurd (shape.5 a i j x ha hi hj ex (grind (xg, found)))
+    | inr w ↦ (w.0, w.1, grind (other1 a x w.0 ha w.1 ex, w.2)) ] in
+  ( ( shape.0
+    , λ a b x ha hb ea eb. shape.1 a b x ha hb (grind (t1s a ha, ea)) (grind (t1s b hb, eb))
+    , λ a c b d x ha hc hb hd ea eb. shape.2 a c b d x ha hc hb hd (grind (t0s a c ha hc, ea)) (grind (t0s b d hb hd, eb))
+    , λ a x ha ea. shape.3 a x ha (grind (t1s a ha, ea))
+    , λ a c x ha hc ea. shape.4 a c x ha hc (grind (t0s a c ha hc, ea))
+    , λ a b d x ha hb hd ea eb. shape.5 a b d x ha hb hd (grind (t1s a ha, ea)) (grind (t0s b d hb hd, eb))
+    , λ a ha valid_a.
+        let same : entry (store mo (slot g k) v) root a ≡ entry mo root a =
+          entry_other mo root a g k v ha hk (inl (λ e. shape.4 i j g hi hj found (sym e))) in
+        grind (same, shape.6 a ha (grind (same, valid_a)))
+    , λ a c x ha hc ea valid_c.
+        let old1 : t1 mo root a ≡ Some x = grind (t1s a ha, ea) in
+        grind (other1 a x c ha hc old1, shape.7 a c x ha hc old1 (grind (other1 a x c ha hc old1, valid_c))) )
+  , λ valid_v.
+      ( λ a x ha ea. inr (nonempty1 a x ha (grind (t1s a ha, ea)))
+      , λ a c x ha hc ea. elim (nonempty0 a c x ha hc (grind (t0s a c ha hc, ea))) [
+        | inl xg ↦ inr (k, hk, grind (xg, entry_same mo g k v, valid_v))
+        | inr w ↦ inr w ] )
+  , ( λ a x ha ea. inr (nonempty1 a x ha (grind (t1s a ha, ea)))
+    , λ a c x ha hc ea. nonempty0 a c x ha hc (grind (t0s a c ha hc, ea)) )
+  , λ h. ( λ table. elim table [
+           | inl r ↦ inl r
+           | inr rest ↦ elim rest [
+             | inl w ↦ inr (inl (w.0, w.1, grind (t1s w.0 w.1, w.2)))
+             | inr w ↦ inr (inr (w.0, w.1, w.2, w.3, grind (t0s w.0 w.1 w.2 w.3, w.4))) ] ]
+         , λ table. elim table [
+           | inl r ↦ inl r
+           | inr rest ↦ elim rest [
+             | inl w ↦ inr (inl (w.0, w.1, grind (t1s w.0 w.1, w.2)))
+             | inr w ↦ inr (inr (w.0, w.1, w.2, w.3, grind (t0s w.0 w.1 w.2 w.3, w.4))) ] ] )
+  , t1s i hi
+  , grind (t0s i j hi hj, found)
+  , grind (t0s i j hi hj, found, entry_same mo g k v)
+  , λ a c d ha hc hd apart. leaf_walk mo root i j g k v a c d shape hi hj hk ha hc hd found apart
+  , λ d hd dn. entry_other mo g d g k v hd hk (inr dn) )
+
+-- Unlinking an empty level-0 table from its slot in a level-1 table.
+abbrev pub UnlinkedMid : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+UnlinkedMid mo mn root i j p g =
+  Shape mn root × NoEmptyBut mn root p × Same mo mn root × Loses mo mn root g × (t1 mn root i ≡ Some p)
+
+pub unlink_mid_ok : (mo : ℕ → ℕ) (root i j p g : ℕ) → i < 512 → j < 512 → Shape mo root → NoEmptyBut mo root g →
+    t1 mo root i ≡ Some p → t0 mo root i j ≡ Some g → Empty mo g →
+    UnlinkedMid mo (store mo (slot p j) 0) root i j p g
+unlink_mid_ok mo root i j p g hi hj shape ne found found0 empty =
+  let new_ij : t0 (store mo (slot p j) 0) root i j ≡ None = grind (mid_t0_same mo root i p j 0 shape hi hj found) in
+  let t1s : (a : ℕ) → a < 512 → t1 (store mo (slot p j) 0) root a ≡ t1 mo root a =
+    λ a ha. mid_t1 mo root i p j 0 a shape hi hj ha found in
+  let t0o : (a c : ℕ) → a < 512 → c < 512 → (a ≢ i) ⊎ (c ≢ j) → t0 (store mo (slot p j) 0) root a c ≡ t0 mo root a c =
+    λ a c ha hc apart. mid_t0 mo root i p j 0 a c shape hi hj ha hc found apart in
+  let not_ij : (a c x : ℕ) → t0 (store mo (slot p j) 0) root a c ≡ Some x → (a ≢ i) ⊎ (c ≢ j) =
+    λ a c x ex. elim (pair_split a c i j) [ | inl ac ↦ absurd (grind (ac, ex, new_ij)) | inr an ↦ an ] in
+  let old0 : (a c x : ℕ) → a < 512 → c < 512 → t0 (store mo (slot p j) 0) root a c ≡ Some x → t0 mo root a c ≡ Some x =
+    λ a c x ha hc ex. grind (t0o a c ha hc (not_ij a c x ex), ex) in
+  let not_g : (a c x : ℕ) → a < 512 → c < 512 → t0 (store mo (slot p j) 0) root a c ≡ Some x → x ≢ g =
+    λ a c x ha hc ex e. elim (not_ij a c x ex) [
+    | inl an ↦ an (shape.2 a c i j g ha hc hi hj (grind (e, old0 a c x ha hc ex)) found0).0
+    | inr cn ↦ cn (shape.2 a c i j g ha hc hi hj (grind (e, old0 a c x ha hc ex)) found0).1 ] in
+  ( ( shape.0
+    , λ a b x ha hb ea eb. shape.1 a b x ha hb (grind (t1s a ha, ea)) (grind (t1s b hb, eb))
+    , λ a c b d x ha hc hb hd ea eb. shape.2 a c b d x ha hc hb hd (old0 a c x ha hc ea) (old0 b d x hb hd eb)
+    , λ a x ha ea. shape.3 a x ha (grind (t1s a ha, ea))
+    , λ a c x ha hc ea. shape.4 a c x ha hc (old0 a c x ha hc ea)
+    , λ a b d x ha hb hd ea eb. shape.5 a b d x ha hb hd (grind (t1s a ha, ea)) (old0 b d x hb hd eb)
+    , λ a ha valid_a.
+        let same : entry (store mo (slot p j) 0) root a ≡ entry mo root a =
+          entry_other mo root a p j 0 ha hj (inl (λ e. shape.3 i p hi found (sym e))) in
+        grind (same, shape.6 a ha (grind (same, valid_a)))
+    , λ a c x ha hc ea valid_c.
+        let old1 : t1 mo root a ≡ Some x = grind (t1s a ha, ea) in
+        elim (pair_split x c p j) [
+        | inl xc ↦ absurd (grind (xc, valid_c, entry_same mo p j 0))
+        | inr xn ↦
+            let same : entry (store mo (slot p j) 0) x c ≡ entry mo x c = entry_other mo x c p j 0 hc hj xn in
+            grind (same, shape.7 a c x ha hc old1 (grind (same, valid_c))) ] )
+  , ( λ a x ha ea.
+        let old1 : t1 mo root a ≡ Some x = grind (t1s a ha, ea) in
+        elim (same_or_not x p) [
+        | inl xp ↦ inl xp
+        | inr xn ↦ elim (ne.0 a x ha old1) [
+          | inl xg ↦ absurd (shape.5 a i j x ha hi hj old1 (grind (xg, found0)))
+          | inr w ↦ inr (w.0, w.1, grind (entry_other mo x w.0 p j 0 w.1 hj (inl xn), w.2)) ] ]
+    , λ a c x ha hc ea.
+        let older : t0 mo root a c ≡ Some x = old0 a c x ha hc ea in
+        let xp : x ≢ p = λ e. shape.5 i a c p hi ha hc found (grind (e, older)) in
+        elim (ne.1 a c x ha hc older) [
+        | inl xg ↦ absurd (not_g a c x ha hc ea xg)
+        | inr w ↦ inr (w.0, w.1, grind (entry_other mo x w.0 p j 0 w.1 hj (inl xp), w.2)) ] )
+  , walks_same mo (store mo (slot p j) 0) root (λ a c d ha hc hd. elim (pair_split a c i j) [
+      | inl ac ↦ grind (ac, new_ij, found0, empty d hd)
+      | inr an ↦ mid_walk mo root i p j 0 a c d shape hi hj ha hc hd found an ])
+  , ( inr (inr (i, j, hi, hj, found0))
+    , λ h. ( λ table. elim table [
+             | inl r ↦ (inl r, λ e. shape.4 i j g hi hj found0 (grind (e, r)))
+             | inr rest ↦ elim rest [
+               | inl w ↦
+                   let old1 : t1 mo root w.0 ≡ Some h = grind (t1s w.0 w.1, w.2) in
+                   (inr (inl (w.0, w.1, old1)), λ e. shape.5 w.0 i j h w.1 hi hj old1 (grind (e, found0)))
+               | inr w ↦ (inr (inr (w.0, w.1, w.2, w.3, old0 w.0 w.1 h w.2 w.3 w.4)), not_g w.0 w.1 h w.2 w.3 w.4) ] ]
+           , λ both. elim both.0 [
+             | inl r ↦ inl r
+             | inr rest ↦ elim rest [
+               | inl w ↦ inr (inl (w.0, w.1, grind (t1s w.0 w.1, w.2)))
+               | inr w ↦
+                   let apart : (w.0 ≢ i) ⊎ (w.1 ≢ j) = elim (pair_split w.0 w.1 i j) [
+                     | inl ac ↦ absurd (both.1 (grind (ac, w.4, found0)))
+                     | inr an ↦ an ] in
+                   inr (inr (w.0, w.1, w.2, w.3, grind (t0o w.0 w.1 w.2 w.3 apart, w.4))) ] ] ) )
+  , grind (t1s i hi, found) )
+
+-- Unlinking an empty level-1 table from its slot in the root.
+abbrev pub UnlinkedTop : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+UnlinkedTop mo mn root i p = Shape mn root × NoEmpty mn root × Same mo mn root × Loses mo mn root p
+
+pub unlink_top_ok : (mo : ℕ → ℕ) (root i p : ℕ) → i < 512 → Shape mo root → NoEmptyBut mo root p →
+    t1 mo root i ≡ Some p → Empty mo p → UnlinkedTop mo (store mo (slot root i) 0) root i p
+unlink_top_ok mo root i p hi shape ne found empty =
+  let new_i : t1 (store mo (slot root i) 0) root i ≡ None = grind (entry_same mo root i 0) in
+  let old0i : (c : ℕ) → c < 512 → t0 mo root i c ≡ None = λ c hc. grind (found, next_invalid (entry mo p c) (empty c hc)) in
+  let t1o : (a : ℕ) → a < 512 → a ≢ i → t1 (store mo (slot root i) 0) root a ≡ t1 mo root a =
+    λ a ha an. root_t1 mo root i 0 a hi ha an in
+  let t0o : (a c : ℕ) → a < 512 → c < 512 → a ≢ i → t0 (store mo (slot root i) 0) root a c ≡ t0 mo root a c =
+    λ a c ha hc an. root_t0 mo root i 0 a c shape hi ha hc an in
+  let not_i1 : (a x : ℕ) → t1 (store mo (slot root i) 0) root a ≡ Some x → a ≢ i =
+    λ a x ex e. grind (e, ex, new_i) in
+  let not_i0 : (a c x : ℕ) → t0 (store mo (slot root i) 0) root a c ≡ Some x → a ≢ i =
+    λ a c x ex e. grind (e, ex, new_i) in
+  let old1 : (a x : ℕ) → a < 512 → t1 (store mo (slot root i) 0) root a ≡ Some x → t1 mo root a ≡ Some x =
+    λ a x ha ex. grind (t1o a ha (not_i1 a x ex), ex) in
+  let old0 : (a c x : ℕ) → a < 512 → c < 512 → t0 (store mo (slot root i) 0) root a c ≡ Some x → t0 mo root a c ≡ Some x =
+    λ a c x ha hc ex. grind (t0o a c ha hc (not_i0 a c x ex), ex) in
+  let not_p1 : (a x : ℕ) → a < 512 → t1 (store mo (slot root i) 0) root a ≡ Some x → x ≢ p =
+    λ a x ha ex e. not_i1 a x ex (shape.1 a i x ha hi (old1 a x ha ex) (grind (e, found))) in
+  let not_p0 : (a c x : ℕ) → a < 512 → c < 512 → t0 (store mo (slot root i) 0) root a c ≡ Some x → x ≢ p =
+    λ a c x ha hc ex e. shape.5 i a c p hi ha hc found (grind (e, old0 a c x ha hc ex)) in
+  ( ( shape.0
+    , λ a b x ha hb ea eb. shape.1 a b x ha hb (old1 a x ha ea) (old1 b x hb eb)
+    , λ a c b d x ha hc hb hd ea eb. shape.2 a c b d x ha hc hb hd (old0 a c x ha hc ea) (old0 b d x hb hd eb)
+    , λ a x ha ea. shape.3 a x ha (old1 a x ha ea)
+    , λ a c x ha hc ea. shape.4 a c x ha hc (old0 a c x ha hc ea)
+    , λ a b d x ha hb hd ea eb. shape.5 a b d x ha hb hd (old1 a x ha ea) (old0 b d x hb hd eb)
+    , λ a ha valid_a. elim (same_or_not a i) [
+      | inl ai ↦ absurd (grind (ai, valid_a, entry_same mo root i 0))
+      | inr an ↦
+          let same : entry (store mo (slot root i) 0) root a ≡ entry mo root a =
+            entry_other mo root a root i 0 ha hi (inr an) in
+          grind (same, shape.6 a ha (grind (same, valid_a))) ]
+    , λ a c x ha hc ea valid_c.
+        let older : t1 mo root a ≡ Some x = old1 a x ha ea in
+        let same : entry (store mo (slot root i) 0) x c ≡ entry mo x c =
+          entry_other mo x c root i 0 hc hi (inl (shape.3 a x ha older)) in
+        grind (same, shape.7 a c x ha hc older (grind (same, valid_c))) )
+  , ( λ a x ha ea.
+        let older : t1 mo root a ≡ Some x = old1 a x ha ea in
+        elim (ne.0 a x ha older) [
+        | inl xp ↦ absurd (not_p1 a x ha ea xp)
+        | inr w ↦ inr (w.0, w.1, grind (entry_other mo x w.0 root i 0 w.1 hi (inl (shape.3 a x ha older)), w.2)) ]
+    , λ a c x ha hc ea.
+        let older : t0 mo root a c ≡ Some x = old0 a c x ha hc ea in
+        elim (ne.1 a c x ha hc older) [
+        | inl xp ↦ absurd (not_p0 a c x ha hc ea xp)
+        | inr w ↦ inr (w.0, w.1, grind (entry_other mo x w.0 root i 0 w.1 hi (inl (shape.4 a c x ha hc older)), w.2)) ] )
+  , walks_same mo (store mo (slot root i) 0) root (λ a c d ha hc hd. elim (same_or_not a i) [
+      | inl ai ↦ grind (ai, new_i, old0i c hc)
+      | inr an ↦ root_walk mo root i 0 a c d shape hi ha hc hd an ])
+  , ( inr (inl (i, hi, found))
+    , λ h. ( λ table. elim table [
+             | inl r ↦ (inl r, λ e. shape.3 i p hi found (grind (e, r)))
+             | inr rest ↦ elim rest [
+               | inl w ↦ (inr (inl (w.0, w.1, old1 w.0 h w.1 w.2)), not_p1 w.0 h w.1 w.2)
+               | inr w ↦ (inr (inr (w.0, w.1, w.2, w.3, old0 w.0 w.1 h w.2 w.3 w.4)), not_p0 w.0 w.1 h w.2 w.3 w.4) ] ]
+           , λ both. elim both.0 [
+             | inl r ↦ inl r
+             | inr rest ↦ elim rest [
+               | inl w ↦
+                   let an : w.0 ≢ i = λ e. both.1 (grind (e, w.2, found)) in
+                   inr (inl (w.0, w.1, grind (t1o w.0 w.1 an, w.2)))
+               | inr w ↦
+                   let an : w.0 ≢ i = λ e. grind (e, w.4, old0i w.1 w.3) in
+                   inr (inr (w.0, w.1, w.2, w.3, grind (t0o w.0 w.1 w.2 w.3 an, w.4))) ] ] ) ) )
+
+-- Changing only a frame that is no table of the tree changes nothing that the tree reads.
+abbrev pub Unread : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
+Unread mo mn root =
+  ((a : ℕ) → a < 512 → t1 mn root a ≡ t1 mo root a)
+  × ((a c : ℕ) → a < 512 → c < 512 → t0 mn root a c ≡ t0 mo root a c)
+  × Same mo mn root
+  × SameTables mo mn root
+  × Shape mn root
+  × ((e : ℕ) → NoEmptyBut mo root e → NoEmptyBut mn root e)
+  × ((f j : ℕ) → IsTable mo root f → j < 512 → entry mn f j ≡ entry mo f j)
+
+pub unread_ok : (mo mn : ℕ → ℕ) (root x : ℕ) → Shape mo root → (IsTable mo root x → ⊥) → OnlyFrame mo mn x →
+    Unread mo mn root
+unread_ok mo mn root x shape away only =
+  let tab : (f j : ℕ) → IsTable mo root f → j < 512 → entry mn f j ≡ entry mo f j =
+    λ f j t hj. only f j hj (λ e. away (subst (λ y. IsTable mo root y) e t)) in
+  let t1s : (a : ℕ) → a < 512 → t1 mn root a ≡ t1 mo root a = λ a ha. grind (tab root a (inl refl) ha) in
+  let t0s : (a c : ℕ) → a < 512 → c < 512 → t0 mn root a c ≡ t0 mo root a c =
+    λ a c ha hc. elim (option_split (t1 mo root a)) [
+    | inl none ↦ grind (t1s a ha, none)
+    | inr y ↦ grind (t1s a ha, y.1, tab y.0 c (inr (inl (a, ha, y.1))) hc) ] in
+  let walks : (a c d : ℕ) → a < 512 → c < 512 → d < 512 → walk mn root a c d ≡ walk mo root a c d =
+    λ a c d ha hc hd. elim (option_split (t0 mo root a c)) [
+    | inl none ↦ grind (t0s a c ha hc, none)
+    | inr z ↦ grind (t0s a c ha hc, z.1, tab z.0 d (inr (inr (a, c, ha, hc, z.1))) hd) ] in
+  ( t1s
+  , t0s
+  , walks_same mo mn root walks
+  , λ h. ( λ t. elim t [
+           | inl r ↦ inl r
+           | inr rest ↦ elim rest [
+             | inl w ↦ inr (inl (w.0, w.1, grind (t1s w.0 w.1, w.2)))
+             | inr w ↦ inr (inr (w.0, w.1, w.2, w.3, grind (t0s w.0 w.1 w.2 w.3, w.4))) ] ]
+         , λ t. elim t [
+           | inl r ↦ inl r
+           | inr rest ↦ elim rest [
+             | inl w ↦ inr (inl (w.0, w.1, grind (t1s w.0 w.1, w.2)))
+             | inr w ↦ inr (inr (w.0, w.1, w.2, w.3, grind (t0s w.0 w.1 w.2 w.3, w.4))) ] ] )
+  , ( shape.0
+    , λ a b y ha hb ea eb. shape.1 a b y ha hb (grind (t1s a ha, ea)) (grind (t1s b hb, eb))
+    , λ a c b d y ha hc hb hd ea eb. shape.2 a c b d y ha hc hb hd (grind (t0s a c ha hc, ea)) (grind (t0s b d hb hd, eb))
+    , λ a y ha ea. shape.3 a y ha (grind (t1s a ha, ea))
+    , λ a c y ha hc ea. shape.4 a c y ha hc (grind (t0s a c ha hc, ea))
+    , λ a b d y ha hb hd ea eb. shape.5 a b d y ha hb hd (grind (t1s a ha, ea)) (grind (t0s b d hb hd, eb))
+    , λ a ha valid_a. grind (tab root a (inl refl) ha, shape.6 a ha (grind (tab root a (inl refl) ha, valid_a)))
+    , λ a c y ha hc ea valid_c.
+        let old1 : t1 mo root a ≡ Some y = grind (t1s a ha, ea) in
+        let same : entry mn y c ≡ entry mo y c = tab y c (inr (inl (a, ha, old1))) hc in
+        grind (same, shape.7 a c y ha hc old1 (grind (same, valid_c))) )
+  , λ e ne.
+      ( λ a y ha ea.
+          let old1 : t1 mo root a ≡ Some y = grind (t1s a ha, ea) in
+          elim (ne.0 a y ha old1) [
+          | inl ye ↦ inl ye
+          | inr w ↦ inr (w.0, w.1, grind (tab y w.0 (inr (inl (a, ha, old1))) w.1, w.2)) ]
+      , λ a c y ha hc ea.
+          let old0 : t0 mo root a c ≡ Some y = grind (t0s a c ha hc, ea) in
+          elim (ne.1 a c y ha hc old0) [
+          | inl ye ↦ inl ye
+          | inr w ↦ inr (w.0, w.1, grind (tab y w.0 (inr (inr (a, c, ha, hc, old0))) w.1, w.2)) ] )
+  , tab )
+
+-- Zeroing frame g changes no other frame, and leaves g empty.
+pub clear_other : (mo : ℕ → ℕ) (g f j : ℕ) → j < 512 → f ≢ g → entry (clear mo g) f j ≡ entry mo f j
+clear_other mo g f j hj apart =
+  let cases : (f < g) ⊎ (g < f) = omega (apart) in
+  elim cases [
+  | inl below ↦ let early : slot f j < g * 4096 = omega (below, hj) in grind (early)
+  | inr above ↦ let late : g * 4096 + 4096 ≤ slot f j = omega (above, hj) in grind (late) ]
+
+pub clear_same : (mo : ℕ → ℕ) (g j : ℕ) → j < 512 → entry (clear mo g) g j ≡ 0
+clear_same mo g j hj = grind
+
+-- A frame that the allocator hands out is no table of a good tree, so zeroing it changes nothing
+-- that the tree reads, and it can be linked in.
+pub fresh_ok : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (root g : ℕ) → Good mo fo root → Took fo fn mo mn g →
+    Good mn fn root × Loose mn root g × Unread mo mn root
+fresh_ok mo mn fo fn root g good took =
+  let away : IsTable mo root g → ⊥ = λ t. grind (good.2 g t, took.1) in
+  let un : Unread mo mn root =
+    unread_ok mo mn root g good.0 away (λ f j hj fg. grind (took.4, clear_other mo g f j hj fg)) in
+  ( ( un.4
+    , un.5 root good.1
+    , λ h t.
+        let old : IsTable mo root h = (un.3 h).0 t in
+        let hg : h ≢ g = λ e. away (subst (λ y. IsTable mo root y) e old) in
+        grind (good.2 h old, took.3 h hg) )
+  , ( λ t. away ((un.3 g).0 t), λ j hj. grind (took.4, clear_same mo g j hj), took.0 )
+  , un )
+
+pub noempty_weaken : (m : ℕ → ℕ) (root e : ℕ) → Shape m root → NoEmpty m root → NoEmptyBut m root e
+noempty_weaken m root e shape ne =
+  ( λ a x ha ea. elim (ne.0 a x ha ea) [ | inl xr ↦ absurd (shape.3 a x ha ea xr) | inr w ↦ inr w ]
+  , λ a c x ha hc ea. elim (ne.1 a c x ha hc ea) [ | inl xr ↦ absurd (shape.4 a c x ha hc ea xr) | inr w ↦ inr w ] )
+
+pub noempty_fill : (m : ℕ → ℕ) (root e : ℕ) → NoEmptyBut m root e →
+    ((j : ℕ) × (j < 512) × (valid (entry m e j) ≡ true)) → NoEmpty m root
+noempty_fill m root e ne w =
+  ( λ a x ha ea. elim (ne.0 a x ha ea) [ | inl xe ↦ inr (w.0, w.1, grind (xe, w.2)) | inr v ↦ inr v ]
+  , λ a c x ha hc ea. elim (ne.1 a c x ha hc ea) [ | inl xe ↦ inr (w.0, w.1, grind (xe, w.2)) | inr v ↦ inr v ] )
+
+-- Pages that differ in their low 27 bits differ in some index.
+pub indices_apart : (b vpn : ℕ) → b % 2 ^ 27 ≢ vpn % 2 ^ 27 →
+    (index 2 b ≢ index 2 vpn) ⊎ ((index 1 b ≢ index 1 vpn) ⊎ (index 0 b ≢ index 0 vpn))
+indices_apart b vpn apart = elim (same_or_not (index 2 b) (index 2 vpn)) [
+  | inr n2 ↦ inl n2
+  | inl e2 ↦ elim (same_or_not (index 1 b) (index 1 vpn)) [
+    | inr n1 ↦ inr (inl n1)
+    | inl e1 ↦ elim (same_or_not (index 0 b) (index 0 vpn)) [
+      | inr n0 ↦ inr (inr n0)
+      | inl e0 ↦ absurd (apart (omega (e2, e1, e0))) ] ] ]
+
+pub leaf_pte_ok : (p r : ℕ) → p < 2 ^ 44 → r < 16 → r % 8 ≢ 0 →
+    (valid (leaf_pte p r) ≡ true) × (as_leaf (leaf_pte p r) ≡ Some (p, r))
+leaf_pte_ok p r hp hr hn = (grind, grind)
+
+-- Pages that differ in their low 27 bits differ in some index, given as i, j and k.
+pub indices_apart_at : (b vpn i j k : ℕ) → i ≡ index 2 vpn → j ≡ index 1 vpn → k ≡ index 0 vpn →
+    b % 2 ^ 27 ≢ vpn % 2 ^ 27 → (index 2 b ≢ i) ⊎ ((index 1 b ≢ j) ⊎ (index 0 b ≢ k))
+indices_apart_at b vpn i j k ei ej ek apart = elim (indices_apart b vpn apart) [
+  | inl n ↦ inl (λ e. n (grind (e, ei)))
+  | inr rest ↦ elim rest [
+    | inl n ↦ inr (inl (λ e. n (grind (e, ej))))
+    | inr n ↦ inr (inr (λ e. n (grind (e, ek)))) ] ]
+
+-- map, when the level-0 table exists: one leaf write.
+pub map_leaf_ok : (mo mn : ℕ → ℕ) (fr : frame-Frames) (root vpn p r g i j k v : ℕ) → Good mo fr root →
+    i ≡ index 2 vpn → j ≡ index 1 vpn → k ≡ index 0 vpn → v ≡ leaf_pte p r →
+    t0 mo root i j ≡ Some g → (valid (entry mo g k) && leaf (entry mo g k)) ≡ false →
+    p < 2 ^ 44 → r < 16 → r % 8 ≢ 0 →
+    (Shape mo root × NoEmptyBut mo root g × t0 mo root i j ≡ Some g →
+       PutLeaf mo mn root i j k g v) →
+    Mapped mo fr mn fr root vpn p r true
+map_leaf_ok mo mn fr root vpn p r g i j k v good ei ej ek ev found free hp hr hn put =
+  let hi : i < 512 = grind (ei, index_below 2 vpn) in
+  let hj : j < 512 = grind (ej, index_below 1 vpn) in
+  let hk : k < 512 = grind (ek, index_below 0 vpn) in
+  let pl : PutLeaf mo mn root i j k g v =
+    put (good.0, noempty_weaken mo root g good.0 good.1, found) in
+  let pte : (valid v ≡ true) × (as_leaf v ≡ Some (p, r)) = grind (ev, leaf_pte_ok p r hp hr hn) in
+  ( (pl.0, pl.1 pte.0, λ h t. good.2 h ((pl.3 h).0 t))
+  , ( λ f a b. absurd (grind (a, b))
+    , λ f a b. absurd (grind (a, b))
+    , λ f t. inl ((pl.3 f).0 t)
+    , λ f t. inl ((pl.3 f).1 t) )
+  , λ b apart. pl.7 (index 2 b) (index 1 b) (index 0 b) (index_below 2 b) (index_below 1 b) (index_below 0 b)
+      (indices_apart_at b vpn i j k ei ej ek apart)
+  , λ _. (grind (pl.6, pte.1, ei, ej, ek), grind (found, free, ei, ej, ek))
+  , λ e. absurd (grind (e)) )
+
+-- map, when the level-1 table exists: a fresh level-0 table, linked in, and the leaf.
+pub map_mid_ok : (mo m1 m2 mn : ℕ → ℕ) (fo fn : frame-Frames) (root vpn p r q g i j k v : ℕ) → Good mo fo root →
+    i ≡ index 2 vpn → j ≡ index 1 vpn → k ≡ index 0 vpn → v ≡ leaf_pte p r →
+    t1 mo root i ≡ Some q → valid (entry mo q j) ≡ false →
+    p < 2 ^ 44 → r < 16 → r % 8 ≢ 0 → Took fo fn mo m1 g →
+    (Shape m1 root × NoEmptyBut m1 root q × t1 m1 root i ≡ Some q
+       × valid (entry m1 q j) ≡ false × Loose m1 root g →
+       LinkedMid m1 m2 root i j q g) →
+    (Shape m2 root × NoEmptyBut m2 root g × t0 m2 root i j ≡ Some g →
+       PutLeaf m2 mn root i j k g v) →
+    Mapped mo fo mn fn root vpn p r true
+map_mid_ok mo m1 m2 mn fo fn root vpn p r q g i j k v good ei ej ek ev found invalid hp hr hn took mid put =
+  let hi : i < 512 = grind (ei, index_below 2 vpn) in
+  let hj : j < 512 = grind (ej, index_below 1 vpn) in
+  let hk : k < 512 = grind (ek, index_below 0 vpn) in
+  let fresh : Good m1 fn root × Loose m1 root g × Unread mo m1 root = fresh_ok mo m1 fo fn root g good took in
+  let qtable : IsTable mo root q = inr (inl (i, hi, found)) in
+  let lm : LinkedMid m1 m2 root i j q g =
+    mid ( fresh.0.0
+        , noempty_weaken m1 root q fresh.0.0 fresh.0.1
+        , grind (fresh.2.0 i (hi), found)
+        , grind (fresh.2.6 q j qtable (hj), invalid)
+        , fresh.1 ) in
+  let pl : PutLeaf m2 mn root i j k g v = put (lm.0, lm.1, lm.4) in
+  let pte : (valid v ≡ true) × (as_leaf v ≡ Some (p, r)) = grind (ev, leaf_pte_ok p r hp hr hn) in
+  let gaway : IsTable mo root g → ⊥ = λ t. grind (good.2 g t, took.1) in
+  let into : (h : ℕ) → IsTable mn root h → IsTable mo root h ⊎ (h ≡ g) =
+    λ h t. elim ((lm.3 h).0 ((pl.3 h).0 t)) [
+    | inl t1' ↦ inl ((fresh.2.3 h).0 t1')
+    | inr hg ↦ inr hg ] in
+  let outof : (h : ℕ) → IsTable mo root h ⊎ (h ≡ g) → IsTable mn root h =
+    λ h t. (pl.3 h).1 ((lm.3 h).1 (elim t [ | inl old ↦ inl ((fresh.2.3 h).1 old) | inr hg ↦ inr hg ])) in
+  ( ( pl.0
+    , pl.1 pte.0
+    , λ h t. elim (into h t) [
+      | inl old ↦ grind (good.2 h old, took.3 h (λ e. gaway (subst (λ y. IsTable mo root y) e old)))
+      | inr hg ↦ grind (hg, took.2) ] )
+  , ( λ f a b. elim (same_or_not f g) [
+      | inl fg ↦ outof f (inr fg)
+      | inr fn' ↦ absurd (grind (a, b, took.3 f fn')) ]
+    , λ f a b. elim (same_or_not f g) [
+      | inl fg ↦ absurd (grind (fg, b, took.2))
+      | inr fn' ↦ absurd (grind (a, b, took.3 f fn')) ]
+    , λ f t. elim (into f t) [ | inl old ↦ inl old | inr fg ↦ inr (grind (fg, took.1)) ]
+    , λ f t. inl (outof f (inl t)) )
+  , λ b apart.
+      grind ( pl.7 (index 2 b) (index 1 b) (index 0 b) (index_below 2 b) (index_below 1 b) (index_below 0 b)
+                (indices_apart_at b vpn i j k ei ej ek apart)
+            , lm.2 b, fresh.2.2 b )
+  , λ _. (grind (pl.6, pte.1, ei, ej, ek), grind (found, invalid, ei, ej))
+  , λ e. absurd (grind (e)) )
+
+-- map, when neither table exists: two fresh tables, linked in from the top, and the leaf.
+pub map_top_ok : (mo m1 m2 m3 m4 mn : ℕ → ℕ) (fo f1 fn : frame-Frames) (root vpn p r q g i j k v : ℕ) → Good mo fo root →
+    i ≡ index 2 vpn → j ≡ index 1 vpn → k ≡ index 0 vpn → v ≡ leaf_pte p r →
+    valid (entry mo root i) ≡ false → p < 2 ^ 44 → r < 16 → r % 8 ≢ 0 →
+    Took fo f1 mo m1 q → Took f1 fn m1 m2 g →
+    (Shape m2 root × NoEmpty m2 root × valid (entry m2 root i) ≡ false × Loose m2 root q →
+       LinkedTop m2 m3 root i q) →
+    (Shape m3 root × NoEmptyBut m3 root q × t1 m3 root i ≡ Some q
+       × valid (entry m3 q j) ≡ false × Loose m3 root g →
+       LinkedMid m3 m4 root i j q g) →
+    (Shape m4 root × NoEmptyBut m4 root g × t0 m4 root i j ≡ Some g →
+       PutLeaf m4 mn root i j k g v) →
+    Mapped mo fo mn fn root vpn p r true
+map_top_ok mo m1 m2 m3 m4 mn fo f1 fn root vpn p r q g i j k v good ei ej ek ev invalid hp hr hn tq tg top mid put =
+  let hi : i < 512 = grind (ei, index_below 2 vpn) in
+  let hj : j < 512 = grind (ej, index_below 1 vpn) in
+  let hk : k < 512 = grind (ek, index_below 0 vpn) in
+  let fresh1 : Good m1 f1 root × Loose m1 root q × Unread mo m1 root = fresh_ok mo m1 fo f1 root q good tq in
+  let fresh2 : Good m2 fn root × Loose m2 root g × Unread m1 m2 root = fresh_ok m1 m2 f1 fn root g fresh1.0 tg in
+  let qg : q ≢ g = λ e. grind (e, tq.2, tg.1) in
+  let qroot : q ≢ root = λ e. fresh1.1.0 (inl e) in
+  let groot : g ≢ root = λ e. fresh2.1.0 (inl e) in
+  let loose_q : Loose m2 root q =
+    ( λ t. fresh1.1.0 ((fresh2.2.3 q).0 t)
+    , λ j hj. grind (tg.4, clear_other m1 g q j hj qg, fresh1.1.1 j hj)
+    , tq.0 ) in
+  let lt : LinkedTop m2 m3 root i q =
+    top ( fresh2.0.0, fresh2.0.1
+        , grind ( fresh2.2.6 root i (inl refl) (hi)
+                , fresh1.2.6 root i (inl refl) (hi), invalid )
+        , loose_q ) in
+  let lm : LinkedMid m3 m4 root i j q g =
+    mid ( lt.0, lt.1, lt.4
+        , grind (lt.5 q j (hj) qroot, loose_q.1 j (hj))
+        , ( λ t. elim ((lt.3 g).0 t) [ | inl old ↦ fresh2.1.0 old | inr gq ↦ qg (sym gq) ]
+          , λ j hj. grind (lt.5 g j hj groot, fresh2.1.1 j hj)
+          , tg.0 ) ) in
+  let pl : PutLeaf m4 mn root i j k g v = put (lm.0, lm.1, lm.4) in
+  let pte : (valid v ≡ true) × (as_leaf v ≡ Some (p, r)) = grind (ev, leaf_pte_ok p r hp hr hn) in
+  let qaway : IsTable mo root q → ⊥ = λ t. grind (good.2 q t, tq.1) in
+  let gaway : IsTable mo root g → ⊥ = λ t. grind (good.2 g t, tg.1, tq.3 g (λ e. qg (sym e))) in
+  let into : (h : ℕ) → IsTable mn root h → IsTable mo root h ⊎ ((h ≡ q) ⊎ (h ≡ g)) =
+    λ h t. elim ((lm.3 h).0 ((pl.3 h).0 t)) [
+    | inr hg ↦ inr (inr hg)
+    | inl t3 ↦ elim ((lt.3 h).0 t3) [
+      | inr hq ↦ inr (inl hq)
+      | inl t2 ↦ inl ((fresh1.2.3 h).0 ((fresh2.2.3 h).0 t2)) ] ] in
+  let outof : (h : ℕ) → IsTable mo root h ⊎ ((h ≡ q) ⊎ (h ≡ g)) → IsTable mn root h =
+    λ h t. (pl.3 h).1 ((lm.3 h).1 (elim t [
+      | inl old ↦ inl ((lt.3 h).1 (inl ((fresh2.2.3 h).1 ((fresh1.2.3 h).1 old))))
+      | inr new ↦ elim new [ | inl hq ↦ inl ((lt.3 h).1 (inr hq)) | inr hg ↦ inr hg ] ])) in
+  let bits : (h : ℕ) → h ≢ q → h ≢ g → taken fn h ≡ taken fo h = λ h a b. grind (tg.3 h b, tq.3 h a) in
+  ( ( pl.0
+    , pl.1 pte.0
+    , λ h t. elim (into h t) [
+      | inl old ↦ grind ( good.2 h old
+                        , bits h (λ e. qaway (subst (λ y. IsTable mo root y) e old))
+                                 (λ e. gaway (subst (λ y. IsTable mo root y) e old)) )
+      | inr new ↦ elim new [
+        | inl hq ↦ grind (hq, tg.3 q qg, tq.2)
+        | inr hg ↦ grind (hg, tg.2) ] ] )
+  , ( λ f a b. elim (same_or_not f q) [
+      | inl fq ↦ outof f (inr (inl fq))
+      | inr fq ↦ elim (same_or_not f g) [
+        | inl fg ↦ outof f (inr (inr fg))
+        | inr fg ↦ absurd (grind (a, b, bits f fq fg)) ] ]
+    , λ f a b. elim (same_or_not f q) [
+      | inl fq ↦ absurd (grind (fq, b, tg.3 q qg, tq.2))
+      | inr fq ↦ elim (same_or_not f g) [
+        | inl fg ↦ absurd (grind (fg, b, tg.2))
+        | inr fg ↦ absurd (grind (a, b, bits f fq fg)) ] ]
+    , λ f t. elim (into f t) [
+      | inl old ↦ inl old
+      | inr new ↦ inr (elim new [
+        | inl fq ↦ grind (fq, tq.1)
+        | inr fg ↦ grind (fg, tg.1, tq.3 g (λ e. qg (sym e))) ]) ]
+    , λ f t. inl (outof f (inl t)) )
+  , λ b apart.
+      grind ( pl.7 (index 2 b) (index 1 b) (index 0 b) (index_below 2 b) (index_below 1 b) (index_below 0 b)
+                (indices_apart_at b vpn i j k ei ej ek apart)
+            , lm.2 b, lt.2 b, fresh2.2.2 b, fresh1.2.2 b )
+  , λ _. (grind (pl.6, pte.1, ei, ej, ek), grind (invalid, ei))
+  , λ e. absurd (grind (e)) )
+
+-- map, when the second fresh table was not to be had: the first is given back, and nothing
+-- changes but that the allocator had at most one free frame.
+pub map_scarce_ok : (mo m1 : ℕ → ℕ) (fo f1 f2 fn : frame-Frames) (root vpn p r q : ℕ) → Good mo fo root →
+    Took fo f1 mo m1 q → Exhausted f2 → SameTaken f1 f2 →
+    (taken f2 q ≡ true) × (taken fn q ≡ false) × ((f : ℕ) → f ≢ q → taken fn f ≡ taken f2 f)
+      × (fn.base ≡ f2.base) × (fn.count ≡ f2.count) →
+    Mapped mo fo m1 fn root vpn p r false
+map_scarce_ok mo m1 fo f1 f2 fn root vpn p r q good took full kept freed =
+  let fresh : Good m1 f1 root × Loose m1 root q × Unread mo m1 root = fresh_ok mo m1 fo f1 root q good took in
+  let same : SameTaken fo fn = λ f. elim (same_or_not f q) [
+    | inl e ↦ grind (e, freed.1, took.1)
+    | inr n ↦ grind (freed.2 f n, kept f, took.3 f n) ] in
+  let only_q : (x : ℕ) → fn.base ≤ x → x < fn.base + min fn.count 32768 → taken fn x ≡ false → x ≡ q =
+    λ x lo hi free. elim (same_or_not x q) [
+    | inl e ↦ e
+    | inr n ↦ absurd (grind (freed.2 x n, free, full x (grind (lo, freed.3)) (grind (hi, freed.3, freed.4)))) ] in
+  ( ( fresh.0.0, fresh.0.1, λ h t. grind (good.2 h ((fresh.2.3 h).0 t), same h) )
+  , ( λ f a b. absurd (grind (a, b, same f))
+    , λ f a b. absurd (grind (a, b, same f))
+    , λ f t. inl ((fresh.2.3 f).0 t)
+    , λ f t. inl ((fresh.2.3 f).1 t) )
+  , λ b _. fresh.2.2 b
+  , λ e. absurd (grind (e))
+  , λ _. ( fresh.2.2, same
+         , inr (inl (λ f f' lo hi lo' hi' free free'. grind (only_q f lo hi free, only_q f' lo' hi' free'))) ) )
+
+-- prune, when the level-0 table still has a valid entry: nothing to free.
+pub prune_keep_ok : (m : ℕ → ℕ) (fr : frame-Frames) (root g : ℕ) → Shape m root → NoEmptyBut m root g →
+    Covered m fr root → ((j : ℕ) × (j < 512) × (valid (entry m g j) ≡ true)) → Pruned m fr m fr root
+prune_keep_ok m fr root g shape ne covered full =
+  ( (shape, noempty_fill m root g ne full, covered)
+  , ( λ f a b. absurd (grind (a, b)), λ f a b. absurd (grind (a, b)), λ f t. inl t, λ f t. inl t )
+  , λ b. refl )
+
+-- prune, when the level-0 table is empty and the level-1 table is not: one table freed.
+pub prune_mid_ok : (m m2 : ℕ → ℕ) (fo fn : frame-Frames) (root i j p g : ℕ) → i < 512 → j < 512 → Shape m root →
+    NoEmptyBut m root g → t1 m root i ≡ Some p → t0 m root i j ≡ Some g → Covered m fo root → Empty m g →
+    (Shape m root × NoEmptyBut m root g × t1 m root i ≡ Some p × t0 m root i j ≡ Some g × Empty m g →
+       UnlinkedMid m m2 root i j p g) →
+    (taken fo g ≡ true) × (taken fn g ≡ false) × ((f : ℕ) → f ≢ g → taken fn f ≡ taken fo f)
+      × (fn.base ≡ fo.base) × (fn.count ≡ fo.count) →
+    ((k : ℕ) × (k < 512) × (valid (entry m2 p k) ≡ true)) →
+    Pruned m fo m2 fn root
+prune_mid_ok m m2 fo fn root i j p g hi hj shape ne found1 found0 covered empty unlink freed full =
+  let u : UnlinkedMid m m2 root i j p g = unlink (shape, ne, found1, found0, empty) in
+  ( ( u.0
+    , noempty_fill m2 root p u.1 full
+    , λ h t. let old : IsTable m root h × (h ≢ g) = (u.3.1 h).0 t in grind (covered h old.0, freed.2 h old.1) )
+  , ( λ f a b. elim (same_or_not f g) [
+      | inl fg ↦ absurd (grind (fg, b, freed.1))
+      | inr n ↦ absurd (grind (a, b, freed.2 f n)) ]
+    , λ f a b. elim (same_or_not f g) [
+      | inl fg ↦ ( subst (λ y. IsTable m root y) (sym fg) u.3.0, λ t. ((u.3.1 f).0 t).1 fg )
+      | inr n ↦ absurd (grind (a, b, freed.2 f n)) ]
+    , λ f t. inl ((u.3.1 f).0 t).0
+    , λ f t. elim (same_or_not f g) [
+      | inl fg ↦ inr (grind (fg, freed.1))
+      | inr n ↦ inl ((u.3.1 f).1 (t, n)) ] )
+  , u.2 )
+
+-- prune, when both tables are empty: both freed.
+pub prune_both_ok : (m m2 m3 : ℕ → ℕ) (fo f1 fn : frame-Frames) (root i j p g : ℕ) → i < 512 → j < 512 →
+    Shape m root → NoEmptyBut m root g → t1 m root i ≡ Some p → t0 m root i j ≡ Some g → Covered m fo root →
+    Empty m g →
+    (Shape m root × NoEmptyBut m root g × t1 m root i ≡ Some p × t0 m root i j ≡ Some g × Empty m g →
+       UnlinkedMid m m2 root i j p g) →
+    (taken fo g ≡ true) × (taken f1 g ≡ false) × ((f : ℕ) → f ≢ g → taken f1 f ≡ taken fo f)
+      × (f1.base ≡ fo.base) × (f1.count ≡ fo.count) →
+    Empty m2 p →
+    (Shape m2 root × NoEmptyBut m2 root p × t1 m2 root i ≡ Some p × Empty m2 p → UnlinkedTop m2 m3 root i p) →
+    (taken f1 p ≡ true) × (taken fn p ≡ false) × ((f : ℕ) → f ≢ p → taken fn f ≡ taken f1 f)
+      × (fn.base ≡ f1.base) × (fn.count ≡ f1.count) →
+    Pruned m fo m3 fn root
+prune_both_ok m m2 m3 fo f1 fn root i j p g hi hj shape ne found1 found0 covered empty unlink freed empty2 untop freed2 =
+  let u : UnlinkedMid m m2 root i j p g = unlink (shape, ne, found1, found0, empty) in
+  let v : UnlinkedTop m2 m3 root i p = untop (u.0, u.1, u.4, empty2) in
+  let pg : p ≢ g = λ e. shape.5 i i j p hi hi hj found1 (grind (e, found0)) in
+  let bits : (f : ℕ) → f ≢ p → f ≢ g → taken fn f ≡ taken fo f = λ f a b. grind (freed2.2 f a, freed.2 f b) in
+  let older : (f : ℕ) → IsTable m3 root f → IsTable m root f × (f ≢ g) × (f ≢ p) =
+    λ f t. let t2 : IsTable m2 root f × (f ≢ p) = (v.3.1 f).0 t in
+           let t1' : IsTable m root f × (f ≢ g) = (u.3.1 f).0 t2.0 in
+           (t1'.0, t1'.1, t2.1) in
+  ( ( v.0, v.1, λ h t. let o : IsTable m root h × (h ≢ g) × (h ≢ p) = older h t in grind (covered h o.0, bits h o.2 o.1) )
+  , ( λ f a b. elim (same_or_not f p) [
+      | inl fp ↦ absurd (grind (fp, b, freed2.1))
+      | inr np ↦ elim (same_or_not f g) [
+        | inl fg ↦ absurd (grind (fg, b, freed2.2 g (λ e. pg (sym e)), freed.1))
+        | inr ng ↦ absurd (grind (a, b, bits f np ng)) ] ]
+    , λ f a b. elim (same_or_not f p) [
+      | inl fp ↦ ( subst (λ y. IsTable m root y) (sym fp) (inr (inl (i, hi, found1))), λ t. (older f t).2 fp )
+      | inr np ↦ elim (same_or_not f g) [
+        | inl fg ↦ ( subst (λ y. IsTable m root y) (sym fg) u.3.0, λ t. (older f t).1 fg )
+        | inr ng ↦ absurd (grind (a, b, bits f np ng)) ] ]
+    , λ f t. inl (older f t).0
+    , λ f t. elim (same_or_not f p) [
+      | inl fp ↦ inr (grind (fp, freed2.1))
+      | inr np ↦ elim (same_or_not f g) [
+        | inl fg ↦ inr (grind (fg, freed2.2 g (λ e. pg (sym e)), freed.1))
+        | inr ng ↦ inl ((v.3.1 f).1 ((u.3.1 f).1 (t, ng), np)) ] ] )
+  , λ b. grind (v.2 b, u.2 b) )
+
+-- unmap: clear the leaf, then free what that left empty.
+pub unmap_ok : (mo m1 mn : ℕ → ℕ) (fo fn : frame-Frames) (root vpn p g i j k : ℕ) → Good mo fo root →
+    i ≡ index 2 vpn → j ≡ index 1 vpn → k ≡ index 0 vpn →
+    t1 mo root i ≡ Some p → t0 mo root i j ≡ Some g →
+    valid (entry mo g k) ≡ true → leaf (entry mo g k) ≡ true →
+    (Shape mo root × NoEmptyBut mo root g × t0 mo root i j ≡ Some g →
+       PutLeaf mo m1 root i j k g 0) →
+    (Shape m1 root × NoEmptyBut m1 root g × t1 m1 root i ≡ Some p
+       × t0 m1 root i j ≡ Some g × Covered m1 fo root → Pruned m1 fo mn fn root) →
+    Unmapped mo fo mn fn root vpn (Some (ppn (entry mo g k), perm (entry mo g k)))
+unmap_ok mo m1 mn fo fn root vpn p g i j k good ei ej ek found1 found0 isvalid isleaf put prune =
+  let hi : i < 512 = grind (ei, index_below 2 vpn) in
+  let hj : j < 512 = grind (ej, index_below 1 vpn) in
+  let hk : k < 512 = grind (ek, index_below 0 vpn) in
+  let pl : PutLeaf mo m1 root i j k g 0 =
+    put (good.0, noempty_weaken mo root g good.0 good.1, found0) in
+  let pr : Pruned m1 fo mn fn root =
+    prune (pl.0, pl.2, grind (pl.4, found1), pl.5, λ h t. good.2 h ((pl.3 h).0 t)) in
+  ( pr.0
+  , ( λ f a b. pr.1.0 f a b
+    , λ f a b. let x : IsTable m1 root f × (IsTable mn root f → ⊥) = pr.1.1 f a b in ((pl.3 f).0 x.0, x.1)
+    , λ f t. elim (pr.1.2 f t) [ | inl old ↦ inl ((pl.3 f).0 old) | inr z ↦ inr z ]
+    , λ f t. pr.1.3 f ((pl.3 f).1 t) )
+  , λ b apart.
+      grind ( pr.2 b
+            , pl.7 (index 2 b) (index 1 b) (index 0 b) (index_below 2 b) (index_below 1 b) (index_below 0 b)
+                (indices_apart_at b vpn i j k ei ej ek apart) )
+  , grind (found0, isvalid, isleaf, ei, ej, ek)
+  , grind (pr.2 vpn, pl.6, ei, ej, ek) )

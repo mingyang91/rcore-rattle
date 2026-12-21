@@ -4,11 +4,19 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other
 from native.List use lengths
-from Rattle.kernel.crate.needs use sched-pick-returns-clause-none-goal
+from Rattle.kernel.crate.needs use
+    sched-pick-returns-clause-none-goal, page_table-link_top-returns-goal, page_table-link_mid-returns-goal,
+    page_table-put_leaf-returns-goal, page_table-unlink_mid-returns-goal, page_table-unlink_top-returns-goal,
+    page_table-map-returns-goal, page_table-map_top-returns-goal, page_table-map_top-returns-else-alloc-2-goal,
+    page_table-map_mid-returns-goal, page_table-map_leaf-returns-goal, page_table-unmap_leaf-returns-goal
+from Rattle.kernel.specs.Paging use
+    link_top_ok, link_mid_ok, put_leaf_ok, unlink_mid_ok, unlink_top_ok, pointer, slot, store, Good, Shape,
+    NoEmptyBut, PutLeaf, entry, index, leaf, t0, valid, map_leaf_ok, map_mid_ok, map_top_ok, map_scarce_ok, unmap_ok
+from std.Path use refl, subst, sym
 
 from Rattle.kernel.specs use exited_unless
 from Rattle.kernel.specs.Paging use none_set
-from RattleGenerated.Prelude use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌≡◌
+from RattleGenerated.Prelude use Some, false, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌≡◌
 
 pub ruleset default_tactic = (auto, at_set_same, at_set_other, lengths, exited_unless, none_set)
 
@@ -20,3 +28,117 @@ sched-pick-returns-clause-none known _ i below ready =
   let wraps : (known.args.from + step) % 32 ≡ i = omega (known.requires, below) in
   known.loop-step.invariant.2 step (omega) (omega (known.loop-step.invariant.1, known.loop-step-test.is))
     (grind (wraps, ready))
+
+-- Each step of the page table is one write, and its lemma in specs/Paging.antt says what that
+-- write does.
+
+pub page_table-link_top-returns {𝓁} : page_table-link_top-returns-goal {𝓁}
+page_table-link_top-returns gen known prem =
+  let written : gen.H-Hal.mem known.args.h.new
+      ≡ store (gen.H-Hal.mem known.args.h.old) (slot known.args.root known.args.i) (pointer known.args.f) =
+    grind (known.write_entry.ensures.value) in
+  rw (written) (link_top_ok (gen.H-Hal.mem known.args.h.old) known.args.root known.args.i known.args.f
+    known.requires.0 prem.0 prem.1 prem.2 prem.3)
+
+pub page_table-link_mid-returns {𝓁} : page_table-link_mid-returns-goal {𝓁}
+page_table-link_mid-returns gen ghosts known prem =
+  let written : gen.H-Hal.mem known.args.h.new
+      ≡ store (gen.H-Hal.mem known.args.h.old) (slot known.args.p known.args.j) (pointer known.args.g) =
+    grind (known.write_entry.ensures.value) in
+  rw (written) (link_mid_ok (gen.H-Hal.mem known.args.h.old) ghosts.root ghosts.i known.args.j known.args.p
+    known.args.g known.requires.0 known.requires.1 prem.0 prem.1 prem.2 prem.3 prem.4)
+
+pub page_table-put_leaf-returns {𝓁} : page_table-put_leaf-returns-goal {𝓁}
+page_table-put_leaf-returns gen ghosts known prem =
+  rw (known.write_entry.ensures.value) (put_leaf_ok (gen.H-Hal.mem known.args.h.old) ghosts.root ghosts.i
+    ghosts.j known.args.k known.args.g known.args.value known.requires.0 known.requires.1 known.requires.2
+    prem.0 prem.1 prem.2)
+
+pub page_table-unlink_mid-returns {𝓁} : page_table-unlink_mid-returns-goal {𝓁}
+page_table-unlink_mid-returns gen ghosts known prem =
+  rw (known.write_entry.ensures.value) (unlink_mid_ok (gen.H-Hal.mem known.args.h.old) ghosts.root ghosts.i
+    known.args.j known.args.p ghosts.g known.requires.0 known.requires.1 prem.0 prem.1 prem.2 prem.3 prem.4)
+
+pub page_table-unlink_top-returns {𝓁} : page_table-unlink_top-returns-goal {𝓁}
+page_table-unlink_top-returns gen ghosts known prem =
+  rw (known.write_entry.ensures.value) (unlink_top_ok (gen.H-Hal.mem known.args.h.old) known.args.root known.args.i
+    ghosts.p known.requires.0 prem.0 prem.1 prem.2 prem.3)
+
+-- map and unmap: each case is the lemma of that case in specs/Paging.antt, applied to what the
+-- steps ensure. Reads leave memory as it was, which the rewrites carry over.
+
+pub page_table-map_leaf-returns {𝓁} : page_table-map_leaf-returns-goal {𝓁}
+page_table-map_leaf-returns gen ghosts known fr good found free =
+  map_leaf_ok (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) fr ghosts.root known.args.vpn
+    known.args.ppn known.args.perm known.args.g (index 2 known.args.vpn) (index 1 known.args.vpn) (index 0 known.args.vpn)
+    (known.args.ppn * 1024 + 192 + known.args.perm * 2 + 1)
+    good refl refl refl grind found free known.requires.0 known.requires.1 known.requires.2
+    (rw (known.index_of.ensures.value) at known.put_leaf.ensures.value)
+
+pub page_table-map_mid-returns {𝓁} : page_table-map_mid-returns-goal {𝓁}
+page_table-map_mid-returns gen ghosts known good found invalid =
+  map_mid_ok (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-alloc.new) (gen.H-Hal.mem known.borrow-link_mid.new)
+    (gen.H-Hal.mem known.args.h.new) known.args.frames.old known.args.frames.new ghosts.root known.args.vpn
+    known.args.ppn known.args.perm known.args.p known.in-Some.field-0
+    (index 2 known.args.vpn) (index 1 known.args.vpn) (index 0 known.args.vpn) (known.args.ppn * 1024 + 192 + known.args.perm * 2 + 1)
+    good refl refl refl grind found invalid known.requires.1 known.requires.2 known.requires.3
+    (known.alloc-g.ensures.got known.in-Some.field-0 known.in-Some.is)
+    (rw (known.index_of-j.ensures.value) at known.link_mid.ensures.value)
+    (rw (known.index_of-k.ensures.value) at known.put_leaf.ensures.value)
+
+pub page_table-map_top-returns {𝓁} : page_table-map_top-returns-goal {𝓁}
+page_table-map_top-returns gen known good invalid =
+  rw (known.end-frames) (map_top_ok (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-alloc.new)
+    (gen.H-Hal.mem known.borrow-alloc-3.new) (gen.H-Hal.mem known.borrow-link_top.new) (gen.H-Hal.mem known.borrow-link_mid.new)
+    (gen.H-Hal.mem known.args.h.new) known.args.frames.old known.borrow-alloc-2.new known.borrow-alloc-4.new
+    known.args.root known.args.vpn known.args.ppn known.args.perm known.in-Some.field-0 known.in-Some-alloc.field-0
+    (index 2 known.args.vpn) (index 1 known.args.vpn) (index 0 known.args.vpn) (known.args.ppn * 1024 + 192 + known.args.perm * 2 + 1)
+    good refl refl refl grind invalid known.requires.1 known.requires.2 known.requires.3
+    (known.alloc-p.ensures.got known.in-Some.field-0 known.in-Some.is)
+    (known.alloc-g.ensures.got known.in-Some-alloc.field-0 known.in-Some-alloc.is)
+    (rw (known.index_of-i.ensures.value) at known.link_top.ensures.value)
+    (rw (known.index_of-j.ensures.value) at known.link_mid.ensures.value)
+    (rw (known.index_of-k.ensures.value) at known.put_leaf.ensures.value))
+
+pub page_table-map_top-returns-else-alloc-2 {𝓁} : page_table-map_top-returns-else-alloc-2-goal {𝓁}
+page_table-map_top-returns-else-alloc-2 gen known good invalid =
+  let none = known.alloc-g.ensures.none known.in-None-alloc.is in
+  rw (known.end-h, none.2) (map_scarce_ok (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-alloc.new)
+    known.args.frames.old known.borrow-alloc-2.new known.borrow-alloc-4.new known.args.frames.new
+    known.args.root known.args.vpn known.args.ppn known.args.perm known.in-Some.field-0 good
+    (known.alloc-p.ensures.got known.in-Some.field-0 known.in-Some.is) none.0 none.1 known.free.ensures.value)
+
+pub page_table-map-returns {𝓁} : page_table-map-returns-goal {𝓁}
+page_table-map-returns gen known good =
+  let same : gen.H-Hal.mem known.borrow-leaf_at.new ≡ gen.H-Hal.mem known.args.h.old =
+    grind (known.leaf_at.ensures.value, known.down_of-g.ensures.value, known.down_of-p.ensures.value) in
+  let found : t0 (gen.H-Hal.mem known.borrow-leaf_at.new) known.args.root (index 2 known.args.vpn) (index 1 known.args.vpn)
+      ≡ Some known.in-Some-down_of.field-0 =
+    grind ( same, known.leaf_at.ensures.value, known.down_of-g.ensures.value, known.down_of-p.ensures.value
+          , known.in-Some.is, known.in-Some-down_of.is, known.index_of-i.ensures.value, known.index_of-j.ensures.value ) in
+  let free : (valid (entry (gen.H-Hal.mem known.borrow-leaf_at.new) known.in-Some-down_of.field-0 (index 0 known.args.vpn))
+      && leaf (entry (gen.H-Hal.mem known.borrow-leaf_at.new) known.in-Some-down_of.field-0 (index 0 known.args.vpn))) ≡ false =
+    grind (known.leaf_at.ensures.value, known.if-leaf_at.is, known.index_of.ensures.value) in
+  rw (known.end-frames, ← same)
+    (known.map_leaf.ensures.value known.args.frames.old (subst (λ m. Good m known.args.frames.old known.args.root) (sym same) good)
+      found free)
+
+pub page_table-unmap_leaf-returns {𝓁} : page_table-unmap_leaf-returns-goal {𝓁}
+page_table-unmap_leaf-returns gen known good found1 found0 isvalid isleaf =
+  let read : gen.H-Hal.mem known.borrow-read_entry.new ≡ gen.H-Hal.mem known.args.h.old = known.read_entry-pte.ensures.value.1 in
+  let put : Shape (gen.H-Hal.mem known.args.h.old) known.args.root
+      × NoEmptyBut (gen.H-Hal.mem known.args.h.old) known.args.root known.args.g
+      × t0 (gen.H-Hal.mem known.args.h.old) known.args.root (index 2 known.args.vpn) (index 1 known.args.vpn) ≡ Some known.args.g →
+      PutLeaf (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-put_leaf.new) known.args.root
+        (index 2 known.args.vpn) (index 1 known.args.vpn) (index 0 known.args.vpn) known.args.g 0 =
+    subst (λ m. Shape m known.args.root × NoEmptyBut m known.args.root known.args.g
+                × t0 m known.args.root (index 2 known.args.vpn) (index 1 known.args.vpn) ≡ Some known.args.g →
+                PutLeaf m (gen.H-Hal.mem known.borrow-put_leaf.new) known.args.root
+                  (index 2 known.args.vpn) (index 1 known.args.vpn) (index 0 known.args.vpn) known.args.g 0)
+      read (rw (known.index_of-k.ensures.value) at known.put_leaf.ensures.value) in
+  rw (known.ppn_of.ensures.value, known.perm_of.ensures.value, known.read_entry-pte.ensures.value.0, known.index_of-k.ensures.value)
+    (unmap_ok (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-put_leaf.new) (gen.H-Hal.mem known.args.h.new)
+      known.args.frames.old known.args.frames.new known.args.root known.args.vpn known.args.p known.args.g
+      (index 2 known.args.vpn) (index 1 known.args.vpn) (index 0 known.args.vpn) good refl refl refl
+      found1 found0 isvalid isleaf put
+      (rw (known.index_of-i.ensures.value, known.index_of-j.ensures.value) at known.prune.ensures.value))
