@@ -16,7 +16,7 @@ from Rattle.kernel.types use frame-Frames
 from Rattle.kernel.specs.Paging use
     taken, translate, IsTable, Good, Shape, NoEmpty, NoEmptyBut, Covered, entry, slot, index, t1, t0, walk,
     Unread, unread_by, Same, SameTables, option_split, Took, Mapped, Unmapped, Others, Tracked, SameTaken,
-    fresh_ok, clear_away, not_free, Loose, store_byte, LentTab, clear_same, down, next, valid, leaf,
+    fresh_ok, clear_away, not_free, Writes, Loose, store_byte, LentTab, clear_same, down, next, valid, leaf,
     as_leaf, ppn, perm, LentOff, byte, octet, byte_store_same, byte_store_other
 
 -- The frames that the allocator manages, whether handed out or not.
@@ -1149,3 +1149,58 @@ copy_byte_step mo m mn fr r lo i f p x off d sp sm sn e low gx small eq ow cp =
               (omega (low, lt, ne)) low in
           ( old.0, old.1, grind (sn ((lo + j) / 4096), tj)
           , grind (eq, old.3, byte_store_other m pa x (old.0 * 4096 + (lo + j) % 4096) apart small) ) ] )
+
+-- map_fresh's frames: the pages mapped before keep their frames and the contents of those frames,
+-- and each page of [s, e) maps a zeroed frame that the allocator handed out.
+abbrev pub Grows : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → Type 0
+Grows mo fo mn r = (b f p : ℕ) → translate mo r b ≡ Some (f, p) → InPool fo f →
+  (translate mn r b ≡ Some (f, p)) × ((a : ℕ) → a / 4096 ≡ f → mn a ≡ mo a)
+
+abbrev pub Zeroed : (ℕ → ℕ) → frame-Frames → ℕ → ℕ → ℕ → Type 0
+Zeroed m fr r s e = (v f p : ℕ) → s ≤ v → v < e → translate m r v ≡ Some (f, p) →
+  (taken fr f ≡ true) × ((a : ℕ) → a / 4096 ≡ f → m a ≡ 0)
+
+pub fresh_step : (mo m1 m2 m3 : ℕ → ℕ) (fo f1 f2 f3 : frame-Frames) (r s vpn p fl : ℕ) → Space m1 f1 r →
+    f1.base ≡ fo.base → f1.count ≡ fo.count → Grows mo fo m1 r → Zeroed m1 f1 r s vpn →
+    ((v : ℕ) → s ≤ v → v < vpn → translate m1 r v ≡ None → ⊥) →
+    Took f1 f2 m1 m2 p → Mapped m2 f2 m3 f3 r vpn p fl true → f2.base ≡ f1.base → f2.count ≡ f1.count →
+    f3.base ≡ f2.base → f3.count ≡ f2.count → Space m3 f3 r →
+    Grows mo fo m3 r × Zeroed m3 f3 r s (vpn + 1)
+fresh_step mo m1 m2 m3 fo f1 f2 f3 r s vpn p fl sp1 eb1 ec1 gr z filled took mp eb2 ec2 eb3 ec3 sp3 =
+  let un : Unread m1 m2 r = (fresh_ok m1 m2 f1 f2 r p sp1.0 took).2 in
+  let core = mp.0 in
+  let ok = core.3 refl in
+  let none1 : translate m1 r vpn ≡ None = grind (un.2 vpn, ok.1) in
+  let pool3 : (f : ℕ) → InPool f1 f → InPool f3 f = λ f pool. pool_back f1 f3 f (grind (eb3, eb2)) (grind (ec3, ec2)) pool in
+  let kept_tr : (b : ℕ) → (translate m1 r b ≡ None → ⊥) → translate m3 r b ≡ translate m1 r b =
+    λ b some. elim (page_split b vpn) [
+      | inl same ↦ absurd (some (grind (translate_same m1 r b vpn same, none1)))
+      | inr other ↦ grind (core.2 b other, un.2 b) ] in
+  let kept_mem : (f a : ℕ) → taken f1 f ≡ true → (IsTable m1 r f → ⊥) → a / 4096 ≡ f → m3 a ≡ m1 a =
+    λ f a held notab e.
+      let m2a : m2 a ≡ m1 a = grind (took.4, clear_away m1 p a (λ e2. grind (e, e2, held, took.1))) in
+      let notab2 : IsTable m2 r (a / 4096) → ⊥ = λ t. notab (subst (λ y. IsTable m1 r y) e ((un.3 (a / 4096)).0 t)) in
+      grind (mp.1 a notab2 (grind (e, took_keeps f1 f2 m1 m2 p f took held)), m2a) in
+  ( λ b f q e pool.
+      let g1 = gr b f q e pool in
+      let pool1 : InPool f1 f = pool_back fo f1 f eb1 ec1 pool in
+      ( grind (kept_tr b (λ n. grind (n, g1.0)), g1.0)
+      , λ a e2. grind (kept_mem f a (sp1.1 b f q g1.0 pool1) (sp1.2 b f q g1.0 pool1) e2, g1.1 a e2) )
+  , λ v f q sv lt e3. elim (same_or_not v vpn) [
+      | inl at ↦
+          let fp : f ≡ p = grind (at, e3, ok.0) in
+          let poolp : InPool f3 p = pool_back f2 f3 p eb3 ec3 (taken_pool f2 p took.2) in
+          ( sp3.1 v f q e3 (subst (λ y. InPool f3 y) (sym fp) poolp)
+          , λ a e2.
+              let ap : a / 4096 ≡ p = grind (e2, fp) in
+              let notab2 : IsTable m2 r (a / 4096) → ⊥ = λ t.
+                grind (sp1.0.2 p (subst (λ y. IsTable m1 r y) ap ((un.3 (a / 4096)).0 t)), took.1) in
+              let lo : p * 4096 ≤ a = omega (ap) in
+              let hi : a < p * 4096 + 4096 = omega (ap) in
+              grind (mp.1 a notab2 (grind (ap, took.2)), took.4, lo, hi) )
+      | inr ne ↦
+          let below : v < vpn = omega (lt, ne) in
+          let e1 : translate m1 r v ≡ Some (f, q) = grind (kept_tr v (filled v sv below), e3) in
+          let old = z v f q sv below e1 in
+          ( sp3.1 v f q e3 (pool3 f (taken_pool f1 f old.0))
+          , λ a e2. grind (kept_mem f a old.0 (sp1.2 v f q e1 (taken_pool f1 f old.0)) e2, old.1 a e2) ) ] )
