@@ -6,10 +6,13 @@ use crate::config::{CLOCK_FREQ, MAX_SYSCALL};
 use crate::frame::Frames;
 use crate::hal::Hal;
 use crate::kernel::Task;
-use crate::page_table::{PERM_R as R, PERM_W as W};
+use crate::page_table::PERM_R as R;
 use crate::sched::Outcome;
 use crate::space;
 use crate::trap::TrapContext;
+
+ghost { from Rattle.kernel.types use frame-Frames as Allocator };
+ghost { from Rattle.kernel.specs.Space use Space, Lent, Step };
 
 pub const SYSCALL_WRITE: u64 = 64;
 pub const SYSCALL_EXIT: u64 = 93;
@@ -30,7 +33,12 @@ fn status(ok: bool) -> u64 {
 
 /// Carries out the system call in `ctx`: counts it, resumes after the `ecall`, and puts the result
 /// in a0 for the calls that return to the task.
-pub fn dispatch<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, ctx: &mut TrapContext) -> Outcome {
+pub fn dispatch<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, ctx: &mut TrapContext) -> Outcome
+    requires { Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old) }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
+    ensures task { task.new.root ≡ task.old.root × task.new.trap_frame ≡ task.old.trap_frame }
+{
     let id = ctx.x[17];
     let (a0, a1, a2) = (ctx.x[10], ctx.x[11], ctx.x[12]);
     if id < MAX_SYSCALL as u64 {
@@ -58,7 +66,16 @@ pub fn dispatch<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, ctx: &m
 }
 
 /// Writes the time as a `TimeVal { sec, usec }` of two u64 at user address `ts`.
-fn get_time<H: Hal>(h: &mut H, task: &Task, ts: u64) -> u64 {
+fn get_time<H: Hal>(h: &mut H, task: &Task, ts: u64) -> u64
+    requires {
+        (fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old)
+    }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
+    }
+{
     let us = h.time() / (CLOCK_FREQ / 1_000_000);
     let sec = us / 1_000_000;
     let usec = us % 1_000_000;
@@ -74,19 +91,22 @@ fn get_time<H: Hal>(h: &mut H, task: &Task, ts: u64) -> u64 {
 
 /// Request 0 reads the user byte at `id`, request 1 writes `data` there, and request 2 counts the
 /// task's calls of system call `id`, this one included.
-fn trace<H: Hal>(h: &mut H, task: &Task, request: u64, id: u64, data: u64) -> u64 {
+fn trace<H: Hal>(h: &mut H, task: &Task, request: u64, id: u64, data: u64) -> u64
+    requires {
+        (fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old)
+    }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
+    }
+{
     match request {
         0 => match space::user_pa(h, task.root, id, R) {
             Some(pa) => h.read_u8(pa) as u64,
             None => FAIL,
         },
-        1 => match space::user_pa(h, task.root, id, W) {
-            Some(pa) => {
-                h.write_u8(pa, data as u8);
-                0
-            }
-            None => FAIL,
-        },
+        1 => status(space::write_user(h, task.root, id, &[data as u8])),
         2 => {
             if id < MAX_SYSCALL as u64 { task.calls[id as usize] as u64 } else { FAIL }
         }
@@ -95,7 +115,12 @@ fn trace<H: Hal>(h: &mut H, task: &Task, request: u64, id: u64, data: u64) -> u6
 }
 
 /// Moves the program break by `size` bytes and returns the old one; fails below the heap's bottom.
-fn sbrk<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, size: i32) -> u64 {
+fn sbrk<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, size: i32) -> u64
+    requires { Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old) }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
+    ensures task { task.new.root ≡ task.old.root × task.new.trap_frame ≡ task.old.trap_frame }
+{
     let old = task.brk;
     let new = if size >= 0 {
         old.checked_add(size as u64)
