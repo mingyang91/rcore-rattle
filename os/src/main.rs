@@ -22,7 +22,8 @@ global_asm!(include_str!("trap.S"));
 global_asm!(include_str!(env!("RCORE_LINK_APP")));
 
 /// The kernel object and the platform: one instance each, reached only from rust_main and
-/// trap_handler, which never run at the same time (TRUST.md A1, A2).
+/// trap_handler, which never run at the same time: traps do not nest (TRUST.md A1, A2) and only the
+/// boot hart enters the kernel (A9).
 static mut KERNEL: Kernel = Kernel::EMPTY;
 static mut PLATFORM: Platform = Platform { frames_start: 0 };
 
@@ -188,8 +189,9 @@ extern "C" fn trap_handler() -> ! {
     let frame = k::current_trap_frame(kernel());
     // SAFETY: the current task's TrapContext page: a page-aligned frame after the kernel image
     // (specs.isolation.Inv) that load_task initialized, and no Rust reference points into it. While
-    // kernel::trap runs it is the HAL's lent frame (TRUST.md A3), every HAL method that touches memory
-    // requires another frame (A4), and traps do not nest (A1, A2). ctx is not used after kernel::trap.
+    // kernel::trap runs it is the HAL's lent frame (TRUST.md A3), every HAL method that takes a
+    // physical address requires another frame (A4), traps do not nest (A1, A2) and only the boot hart
+    // runs (A9). ctx is not used after kernel::trap.
     let ctx = unsafe { &mut *(frame as *mut TrapContext) };
     let next = k::trap(kernel(), platform(), ctx, cause, stval);
     k::reap(kernel(), platform());
