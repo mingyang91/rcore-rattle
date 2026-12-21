@@ -12,12 +12,12 @@ from native.List use get_elem?, get_or
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym
-from Rattle.kernel.types use frame-Frames
+from Rattle.kernel.types use frame-Frames, hal-Machine
 from Rattle.kernel.specs.Paging use
     taken, translate, IsTable, Good, Shape, NoEmpty, NoEmptyBut, Covered, entry, slot, index, t1, t0, walk,
     Unread, unread_by, Same, SameTables, option_split, Took, Mapped, Unmapped, Others, Tracked, SameTaken,
     fresh_ok, clear_away, not_free, Writes, Loose, store_byte, LentTab, clear_same, down, next, valid, leaf,
-    as_leaf, ppn, perm, LentOff, byte, octet, byte_store_same, byte_store_other, octet_zero
+    as_leaf, ppn, perm, MapCore, LentOff, byte, octet, byte_store_same, byte_store_other, octet_zero
 
 -- The frames that the allocator manages, whether handed out or not.
 abbrev pub InPool : frame-Frames → ℕ → Type 0
@@ -1293,3 +1293,50 @@ only_step mo m mn r va i pa x sm at small eq only = λ q miss.
   let ne : q ≢ pa = λ e. miss (va + i, at.0, at.1, omega, omega, to, grind (e, at.5)) in
   grind (eq, byte_store_other m pa x q ne small,
          only q (λ w. miss (w.0, w.1, w.2, w.3, omega (w.4), w.5, w.6)))
+
+-- Identity mappings. The pages [s, e) map themselves with the permissions p.
+abbrev pub IdMap : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Type 0
+IdMap m r s e p = (v : ℕ) → s ≤ v → v < e → translate m r v ≡ Some (v, p)
+
+-- Every page mapped before maps the same frame with the same permissions now.
+abbrev pub Keeps : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
+Keeps mo mn r = (b f p : ℕ) → translate mo r b ≡ Some (f, p) → translate mn r b ≡ Some (f, p)
+
+pub keeps_trans : (m0 m1 m2 : ℕ → ℕ) (r : ℕ) → Keeps m0 m1 r → Keeps m1 m2 r → Keeps m0 m2 r
+keeps_trans m0 m1 m2 r a b = λ x f p e. b x f p (a x f p e)
+
+pub keeps_same : (mo mn : ℕ → ℕ) (r : ℕ) → Same mo mn r → Keeps mo mn r
+keeps_same mo mn r same = λ b f p e. grind (same b, e)
+
+pub idmap_keep : (mo mn : ℕ → ℕ) (r s e p : ℕ) → IdMap mo r s e p → Keeps mo mn r → IdMap mn r s e p
+idmap_keep mo mn r s e p idm keep = λ v sv lt. keep v v p (idm v sv lt)
+
+-- A map that succeeded mapped a page that was unmapped, so it keeps every page mapped before.
+pub keeps_map : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r vpn f p : ℕ) → MapCore mo fo mn fn r vpn f p true → Keeps mo mn r
+keeps_map mo mn fo fn r vpn f p mc = λ b g q e. elim (page_split b vpn) [
+  | inl same ↦ absurd (grind (translate_same mo r b vpn same, (mc.3 refl).1, e))
+  | inr other ↦ grind (mc.2 b other, e) ]
+
+pub idmap_step : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r s vpn p : ℕ) → IdMap mo r s vpn p →
+    MapCore mo fo mn fn r vpn vpn p true → IdMap mn r s (vpn + 1) p
+idmap_step mo mn fo fn r s vpn p idm mc = λ v sv lt. elim (same_or_not v vpn) [
+  | inl e ↦ grind (e, (mc.3 refl).0)
+  | inr ne ↦ keeps_map mo mn fo fn r vpn vpn p mc v v p (idm v sv (omega (lt, ne))) ]
+
+-- The kernel's space: the trampoline's page (TRAMPOLINE / 4096) maps the trampoline's frame for the
+-- kernel to read and run (R + X, 5); text maps itself R + X, read-only data R, data and BSS (the
+-- kernel stack included) R + W, and so do the frames up to MEMORY_END (0x88000000).
+abbrev pub KernelMap : (ℕ → ℕ) → ℕ → hal-Machine → Type 0
+KernelMap m r mc =
+  translate m r 4503599627370495 ≡ Some (mc.strampoline / 4096, 5)
+  × IdMap m r (mc.stext / 4096) ((mc.etext + 4095) / 4096) 5
+  × IdMap m r (mc.srodata / 4096) ((mc.erodata + 4095) / 4096) 1
+  × IdMap m r (mc.sdata / 4096) ((mc.edata + 4095) / 4096) 3
+  × IdMap m r (mc.sbss_with_stack / 4096) ((mc.ebss + 4095) / 4096) 3
+  × IdMap m r (mc.ekernel / 4096) 557056 3
+
+pub kernel_map_keep : (mo mn : ℕ → ℕ) (r : ℕ) (mc : hal-Machine) → KernelMap mo r mc → Keeps mo mn r → KernelMap mn r mc
+kernel_map_keep mo mn r mc km keep =
+  ( keep 4503599627370495 (mc.strampoline / 4096) 5 km.0
+  , idmap_keep mo mn r _ _ 5 km.1 keep, idmap_keep mo mn r _ _ 1 km.2 keep, idmap_keep mo mn r _ _ 3 km.3 keep
+  , idmap_keep mo mn r _ _ 3 km.4 keep, idmap_keep mo mn r _ _ 3 km.5 keep )
