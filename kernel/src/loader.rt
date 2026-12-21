@@ -114,20 +114,7 @@ fn map_segments<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8]) 
     let mut i: u64 = 0;
     while i < count {
         if let Some(segment) = elf::segment(data, i) {
-            if segment.vaddr >= USER_END || segment.memsz >= USER_END {
-                return None;
-            }
-            let start = space::floor(segment.vaddr);
-            let end = space::ceil(segment.vaddr + segment.memsz);
-            if end > space::floor(USER_END) {
-                return None;
-            }
-            if !space::map_fresh(h, frames, root, start, end, segment_perm(segment.flags)) {
-                return None;
-            }
-            if !copy_segment(h, root, data, &segment) {
-                return None;
-            }
+            let end = map_segment(h, frames, root, data, &segment)?;
             if end > end_vpn {
                 end_vpn = end;
             }
@@ -135,6 +122,31 @@ fn map_segments<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8]) 
         i += 1;
     }
     Some(end_vpn)
+}
+
+/// Maps one loadable segment, each page to a fresh frame, and copies its file bytes. Returns the
+/// page after it, which lies in user memory.
+fn map_segment<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8], segment: &elf::Segment) -> Option<u64>
+    requires { Space (H-Hal.mem h.old) frames.old root × H-Hal.lent h.old ≡ None }
+    ensures lent { H-Hal.lent h.new ≡ None }
+    ensures local { Local (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root }
+    ensures bound { (e : ℕ) → result ≡ Some e → e ≤ 2 ^ 26 }
+{
+    if segment.vaddr >= USER_END || segment.memsz >= USER_END {
+        return None;
+    }
+    let start = space::floor(segment.vaddr);
+    let end = space::ceil(segment.vaddr + segment.memsz);
+    if end > space::floor(USER_END) {
+        return None;
+    }
+    if !space::map_fresh(h, frames, root, start, end, segment_perm(segment.flags)) {
+        return None;
+    }
+    if !copy_segment(h, root, data, segment) {
+        return None;
+    }
+    Some(end)
 }
 
 /// Copies the file bytes of `segment` into the frames that its pages, in user memory, map.

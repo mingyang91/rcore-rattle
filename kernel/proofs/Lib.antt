@@ -17,7 +17,11 @@ from Rattle.kernel.crate.needs use
     space-unmap_fresh-loop-vpn-preserved-goal, space-map_fresh-returns-else-alloc-clause-post-goal,
     space-map_fresh-map-requires-goal, space-map_fresh-unmap_fresh-then-not-map-requires-goal,
     space-map_fresh-returns-then-not-map-clause-post-goal, space-map_fresh-loop-vpn-preserved-goal,
-    space-munmap-loop-vpn-preserved-goal, space-map_trampoline-returns-clause-space-goal
+    space-munmap-loop-vpn-preserved-goal, space-map_trampoline-returns-clause-space-goal,
+    loader-copy_segment-loop-done-preserved-goal, loader-map_segment-returns-clause-local-goal,
+    loader-map_segment-returns-then-not-copy_segment-clause-local-goal,
+    loader-fill-returns-then-not-map_fresh-2-clause-local-goal, loader-fill-returns-in_err-frame-clause-local-goal,
+    loader-fill-returns-then-perm-add-clause-local-goal, loader-fill-returns-clause-local-goal
 from Rattle.kernel.specs.Paging use
     link_top_ok, link_mid_ok, put_leaf_ok, unlink_mid_ok, unlink_top_ok, pointer, slot, store, Good, Shape,
     NoEmptyBut, PutLeaf, entry, index, leaf, t0, t1, valid, map_leaf_ok, map_mid_ok, map_top_ok, map_scarce_ok, unmap_ok, prune_both_ok,
@@ -26,7 +30,8 @@ from std.Path use refl, subst, sym
 from Rattle.kernel.specs.Space use
     freed_step, leaf_data, Owned, UserAt, LentHigh, read_step, write_step, user_not_lent, local_of_low, low_of_user,
     lent_high_same, unmap_fresh_some, unmap_fresh_none, map_fresh_undo, map_fresh_step, map_fresh_fail_iter, local_same,
-    took_lent, lent_tab, lent_kept, range_mono, Lent, InPool, bool_split, local_map_foreign, local_map_fail
+    took_lent, lent_tab, lent_kept, range_mono, Lent, InPool, bool_split, local_map_foreign, local_map_fail,
+    copy_step, map_then_copy, local_chain4
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 
 from Rattle.kernel.specs use exited_unless
@@ -414,3 +419,51 @@ space-map_trampoline-returns-clause-space gen known sp =
   | inr failed ↦
       (local_map_fail (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) known.args.frames.old known.args.frames.new
         known.args.root known.floor.result known.floor-frame.result _ sp (rw (failed) at mp) me.pool.0 me.pool.1).0 ]
+
+-- The loader: copying a segment writes only frames of user pages.
+pub loader-copy_segment-loop-done-preserved {𝓁} : loader-copy_segment-loop-done-preserved-goal {𝓁}
+loader-copy_segment-loop-done-preserved gen known =
+  let inv = known.loop-done.invariant in
+  let tr = known.translate-ppn.ensures in
+  let cp = known.copy_to.ensures.value in
+  let here : translate (gen.H-Hal.mem known.loop-done.h) known.args.root known.floor.result
+      ≡ Some (known.in-Some.field-0.0, known.in-Some.field-0.1) =
+    grind (tr.mapping known.requires.1.0.0.0, known.in-Some.is) in
+  ( copy_step (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.loop-done.h) (gen.H-Hal.mem known.borrow-copy_to.new) known.requires.0 known.args.root
+      known.floor.result known.in-Some.field-0.0 known.in-Some.field-0.1 known.requires.1 inv.0 here
+      (grind (known.floor.ensures.value, known.if-va-ge274877906944.is))
+      (λ a apart. grind (cp.0 a (λ e. apart (grind (e, known.in_page.is))), tr.memory))
+  , grind (cp.1, tr.lent, inv.1) )
+
+pub loader-map_segment-returns-clause-local {𝓁} : loader-map_segment-returns-clause-local-goal {𝓁}
+loader-map_segment-returns-clause-local gen known =
+  map_then_copy _ _ _ known.args.frames.old known.args.frames.new _ _ _ _ _ _ known.map_fresh.ensures.post known.copy_segment.ensures.writes
+
+pub loader-map_segment-returns-then-not-copy_segment-clause-local {𝓁} : loader-map_segment-returns-then-not-copy_segment-clause-local-goal {𝓁}
+loader-map_segment-returns-then-not-copy_segment-clause-local gen known =
+  map_then_copy _ _ _ known.args.frames.old known.args.frames.new _ _ _ _ _ _ known.map_fresh.ensures.post known.copy_segment.ensures.writes
+
+-- fill: the trampoline, the segments, the stack and the TrapContext page, one local change each.
+pub loader-fill-returns-then-not-map_fresh-2-clause-local {𝓁} : loader-fill-returns-then-not-map_fresh-2-clause-local-goal {𝓁}
+loader-fill-returns-then-not-map_fresh-2-clause-local gen known =
+  rw (known.end-h) (local_chain4 known.args.frames.old known.borrow-map_trampoline.new known.borrow-map_segments-2.new
+      known.borrow-map_fresh-2.new known.args.frames.new (known.map_trampoline.ensures.space known.requires.0) known.map_segments-end_vpn.ensures.local
+      known.map_fresh.ensures.post.0 known.map_fresh-2.ensures.post.0)
+
+pub loader-fill-returns-in_err-frame-clause-local {𝓁} : loader-fill-returns-in_err-frame-clause-local-goal {𝓁}
+loader-fill-returns-in_err-frame-clause-local gen known =
+  rw (known.translate-frame.ensures.memory) (local_chain4 known.args.frames.old known.borrow-map_trampoline.new known.borrow-map_segments-2.new
+      known.borrow-map_fresh-2.new known.args.frames.new (known.map_trampoline.ensures.space known.requires.0) known.map_segments-end_vpn.ensures.local
+      known.map_fresh.ensures.post.0 known.map_fresh-2.ensures.post.0)
+
+pub loader-fill-returns-then-perm-add-clause-local {𝓁} : loader-fill-returns-then-perm-add-clause-local-goal {𝓁}
+loader-fill-returns-then-perm-add-clause-local gen known =
+  rw (known.translate-frame.ensures.memory) (local_chain4 known.args.frames.old known.borrow-map_trampoline.new known.borrow-map_segments-2.new
+      known.borrow-map_fresh-2.new known.args.frames.new (known.map_trampoline.ensures.space known.requires.0) known.map_segments-end_vpn.ensures.local
+      known.map_fresh.ensures.post.0 known.map_fresh-2.ensures.post.0)
+
+pub loader-fill-returns-clause-local {𝓁} : loader-fill-returns-clause-local-goal {𝓁}
+loader-fill-returns-clause-local gen known =
+  rw (known.translate-frame.ensures.memory) (local_chain4 known.args.frames.old known.borrow-map_trampoline.new known.borrow-map_segments-2.new
+      known.borrow-map_fresh-2.new known.args.frames.new (known.map_trampoline.ensures.space known.requires.0) known.map_segments-end_vpn.ensures.local
+      known.map_fresh.ensures.post.0 known.map_fresh-2.ensures.post.0)
