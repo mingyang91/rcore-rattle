@@ -12,7 +12,8 @@ ghost {
     from Rattle.kernel.specs.Paging use
         valid, leaf, ppn, perm, index, slot, entry, store, translate, leaf_pte, pointer, t1, t0, walk,
         as_leaf, down, taken, Shape, Empty, Loose, NoEmpty, NoEmptyBut, Good, Mapped, Unmapped,
-        LinkedTop, LinkedMid, PutLeaf, UnlinkedMid, UnlinkedTop, Covered, Pruned
+        LinkedTop, LinkedMid, PutLeaf, UnlinkedMid, UnlinkedTop, Covered, Pruned, LentTaken, LentTab, Took,
+        SameTaken, Writes
 };
 
 /// Permissions, as `map` takes them and `translate` returns them.
@@ -70,15 +71,18 @@ pub fn token(root: u64) -> u64 {
 #[total]
 fn read_entry<H: Hal>(h: &mut H, table: u64, i: u64) -> u64
     requires { table < 2 ^ 44 × i < 512 }
-    ensures { result ≡ entry (H-Hal.mem h.old) table i × H-Hal.mem h.new ≡ H-Hal.mem h.old }
+    ensures {
+        result ≡ entry (H-Hal.mem h.old) table i × H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
+    }
 {
     h.read_u64(table * 4096 + i * 8)
 }
 
 #[total]
 fn write_entry<H: Hal>(h: &mut H, table: u64, i: u64, value: u64)
-    requires { table < 2 ^ 44 × i < 512 }
-    ensures { H-Hal.mem h.new ≡ store (H-Hal.mem h.old) (slot table i) value }
+    requires { table < 2 ^ 44 × i < 512 × H-Hal.lent h.old ≢ Some table }
+    ensures memory { H-Hal.mem h.new ≡ store (H-Hal.mem h.old) (slot table i) value }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
 {
     h.write_u64(table * 4096 + i * 8, value)
 }
@@ -87,7 +91,9 @@ fn write_entry<H: Hal>(h: &mut H, table: u64, i: u64, value: u64)
 #[total]
 fn down_of<H: Hal>(h: &mut H, table: u64, i: u64) -> Option<u64>
     requires { table < 2 ^ 44 × i < 512 }
-    ensures { result ≡ down (H-Hal.mem h.old) table i × H-Hal.mem h.new ≡ H-Hal.mem h.old }
+    ensures {
+        result ≡ down (H-Hal.mem h.old) table i × H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
+    }
 {
     let pte = read_entry(h, table, i);
     if is_valid(pte) && !is_leaf(pte) { Some(ppn_of(pte)) } else { None }
@@ -96,13 +102,16 @@ fn down_of<H: Hal>(h: &mut H, table: u64, i: u64) -> Option<u64>
 /// A new, empty root table.
 #[total]
 pub fn new_root<H: Hal>(h: &mut H, frames: &mut Frames) -> Option<u64>
-    ensures {
+    requires { LentTaken (H-Hal.lent h.old) frames.old }
+    ensures got {
         (r : ℕ) → result ≡ Some r →
             Good (H-Hal.mem h.new) frames.new r
             × ((b : ℕ) → translate (H-Hal.mem h.new) r b ≡ None)
-            × (taken frames.old r ≡ false) × (taken frames.new r ≡ true)
-            × ((f : ℕ) → f ≢ r → taken frames.new f ≡ taken frames.old f)
+            × Took frames.old frames.new (H-Hal.mem h.old) (H-Hal.mem h.new) r
     }
+    ensures none { result ≡ None → H-Hal.mem h.new ≡ H-Hal.mem h.old × SameTaken frames.old frames.new }
+    ensures range { frames.new.base ≡ frames.old.base × frames.new.count ≡ frames.old.count }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
 {
     frames.alloc(h)
 }
@@ -112,6 +121,7 @@ pub fn new_root<H: Hal>(h: &mut H, frames: &mut Frames) -> Option<u64>
 pub fn translate<H: Hal>(h: &mut H, root: u64, vpn: u64) -> Option<(u64, u64)>
     ensures mapping { root < 2 ^ 44 → result ≡ translate (H-Hal.mem h.old) root vpn }
     ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
 {
     if root >= PPN_LIMIT {
         return None;
@@ -129,8 +139,10 @@ pub fn translate<H: Hal>(h: &mut H, root: u64, vpn: u64) -> Option<(u64, u64)>
 /// Links the empty table `f` under slot `i` of the root, which held no valid PTE.
 #[total]
 fn link_top<H: Hal>(h: &mut H, root: u64, i: u64, f: u64)
-    requires { i < 512 × root < 2 ^ 44 × f < 2 ^ 44 }
-    ensures {
+    requires { i < 512 × root < 2 ^ 44 × f < 2 ^ 44 × H-Hal.lent h.old ≢ Some root }
+    ensures memory { H-Hal.mem h.new ≡ store (H-Hal.mem h.old) (slot root i) (f * 1024 + 1) }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
         Shape (H-Hal.mem h.old) root × NoEmpty (H-Hal.mem h.old) root × valid (entry (H-Hal.mem h.old) root i) ≡ false × Loose (H-Hal.mem h.old) root f →
             LinkedTop (H-Hal.mem h.old) (H-Hal.mem h.new) root i f
     }
@@ -144,8 +156,10 @@ fn link_top<H: Hal>(h: &mut H, root: u64, i: u64, f: u64)
 fn link_mid<H: Hal>(h: &mut H, p: u64, j: u64, g: u64)
     ghost root: { ℕ }
     ghost i: { ℕ }
-    requires { i < 512 × j < 512 × p < 2 ^ 44 × g < 2 ^ 44 }
-    ensures {
+    requires { i < 512 × j < 512 × p < 2 ^ 44 × g < 2 ^ 44 × H-Hal.lent h.old ≢ Some p }
+    ensures memory { H-Hal.mem h.new ≡ store (H-Hal.mem h.old) (slot p j) (g * 1024 + 1) }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
         Shape (H-Hal.mem h.old) root × NoEmptyBut (H-Hal.mem h.old) root p × t1 (H-Hal.mem h.old) root i ≡ Some p
         × valid (entry (H-Hal.mem h.old) p j) ≡ false × Loose (H-Hal.mem h.old) root g →
             LinkedMid (H-Hal.mem h.old) (H-Hal.mem h.new) root i j p g
@@ -161,8 +175,10 @@ fn put_leaf<H: Hal>(h: &mut H, g: u64, k: u64, value: u64)
     ghost root: { ℕ }
     ghost i: { ℕ }
     ghost j: { ℕ }
-    requires { i < 512 × j < 512 × k < 512 × g < 2 ^ 44 }
-    ensures {
+    requires { i < 512 × j < 512 × k < 512 × g < 2 ^ 44 × H-Hal.lent h.old ≢ Some g }
+    ensures memory { H-Hal.mem h.new ≡ store (H-Hal.mem h.old) (slot g k) value }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
         Shape (H-Hal.mem h.old) root × NoEmptyBut (H-Hal.mem h.old) root g × t0 (H-Hal.mem h.old) root i j ≡ Some g →
             PutLeaf (H-Hal.mem h.old) (H-Hal.mem h.new) root i j k g value
     }
@@ -177,8 +193,10 @@ fn unlink_mid<H: Hal>(h: &mut H, p: u64, j: u64)
     ghost root: { ℕ }
     ghost i: { ℕ }
     ghost g: { ℕ }
-    requires { i < 512 × j < 512 × p < 2 ^ 44 }
-    ensures {
+    requires { i < 512 × j < 512 × p < 2 ^ 44 × H-Hal.lent h.old ≢ Some p }
+    ensures memory { H-Hal.mem h.new ≡ store (H-Hal.mem h.old) (slot p j) 0 }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
         Shape (H-Hal.mem h.old) root × NoEmptyBut (H-Hal.mem h.old) root g × t1 (H-Hal.mem h.old) root i ≡ Some p
         × t0 (H-Hal.mem h.old) root i j ≡ Some g × Empty (H-Hal.mem h.old) g →
             UnlinkedMid (H-Hal.mem h.old) (H-Hal.mem h.new) root i j p g
@@ -191,8 +209,10 @@ fn unlink_mid<H: Hal>(h: &mut H, p: u64, j: u64)
 #[total]
 fn unlink_top<H: Hal>(h: &mut H, root: u64, i: u64)
     ghost p: { ℕ }
-    requires { i < 512 × root < 2 ^ 44 }
-    ensures {
+    requires { i < 512 × root < 2 ^ 44 × H-Hal.lent h.old ≢ Some root }
+    ensures memory { H-Hal.mem h.new ≡ store (H-Hal.mem h.old) (slot root i) 0 }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
         Shape (H-Hal.mem h.old) root × NoEmptyBut (H-Hal.mem h.old) root p × t1 (H-Hal.mem h.old) root i ≡ Some p × Empty (H-Hal.mem h.old) p →
             UnlinkedTop (H-Hal.mem h.old) (H-Hal.mem h.new) root i p
     }
@@ -209,6 +229,7 @@ fn is_empty<H: Hal>(h: &mut H, table: u64) -> bool
         result ≡ false → (j : ℕ) × (j < 512) × (valid (entry (H-Hal.mem h.old) table j) ≡ true)
     }
     ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
 {
     let mut i: u64 = 0;
     while i < 512 {
@@ -224,7 +245,10 @@ fn is_empty<H: Hal>(h: &mut H, table: u64) -> bool
 #[total]
 fn leaf_at<H: Hal>(h: &mut H, g: u64, k: u64) -> bool
     requires { g < 2 ^ 44 × k < 512 }
-    ensures { result ≡ (valid (entry (H-Hal.mem h.old) g k) && leaf (entry (H-Hal.mem h.old) g k)) × H-Hal.mem h.new ≡ H-Hal.mem h.old }
+    ensures {
+        result ≡ (valid (entry (H-Hal.mem h.old) g k) && leaf (entry (H-Hal.mem h.old) g k)) × H-Hal.mem h.new ≡ H-Hal.mem h.old
+        × H-Hal.lent h.new ≡ H-Hal.lent h.old
+    }
 {
     let pte = read_entry(h, g, k);
     is_valid(pte) && is_leaf(pte)
@@ -234,7 +258,9 @@ fn leaf_at<H: Hal>(h: &mut H, g: u64, k: u64) -> bool
 /// missing level. It changes nothing and fails if `vpn` is mapped already, if the frames it needs
 /// are not free, or if `ppn` or `perm` cannot be a leaf's.
 pub fn map<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, vpn: u64, ppn: u64, perm: u64) -> bool
-    ensures { Good (H-Hal.mem h.old) frames.old root → Mapped (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root vpn ppn perm result }
+    requires { LentTab (H-Hal.mem h.old) frames.old root (H-Hal.lent h.old) }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures mapped { Good (H-Hal.mem h.old) frames.old root → Mapped (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root vpn ppn perm result }
 {
     if root >= PPN_LIMIT || ppn >= PPN_LIMIT || perm >= 16 || perm % 8 == 0 {
         return false;
@@ -263,8 +289,9 @@ pub fn map<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, vpn: u64, ppn: u64
 
 /// map, when the root's slot is invalid: two fresh tables, linked in from the top, and the leaf.
 fn map_top<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, vpn: u64, ppn: u64, perm: u64) -> bool
-    requires { root < 2 ^ 44 × ppn < 2 ^ 44 × perm < 16 × perm % 8 ≢ 0 }
-    ensures {
+    requires { root < 2 ^ 44 × ppn < 2 ^ 44 × perm < 16 × perm % 8 ≢ 0 × LentTab (H-Hal.mem h.old) frames.old root (H-Hal.lent h.old) }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures mapped {
         Good (H-Hal.mem h.old) frames.old root → valid (entry (H-Hal.mem h.old) root (index 2 vpn)) ≡ false →
             Mapped (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root vpn ppn perm result
     }
@@ -289,8 +316,12 @@ fn map_top<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, vpn: u64, ppn: u64
 /// in, and the leaf.
 fn map_mid<H: Hal>(h: &mut H, frames: &mut Frames, vpn: u64, ppn: u64, perm: u64, p: u64) -> bool
     ghost root: { ℕ }
-    requires { root < 2 ^ 44 × ppn < 2 ^ 44 × perm < 16 × perm % 8 ≢ 0 × p < 2 ^ 44 }
-    ensures {
+    requires {
+        root < 2 ^ 44 × ppn < 2 ^ 44 × perm < 16 × perm % 8 ≢ 0 × p < 2 ^ 44
+        × LentTaken (H-Hal.lent h.old) frames.old × H-Hal.lent h.old ≢ Some p
+    }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures mapped {
         Good (H-Hal.mem h.old) frames.old root → t1 (H-Hal.mem h.old) root (index 2 vpn) ≡ Some p →
         valid (entry (H-Hal.mem h.old) p (index 1 vpn)) ≡ false →
             Mapped (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root vpn ppn perm result
@@ -309,8 +340,9 @@ fn map_mid<H: Hal>(h: &mut H, frames: &mut Frames, vpn: u64, ppn: u64, perm: u64
 /// map, when the level-0 table `g` exists and holds no leaf for `vpn`: the leaf.
 fn map_leaf<H: Hal>(h: &mut H, vpn: u64, ppn: u64, perm: u64, g: u64)
     ghost root: { ℕ }
-    requires { ppn < 2 ^ 44 × perm < 16 × perm % 8 ≢ 0 × g < 2 ^ 44 }
-    ensures {
+    requires { ppn < 2 ^ 44 × perm < 16 × perm % 8 ≢ 0 × g < 2 ^ 44 × H-Hal.lent h.old ≢ Some g }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures mapped {
         (fr : Allocator) → Good (H-Hal.mem h.old) fr root → t0 (H-Hal.mem h.old) root (index 2 vpn) (index 1 vpn) ≡ Some g →
         (valid (entry (H-Hal.mem h.old) g (index 0 vpn)) && leaf (entry (H-Hal.mem h.old) g (index 0 vpn))) ≡ false →
             Mapped (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr root vpn ppn perm true
@@ -322,7 +354,9 @@ fn map_leaf<H: Hal>(h: &mut H, vpn: u64, ppn: u64, perm: u64, g: u64)
 /// Unmaps `vpn` and returns its old frame and permissions, if it was mapped. The tables on its
 /// walk that are left empty are freed at once, except the root.
 pub fn unmap<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, vpn: u64) -> Option<(u64, u64)>
-    ensures { Good (H-Hal.mem h.old) frames.old root → Unmapped (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root vpn result }
+    requires { LentTab (H-Hal.mem h.old) frames.old root (H-Hal.lent h.old) }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures unmapped { Good (H-Hal.mem h.old) frames.old root → Unmapped (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root vpn result }
 {
     if root >= PPN_LIMIT {
         return None;
@@ -342,8 +376,12 @@ pub fn unmap<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, vpn: u64) -> Opt
 /// unmap, when the level-0 table `g` under the level-1 table `p` holds a leaf for `vpn`: clears
 /// it, frees what that left empty, and returns the leaf's frame and permissions.
 fn unmap_leaf<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, vpn: u64, p: u64, g: u64) -> (u64, u64)
-    requires { root < 2 ^ 44 × p < 2 ^ 44 × g < 2 ^ 44 }
-    ensures {
+    requires {
+        root < 2 ^ 44 × p < 2 ^ 44 × g < 2 ^ 44
+        × H-Hal.lent h.old ≢ Some root × H-Hal.lent h.old ≢ Some p × H-Hal.lent h.old ≢ Some g
+    }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures unmapped {
         Good (H-Hal.mem h.old) frames.old root → t1 (H-Hal.mem h.old) root (index 2 vpn) ≡ Some p →
         t0 (H-Hal.mem h.old) root (index 2 vpn) (index 1 vpn) ≡ Some g →
         valid (entry (H-Hal.mem h.old) g (index 0 vpn)) ≡ true → leaf (entry (H-Hal.mem h.old) g (index 0 vpn)) ≡ true →
@@ -362,8 +400,10 @@ fn unmap_leaf<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, vpn: u64, p: u6
 /// After a level-0 entry under slots `i` and `j` is cleared: frees the level-0 table `g` if it is
 /// empty now, and then the level-1 table `p` above it if that is empty too.
 fn prune<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, i: u64, p: u64, j: u64, g: u64)
-    requires { i < 512 × j < 512 × p < 2 ^ 44 × g < 2 ^ 44 × root < 2 ^ 44 }
-    ensures {
+    requires { i < 512 × j < 512 × p < 2 ^ 44 × g < 2 ^ 44 × root < 2 ^ 44 × H-Hal.lent h.old ≢ Some p × H-Hal.lent h.old ≢ Some root }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures writes { t1 (H-Hal.mem h.old) root i ≡ Some p → Writes (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) root }
+    ensures pruned {
         Shape (H-Hal.mem h.old) root × NoEmptyBut (H-Hal.mem h.old) root g × t1 (H-Hal.mem h.old) root i ≡ Some p
         × t0 (H-Hal.mem h.old) root i j ≡ Some g × Covered (H-Hal.mem h.old) frames.old root →
             Pruned (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root

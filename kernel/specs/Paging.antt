@@ -51,6 +51,11 @@ Took fo fn mo mn g =
   (g < 2 ^ 44) × (taken fo g ≡ false) × (taken fn g ≡ true)
   × ((f : ℕ) → f ≢ g → taken fn f ≡ taken fo f) × (mn ≡ clear mo g)
 
+-- The frame that the glue has lent to the kernel, if any, is one that the allocator handed out, so
+-- no frame that the allocator hands out is the lent one.
+abbrev pub LentTaken : Option ℕ → frame-Frames → Type 0
+LentTaken l fr = (f : ℕ) → l ≡ Some f → taken fr f ≡ true
+
 abbrev pub SameTaken : frame-Frames → frame-Frames → Type 0
 SameTaken old new = (f : ℕ) → taken new f ≡ taken old f
 
@@ -179,6 +184,15 @@ Loses mo mn root f = IsTable mo root f × ((g : ℕ) → IsTable mn root g ↔ (
 abbrev pub SameTables : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
 SameTables mo mn root = (g : ℕ) → IsTable mn root g ↔ IsTable mo root g
 
+-- The lent frame, if any, is a frame that the allocator handed out and no table of the tree, so the
+-- page table never writes it.
+abbrev pub LentTab : (ℕ → ℕ) → frame-Frames → ℕ → Option ℕ → Type 0
+LentTab mem fr root l = (f : ℕ) → l ≡ Some f → (taken fr f ≡ true) × (IsTable mem root f → ⊥)
+
+-- Only frames that are tables of the old tree, or that the allocator had not handed out, changed.
+abbrev pub Writes : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → Type 0
+Writes mo fo mn root = (a : ℕ) → (IsTable mo root (a / 4096) → ⊥) → taken fo (a / 4096) ≡ true → mn a ≡ mo a
+
 -- Every table of the tree is a frame that the allocator handed out.
 abbrev pub Covered : (ℕ → ℕ) → frame-Frames → ℕ → Type 0
 Covered mem fr root = (f : ℕ) → IsTable mem root f → taken fr f ≡ true
@@ -215,8 +229,8 @@ BadLeaf p r = (2 ^ 44 ≤ p) ⊎ ((16 ≤ r) ⊎ (r % 8 ≡ 0))
 -- What map does to a good tree: on success the page `vpn` was not mapped and now translates to `p`
 -- with permissions `r`; on failure no translation and no frame of the allocator changes, and the page was mapped, at
 -- most one frame was free, or the arguments were bad. The tree stays good, and no other page's translation changes.
-abbrev pub Mapped : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → ℕ → ℕ → Bool → Type 0
-Mapped mo fo mn fn root vpn p r ok =
+abbrev pub MapCore : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → ℕ → ℕ → Bool → Type 0
+MapCore mo fo mn fn root vpn p r ok =
   Good mn fn root
   × Tracked mo fo mn fn root
   × Others mo mn root vpn
@@ -227,13 +241,20 @@ Mapped mo fo mn fn root vpn p r ok =
 
 -- What unmap does to a good tree: it returns the page's old translation and removes it. The tree
 -- stays good, so a table that the removal left empty is freed, and no other translation changes.
-abbrev pub Unmapped : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → Option (ℕ × ℕ) → Type 0
-Unmapped mo fo mn fn root vpn result =
+abbrev pub UnmapCore : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → Option (ℕ × ℕ) → Type 0
+UnmapCore mo fo mn fn root vpn result =
   Good mn fn root
   × Tracked mo fo mn fn root
   × Others mo mn root vpn
   × (result ≡ translate mo root vpn)
   × (translate mn root vpn ≡ None)
+
+-- map and unmap also write nothing but the tree's tables and frames that were free.
+abbrev pub Mapped : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → ℕ → ℕ → Bool → Type 0
+Mapped mo fo mn fn root vpn p r ok = MapCore mo fo mn fn root vpn p r ok × Writes mo fo mn root
+
+abbrev pub Unmapped : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → Option (ℕ × ℕ) → Type 0
+Unmapped mo fo mn fn root vpn result = UnmapCore mo fo mn fn root vpn result × Writes mo fo mn root
 
 -- Lemmas. First, one write to a slot changes no other slot.
 
@@ -893,7 +914,7 @@ pub map_leaf_ok : (mo mn : ℕ → ℕ) (fr : frame-Frames) (root vpn p r g i j 
     p < 2 ^ 44 → r < 16 → r % 8 ≢ 0 →
     (Shape mo root × NoEmptyBut mo root g × t0 mo root i j ≡ Some g →
        PutLeaf mo mn root i j k g v) →
-    Mapped mo fr mn fr root vpn p r true
+    MapCore mo fr mn fr root vpn p r true
 map_leaf_ok mo mn fr root vpn p r g i j k v good ei ej ek ev found free hp hr hn put =
   let hi : i < 512 = grind (ei, index_below 2 vpn) in
   let hj : j < 512 = grind (ej, index_below 1 vpn) in
@@ -921,7 +942,7 @@ pub map_mid_ok : (mo m1 m2 mn : ℕ → ℕ) (fo fn : frame-Frames) (root vpn p 
        LinkedMid m1 m2 root i j q g) →
     (Shape m2 root × NoEmptyBut m2 root g × t0 m2 root i j ≡ Some g →
        PutLeaf m2 mn root i j k g v) →
-    Mapped mo fo mn fn root vpn p r true
+    MapCore mo fo mn fn root vpn p r true
 map_mid_ok mo m1 m2 mn fo fn root vpn p r q g i j k v good ei ej ek ev found invalid hp hr hn took mid put =
   let hi : i < 512 = grind (ei, index_below 2 vpn) in
   let hj : j < 512 = grind (ej, index_below 1 vpn) in
@@ -975,7 +996,7 @@ pub map_top_ok : (mo m1 m2 m3 m4 mn : ℕ → ℕ) (fo f1 fn : frame-Frames) (ro
        LinkedMid m3 m4 root i j q g) →
     (Shape m4 root × NoEmptyBut m4 root g × t0 m4 root i j ≡ Some g →
        PutLeaf m4 mn root i j k g v) →
-    Mapped mo fo mn fn root vpn p r true
+    MapCore mo fo mn fn root vpn p r true
 map_top_ok mo m1 m2 m3 m4 mn fo f1 fn root vpn p r q g i j k v good ei ej ek ev invalid hp hr hn tq tg top mid put =
   let hi : i < 512 = grind (ei, index_below 2 vpn) in
   let hj : j < 512 = grind (ej, index_below 1 vpn) in
@@ -1053,7 +1074,7 @@ pub map_scarce_ok : (mo m1 : ℕ → ℕ) (fo f1 f2 fn : frame-Frames) (root vpn
     Took fo f1 mo m1 q → Exhausted f2 → SameTaken f1 f2 →
     (taken f2 q ≡ true) × (taken fn q ≡ false) × ((f : ℕ) → f ≢ q → taken fn f ≡ taken f2 f)
       × (fn.base ≡ f2.base) × (fn.count ≡ f2.count) →
-    Mapped mo fo m1 fn root vpn p r false
+    MapCore mo fo m1 fn root vpn p r false
 map_scarce_ok mo m1 fo f1 f2 fn root vpn p r q good took full kept freed =
   let fresh : Good m1 f1 root × Loose m1 root q × Unread mo m1 root = fresh_ok mo m1 fo f1 root q good took in
   let same : SameTaken fo fn = λ f. elim (same_or_not f q) [
@@ -1157,7 +1178,7 @@ pub unmap_ok : (mo m1 mn : ℕ → ℕ) (fo fn : frame-Frames) (root vpn p g i j
        PutLeaf mo m1 root i j k g 0) →
     (Shape m1 root × NoEmptyBut m1 root g × t1 m1 root i ≡ Some p
        × t0 m1 root i j ≡ Some g × Covered m1 fo root → Pruned m1 fo mn fn root) →
-    Unmapped mo fo mn fn root vpn (Some (ppn (entry mo g k), perm (entry mo g k)))
+    UnmapCore mo fo mn fn root vpn (Some (ppn (entry mo g k), perm (entry mo g k)))
 unmap_ok mo m1 mn fo fn root vpn p g i j k good ei ej ek found1 found0 isvalid isleaf put prune =
   let hi : i < 512 = grind (ei, index_below 2 vpn) in
   let hj : j < 512 = grind (ej, index_below 1 vpn) in
@@ -1177,3 +1198,68 @@ unmap_ok mo m1 mn fo fn root vpn p g i j k good ei ej ek found1 found0 isvalid i
                 (indices_apart_at b vpn i j k ei ej ek apart) )
   , grind (found0, isvalid, isleaf, ei, ej, ek)
   , grind (pr.2 vpn, pl.6, ei, ej, ek) )
+
+-- Writes: what each kind of write leaves alone.
+
+pub store_away : (m : ℕ → ℕ) (f j v a : ℕ) → j < 512 → a / 4096 ≢ f → store m (slot f j) v a ≡ m a
+store_away m f j v a hj apart =
+  let ne : a ≢ slot f j = λ e. apart (omega (e, hj)) in grind (ne)
+
+pub clear_away : (m : ℕ → ℕ) (g a : ℕ) → a / 4096 ≢ g → clear m g a ≡ m a
+clear_away m g a apart =
+  let out : (a < g * 4096) ⊎ (g * 4096 + 4096 ≤ a) = omega (apart) in
+  elim out [ | inl early ↦ grind (early) | inr late ↦ grind (late) ]
+
+-- A frame that is no table of the tree is not the table x; a taken frame is not the free frame g.
+pub not_table : (m : ℕ → ℕ) (root x a : ℕ) → IsTable m root x → (IsTable m root (a / 4096) → ⊥) → a / 4096 ≢ x
+not_table m root x a tab away = λ e. away (subst (λ y. IsTable m root y) (sym e) tab)
+
+pub not_free : (fr : frame-Frames) (g a : ℕ) → taken fr g ≡ false → taken fr (a / 4096) ≡ true → a / 4096 ≢ g
+not_free fr g a free tk = λ e. grind (e, free, tk)
+
+pub writes_same : (m : ℕ → ℕ) (fr : frame-Frames) (root : ℕ) → Writes m fr m root
+writes_same m fr root = λ a _ _. refl
+
+pub writes_leaf : (mo mn : ℕ → ℕ) (fo : frame-Frames) (root g k v : ℕ) → k < 512 → IsTable mo root g →
+    mn ≡ store mo (slot g k) v → Writes mo fo mn root
+writes_leaf mo mn fo root g k v hk tab eq = λ a away tk.
+  grind (eq, store_away mo g k v a hk (not_table mo root g a tab away))
+
+pub writes_clear : (mo mn : ℕ → ℕ) (fo : frame-Frames) (root g : ℕ) → taken fo g ≡ false → mn ≡ clear mo g →
+    Writes mo fo mn root
+writes_clear mo mn fo root g free eq = λ a away tk. grind (eq, clear_away mo g a (not_free fo g a free tk))
+
+pub writes_mid : (mo m1 m2 mn : ℕ → ℕ) (fo : frame-Frames) (root q g j k w1 w2 : ℕ) → j < 512 → k < 512 →
+    IsTable mo root q → taken fo g ≡ false → m1 ≡ clear mo g → m2 ≡ store m1 (slot q j) w1 →
+    mn ≡ store m2 (slot g k) w2 → Writes mo fo mn root
+writes_mid mo m1 m2 mn fo root q g j k w1 w2 hj hk tab free e1 e2 e3 = λ a away tk.
+  let ng : a / 4096 ≢ g = not_free fo g a free tk in
+  grind ( e3, e2, e1, store_away m2 g k w2 a hk ng, store_away m1 q j w1 a hj (not_table mo root q a tab away)
+        , clear_away mo g a ng )
+
+pub writes_top : (mo m1 m2 m3 m4 mn : ℕ → ℕ) (fo : frame-Frames) (root q g i j k w1 w2 w3 : ℕ) → i < 512 →
+    j < 512 → k < 512 → taken fo q ≡ false → taken fo g ≡ false → m1 ≡ clear mo q → m2 ≡ clear m1 g →
+    m3 ≡ store m2 (slot root i) w1 → m4 ≡ store m3 (slot q j) w2 → mn ≡ store m4 (slot g k) w3 →
+    Writes mo fo mn root
+writes_top mo m1 m2 m3 m4 mn fo root q g i j k w1 w2 w3 hi hj hk fq fg e1 e2 e3 e4 e5 = λ a away tk.
+  let nq : a / 4096 ≢ q = not_free fo q a fq tk in
+  let ng : a / 4096 ≢ g = not_free fo g a fg tk in
+  let nr : a / 4096 ≢ root = not_table mo root root a (inl refl) away in
+  grind ( e5, e4, e3, e2, e1, store_away m4 g k w3 a hk ng, store_away m3 q j w2 a hj nq
+        , store_away m2 root i w1 a hi nr, clear_away m1 g a ng, clear_away mo q a nq )
+
+-- unmap: the leaf's table, and then the tables that prune unlinks, which were tables already.
+pub writes_unmap : (mo m1 mn : ℕ → ℕ) (fo : frame-Frames) (root g k : ℕ) → k < 512 → IsTable mo root g →
+    m1 ≡ store mo (slot g k) 0 → SameTables mo m1 root → Writes m1 fo mn root → Writes mo fo mn root
+writes_unmap mo m1 mn fo root g k hk tab e1 same later = λ a away tk.
+  grind (later a (λ t. away ((same (a / 4096)).0 t)) tk, e1, store_away mo g k 0 a hk (not_table mo root g a tab away))
+
+pub writes_prune_mid : (m m2 : ℕ → ℕ) (fo : frame-Frames) (root p j : ℕ) → j < 512 → IsTable m root p →
+    m2 ≡ store m (slot p j) 0 → Writes m fo m2 root
+writes_prune_mid m m2 fo root p j hj tab e = writes_leaf m m2 fo root p j 0 hj tab e
+
+pub writes_prune_both : (m m2 m3 : ℕ → ℕ) (fo : frame-Frames) (root p i j : ℕ) → i < 512 → j < 512 →
+    IsTable m root p → m2 ≡ store m (slot p j) 0 → m3 ≡ store m2 (slot root i) 0 → Writes m fo m3 root
+writes_prune_both m m2 m3 fo root p i j hi hj tab e2 e3 = λ a away tk.
+  grind ( e3, e2, store_away m2 root i 0 a hi (not_table m root root a (inl refl) away)
+        , store_away m p j 0 a hj (not_table m root p a tab away) )
