@@ -1,0 +1,53 @@
+//! Probe 3: writing a leaf PTE into a three-level Sv39 table changes the translation of that
+//! virtual page alone. The contract is stated with `specs.translate`, the same definition that the
+//! frame lemma in specs/ is about.
+
+#![targets("x86_64-linux")]
+
+/// The frames that the page table may use.
+pub const NFRAME: usize = 8;
+
+/// Physical memory as the page table sees it: NFRAME frames of 512 PTEs. Frame f has physical page
+/// number f. In the kernel these frames come from the HAL's page memory, whose model is this list.
+pub struct Phys {
+    pub frames: [[u64; 512]; 8],
+}
+
+/// The frame that `pte` points to, if it is a valid non-leaf PTE and points into `Phys`.
+#[total]
+pub fn next_table(pte: u64) -> Option<usize>
+    ensures { result ≡ specs.next pte }
+{
+    let valid = pte % 2 == 1;
+    let leaf = (pte >> 1) % 8 != 0;
+    let ppn = (pte >> 10) % 0x1000_0000_0000;
+    if valid && !leaf && ppn < 8 {
+        Some(ppn as usize)
+    } else {
+        None
+    }
+}
+
+/// Writes the leaf PTE `pte` for virtual page `vpn` into the level-0 table that the walk from
+/// `root` reaches, and returns whether there was one.
+#[total]
+pub fn set_leaf(phys: &mut Phys, root: usize, vpn: u64, pte: u64) -> bool
+    requires { root < 8 × vpn < 2 ^ 27 × specs.Tree phys.old.frames root }
+    ensures written { result ≡ true → specs.translate phys.new.frames root vpn ≡ specs.as_leaf pte }
+    ensures missing { result ≡ false → phys.new.frames ≡ phys.old.frames }
+    ensures others {
+        (other : ℕ) → other < 2 ^ 27 → other ≢ vpn → specs.translate phys.new.frames root other ≡ specs.translate phys.old.frames root other
+    }
+    ensures tree { specs.Tree phys.new.frames root }
+{
+    let l1 = match next_table(phys.frames[root][((vpn >> 18) % 512) as usize]) {
+        Some(frame) => frame,
+        None => return false,
+    };
+    let l0 = match next_table(phys.frames[l1][((vpn >> 9) % 512) as usize]) {
+        Some(frame) => frame,
+        None => return false,
+    };
+    phys.frames[l0][(vpn % 512) as usize] = pte;
+    true
+}
