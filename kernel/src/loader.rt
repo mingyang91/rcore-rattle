@@ -1,0 +1,164 @@
+//! Building a task's address space from its ELF image. The image is parsed with runtime checks, so
+//! this module uses the Rust dialect, but its contracts are proved: building touches only frames
+//! that were free, gives back none that was taken, and leaves a space with the TrapContext page.
+
+#![dialect(Rust)]
+
+use crate::config::{PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_END, USER_STACK_SIZE};
+use crate::elf;
+use crate::frame::Frames;
+use crate::hal::{Hal, Machine};
+use crate::page_table::{self, PERM_R as R, PERM_U as U, PERM_W as W, PERM_X as X};
+use crate::space;
+
+ghost { from Rattle.kernel.types use loader-Image as Loaded };
+ghost { from Rattle.kernel.specs.Paging use translate, taken };
+ghost { from Rattle.kernel.specs.Space use Space, Local, Fresh, Owned, InPool, LowWrites };
+
+/// The page of the TrapContext, TRAP_CONTEXT_BASE / 4096.
+const TRAP_PAGE: u64 = TRAP_CONTEXT_BASE / PAGE_SIZE;
+
+/// A task's address space as `load` leaves it.
+#[derive(Clone, Copy)]
+pub struct Image {
+    pub root: u64,
+    pub entry: u64,
+    /// The top of the user stack, where the heap starts.
+    pub stack_top: u64,
+    /// The frame of the TrapContext page.
+    pub trap_frame: u64,
+}
+
+/// Builds a task's address space from its ELF image: the trampoline, the loadable segments, a guard
+/// page, the user stack and the TrapContext page. On failure the space is freed.
+pub fn load<H: Hal>(h: &mut H, frames: &mut Frames, data: &[u8], m: &Machine) -> Option<Image>
+    requires { H-Hal.lent h.old ≡ None }
+    ensures lent { H-Hal.lent h.new ≡ None }
+    ensures fresh { Fresh (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new }
+    ensures loaded {
+        (img : Loaded) → result ≡ Some img →
+            Space (H-Hal.mem h.new) frames.new img.root
+            × ((f : ℕ) → Owned (H-Hal.mem h.new) frames.new img.root f → taken frames.old f ≡ false)
+            × translate (H-Hal.mem h.new) img.root 68719476734 ≡ Some (img.trap_frame, 3)
+            × InPool frames.new img.trap_frame
+    }
+{
+    let entry = elf::entry(data)?;
+    let root = page_table::new_root(h, frames)?;
+    if let Some((stack_top, trap_frame)) = fill(h, frames, root, data, m) {
+        if frames.owns(trap_frame) {
+            return Some(Image { root, entry, stack_top, trap_frame });
+        }
+    }
+    page_table::destroy(h, frames, root);
+    None
+}
+
+/// Maps the trampoline, the segments, the stack and the TrapContext page into the space, and
+/// returns the stack's top and the TrapContext page's frame.
+fn fill<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8], m: &Machine) -> Option<(u64, u64)>
+    requires { Space (H-Hal.mem h.old) frames.old root × H-Hal.lent h.old ≡ None }
+    ensures lent { H-Hal.lent h.new ≡ None }
+    ensures local { Local (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root }
+    ensures trap {
+        (top tf : ℕ) → result ≡ Some (top, tf) → translate (H-Hal.mem h.new) root 68719476734 ≡ Some (tf, 3)
+    }
+{
+    if !space::map_trampoline(h, frames, root, m) {
+        return None;
+    }
+    let end_vpn = map_segments(h, frames, root, data)?;
+    let stack_bottom = (end_vpn + 1) * PAGE_SIZE;
+    let stack_top = stack_bottom + USER_STACK_SIZE;
+    if !space::map_fresh(h, frames, root, space::floor(stack_bottom), space::floor(stack_top), R + W + U) {
+        return None;
+    }
+    if !space::map_fresh(h, frames, root, TRAP_PAGE, space::floor(TRAMPOLINE), R + W) {
+        return None;
+    }
+    let (frame, perm) = page_table::translate(h, root, TRAP_PAGE)?;
+    if perm != R + W {
+        return None;
+    }
+    Some((stack_top, frame))
+}
+
+/// The permissions of a segment's pages: its R, W and X, and U.
+fn segment_perm(flags: u32) -> u64 {
+    let mut perm = U;
+    if flags & elf::PF_R != 0 {
+        perm += R;
+    }
+    if flags & elf::PF_W != 0 {
+        perm += W;
+    }
+    if flags & elf::PF_X != 0 {
+        perm += X;
+    }
+    perm
+}
+
+/// Maps the loadable segments, each page to a fresh frame, and copies their file bytes. Returns
+/// the page after the highest segment, which lies in user memory.
+fn map_segments<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8]) -> Option<u64>
+    requires { Space (H-Hal.mem h.old) frames.old root × H-Hal.lent h.old ≡ None }
+    ensures lent { H-Hal.lent h.new ≡ None }
+    ensures local { Local (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root }
+    ensures bound { (e : ℕ) → result ≡ Some e → e ≤ 2 ^ 26 }
+{
+    let count = match elf::segment_count(data) {
+        Some(count) => count,
+        None => 0,
+    };
+    let mut end_vpn: u64 = 0;
+    let mut i: u64 = 0;
+    while i < count {
+        if let Some(segment) = elf::segment(data, i) {
+            if segment.vaddr >= USER_END || segment.memsz >= USER_END {
+                return None;
+            }
+            let start = space::floor(segment.vaddr);
+            let end = space::ceil(segment.vaddr + segment.memsz);
+            if end > space::floor(USER_END) {
+                return None;
+            }
+            if !space::map_fresh(h, frames, root, start, end, segment_perm(segment.flags)) {
+                return None;
+            }
+            if !copy_segment(h, root, data, &segment) {
+                return None;
+            }
+            if end > end_vpn {
+                end_vpn = end;
+            }
+        }
+        i += 1;
+    }
+    Some(end_vpn)
+}
+
+/// Copies the file bytes of `segment` into the frames that its pages, in user memory, map.
+fn copy_segment<H: Hal>(h: &mut H, root: u64, data: &[u8], segment: &elf::Segment) -> bool
+    requires { (fr : types.frame-Frames) × Space (H-Hal.mem h.old) fr root × H-Hal.lent h.old ≡ None }
+    ensures lent { H-Hal.lent h.new ≡ None }
+    ensures writes { LowWrites (H-Hal.mem h.old) (H-Hal.mem h.new) root }
+{
+    let mut done: u64 = 0;
+    while done < segment.filesz {
+        let va = segment.vaddr + done;
+        if va >= USER_END {
+            return false;
+        }
+        let Some((ppn, _)) = page_table::translate(h, root, space::floor(va)) else {
+            return false;
+        };
+        let in_page = va % PAGE_SIZE;
+        let room = PAGE_SIZE - in_page;
+        let left = segment.filesz - done;
+        let n = if left < room { left } else { room };
+        let from = (segment.offset + done) as usize;
+        h.copy_to(ppn * PAGE_SIZE + in_page, &data[from..from + n as usize]);
+        done += n;
+    }
+    true
+}
