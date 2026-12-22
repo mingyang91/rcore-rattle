@@ -1,7 +1,8 @@
 name: qemu
 
 # Build the reference ch4 tests and the kernel, boot it on QEMU's virt machine, and run the
-# reference checker (scripts/run-qemu.sh). The proof workflow checks the Rattle proofs.
+# reference checker (scripts/run-qemu.sh). Then compare the image's trampoline with the proved
+# tables (scripts/check-trampoline.py). The proof workflow checks the Rattle proofs.
 on:
   pull_request:
   push:
@@ -17,12 +18,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install QEMU and OpenSBI
+      - name: Install QEMU, OpenSBI and a RISC-V disassembler
         run: |
           sudo apt-get update -q
           # Newer Ubuntu releases package the RISC-V emulator on its own.
           if apt-cache show qemu-system-riscv > /dev/null 2>&1; then package=qemu-system-riscv; else package=qemu-system-misc; fi
-          sudo apt-get install -y -q "$package" opensbi
+          sudo apt-get install -y -q "$package" opensbi binutils-riscv64-linux-gnu
       - name: Add the toolchains
         run: |
           rustup target add riscv64gc-unknown-none-elf
@@ -31,3 +32,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/ch4"
           scripts/run-qemu.sh "$RUNNER_TEMP/ch4"
+      # The same check on tables with one offset changed must fail, or it would show nothing.
+      - name: Compare the image's trampoline with the proved tables
+        run: |
+          python3 -I scripts/check-trampoline.py target/riscv/os
+          sed 's/Instr::Ld(7, 56, 2)/Instr::Ld(7, 64, 2)/' kernel/src/trampoline.rt > target/wrong.rt
+          if python3 -I scripts/check-trampoline.py target/riscv/os target/wrong.rt; then exit 1; fi

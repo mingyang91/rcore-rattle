@@ -68,6 +68,7 @@ def main() -> None:
         if fields := re.match(r"\s*([0-9a-f]+):\s+((?:[0-9a-f]{2,8} )+)\s*(.*)", line):
             size = len(fields[2].replace(" ", "")) // 2
             text = re.sub(r",\s+", ",", re.sub(r"\s+", " ", re.sub(r"\s*[#<].*", "", fields[3]))).strip()
+            text = re.sub(r"\b0x[0-9a-f]+", lambda number: str(int(number[0], 16)), text)
             found[int(fields[1], 16)] = f"{text} ({size} bytes)"
     expected = {start + 4 * n: f"{text} (4 bytes)" for n, text in enumerate(alltraps + restore)}
     for at in sorted(found.keys() | expected.keys()):

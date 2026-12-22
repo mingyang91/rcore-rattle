@@ -9,11 +9,12 @@
 # A line of a mutants file is: a file of the kernel crate (kernel/...), a sed expression (GNU sed),
 # the goal that must fail, and what the mutant breaks, separated by tabs. A goal is named as in
 # proofs/: a function and its goal, such as `space-mmap-returns-clause-mapped`, which the build
-# reports as not proved; or an answer in proofs/Lib.antt or a loop invariant in
-# proofs/Invariants.antt, which the build reports as no longer checking. The script applies each
+# reports as not proved; or an answer in proofs/Lib.antt, a loop invariant in proofs/Invariants.antt
+# or a lemma in specs/, which the build reports as no longer checking. The script applies each
 # mutant to the file, builds the kernel with Bazel, and restores the file. It fails if a mutant does
-# not change the file, if the build of a mutant passes, or if the named goal is not among those
-# that fail.
+# not change the file, if the build of a mutant passes, if the named goal is not among those that
+# fail, or if a declaration that the mutant changed in specs/ or proofs/ is among them: then the
+# mutant itself does not check, which says nothing about the proofs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -32,18 +33,24 @@ log=$(mktemp)
 restore() { if [ -n "$saved" ]; then cp "$saved.orig" "$saved"; rm -f "$saved.orig"; saved=""; fi; }
 trap 'restore; rm -f "$log"' EXIT
 
-# The declaration in proofs/ that encloses line $2 of file $1.
+# The declaration in proofs/ or specs/ that encloses line $2 of file $1.
 declaration() {
-  awk -v n="$2" 'NR <= n && /^(abbrev )?pub / { l = $0 } END { sub(/^(abbrev )?pub /, "", l); sub(/ .*/, "", l); print l }' "$1"
+  awk -v n="$2" 'NR <= n && /^ *((unfoldable|abbrev) )?pub / { l = $0 } END { sub(/^ *((unfoldable|abbrev) )?pub (data |record )?/, "", l); sub(/ .*/, "", l); print l }' "$1"
 }
 
-# Every goal that the build log names as not proved, and every declaration of proofs/ that fails.
+# Every goal that the build log names as not proved, and every declaration of proofs/ or specs/ that fails.
 failing() {
   awk '/^error: `[^`]*` has goals/ { split($0, a, "`"); fn = a[2] }
        /^    goal / { g = $2; sub(/,$/, "", g); print fn "-" g }' "$log"
-  { grep -o -- '--> kernel/proofs/[A-Za-z]*\.antt:[0-9]*' "$log" || true; } | while read -r _ at; do
+  { grep -o -- '--> kernel/\(proofs\|specs\)/[A-Za-z]*\.antt:[0-9]*' "$log" || true; } | while read -r _ at; do
     declaration "${at%%:*}" "${at##*:}"
   done
+}
+
+# The declarations of the AnTT file $1 that the mutant changed.
+changed() {
+  [ "${1##*.}" = antt ] || return 0
+  { diff "$1.orig" "$1" || true; } | sed -n 's/^[0-9,]*[acd]\([0-9]*\).*/\1/p' | while read -r at; do declaration "$1" "$at"; done
 }
 
 killed=target/mutants-killed.tsv
@@ -67,6 +74,9 @@ for list in "${files[@]}"; do
       survivors=$((survivors + 1))
     elif failed=$(failing | sort -u); ! grep -qxF -- "$goal" <<< "$failed"; then
       echo "WRONG GOAL: $breaks: $goal did not fail; failed: $(tr '\n' ' ' <<< "$failed")" >&2
+      survivors=$((survivors + 1))
+    elif broken=$(changed "$file" | sort -u | grep -xF -- "$failed"); then
+      echo "BROKEN MUTANT: $breaks: its own declaration does not check: $broken" >&2
       survivors=$((survivors + 1))
     else
       echo "killed at $goal: $breaks"
