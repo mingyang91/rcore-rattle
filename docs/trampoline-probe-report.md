@@ -20,7 +20,7 @@
 
 ## 没有完成的原因
 
-剩下两项没做，是因为执行环境的权限检查。主人多次在会话里授权使用那台共用 Linux 主机，也加了权限规则，但同一条命令有时放行，有时被拦。被拦之后没有换别的办法执行。运行反例的脚本被拦后，改用主人事先同意的方式（本地改 `kernel/`，用规则里的两条命令同步和构建），构建仍被拦，于是停下。
+剩下两项没做，是因为执行环境的权限检查。主人多次在会话里授权使用那台共用 Linux 主机，也加了权限规则，但同一条命令有时放行，有时被拦。被拦之后没有换别的办法执行。运行反例的脚本被拦后，改用主人事先同意的方式（本地改 `kernel/`，用规则里的两条命令同步和构建），构建仍被拦，于是停下。那台主机上本探针的 `kernel/` 副本里因此还留着第一个反例（不恢复 x7），下次同步会覆盖它；仓库里的 `kernel/` 没有这个改动。
 
 ## 主人的问题：汇编走 DSL 模型，再走真汇编
 
@@ -70,18 +70,23 @@ Rattle 的 `.rt` 文件只接受 `cfg(test)`。上游 `tests/errors/tests/condit
 
 ## 前提
 
-从现有定义直接用到的是 `Inv`（其中的 `Home`、`KernelMap` 和 `Shape` 的根页表号上界）、`Entry`（SPP 为 0）和 `Live`。另外需要：
+下面是定理 `Restores` 的全部前提，逐条对应它的陈述。
 
-| 前提 | 现有合约能否给出 |
-| --- | --- |
-| TrapContext 页里 sstatus 的 SIE 为 0 | 不能。`UserMode` 只说 SPP 为 0。目前由胶水层和硬件陷入时清 SIE 保证（A1） |
-| 进入时 sstatus 的 SIE 为 0 | 不能，属于 A1 |
-| `strampoline` 是 4096 的倍数 | 不能，由链接脚本保证 |
-| 表从页内偏移 `off` 开始，整段不出这一页 | 不能，由启动断言检查 |
-| 那些物理地址处的指令就是表中的指令 | 不能，由生成器、汇编器、链接器以及没有代码改写内核 text 来保证 |
-| x10 等于 `TRAP_CONTEXT_BASE`，x11 等于 `satp t.root` | x11 由 `kernel::satp` 的合约给出，x10 由 `trap_return` 设定 |
+| 编号 | 前提 | 现有合约能否给出 |
+| --- | --- | --- |
+| P1 | `Inv mem k`；用到其中的 `Home`、`KernelMap` 和 `Shape` 的根页表号上界 | 能，由 `boot` 建立，`trap` 和 `reap` 保持 |
+| P2 | `Entry mem k`；用到 SPP 为 0 | 能，来源同上 |
+| P3 | 要恢复的任务 i 是活的（`Live`） | 能，由 `Resumable` 与 `AtTrap` 推出，这一步没有写成证明 |
+| P4 | `t` 是任务表的第 i 项 | 能，任务号由 `Next::Run` 给出 |
+| P5 | `strampoline` 是 4096 的倍数 | 不能，由链接脚本保证 |
+| P6 | 表从页内偏移 `off` 开始，整段不出这一页 | 不能，由启动断言检查 |
+| P7 | 那些物理地址处的指令就是表中的指令 | 不能，由生成器、汇编器、链接器以及没有代码改写内核 text 来保证 |
+| P8 | 进入时 sstatus 的 SIE 为 0 | 不能，属于 A1 |
+| P9 | TrapContext 页里 sstatus 的 SIE 为 0 | 不能。`UserMode` 只说 SPP 为 0。目前由胶水层和硬件陷入时清 SIE 保证（A1） |
+| P10 | x10 等于 `TRAP_CONTEXT_BASE` | 不能，由 `trap_return` 设定 |
+| P11 | x11 等于 `satp t.root` | 能，由 `kernel::satp` 的合约给出；传进 a1 靠 `trap_return` |
 
-定理的初始状态 `entered` 还固定了四点：pc 在跳板页的 `off` 处，satp 是内核的，stvec 指向跳板，没有过期的翻译。前三点靠 `trap_return` 和 `kernel_satp` 的合约；最后一点靠上一次刷新（A3）。
+定理的初始状态 `entered` 还固定了五点，它们同样是前提：pc 在跳板页的 `off` 处，satp 是内核的，stvec 指向跳板，处于 S 态，没有过期的翻译。前四点靠胶水层，其中内核的 satp 值由 `kernel_satp` 的合约给出；最后一点靠上一次刷新（A3）。其余寄存器、sscratch、sepc 的初值任意。
 
 模型和证明依赖 `Paging.antt` 的 `translate`、`satp`，`Space.antt` 的 `Space`、`KernelMap`，以及 `Isolation.antt` 的 `Inv`、`Entry`。页表项合法编码那条分支若改动 `translate` 或 `Shape`，这里要重新构建确认。
 
