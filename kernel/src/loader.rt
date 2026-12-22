@@ -15,7 +15,7 @@ ghost { from Rattle.kernel.types use loader-Image as Loaded, elf-Segment as Load
 ghost { from Rattle.kernel.specs.Paging use translate, taken };
 ghost { from Rattle.kernel.specs.Space use Space, Local, Fresh, Owned, InPool, LowWrites, Outside, High, HighKernel, Outwith, Copied, Kept };
 ghost { from Rattle.kernel.specs.Copy use Forked, NoUser };
-ghost { from Rattle.kernel.specs.Count use free, Short };
+ghost { from Rattle.kernel.specs.Count use free, pages, Short };
 ghost { from Rattle.kernel.specs.Syscall use InUse };
 ghost { from native.List use length };
 ghost { from Rattle.kernel.specs.Perform use AppAt, NoApp };
@@ -106,7 +106,9 @@ pub fn find<H: Hal>(h: &H, name: &[u8]) -> Option<&'static [u8]>
 
 /// fork: builds a copy of the space `parent`, whose TrapContext page is the frame `context`: the
 /// trampoline, the user memory and the TrapContext page, in frames of its own. Returns the copy's root
-/// and its TrapContext page's frame. On failure the copy is freed. The parent is left as it is.
+/// and its TrapContext page's frame. On failure the copy is freed. The parent is left as it is. It fails only
+/// for want of frames: those for the parent's user pages, the TrapContext page, and the trampoline's page,
+/// whose third frame is the root.
 pub fn fork<H: Hal>(h: &mut H, frames: &mut Frames, parent: u64, context: u64, m: &Machine) -> Option<(u64, u64)>
     requires {
         Space (H-Hal.mem h.old) frames.old parent × H-Hal.lent h.old ≡ None
@@ -119,6 +121,10 @@ pub fn fork<H: Hal>(h: &mut H, frames: &mut Frames, parent: u64, context: u64, m
             × ((f : ℕ) → taken frames.old f ≡ false → taken frames.new f ≡ true → Owned (H-Hal.mem h.new) frames.new r f)
     }
     ensures none { result ≡ None → (f : ℕ) → taken frames.new f ≡ true → taken frames.old f ≡ true }
+    ensures reason {
+        (InPool frames.old (m.now.strampoline / 4096) → ⊥) → m.now.strampoline / 4096 < 2 ^ 44 →
+        result ≡ None → Short frames.old (pages (H-Hal.mem h.old) parent (2 ^ 26) + 2)
+    }
 {
     let root = page_table::new_root(h, frames)?;
     if space::map_trampoline(h, frames, root, m)

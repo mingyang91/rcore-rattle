@@ -54,6 +54,9 @@ from Rattle.kernel.crate.needs use
     process-look-returns-clause-busy-goal, process-collect-in_bounds-f-life-goal, process-collect-returns-clause-tree-goal,
     space-copy_user-returns-then-not-map_fresh-clause-local-goal, space-copy_user-returns-then-not-map_fresh-clause-source-goal,
     space-copy_user-returns-else-translate-clause-source-goal, space-copy_user-copy_page-requires-goal,
+    space-copy_user-returns-clause-used-goal, space-copy_user-returns-then-not-map_fresh-clause-reason-goal,
+    space-copy_user-returns-else-translate-clause-reason-goal, loader-fork-returns-clause-reason-goal,
+    kernel-load_task-returns-else-load-clause-reason-goal, kernel-replace_task-returns-else-load-clause-reason-goal,
     space-copy_user-loop-vpn-preserved-goal, space-copy_user-returns-clause-source-goal,
     kernel-load_task-at-returns-clause-isolated, kernel-load_task-returns-else-load-clause-isolated-goal,
     kernel-load_task-returns-else-load-clause-entry-goal, kernel-load_task-returns-else-load-clause-others-goal,
@@ -107,7 +110,7 @@ from Rattle.kernel.specs.Space use
     unmap_fresh_some, unmap_fresh_none, map_fresh_undo, map_fresh_step, map_fresh_fail_iter, local_same,
     took_lent, local_took, lent_tab, lent_kept, range_mono, Lent, InPool, bool_split, local_map_foreign, local_map_fail,
     copy_step, map_then_copy, local_chain4, fresh_of, fresh_destroy, step_refl, step_user,
-    high_trans, high_of, high_kernel_kept, high_kernel_fill, high_kernel_none, wrote_step, only_step, touch, local_trans, idmap_step, keeps_trans, keeps_map, idmap_keep, kernel_map_keep, Keeps, copy_byte_step, fresh_step, zero_outside, kept_copy, kept_of_grows, kept_page, byte_zero, leaf_bits, range_split, LowWrites, store_byte_away, empty_space, taken_pool, Local, Fresh, lent_user, lent_off, lent_high
+    high_trans, high_of, high_kernel_kept, high_kernel_fill, high_kernel_none, wrote_step, only_step, touch, local_trans, idmap_step, keeps_trans, keeps_map, idmap_keep, kernel_map_keep, Keeps, copy_byte_step, fresh_step, zero_outside, kept_copy, kept_of_grows, kept_page, byte_zero, leaf_bits, range_split, LowWrites, store_byte_away, empty_space, taken_pool, pool_move, Local, Fresh, lent_user, lent_off, lent_high
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, at_set
 from Rattle.core.specs.Lemmas.Lists use at_replicate
 from Prim.Native.Nat use zero
@@ -116,7 +119,7 @@ from Rattle.kernel.specs.Process use tree_planted, tree_added, tree_left, tree_c
 from Rattle.kernel.specs.Perform use
     Performed, UserString, Reads, NoApp, saved_reg, same_list, string_reaches, string_same, map_found
 from Rattle.kernel.specs.Syscall use Later, Barred
-from Rattle.kernel.specs.Count use free, free_flip, free_full, free_scarce, free_same
+from Rattle.kernel.specs.Count use free, free_flip, free_full, free_scarce, free_same, pages, pages_gap, pages_mono, pages_same, pages_step
 from Rattle.kernel.specs.Account use
     Accounted, accounted_step, accounted_page, accounted_failed, accounted_loaded, accounted_replaced, accounted_buried
 
@@ -1296,6 +1299,22 @@ kernel-load_task-returns-else-load-clause-others gen known j u _ lj uj =
     , fresh_untouched (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) k.frames known.borrow-load.new
         k.kernel_root k.machine k.sched.live k.tasks j u known.requires.1 known.load-image.ensures.fresh lj uj )
 
+-- load_task and replace_task: why loading failed. The trampoline's frame has a 44-bit number, since the
+-- kernel's tree maps it, and is not the allocator's.
+pub kernel-load_task-returns-else-load-clause-reason {𝓁} : kernel-load_task-returns-else-load-clause-reason-goal {𝓁}
+kernel-load_task-returns-else-load-clause-reason gen known _ =
+  let k = known.args.k.old in
+  let iso = known.requires.1 in
+  known.load-image.ensures.reason (λ pool. (iso.1 (k.machine.strampoline / 4096) pool).2 refl)
+    (leaf_bits (gen.H-Hal.mem known.args.h.old) k.kernel_root 4503599627370495 (k.machine.strampoline / 4096) 5 iso.4.0).0 (grind (known.in-None.is))
+
+pub kernel-replace_task-returns-else-load-clause-reason {𝓁} : kernel-replace_task-returns-else-load-clause-reason-goal {𝓁}
+kernel-replace_task-returns-else-load-clause-reason gen known _ =
+  let k = known.args.k.old in
+  let iso = known.requires.0 in
+  known.load-image.ensures.reason (λ pool. (iso.1 (k.machine.strampoline / 4096) pool).2 refl)
+    (leaf_bits (gen.H-Hal.mem known.args.h.old) k.kernel_root 4503599627370495 (k.machine.strampoline / 4096) 5 iso.4.0).0 (grind (known.in-None.is))
+
 -- load_task: the loaded task joined the others.
 pub joined_here {𝓁} : (gen : _) (known : kernel-load_task-at-returns-clause-isolated {𝓁} gen) →
     Joined (gen.H-Hal.mem known.args.h.old) known.args.k.old.frames (gen.H-Hal.mem known.args.h.new) known.borrow-load.new
@@ -1663,6 +1682,7 @@ space-copy_user-loop-vpn-preserved gen known =
   let mo = gen.H-Hal.mem known.args.h.old in
   let m1 = gen.H-Hal.mem known.loop-vpn.h in
   let tr = known.translate.ensures in
+  let kept = (apart_kept mo m1 known.args.frames.old known.loop-vpn.frames known.args.src known.args.dst q.0 q.2 inv.2.0).1.0 in
   elim known.after-match-translate.branch [
   | inl way ↦
       let f = way.in-Some.field-0 in
@@ -1678,14 +1698,52 @@ space-copy_user-loop-vpn-preserved gen known =
         ( way.copy_page.ensures.lent, omega (lt)
         , copy_mapped mo m1 (gen.H-Hal.mem way.borrow-map_fresh.new) (gen.H-Hal.mem way.borrow-copy_page.new) known.args.frames.old
             known.loop-vpn.frames way.borrow-map_fresh-in-Some.new _ known.args.src known.args.dst v f.0 f.1 g.0 g.1 q.0 q.2 inv.2 lt here
-            post fresh.0 there (rw (t2.memory) at way.copy_page.ensures.copied) )
+            post fresh.0 there (rw (t2.memory) at way.copy_page.ensures.copied)
+        , omega (inv.3, way.map_fresh.ensures.used ok, pages_step mo known.args.src v f.0 f.1 (grind (kept v, here))) )
   | inr way ↦
       let sk = way.skip-vpn.ensures in
       let next = rw (tr.memory) at sk.next in
       rw (way.h-is, way.frames-is, way.vpn-is, sk.memory.0, tr.memory)
         ( grind (sk.memory.1, tr.lent, inv.0), next.1
         , copy_skipped mo m1 known.args.frames.old known.loop-vpn.frames known.args.src known.args.dst v way.skip-vpn.result
-            q.0 q.2 inv.2 next.0 next.1 next.2 ) ]
+            q.0 q.2 inv.2 next.0 next.1 next.2
+        , omega (inv.3, pages_gap mo known.args.src v way.skip-vpn.result (omega (next.0)) (λ b lo hi. grind (kept b, next.2 b lo hi))) ) ]
+
+pub space-copy_user-returns-clause-used {𝓁} : space-copy_user-returns-clause-used-goal {𝓁}
+space-copy_user-returns-clause-used gen known _ =
+  let inv = known.loop-vpn.invariant in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let all : known.loop-vpn.vpn ≡ 2 ^ 26 = omega (inv.1, known.loop-vpn-test.is) in
+  rw (known.end-frames)
+    (subst (λ y. free known.args.frames.old ≤ free known.loop-vpn.frames + 3 * pages mo known.args.src y) all inv.3)
+
+-- copy_user: the copy had nothing at the page, and a page that is mapped has permissions that a leaf can
+-- have, so only frames were wanting.
+pub space-copy_user-returns-then-not-map_fresh-clause-reason {𝓁} : space-copy_user-returns-then-not-map_fresh-clause-reason-goal {𝓁}
+space-copy_user-returns-then-not-map_fresh-clause-reason gen known _ =
+  let inv = known.loop-vpn.invariant in
+  let q = known.requires in
+  let v = known.loop-vpn.vpn in
+  let src = known.args.src in
+  let lt : v < 2 ^ 26 = omega (known.loop-vpn-test.is) in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let m1 = gen.H-Hal.mem known.loop-vpn.h in
+  let f = known.in-Some.field-0 in
+  let kept = (apart_kept mo m1 known.args.frames.old known.loop-vpn.frames src known.args.dst q.0 q.2 inv.2.0).1.0 in
+  let here : translate mo src v ≡ Some (f.0, f.1) = grind (kept v, known.translate.ensures.mapping q.0.0.0.0, known.in-Some.is) in
+  let leaf = leaf_bits mo src v f.0 f.1 here in
+  elim (rw (known.translate.ensures.memory) at (known.map_fresh.ensures.reason known.if-not-map_fresh.is (omega))) [
+  | inl busy ↦
+      let at : busy.0 ≡ v = omega (busy.1, busy.2) in
+      absurd (busy.3 (rw (at) (inv.2.3 v omega lt)))
+  | inr rest ↦ elim rest [
+    | inl few ↦ omega (few, inv.3, pages_step mo src v f.0 f.1 here, pages_mono mo src (v + 1) (2 ^ 26) (omega (lt)))
+    | inr flags ↦ absurd (elim flags [ | inl a ↦ omega (a, leaf.1) | inr b ↦ leaf.2 b ]) ] ]
+
+pub space-copy_user-returns-else-translate-clause-reason {𝓁} : space-copy_user-returns-else-translate-clause-reason-goal {𝓁}
+space-copy_user-returns-else-translate-clause-reason gen known _ =
+  let fill = (known.map_fresh.ensures.post.3 known.if-not-map_fresh.is known.loop-vpn.vpn omega omega).1 in
+  absurd (grind (fill.1, known.translate-to.ensures.mapping known.requires.1.0.0.0, known.in-None-translate.is))
 
 pub space-copy_user-returns-clause-source {𝓁} : space-copy_user-returns-clause-source-goal {𝓁}
 space-copy_user-returns-clause-source gen known =
@@ -2406,7 +2464,12 @@ kernel-fork-returns-else-fork-clause-done gen known =
   let lc : Live k.sched.live k.sched.current = st.0.3 k.sched.current st.0.0 (λ e. grind (e, st.0.1)) in
   rw (known.end-k, known.end-h)
     ( λ j u _ lj uj. (uj, lj, un j u lj uj)
-    , λ t tc. (λ _. inr (refl, refl, refl, refl, un k.sched.current t lc tc), λ e. absurd (grind (e)), λ e. absurd (grind (e))) )
+    , λ t tc.
+        let te : known.element-k-tasks.value ≡ t = grind (known.element-k-tasks.is, tc) in
+        let why = known.fork-root.ensures.reason (λ pool. (st.1.1 (k.machine.strampoline / 4096) pool).2 refl)
+            (leaf_bits (gen.H-Hal.mem known.args.h.old) k.kernel_root 4503599627370495 (k.machine.strampoline / 4096) 5 st.1.4.0).0 known.in-None-fork.is in
+        ( λ _. inr ((refl, refl, refl, refl, un k.sched.current t lc tc), inr (rw (te) at why))
+        , λ e. absurd (grind (e)), λ e. absurd (grind (e)) ) )
 
 pub kernel-fork-returns-clause-done {𝓁} : kernel-fork-returns-clause-done-goal {𝓁}
 kernel-fork-returns-clause-done gen known =
@@ -2506,7 +2569,8 @@ kernel-exec-returns-clause-done gen known =
                 , rw (nd.value.0) at (re.start ok t set_to.0 tc there) )
           | inr way ↦
               let failed = way.if-replace_task.is in
-              inr (way.value-is, re.isolated.6, re.isolated.2, re.tasks.1 failed, (others c t (inr failed) lc tc).1) ]
+              inr ( (way.value-is, re.isolated.6, re.isolated.2, re.tasks.1 failed, (others c t (inr failed) lc tc).1)
+                  , inr (known.in-Some.field-0.now, rw (known.in-Some.is) at (nd.named t tc), re.reason failed) ) ]
       , λ e. absurd (grind (e)) ) )
 
 pub kernel-perform-returns-clause-done {𝓁} : kernel-perform-returns-clause-done-goal {𝓁}
@@ -2696,6 +2760,46 @@ loader-fork-returns-clause-none gen known _ =
   let got = known.new_root-root.ensures.got r known.in_ok-root.is in
   destroyed_back known.args.frames.old known.after-if-map_trampoline.frames known.args.frames.new (gen.H-Hal.mem known.after-if-map_trampoline.h) r
     (fork_undone gen known).2 known.destroy.ensures.freed (known.destroy.ensures.all got.0.0.0)
+
+-- fork: why it failed. The copy's space was empty, so only frames were wanting.
+pub loader-fork-returns-clause-reason {𝓁} : loader-fork-returns-clause-reason-goal {𝓁}
+loader-fork-returns-clause-reason gen known away small _ =
+  let nr = known.new_root-root.ensures in
+  let r = known.in_ok-root.field-0 in
+  let got = nr.got r known.in_ok-root.is in
+  let mt = known.map_trampoline.ensures in
+  let p = known.args.parent in
+  let m0 = gen.H-Hal.mem known.args.h.old in
+  let m1 = gen.H-Hal.mem known.borrow-new_root-2.new in
+  let m2 = gen.H-Hal.mem known.borrow-map_trampoline-2.new in
+  let first = nr.fewer r known.in_ok-root.is in
+  let loc = mt.space (empty_space m1 known.borrow-new_root.new r got.0 got.1) in
+  let ready = fork_ready m0 m1 m2 known.args.frames.old known.borrow-new_root.new known.borrow-map_trampoline.new p r known.requires.0 got.2
+      nr.range.0 nr.range.1 got.1 loc (λ b lt. mt.others got.0 b (λ q. absurd (omega (q, lt)))) in
+  let same : pages m2 p (2 ^ 26) ≡ pages m0 p (2 ^ 26) = pages_same m0 m2 p (2 ^ 26) ready.3 in
+  let page : 2 ^ 26 ≤ 4503599627370494 % 2 ^ 27 = omega in
+  let blank : translate m2 r 4503599627370494 ≡ None = grind (mt.others got.0 4503599627370494 (λ q. absurd (omega (q))), got.1 4503599627370494) in
+  elim known.after-if-map_trampoline.branch [
+  | inl way ↦
+      let fill = (way.map_fresh.ensures.post.3 way.if-map_fresh.is 4503599627370494 omega (omega (way.floor.ensures.value))).1 in
+      absurd (grind (fill.1, way.translate.ensures.mapping got.0.0.0, way.in-None.is))
+  | inr way ↦ elim way.not-then-map_trampoline.branch [
+    | inl w ↦ elim (mt.reason got.0 w.if-map_trampoline.is) [
+      | inl some ↦ absurd (some (got.1 4503599627370495))
+      | inr rest ↦ elim rest [
+        | inl few ↦ omega (few, first)
+        | inr place ↦ absurd (elim place [ | inl pool ↦ away (pool_move known.args.frames.old known.borrow-new_root.new _ nr.range.0 nr.range.1 pool) | inr big ↦ omega (big, small) ]) ] ]
+    | inr rest ↦ elim rest [
+      | inl w ↦ omega (w.copy_user.ensures.reason w.if-copy_user.is, same, first, mt.used)
+      | inr w ↦
+          let top = w.floor.ensures.value in
+          elim (w.map_fresh.ensures.reason w.if-map_fresh.is (omega (top))) [
+          | inl busy ↦
+              let at : busy.0 ≡ 4503599627370494 = omega (busy.1, busy.2, top) in
+              absurd (busy.3 (rw (at) (grind (w.copy_user.ensures.local.1 4503599627370494 page, blank))))
+          | inr none ↦ elim none [
+            | inl few ↦ omega (few, top, w.copy_user.ensures.used w.if-copy_user.is, same, first, mt.used)
+            | inr flags ↦ absurd (elim flags [ | inl a ↦ omega (a) | inr b ↦ omega (b) ]) ] ] ] ] ]
 
 -- waitpid: writing the exit code is a step of the caller's space.
 pub syscall-waitpid-returns-then-not-write_user-clause-step {𝓁} : syscall-waitpid-returns-then-not-write_user-clause-step-goal {𝓁}
