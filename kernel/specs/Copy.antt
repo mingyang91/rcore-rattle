@@ -1,0 +1,146 @@
+-- Two address spaces, one a copy of the other: what fork makes. `Twin` says that the user memory of
+-- the space q in the memory mn is that of the space r in the memory mo: the same pages are mapped, with
+-- the same permissions, and each page holds the same 512 u64 (so the same bytes, `twin_byte`). The
+-- copy lies in frames of its own, since the two spaces own no frame in common (`Apart`), so a later
+-- write to one does not reach the other.
+
+from RattleGenerated.Prelude use None, Option, Some, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym
+from Rattle.kernel.types use frame-Frames
+from Rattle.kernel.specs.Paging use taken, translate, entry, slot, store, byte, Same, IsTable
+from Rattle.kernel.specs.Space use
+    Space, Local, Owned, InPool, High, Fills, Outside, Grows, Zeroed, InRange, MapFreshPost, owned_taken, space_kept, local_data,
+    local_trans, translate_same, high_trans, bool_split, pool_back, pool_move
+from Rattle.kernel.specs.Isolation use Apart, Untouched
+
+-- The first n u64 of the frame dst are those that the frame src held, and no other frame changed.
+abbrev pub PageCopy : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+PageCopy mo mn src dst n =
+  ((a : ℕ) → a / 4096 ≢ dst → mn a ≡ mo a) × ((j : ℕ) → j < n → entry mn dst j ≡ entry mo src j)
+
+pub copy_word : (mo m : ℕ → ℕ) (src dst i : ℕ) → src ≢ dst → i < 512 → PageCopy mo m src dst i →
+    PageCopy mo (store m (slot dst i) (entry m src i)) src dst (i + 1)
+copy_word mo m src dst i ne lt inv =
+  ( λ a ap. let na : a ≢ slot dst i = λ e. ap (omega (e, lt)) in grind (na, inv.0 a ap)
+  , λ j jl. elim (same_or_not j i) [
+      | inl ji ↦ grind (ji, inv.0 (slot src i) (λ e. ne (omega (e, lt))))
+      | inr nj ↦ let ns : slot dst j ≢ slot dst i = λ e. nj (omega (e)) in grind (ns, inv.1 j (omega (jl, nj))) ] )
+
+-- No page of user memory from vpn on is mapped.
+abbrev pub NoUser : (ℕ → ℕ) → ℕ → ℕ → Type 0
+NoUser m r vpn = (v : ℕ) → vpn ≤ v → v < 2 ^ 26 → translate m r v ≡ None
+
+-- The pages below n of the space q in mn are copies of those of the space r in mo.
+abbrev pub Twin : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Twin mo r mn q n = (v : ℕ) → v < n →
+  (translate mo r v ≡ None → translate mn q v ≡ None)
+  × ((f p : ℕ) → translate mo r v ≡ Some (f, p) →
+       (g : ℕ) × (translate mn q v ≡ Some (g, p)) × ((j : ℕ) → j < 512 → entry mn g j ≡ entry mo f j))
+
+pub twin_byte : (mo mn : ℕ → ℕ) (f g k : ℕ) → ((j : ℕ) → j < 512 → entry mn g j ≡ entry mo f j) → k < 4096 →
+    byte mn (g * 4096 + k) ≡ byte mo (f * 4096 + k)
+twin_byte mo mn f g k same lt =
+  let ag : g * 4096 + k - (g * 4096 + k) % 8 ≡ slot g (k / 8) = omega (lt) in
+  let af : f * 4096 + k - (f * 4096 + k) % 8 ≡ slot f (k / 8) = omega (lt) in
+  let og : (g * 4096 + k) % 8 ≡ k % 8 = omega in
+  let ox : (f * 4096 + k) % 8 ≡ k % 8 = omega in
+  grind (ag, af, og, ox, same (k / 8) (omega (lt)))
+
+-- copy_user: the pages below vpn are copied and the others are not mapped yet; the copy is one local
+-- change of its space, below its kernel pages.
+abbrev pub CopyInv : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → ℕ → Type 0
+CopyInv mo fo m fr r q vpn =
+  Local mo fo m fr q × High mo m q × Twin mo r m q vpn × NoUser m q vpn
+
+-- A local change of the space q leaves a space apart from it alone, and apart from it.
+pub apart_kept : (mo m : ℕ → ℕ) (fo fr : frame-Frames) (r q : ℕ) → Space mo fo r → Apart mo fo r q → Local mo fo m fr q →
+    Space m fr r × Untouched mo fo m r × Apart m fr r q
+apart_kept mo m fo fr r q sp apart loc =
+  let sk = space_kept mo m fo fr q r sp loc apart in
+  ( sk.0
+  , ( sk.2, λ a own. loc.0 a (λ oq. apart (a / 4096) own oq) (owned_taken mo fo r (a / 4096) sp own) )
+  , λ f own oq.
+      let was = sk.1 f own in
+      elim (loc.2 f oq) [
+      | inl o ↦ apart f was o
+      | inr free ↦ grind (free, owned_taken mo fo r f sp was) ] )
+
+-- One mapped page v of the source, in the frame f: map_fresh gives the copy a zeroed frame g for it,
+-- which is another one, and copy_page fills that.
+pub copy_apart : (mo m1 m2 : ℕ → ℕ) (fo f1 f2 : frame-Frames) (r q v f p g p2 : ℕ) → Space mo fo r → Apart mo fo r q →
+    CopyInv mo fo m1 f1 r q v → v < 2 ^ 26 → translate m1 r v ≡ Some (f, p) → Local m1 f1 m2 f2 q →
+    translate m2 q v ≡ Some (g, p2) → f ≢ g
+copy_apart mo m1 m2 fo f1 f2 r q v f p g p2 sp apart inv lt here loc there = λ e.
+  let k1 = apart_kept mo m1 fo f1 r q sp apart inv.0 in
+  let k2 = apart_kept m1 m2 f1 f2 r q k1.0 k1.2 loc in
+  let e2 : translate m2 r v ≡ Some (f, p) = grind (k2.1.0 v, here) in
+  let low : v % 2 ^ 27 < 2 ^ 26 = omega (lt) in
+  let pool : InPool f2 f = k2.0.4 v f p e2 low in
+  k2.2 f (inr (v, p, e2, pool)) (inr (v, p2, grind (there, e), pool))
+
+pub copy_mapped : (mo m1 m2 m3 : ℕ → ℕ) (fo f1 f2 : frame-Frames) (r q v f p g p2 : ℕ) → Space mo fo r → Apart mo fo r q →
+    CopyInv mo fo m1 f1 r q v → v < 2 ^ 26 → translate m1 r v ≡ Some (f, p) →
+    MapFreshPost m1 f1 m2 f2 q None v (v + 1) p true → Grows m1 f1 m2 q → translate m2 q v ≡ Some (g, p2) →
+    PageCopy m2 m3 f g 512 → CopyInv mo fo m3 f2 r q (v + 1)
+copy_mapped mo m1 m2 m3 fo f1 f2 r q v f p g p2 sp apart inv lt here post grows there pc =
+  let k1 = apart_kept mo m1 fo f1 r q sp apart inv.0 in
+  let k2 = apart_kept m1 m2 f1 f2 r q k1.0 k1.2 post.0 in
+  let e0 : translate mo r v ≡ Some (f, p) = grind (k1.1.0 v, here) in
+  let low : v % 2 ^ 27 < 2 ^ 26 = omega (lt) in
+  let own0 : Owned mo fo r f = inr (v, p, e0, sp.4 v f p e0 low) in
+  let own1 : Owned m1 f1 r f = inr (v, p, here, k1.0.4 v f p here low) in
+  let s2 = post.0.5 in
+  let pool2 : InPool f2 g = s2.4 v g p2 there low in
+  let ld = local_data m2 m3 f2 q s2
+      (λ a nod. pc.0 a (λ e. nod (v, p2, grind (there, e), subst (λ y. InPool f2 y) (sym e) pool2))) in
+  let fill = (post.3 refl v (omega) (omega)).1 in
+  let pp : translate m2 q v ≡ Some (g, p) = grind (fill.1, there) in
+  let away : (b : ℕ) → b % 2 ^ 27 ≢ v % 2 ^ 27 → translate m3 q b ≡ translate m1 q b = λ b nb.
+    grind (ld.1 b, post.2 b (λ w. nb (let e : w.0 ≡ v = omega (w.1, w.2) in grind (w.3, e)))) in
+  ( local_trans mo m1 m3 fo f1 f2 q inv.0 (local_trans m1 m2 m3 f1 f2 f2 q post.0 ld.0)
+  , λ b up. grind (away b (λ e. absurd (omega (e, up, low))), inv.1 b up)
+  , λ b bl. elim (same_or_not b v) [
+      | inl bv ↦
+          ( λ no. absurd (grind (bv, no, e0))
+          , λ f' p' e'.
+              let ff : f' ≡ f = grind (bv, e', e0) in
+              let ep : p' ≡ p = grind (bv, e', e0) in
+              ( g, grind (bv, ld.1 v, pp, ep)
+              , λ j jl.
+                  let src2 : entry m2 f j ≡ entry m1 f j = k2.1.1 (slot f j) (let e : slot f j / 4096 ≡ f = omega (jl) in rw (e) own1) in
+                  let src1 : entry m1 f j ≡ entry mo f j = k1.1.1 (slot f j) (let e : slot f j / 4096 ≡ f = omega (jl) in rw (e) own0) in
+                  grind (pc.1 j jl, src2, src1, ff) ) )
+      | inr nb ↦
+          let bv : b < v = omega (bl, nb) in
+          let apartb : b % 2 ^ 27 ≢ v % 2 ^ 27 = λ e. nb (omega (e, bl, lt)) in
+          let old = inv.2 b bv in
+          ( λ no. grind (away b apartb, old.0 no)
+          , λ f' p' e'.
+              let o = old.1 f' p' e' in
+              let pool1 : InPool f1 o.0 = inv.0.5.4 b o.0 p' o.1 (omega (bv, lt)) in
+              let gr = grows b o.0 p' o.1 pool1 in
+              let ng : o.0 ≢ g = λ e. apartb (s2.3 b v g p' p2 (grind (gr.0, e)) there pool2) in
+              ( o.0, grind (away b apartb, o.1)
+              , λ j jl.
+                  let sf : slot o.0 j / 4096 ≡ o.0 = omega (jl) in
+                  grind (pc.0 (slot o.0 j) (λ e. ng (grind (e, sf))), gr.1 (slot o.0 j) sf, o.2 j jl) ) ) ]
+  , λ b vb bl. grind (away b (λ e. absurd (omega (e, vb, bl, lt))), inv.3 b (omega (vb)) bl) )
+
+-- A run of pages that the source does not map.
+pub copy_skipped : (mo m : ℕ → ℕ) (fo fr : frame-Frames) (r q v w : ℕ) → Space mo fo r → Apart mo fo r q →
+    CopyInv mo fo m fr r q v → v < w → w ≤ 2 ^ 26 → ((b : ℕ) → v ≤ b → b < w → translate m r b ≡ None) →
+    CopyInv mo fo m fr r q w
+copy_skipped mo m fo fr r q v w sp apart inv lt top gap =
+  let k = apart_kept mo m fo fr r q sp apart inv.0 in
+  ( inv.0, inv.1
+  , λ b bl. elim (cases b v) [
+      | inl below ↦ inv.2 b below
+      | inr above ↦
+          let none : translate mo r b ≡ None = grind (k.1.0 b, gap b above bl) in
+          (λ _. inv.3 b above (omega (bl, top)), λ f p e. absurd (grind (none, e))) ]
+  , λ b wb bl. inv.3 b (omega (wb, lt)) bl )
+  where
+    cases : (b v : ℕ) → (b < v) ⊎ (v ≤ b)
+    cases b v = omega

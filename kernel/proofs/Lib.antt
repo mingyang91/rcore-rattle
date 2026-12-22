@@ -57,7 +57,11 @@ from Rattle.kernel.specs.Space use
     took_lent, lent_tab, lent_kept, range_mono, Lent, InPool, bool_split, local_map_foreign, local_map_fail,
     copy_step, map_then_copy, local_chain4, fresh_of, fresh_destroy, step_refl, step_user,
     high_trans, high_of, high_kernel_kept, high_kernel_fill, high_kernel_none, wrote_step, only_step, touch, local_trans, idmap_step, keeps_trans, keeps_map, idmap_keep, kernel_map_keep, Keeps, copy_byte_step, fresh_step, zero_outside, kept_copy, kept_of_grows, LowWrites, store_byte_away, checked_one, user_read, lent_user, lent_off, lent_high
-from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, at_set
+from Rattle.core.specs.Lemmas.Lists use at_replicate
+from Prim.Native.Nat use zero
+from Rattle.kernel.specs.Copy use copy_word, copy_apart, copy_mapped, copy_skipped, apart_kept
+from Rattle.kernel.specs.Process use tree_planted, tree_added, tree_left, tree_collected, life_cases
 
 from Rattle.kernel.specs use exited_unless, Effect
 from Rattle.kernel.types use kernel-Task, sched-Outcome, Exit, Yield, Resume
@@ -848,13 +852,12 @@ kernel-load_task-returns-clause-isolated gen known =
   let t : kernel-Task = record { root = img.root; trap_frame = img.trap_frame; heap_bottom = img.stack_top; brk = img.stack_top; calls = replicate 500 0 } in
   let ad = iso_admit (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) known.args.k.old.frames known.borrow-load.new
       known.args.k.old.kernel_root known.args.k.old.machine i live tasks t known.requires.2 le.fresh (ld.0, ld.2, ld.3, ld.4, ld.8) ld.1 in
-  let tc = known.trap_context-ctx.ensures.value in
   let wr = iso_trap_write (gen.H-Hal.mem known.borrow-load-2.new) (gen.H-Hal.mem known.args.h.new) known.borrow-load.new
       known.args.k.old.kernel_root known.args.k.old.machine i (set live i true) (set tasks i t) t ad
       (at_set_same live i true (grind (known.ranges.k-sched-live-length, known.requires.0)))
       (at_set_same tasks i t (grind (known.ranges.k-tasks-length, known.requires.0)))
-      (λ a ne. tc.0 a (λ e. ne (grind (e)))) in
-  rw (known.end-k, known.admit.ensures.value.2) (wr, grind (tc.1, le.lent))
+      known.enter.ensures.only in
+  rw (known.end-k, known.admit.ensures.value.2) (wr, known.enter.ensures.lent)
 
 -- load_task: the load leaves every live task's frame alone, and the new task's page holds what
 -- load_task wrote.
@@ -880,29 +883,38 @@ kernel-load_task-returns-clause-initial gen known =
   let m2 = gen.H-Hal.mem known.args.h.new in
   let s1 = saved_fresh ok (gen.H-Hal.mem known.args.h.old) m1 k.frames known.borrow-load.new k.kernel_root k.machine
       k.machine.kernel_stack_top k.machine.trap_handler k.sched.live k.tasks known.requires.2 known.requires.5 le.fresh in
-  let tc = known.trap_context-ctx.ensures.value in
-  let ec = known.end-ctx in
-  let cur : Saved ok m2 k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler t.trap_frame =
-    ( grind (tc.2, ec), grind (tc.3, ec, known.token-kernel_satp.ensures.value), grind (tc.4, ec), grind (tc.5, ec) ) in
   rw (known.end-k, known.admit.ensures.value.2)
     ( saved_admit ok (gen.H-Hal.mem known.args.h.old) m1 m2 k.frames k.kernel_root k.machine k.machine.kernel_stack_top
         k.machine.trap_handler i k.sched.live k.tasks t known.requires.2 s1
         (ld.1 img.trap_frame (inr (4503599627370494, 3, ld.2, ld.3)))
-        (λ a ne. tc.0 a (λ e. ne (grind (e))))
-        cur
+        known.enter.ensures.only known.enter.ensures.saved
     , refl, refl )
 
--- load_task: the new task starts on its stack.
+-- load_task: the new task starts at its entry, on its stack.
 pub kernel-load_task-returns-clause-start {𝓁} : kernel-load_task-returns-clause-start-goal {𝓁}
 kernel-load_task-returns-clause-start gen known _ t ti =
   let img = known.in-Some.field-0 in
+  let e = rw (known.end-k) at ti in
+  let same = at_set_same known.args.k.old.tasks known.args.i _ (grind (known.ranges.k-tasks-length, known.requires.0)) in
+  let tf : t.trap_frame ≡ img.trap_frame = grind (e, same) in
+  let hb : t.heap_bottom ≡ img.stack_top = grind (e, same) in
+  rw (tf, hb) (img.entry, known.enter.ensures.starts)
+
+-- enter: the page holds the fields written, and x2 is the stack's top.
+pub kernel-enter-returns-clause-starts {𝓁} : kernel-enter-returns-clause-starts-goal {𝓁}
+kernel-enter-returns-clause-starts gen known =
   let tc = known.trap_context-ctx.ensures.value in
-  let xs : get_elem? (set (replicate 32 0) 2 img.stack_top) 2 ≡ Some img.stack_top = at_set_same (replicate 32 0) 2 img.stack_top (grind (length-replicate {A = ℕ} 32 0)) in
-  let x2 : get_elem? (set (replicate 32 0) 2 img.stack_top) 2 ≡ Some (gen.H-Hal.mem known.args.h.new (img.trap_frame * 4096 + 8 * 2)) =
-    rw (known.end-ctx) at (tc.7 2 omega) in
-  let tt : t.trap_frame ≡ img.trap_frame × t.heap_bottom ≡ img.stack_top =
-    let e = rw (known.end-k) at ti in (grind (e, at_set_same known.args.k.old.tasks known.args.i _ (grind (known.ranges.k-tasks-length, known.requires.0))), grind (e, at_set_same known.args.k.old.tasks known.args.i _ (grind (known.ranges.k-tasks-length, known.requires.0)))) in
-  grind (tt.0, tt.1, xs, x2)
+  let ec = known.end-ctx in
+  let sp = known.args.image.now.stack_top in
+  let zeros = length-replicate {A = ℕ} 32 0 in
+  let x2 : get_elem? (set (replicate 32 0) 2 sp) 2 ≡ Some sp = at_set_same (replicate 32 0) 2 sp (grind (zeros)) in
+  let x2' = rw (ec) at (tc.7 2 omega) in
+  ( grind (tc.6, ec), grind (x2, x2')
+  , λ j lt ne.
+      let xj : get_elem? (set (replicate 32 0) 2 sp) j ≡ Some 0 =
+        grind (at_set_other (replicate 32 0) 2 j sp ne, at_replicate 32 j (zero) lt) in
+      let xj' = rw (ec) at (tc.7 j lt) in
+      grind (xj, xj') )
 
 -- trap: the current task's space is a space, and the lent frame is its TrapContext page.
 pub kernel-trap-dispatch-outcome-requires {𝓁} : kernel-trap-dispatch-outcome-requires-goal {𝓁}

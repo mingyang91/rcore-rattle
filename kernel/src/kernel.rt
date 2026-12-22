@@ -6,7 +6,7 @@
 use crate::config::{CLOCK_FREQ, MAX_APP, MEMORY_END, PAGE_SIZE, TICKS_PER_SEC};
 use crate::frame::Frames;
 use crate::hal::{Hal, Machine};
-use crate::loader;
+use crate::loader::{self, Image};
 use crate::log::Message;
 use crate::page_table;
 use crate::sched::{self, Next, Outcome, Sched};
@@ -16,7 +16,7 @@ use crate::trap::{Cause, TrapContext};
 
 ghost { from Rattle.kernel.specs use AtTrap, Effect, Handled, Picked, Reapable, LiveUnlessExited, Resumable };
 ghost { from Rattle.kernel.specs.Paging use Same };
-ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, UserMode };
+ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, Starts, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set };
 ghost { from Rattle.kernel.specs.Syscall use Answer };
@@ -136,7 +136,7 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize)
     ensures initial { Initial (H-Hal.mem h.new) k.new × k.new.machine ≡ k.old.machine × k.new.kernel_root ≡ k.old.kernel_root }
     ensures start {
         Live k.new.sched.live i → (t : TaskState) → get_elem? k.new.tasks i ≡ Some t →
-            H-Hal.mem h.new (t.trap_frame * 4096 + 16) ≡ t.heap_bottom
+            (entry : ℕ) × Starts (H-Hal.mem h.new) t.trap_frame entry t.heap_bottom
     }
     ensures others { (j : ℕ) → j ≢ i → get_elem? k.new.sched.live j ≡ get_elem? k.old.sched.live j }
 {
@@ -152,18 +152,72 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize)
         brk: image.stack_top,
         calls: [0; 500],
     };
-    let kernel_satp = page_table::token(k.kernel_root);
+    enter(h, &image, k.machine.user_sstatus, k.kernel_root, &k.machine);
+    sched::admit(&mut k.sched, i);
+}
+
+/// Fills the TrapContext page of a loaded image, so that the task starts at the image's entry point on
+/// its stack, and its traps enter the kernel. It writes nothing else.
+fn enter<H: Hal>(h: &mut H, image: &Image, sstatus: u64, kernel_root: u64, m: &Machine)
+    requires { H-Hal.lent h.old ≡ None }
+    ensures lent { H-Hal.lent h.new ≡ None }
+    ensures only { (a : ℕ) → a / 4096 ≢ image.now.trap_frame → H-Hal.mem h.new a ≡ H-Hal.mem h.old a }
+    ensures saved {
+        Saved (Is sstatus) (H-Hal.mem h.new) kernel_root m.now.kernel_stack_top m.now.trap_handler image.now.trap_frame
+    }
+    ensures starts { Starts (H-Hal.mem h.new) image.now.trap_frame image.now.entry image.now.stack_top }
+{
+    let kernel_satp = page_table::token(kernel_root);
     let ctx = h.trap_context(image.trap_frame * PAGE_SIZE);
     *ctx = TrapContext {
         x: [0; 32],
-        sstatus: k.machine.user_sstatus,
+        sstatus,
         sepc: image.entry,
         kernel_satp,
-        kernel_sp: k.machine.kernel_stack_top,
-        trap_handler: k.machine.trap_handler,
+        kernel_sp: m.kernel_stack_top,
+        trap_handler: m.trap_handler,
     };
     ctx.x[2] = image.stack_top;
-    sched::admit(&mut k.sched, i);
+}
+
+/// exec: replaces the space of the live task `i` by the one that the ELF image `data` describes, and
+/// frees the old one. It builds the new space first, so if that fails, the task and every other are as
+/// they were. No page is lent: the caller is `reap`, after the trap that asked has returned, since the
+/// old space holds the TrapContext page that the trap borrows. The page's sstatus carries over.
+pub fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> bool
+    requires {
+        Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × Live k.old.sched.live i × H-Hal.lent h.old ≡ None
+    }
+    ensures isolated {
+        Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.sched ≡ k.old.sched
+        × k.new.kernel_root ≡ k.old.kernel_root × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
+        × k.new.machine ≡ k.old.machine
+    }
+    ensures entry { Entry (H-Hal.mem h.new) k.new }
+    ensures others {
+        (j : ℕ) (u : TaskState) → (j ≢ i ⊎ result ≡ false) → Live k.old.sched.live j → get_elem? k.old.tasks j ≡ Some u →
+            get_elem? k.new.tasks j ≡ Some u × Untouched (H-Hal.mem h.old) k.old.frames (H-Hal.mem h.new) u.root
+    }
+    ensures start {
+        result ≡ true → (t : TaskState) → get_elem? k.new.tasks i ≡ Some t →
+            Starts (H-Hal.mem h.new) t.trap_frame (specs.elf.le data.now 24 8) t.heap_bottom
+    }
+{
+    let old = k.tasks[i];
+    let sstatus = h.read_u64(old.trap_frame * PAGE_SIZE + 256);
+    let Some(image) = loader::load(h, &mut k.frames, data, &k.machine) else {
+        return false;
+    };
+    page_table::destroy(h, &mut k.frames, old.root);
+    k.tasks[i] = Task {
+        root: image.root,
+        trap_frame: image.trap_frame,
+        heap_bottom: image.stack_top,
+        brk: image.stack_top,
+        calls: [0; 500],
+    };
+    enter(h, &image, sstatus, k.kernel_root, &k.machine);
+    true
 }
 
 /// Handles a trap of the current task, whose TrapContext page `ctx` the glue lends in place, and

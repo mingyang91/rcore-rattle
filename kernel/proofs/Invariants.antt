@@ -5,7 +5,7 @@ from Rattle.kernel.crate.given use
     fmt-push_hex-given, fmt-push_bytes-given, frame-impl-Frames-alloc-given, frame-impl-Frames-in_use-given,
     kernel-boot-given, syscall-get_time-given, elf-le-given, page_table-is_empty-given, page_table-map-given, page_table-map_top-given,
     page_table-map_mid-given, page_table-map_leaf-given, page_table-unmap_leaf-given, page_table-prune-given, page_table-destroy-given, space-print_user-given, space-write_user-given, space-map_fresh-given, space-unmap_fresh-given, space-munmap-given, space-identity-given, loader-map_segments-given, loader-copy_segment-given,
-    sched-pick-given
+    sched-pick-given, process-free_entry-given, process-disown-given, process-look-given, space-copy_page-given, space-copy_user-given
 from Rattle.kernel.specs use Idle, hex_digit
 from Rattle.kernel.specs.Paging use entry, index, valid, t1, t0
 from Rattle.kernel.specs.Space use IdMap, Keeps, OnlyBytes, Grows, Zeroed, Outwith, Copied, Wrote, High, FreedOwned, UserChecked, WriteInv, LentHigh, MapFreshInv, UnmapFreshInv, UserMapped, Local, LowWrites
@@ -14,7 +14,9 @@ from Rattle.kernel.specs.Isolation use Inv, Live, Initial, UserMode
 from Rattle.kernel.specs.Elf use le as specs-le, SegmentAt, Loaded
 from Rattle.kernel.types use elf-Segment
 from native.List use length
-from Rattle.kernel.types use Ready
+from Rattle.kernel.types use Ready, Free, Zombie, NoChild, Busy
+from Rattle.kernel.specs.Process use Child, Wanted
+from Rattle.kernel.specs.Copy use PageCopy, CopyInv
 from RattleGenerated.Prelude use None, Some, false, length, min, true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
 
@@ -50,7 +52,6 @@ sched-pick = record {
   loop-step-measure = λ now. 33 - now.step;
 }
 
--- Loading the applications keeps the scheduler idle until the first task starts.
 -- get_time: the bytes before i are those of the seconds and microseconds on entry, and what is
 -- left of each is its bytes from i on.
 abbrev pub syscall-get_time {𝓁} : (generics : _) → syscall-get_time-given {𝓁, _} generics
@@ -249,4 +250,49 @@ loader-copy_segment gen = record {
     × (now.done ≤ now.segment.now.filesz)
     × Outwith (gen.H-Hal.mem now.args.h.old) (gen.H-Hal.mem now.h.old) now.root now.segment.now.vaddr (now.segment.now.vaddr + now.done)
     × Copied (gen.H-Hal.mem now.h.old) now.root now.segment.now.vaddr now.data.now now.segment.now.offset now.done;
+}
+
+-- copy_page: the first i u64 are copied, and nothing outside the frame changed.
+abbrev pub space-copy_page {𝓁} : (H : _) → space-copy_page-given {𝓁, _} H
+space-copy_page gen = record {
+  loop-i = λ now.
+    (gen.H-Hal.lent now.h.old ≡ None) × (now.i ≤ 512)
+    × PageCopy (gen.H-Hal.mem now.args.h.old) (gen.H-Hal.mem now.h.old) now.src now.dst now.i;
+  loop-i-measure = λ now. 512 - now.i;
+}
+
+abbrev pub space-copy_user {𝓁} : (generics : _) → space-copy_user-given {𝓁, _} generics
+space-copy_user gen = record {
+  loop-vpn = λ now.
+    (gen.H-Hal.lent now.h.old ≡ None) × (now.vpn ≤ 2 ^ 26)
+    × CopyInv (gen.H-Hal.mem now.args.h.old) now.args.frames.old (gen.H-Hal.mem now.h.old) now.frames.old now.src now.dst now.vpn;
+}
+
+-- The entries before i are in use.
+abbrev pub process-free_entry {𝓁} : process-free_entry-given {𝓁, _}
+process-free_entry = record {
+  loop-i = λ now. (j : ℕ) → j < now.i → get_elem? now.f.now.life j ≢ Some Free;
+  loop-i-measure = λ now. 64 - now.i;
+}
+
+-- The entries before j have no parent `me` left, but for the initial process.
+abbrev pub process-disown {𝓁} : process-disown-given {𝓁, _}
+process-disown = record {
+  loop-j = λ now.
+    (now.f.old.life ≡ now.args.f.old.life) × (now.f.old.pid ≡ now.args.f.old.pid) × (now.f.old.code ≡ now.args.f.old.code)
+    × (now.f.old.next_pid ≡ now.args.f.old.next_pid)
+    × ((i q : ℕ) → i < now.j → get_elem? now.f.old.parent i ≡ Some q →
+         (q0 : ℕ) × (get_elem? now.args.f.old.parent i ≡ Some q0) × (((q0 ≡ now.me) × (q ≡ 0)) ⊎ ((q0 ≢ now.me) × (q ≡ q0))))
+    × ((i : ℕ) → now.j ≤ i → get_elem? now.f.old.parent i ≡ get_elem? now.args.f.old.parent i);
+  loop-j-measure = λ now. 64 - now.j;
+}
+
+-- The entries before j hold no child that is wanted, or one that still runs, and no wanted zombie.
+abbrev pub process-look {𝓁} : process-look-given {𝓁, _}
+process-look = record {
+  loop-j = λ now.
+    ((i p : ℕ) → i < now.j → Child now.f.now now.me i p → Wanted now.want p → get_elem? now.f.now.life i ≢ Some Zombie)
+    × (((now.found ≡ NoChild) × ((i p : ℕ) → i < now.j → Child now.f.now now.me i p → Wanted now.want p → ⊥))
+       ⊎ ((now.found ≡ Busy) × ((i : ℕ) × (p : ℕ) × Child now.f.now now.me i p × Wanted now.want p)));
+  loop-j-measure = λ now. 64 - now.j;
 }

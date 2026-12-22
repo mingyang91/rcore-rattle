@@ -15,6 +15,8 @@ ghost {
         Space, Local, Lent, LentHigh, High, LentRange, MapFreshPost, UnmapFreshPost, Outside, Fills, Clears,
         UserAt, UserChecked, UserWrites, UserMapped, HighKernel, UserBytes, Grows, Zeroed, OnlyBytes, IdMap, Keeps, KernelMap
 };
+ghost { from Rattle.kernel.specs.Isolation use Apart, Untouched };
+ghost { from Rattle.kernel.specs.Copy use PageCopy, NoUser, Twin };
 
 #[total]
 pub fn floor(va: u64) -> u64
@@ -323,4 +325,52 @@ pub fn move_break<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, old: u64, n
         unmap_fresh(h, frames, root, ceil(new), ceil(old));
         true
     }
+}
+
+/// Copies the frame `src` to the frame `dst`.
+#[total]
+pub fn copy_page<H: Hal>(h: &mut H, src: u64, dst: u64)
+    requires { src < 2 ^ 44 × dst < 2 ^ 44 × src ≢ dst × H-Hal.lent h.old ≡ None }
+    ensures lent { H-Hal.lent h.new ≡ None }
+    ensures copied { PageCopy (H-Hal.mem h.old) (H-Hal.mem h.new) src dst 512 }
+{
+    let mut i: u64 = 0;
+    while i < 512 {
+        let word = h.read_u64(src * 4096 + i * 8);
+        h.write_u64(dst * 4096 + i * 8, word);
+        i += 1;
+    }
+}
+
+/// Copies the user memory of the space `src` to the space `dst`, which has none yet: each page to a
+/// frame of its own, with the same permissions and the same contents. It fails if a frame is missing.
+/// It changes only `dst`, and the pages of `dst` above user memory stay.
+pub fn copy_user<H: Hal>(h: &mut H, frames: &mut Frames, src: u64, dst: u64) -> bool
+    requires {
+        Space (H-Hal.mem h.old) frames.old src × Space (H-Hal.mem h.old) frames.old dst
+        × Apart (H-Hal.mem h.old) frames.old src dst × NoUser (H-Hal.mem h.old) dst 0 × H-Hal.lent h.old ≡ None
+    }
+    ensures lent { H-Hal.lent h.new ≡ None }
+    ensures local {
+        Local (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new dst × High (H-Hal.mem h.old) (H-Hal.mem h.new) dst
+    }
+    ensures source { Untouched (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) src }
+    ensures copied { result ≡ true → Twin (H-Hal.mem h.old) src (H-Hal.mem h.new) dst (2 ^ 26) }
+{
+    let mut vpn: u64 = 0;
+    while vpn < USER_END / PAGE_SIZE {
+        if let Some((from, perm)) = page_table::translate(h, src, vpn) {
+            if !map_fresh(h, frames, dst, vpn, vpn + 1, perm) {
+                return false;
+            }
+            let Some((to, _)) = page_table::translate(h, dst, vpn) else {
+                return false;
+            };
+            copy_page(h, from, to);
+            vpn += 1;
+        } else {
+            vpn = page_table::skip(h, src, vpn);
+        }
+    }
+    true
 }

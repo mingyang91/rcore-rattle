@@ -1,0 +1,166 @@
+//! The process table's records: which entries are in use, each process's pid and parent, and the exit
+//! code of one that has ended. The processes form a tree whose root is entry 0, the initial process
+//! (`specs.process.Tree`). A pid is never used twice, while an entry is, once its process has been
+//! waited for.
+
+ghost { from native.List use get_elem?, set };
+ghost { from Rattle.kernel.specs.Process use Tree, Unused, Added, Full, Left, Child, Collected, Wanted, Adopted };
+
+/// The process of an entry: none, one that has not exited, or one that has and that its parent has
+/// not yet waited for.
+#[derive(Clone, Copy)]
+pub enum Life {
+    Free,
+    Alive,
+    Zombie,
+}
+
+#[derive(Drop)]
+pub struct Family {
+    pub life: [Life; 64],
+    pub pid: [u64; 64],
+    /// The entry of the process's parent; the initial process is its own.
+    pub parent: [usize; 64],
+    /// What a zombie exited with: an i32 as its bits.
+    pub code: [u32; 64],
+    /// The next process's pid; every pid so far is below it.
+    pub next_pid: u64,
+}
+
+/// Pids stay below this, so that none is negative as the isize that a system call returns.
+const PID_LIMIT: u64 = 1 << 63;
+
+/// What a parent that waits finds: no such child, only ones that still run, or a zombie's entry.
+#[derive(Clone, Copy)]
+pub enum Waited {
+    NoChild,
+    Busy,
+    Done(usize),
+}
+
+impl Family {
+    pub const EMPTY: Family =
+        Family { life: [Life::Free; 64], pid: [0; 64], parent: [0; 64], code: [0; 64], next_pid: 1 };
+}
+
+/// The first free entry, if there is one.
+#[total]
+fn free_entry(f: &Family) -> Option<usize>
+    ensures some { (n : ℕ) → result ≡ Some n → get_elem? f.now.life n ≡ Some types.Free }
+    ensures none { result ≡ None → (i : ℕ) → get_elem? f.now.life i ≢ Some types.Free }
+{
+    let mut i: usize = 0;
+    while i < 64 {
+        if let Life::Free = f.life[i] {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Makes the initial process, in entry 0 of an unused table and with pid 1.
+#[total]
+pub fn plant(f: &mut Family)
+    requires { Unused f.old }
+    ensures { Tree f.new × get_elem? f.new.life 0 ≡ Some types.Alive }
+{
+    f.life[0] = Life::Alive;
+    f.pid[0] = 1;
+    f.parent[0] = 0;
+    f.next_pid = 2;
+}
+
+/// Adds a child of the live process `parent`, with a pid of its own, if an entry is free.
+#[total]
+pub fn add(f: &mut Family, parent: usize) -> Option<usize>
+    requires { Tree f.old × get_elem? f.old.life parent ≡ Some types.Alive }
+    ensures added { (i : ℕ) → result ≡ Some i → Added f.old f.new parent i }
+    ensures full { result ≡ None → f.new ≡ f.old × Full f.old }
+    ensures tree { Tree f.new }
+{
+    if f.next_pid >= PID_LIMIT {
+        return None;
+    }
+    let Some(i) = free_entry(f) else {
+        return None;
+    };
+    f.life[i] = Life::Alive;
+    f.pid[i] = f.next_pid;
+    f.parent[i] = parent;
+    f.next_pid += 1;
+    Some(i)
+}
+
+/// Gives the children of `me` to the initial process.
+#[total]
+fn disown(f: &mut Family, me: usize)
+    ensures {
+        f.new.life ≡ f.old.life × f.new.pid ≡ f.old.pid × f.new.code ≡ f.old.code × f.new.next_pid ≡ f.old.next_pid
+        × Adopted f.old.parent f.new.parent me
+    }
+{
+    let mut j: usize = 0;
+    while j < 64 {
+        if f.parent[j] == me {
+            f.parent[j] = 0;
+        }
+        j += 1;
+    }
+}
+
+/// The live process `me` exits with `code`: it is a zombie until its parent waits for it, and the
+/// initial process adopts its children.
+#[total]
+pub fn leave(f: &mut Family, me: usize, code: u32)
+    requires { Tree f.old × get_elem? f.old.life me ≡ Some types.Alive }
+    ensures left { Left f.old f.new me code }
+    ensures tree { Tree f.new }
+{
+    f.life[me] = Life::Zombie;
+    f.code[me] = code;
+    disown(f, me);
+}
+
+/// What `me` finds as it waits for a child, for the one with pid `want` if that names one.
+#[total]
+pub fn look(f: &Family, me: usize, want: Option<u64>) -> Waited
+    ensures none { result ≡ types.NoChild → (j p : ℕ) → Child f.now me j p → Wanted want p → ⊥ }
+    ensures busy {
+        result ≡ types.Busy →
+            ((j : ℕ) × (p : ℕ) × Child f.now me j p × Wanted want p)
+            × ((j p : ℕ) → Child f.now me j p → Wanted want p → get_elem? f.now.life j ≢ Some types.Zombie)
+    }
+    ensures done {
+        (j : ℕ) → result ≡ types.Done j →
+            (p : ℕ) × Child f.now me j p × Wanted want p × get_elem? f.now.life j ≡ Some types.Zombie
+    }
+{
+    let mut found = Waited::NoChild;
+    let mut j: usize = 1;
+    while j < 64 {
+        let wanted = match want {
+            Some(pid) => f.pid[j] == pid,
+            None => true,
+        };
+        if f.parent[j] == me && wanted {
+            match f.life[j] {
+                Life::Zombie => return Waited::Done(j),
+                Life::Alive => found = Waited::Busy,
+                Life::Free => {}
+            }
+        }
+        j += 1;
+    }
+    found
+}
+
+/// Ends the record of the zombie `j`, whose parent has waited for it.
+#[total]
+pub fn collect(f: &mut Family, j: usize)
+    requires { Tree f.old × j ≢ 0 × get_elem? f.old.life j ≡ Some types.Zombie }
+    ensures collected { Collected f.old f.new j }
+    ensures tree { Tree f.new }
+{
+    f.life[j] = Life::Free;
+}
