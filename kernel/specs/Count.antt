@@ -1,0 +1,112 @@
+-- Counting: how many frames are free, and how many pages a space maps. A call that fails for want of
+-- memory says so with `Short`, on the state before the call.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, false, min, not, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym
+from Rattle.kernel.types use frame-Frames
+from Rattle.kernel.specs.Paging use taken, translate, SameTaken, Exhausted, Scarce
+from Rattle.kernel.specs.Space use taken_pool, bool_split
+
+-- How many of t 0 to t (n - 1) are true.
+pub count : (ℕ → Bool) → ℕ → ℕ
+count t zero = 0
+count t (suc n) = cond (t n) 1 0 + count t n
+
+-- How many of the allocator's frames are free.
+pub free : frame-Frames → ℕ
+free fr = count (λ i. not (taken fr (fr.base + i))) (min fr.count 32768)
+
+-- How many of the pages below n the space r maps.
+abbrev pub mapped : (ℕ → ℕ) → ℕ → ℕ → Bool
+mapped m r v = elim (translate m r v) [ | Some _ ↦ true | None ↦ false ]
+
+pub pages : (ℕ → ℕ) → ℕ → ℕ → ℕ
+pages m r n = count (mapped m r) n
+
+-- Too few frames for n pages. A page takes at most three: its own, and a table at each of the two levels
+-- below the root if it is the first page there. So with 3 * n free frames, mapping n pages never fails for
+-- want of one. Pages close to each other share their tables, so fewer often do, and a call may succeed
+-- although this holds.
+abbrev pub Short : frame-Frames → ℕ → Type 0
+Short fr n = free fr < 3 * n
+
+pub count_same : (t u : ℕ → Bool) (n : ℕ) → ((i : ℕ) → i < n → t i ≡ u i) → count t n ≡ count u n
+unfolding count
+count_same t u zero h = refl
+count_same t u (suc n) h = grind (h n omega, count_same t u n (λ i lt. h i (omega (lt))))
+
+-- One of them is true in t and not in u.
+pub count_drop : (t u : ℕ → Bool) (n k : ℕ) → k < n → t k ≡ true → u k ≡ false → ((i : ℕ) → i < n → i ≢ k → t i ≡ u i) →
+    count t n ≡ count u n + 1
+unfolding count
+count_drop t u zero k lt tk uk h = absurd (omega (lt))
+count_drop t u (suc n) k lt tk uk h = elim (same_or_not k n) [
+  | inl e ↦ grind (subst (λ y. t y ≡ true) e tk, subst (λ y. u y ≡ false) e uk, count_same t u n (λ i l. h i (omega (l)) (λ q. absurd (omega (q, e, l)))))
+  | inr ne ↦ grind (h n omega (λ q. ne (sym q)), count_drop t u n k (omega (lt, ne)) tk uk (λ i l. h i (omega (l)))) ]
+
+pub count_none : (t : ℕ → Bool) (n : ℕ) → ((i : ℕ) → i < n → t i ≡ false) → count t n ≡ 0
+unfolding count
+count_none t zero h = refl
+count_none t (suc n) h = grind (h n omega, count_none t n (λ i lt. h i (omega (lt))))
+
+pub count_one : (t : ℕ → Bool) (n : ℕ) → ((i j : ℕ) → i < n → j < n → t i ≡ true → t j ≡ true → i ≡ j) → count t n ≤ 1
+unfolding count
+count_one t zero h = omega
+count_one t (suc n) h = elim (bool_split (t n)) [
+  | inl tn ↦
+      let rest : count t n ≡ 0 = count_none t n (λ i lt. elim (bool_split (t i)) [
+        | inl ti ↦ absurd (omega (h i n (omega (lt)) omega ti tn, lt))
+        | inr fi ↦ fi ]) in
+      grind (tn, rest)
+  | inr fn ↦ grind (fn, count_one t n (λ i j li lj. h i j (omega (li)) (omega (lj)))) ]
+
+-- None of them between v and w.
+pub count_gap : (t : ℕ → Bool) (v w : ℕ) → v ≤ w → ((i : ℕ) → v ≤ i → i < w → t i ≡ false) → count t w ≡ count t v
+unfolding count
+count_gap t v zero le h = let e : v ≡ zero = omega (le) in subst (λ y. count t zero ≡ count t y) (sym e) refl
+count_gap t v (suc w) le h = elim (same_or_not v (suc w)) [
+  | inl e ↦ subst (λ y. count t (suc w) ≡ count t y) (sym e) refl
+  | inr ne ↦ grind (h w (omega (le, ne)) omega, count_gap t v w (omega (le, ne)) (λ i vi lt. h i vi (omega (lt)))) ]
+
+pub count_mono : (t : ℕ → Bool) (v w : ℕ) → v ≤ w → count t v ≤ count t w
+unfolding count
+count_mono t v zero le = let e : v ≡ zero = omega (le) in subst (λ y. count t y ≤ count t zero) (sym e) omega
+count_mono t v (suc w) le = elim (same_or_not v (suc w)) [
+  | inl e ↦ subst (λ y. count t y ≤ count t (suc w)) (sym e) omega
+  | inr ne ↦ omega (count_mono t v w (omega (le, ne))) ]
+
+-- Frame g is free in f1 and handed out in f2.
+pub free_flip : (f1 f2 : frame-Frames) (g : ℕ) → taken f1 g ≡ false → taken f2 g ≡ true → ((f : ℕ) → f ≢ g → taken f2 f ≡ taken f1 f) →
+    f2.base ≡ f1.base → f2.count ≡ f1.count → free f1 ≡ free f2 + 1
+unfolding free
+free_flip f1 f2 g was now same eb ec =
+  let pool = taken_pool f2 g now in
+  let at1 : f1.base + (g - f1.base) ≡ g = omega (pool.0, eb) in
+  let at2 : f2.base + (g - f1.base) ≡ g = omega (pool.0, eb) in
+  let top : g < f1.base + min f1.count 32768 = grind (pool.1, eb, ec) in
+  subst (λ z. count (λ i. not (taken f1 (f1.base + i))) (min f1.count 32768) ≡ count (λ i. not (taken f2 (f2.base + i))) (min z 32768) + 1) (sym ec)
+    (count_drop (λ i. not (taken f1 (f1.base + i))) (λ i. not (taken f2 (f2.base + i))) (min f1.count 32768) (g - f1.base)
+      (omega (top, pool.0, eb)) (grind (at1, was)) (grind (at2, now))
+      (λ i lt ne. grind (same (f1.base + i) (λ q. ne (omega (q))), eb)))
+
+pub free_same : (f1 f2 : frame-Frames) → SameTaken f1 f2 → f2.base ≡ f1.base → f2.count ≡ f1.count → free f2 ≡ free f1
+unfolding free
+free_same f1 f2 same eb ec =
+  subst (λ z. count (λ i. not (taken f2 (f2.base + i))) (min z 32768) ≡ count (λ i. not (taken f1 (f1.base + i))) (min f1.count 32768)) (sym ec)
+    (count_same (λ i. not (taken f2 (f2.base + i))) (λ i. not (taken f1 (f1.base + i))) (min f1.count 32768)
+      (λ i lt. grind (same (f1.base + i), eb)))
+
+pub free_full : (fr : frame-Frames) → Exhausted fr → free fr ≡ 0
+unfolding free
+free_full fr full = count_none (λ i. not (taken fr (fr.base + i))) (min fr.count 32768) (λ i lt. grind (full (fr.base + i) omega (omega (lt))))
+
+pub free_scarce : (fr : frame-Frames) → Scarce fr → free fr ≤ 1
+unfolding free
+free_scarce fr few = count_one (λ i. not (taken fr (fr.base + i))) (min fr.count 32768) (λ i j li lj ti tj.
+  let fi : taken fr (fr.base + i) ≡ false = grind (ti) in
+  let fj : taken fr (fr.base + j) ≡ false = grind (tj) in
+  omega (few (fr.base + i) (fr.base + j) omega (omega (li)) omega (omega (lj)) fi fj))
