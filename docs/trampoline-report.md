@@ -64,3 +64,89 @@ TrapContext 页另有四个字段，其中 `sstatus` 由 `__alltraps` 重写，�
 这些引理的前提能同时成立，依据是实例。除 `stuck_first` 外，每条引理旁边有一条同名加 `_here` 的引理，在一个具体的 hart 上（`Mistakes.antt` 的样例：内核和任务各一棵页表，具体的寄存器和页内容）没有剩余前提地得出同样的结果。`sample_restores` 和 `sample_saves` 说明真实的表在同一个 hart 上通过，所以失败来自表或状态的错误，而不是实例本身。`stuck_first` 只有一个前提，即 SIE 为 1。
 
 样例满足的是 `Setting`，即证明对 hart 的要求。定理自己的前提 `Current` 要求一个满足 `Inv` 的完整内核状态，构造它成本高，没有做：这些前提能同时成立，目前靠推理和 QEMU 上的实际运行，没有机器检查过的例子。
+
+## 反例
+
+全表 155 条：`mutants/kernel.tsv` 115 条没有改动，`mutants/trampoline.tsv` 17 条（探针原有的 4 条改写后并入），`mutants/model.tsv` 23 条是新表。每条都必须在写明的目标上失败。
+
+改表或改保存值的反例。改表的失败在符号执行的计算上：算出的末态与定理要求的不同，或某一步没有结果。定理的陈述也拒绝这样的表，这一点由上面的引理对每类错误单独证明。
+
+| 反例 | 失败的目标 |
+| --- | --- |
+| `__restore` 不恢复 x7 | `restore_restores` |
+| `__restore` 加载 x30 两次，不加载 x31 | `restore_restores` |
+| `__restore` 对调 x5、x6 的偏移 | `restore_restores` |
+| `__restore` 写 `satp` 之后没有 `sfence.vma` | `restore_restores` |
+| `__restore` 不写 `stvec` | `restore_restores` |
+| `__restore` 把 `sepc` 的值写进 `sstatus` | `restore_restores` |
+| `__alltraps` 不保存 x7 | `alltraps_saves` |
+| `__alltraps` 对调 x5、x6 的偏移 | `alltraps_saves` |
+| `__alltraps` 不保存 `sepc` | `alltraps_saves` |
+| `__alltraps` 写 `satp` 之后没有 `sfence.vma` | `alltraps_saves` |
+| `__alltraps` 用用户栈指针覆盖 `kernel_sp` | `alltraps_saves` |
+| `__alltraps` 把 `stvec` 指错 | `alltraps_saves` |
+| `__restore` 写 `satp` 之前没有 `sfence.vma` | `restore_restores` |
+| `__restore` 把 a0 写进 `sstatus` | `restore_restores` |
+| `__alltraps` 写 `satp` 之前没有 `sfence.vma` | `alltraps_saves` |
+| `load_task` 给 `sstatus` 置 SIE | `kernel-load_task-returns-clause-initial` |
+| `load_task` 给 `sstatus` 置 FS | `kernel-load_task-returns-clause-initial` |
+
+改 `kernel/specs/Cpu.antt` 的反例。真实的表在变宽的模型上多半仍能通过，所以要由关于模型的引理拦下。
+
+| 改动 | 失败的目标 | 属于 |
+| --- | --- | --- |
+| `ld` 不查 R 位 | `denied` | 关于模型的引理 |
+| `sd` 不查 W 位 | `denied` | 关于模型的引理 |
+| 取指不查 X 位 | `denied` | 关于模型的引理 |
+| S 态可以访问带 U 位的页 | `denied` | 关于模型的引理 |
+| `ld` 查 X 位而不是 R 位 | `load_needs_r` | 关于模型的引理 |
+| 非规范地址也翻译 | `not_canonical` | 关于模型的引理 |
+| `ld`、`sd` 不查对齐 | `misaligned` | 关于模型的引理 |
+| `sfence.vma` 不清除旧翻译 | `fence_clears` | 关于模型的引理 |
+| 写 `satp` 不记录旧翻译 | `satp_stales` | 关于模型的引理 |
+| 有旧翻译时照常访问数据 | `stale_place` | 关于模型的引理 |
+| 有旧翻译时取指只看新地址空间 | `stale_fetch` | 关于模型的引理 |
+| 两次写 `satp` 之间不要求 `sfence.vma` | `satp_refused` | 关于模型的引理 |
+| SIE 为 1 时照常执行 | `sie_set` | 关于模型的引理 |
+| `sret` 不看 SPP | `sret_spp` | 关于模型的引理 |
+| `sret` 之后 SIE 不取 SPIE | `sret_status` | 关于模型的引理 |
+| 陷入后 SIE 仍为 1 | `trap_undoes` | 关于模型的引理 |
+| 陷入不查 `stvec` 的模式位 | `trap_vectored` | 关于模型的引理 |
+| 用户态可以写没有 U 位的页 | `user_keeps` | 定理的证明 |
+| `sepc` 保留最低位 | `assign_sound` | 定理的证明 |
+| 接受 R 为 0、W 为 1 的页 | `denied` | 关于模型的引理 |
+| 页表写入没有排序时也能写 `satp` | `satp_refused` | 关于模型的引理 |
+| `sd` 不记录可能写过页表 | `store_unorders` | 关于模型的引理 |
+| `sfence.vma` 不给页表写入排序 | `sound` | 定理的证明 |
+
+全表在代码定稿的提交 `446db63` 上跑过（[运行 50985530736](https://github.com/mingyang91/rcore-rattle/actions/runs/50985530736)）：155 条全部在写明的目标上失败。上一次在 `444a91f` 上有一条没有在写明的目标上失败，它让 `ld` 改查 W 位。模型已经拒绝 R 为 0、W 为 1 的页，查 W 就包含了 R，这个改动没有把模型改宽，所以换成了查 X 位。
+
+没有反例覆盖、只靠审阅的部分是模型没有建模的内容，逐条列在 A11 和 `Cpu.antt` 的开头，以及 `Ran` 里“用户态不改 S 态 CSR”这几项假设。
+
+`scripts/mutants.sh` 作了两处扩展：能识别 `specs/` 里失败的引理；如果反例改动的那条声明自己通不过检查，就判为无效，这样语法或类型错误不会算作被拦下。对 `.rt` 文件不需要这项判断：Rattle 的 `theorem` 步骤先对源码做类型检查，出错就返回，之后才读 `specs/` 和 `proofs/`（上游 `compiler/cli/rattle/src/proofs.rt`），所以类型错误不会报在目标上。这一点读源码确认，没有用工具链实测。
+
+## 陈述有没有漏掉什么
+
+盲审发现，`Restored` 原先没有说 `sstatus`：把 `csrw sstatus, t0` 写成 `csrw sstatus, a0` 时，三条定理的陈述仍然成立，而用户态会带着打开的浮点单元运行。只有证明里的判定函数拦得住它。补上之后，我们用一个独立的 Python 模型检查还有没有同类缺口：对两张表各取全部单条指令的改动（改寄存器、偏移或 CSR，删除，插入，与下一条交换），比较陈述和判定函数的结果，陈述在 12 个随机状态上检验。
+
+| 表 | 改动后的表 | 两者都接受 | 只有陈述接受 | 只有判定函数接受 |
+| --- | --- | --- | --- | --- |
+| `RESTORE` | 23,244 | 4,604 | 898 | 0 |
+| `ALLTRAPS` | 25,406 | 8,836 | 897 | 0 |
+
+只有陈述接受的表全部属于四种情况，末态都与真实的表一样满足要求：把 `satp` 读进随后被覆盖或不作要求的寄存器；重复写入 `sscratch` 已有的值，或把它读回 x2；用与 x2 相等的 a0 作基址；在最后一次写 `sstatus` 之前临时写入一个 SIE 为 0 的值。这项检查只覆盖单条指令的改动，脚本没有提交。复核的审阅者用自己的移植另外搜索了 213,274 张错表，包括交换任意两条、移动一条和随机改 2 到 4 处，24,341 张通过新陈述，没有发现有害的。两次搜索的限度相同：“拒绝”都有具体反例，“通过”只来自有限个随机状态，不是证明，结论也限于上述改动方式。`Saves` 没有说的内容是页内偏移 0 和 296 之后的字节、x2 以外的寄存器、`sscratch` 和 `sepc` 的末值，内核不使用它们。
+
+## 生成与核对
+
+`tools/trampoline-asm` 读取擦除后的表，打印整段跳板；手写的 `os/src/trap.S` 已删除。`scripts/check-trampoline.py` 直接从 `.rt` 源码读表，用 GNU objdump 反汇编最终的 ELF 逐条比较，还核对起点按页对齐、两段的位置、每条四字节、两个陷入入口的位置和跳转目标，确认 `code()` 原样返回这两张表，并确认跳板之外没有指令使用 gp 和 tp。它不用生成器，也不用擦除后的代码。两个入口的对齐和间距另由 `linker.ld` 断言，`user_sstatus` 满足 `UserMode` 由 `main.rs` 在编译期断言。CI 的 `qemu` 工作流每次都运行它，并用一张改错一个偏移的表确认它会失败。
+
+## 数字
+
+| 项 | 读数 |
+| --- | --- |
+| 代码 token | 137,923，相对合入 main 后的基线 119,768 新增 18,155 |
+| 其他 token | 14,200，基线 11,535 |
+| 证明耗时（CI 冷启动的 `bazel build`） | 30.5 到 43.6 秒，随机器不同；合入前的 main 是 43.4 秒 |
+| 手写的胶水层相对 main | `entry.S` +11 −3，`linker.ld` +4，`main.rs` +29 −25，`trap.S` −67 |
+
+已知缺口见 `docs/m4-report.md` 末尾的表，第 2、3、9、17、18 条与跳板有关。
