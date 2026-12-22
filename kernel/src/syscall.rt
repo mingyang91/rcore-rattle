@@ -13,7 +13,7 @@ use crate::space;
 use crate::trap::TrapContext;
 
 ghost { from Rattle.kernel.types use frame-Frames as Allocator };
-ghost { from Rattle.kernel.specs.Space use Space, Lent, Step, TimeVal, OnlyBytes };
+ghost { from Rattle.kernel.specs.Space use Space, Lent, Step, TimeVal, OnlyBytes, UserChecked };
 ghost { from Rattle.kernel.specs.Process use Tree, Reclaimed };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Barred, Later, Quiet, Sbrk };
 ghost { from native.List use get_elem?, set };
@@ -69,11 +69,15 @@ pub fn dispatch<H: Hal>(
 ) -> Outcome
     requires {
         Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old)
-        × Tree family.old
+        × Tree family.old × task.old.heap_bottom ≤ task.old.brk × task.old.brk ≤ 2 ^ 38
     }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
-    ensures task { task.new.root ≡ task.old.root × task.new.trap_frame ≡ task.old.trap_frame }
+    ensures task {
+        task.new.root ≡ task.old.root × task.new.trap_frame ≡ task.old.trap_frame
+        × ((id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 214 → task.new ≡ task.old)
+    }
+    ensures breaks { task.new.heap_bottom ≤ task.new.brk × task.new.brk ≤ 2 ^ 38 }
     ensures family { Reclaimed family.old family.new }
     ensures still {
         (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Quiet id →
@@ -178,7 +182,8 @@ fn get_time<H: Hal>(h: &mut H, task: &Task, ts: u64) -> u64
             Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
     }
     ensures answer {
-        (result ≡ 0 × TimeVal (H-Hal.mem h.new) task.now.root ts (H-Hal.clock h.old / 10))
+        (result ≡ 0 × TimeVal (H-Hal.mem h.new) task.now.root ts (H-Hal.clock h.old / 10)
+            × UserChecked (H-Hal.mem h.old) task.now.root ts 16 2)
         ⊎ (result ≡ 18446744073709551615 × Barred (H-Hal.mem h.old) task.now.root ts 16 2)
     }
     ensures only { OnlyBytes (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root ts 16 }
@@ -201,13 +206,17 @@ fn get_time<H: Hal>(h: &mut H, task: &Task, ts: u64) -> u64
 /// Moves the program break by the i32 in the low 32 bits of `a0` and returns the old one; fails
 /// below the heap's bottom.
 fn sbrk<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, a0: u64) -> u64
-    requires { Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old) }
+    requires {
+        Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old)
+        × task.old.heap_bottom ≤ task.old.brk × task.old.brk ≤ 2 ^ 38
+    }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
     ensures task {
         task.new.root ≡ task.old.root × task.new.trap_frame ≡ task.old.trap_frame
         × task.new.heap_bottom ≡ task.old.heap_bottom
     }
+    ensures breaks { task.new.heap_bottom ≤ task.new.brk × task.new.brk ≤ 2 ^ 38 }
     ensures answer { Sbrk (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) task.old task.new a0 result }
 {
     let old = task.brk;

@@ -16,7 +16,7 @@ use crate::syscall::{self, Request, FAIL};
 use crate::trap::{Cause, TrapContext};
 
 ghost { from Rattle.kernel.specs use AtTrap, Effect, Handled, Picked, Reapable, LiveUnlessExited, Swept, Resumable, Procs, Settled, Admitted };
-ghost { from Rattle.kernel.specs.Account use NoLeak };
+ghost { from Rattle.kernel.specs.Account use NoLeak, Breaks };
 ghost { from Rattle.kernel.specs.Perform use AppAt, Named, Unnamed, Runs, Performed, Answered };
 ghost { from Rattle.kernel.specs.Elf use LoadFails };
 ghost { from Rattle.kernel.specs.Count use free };
@@ -129,6 +129,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures entry { Initial (H-Hal.mem h.new) k.new × Entry (H-Hal.mem h.new) k.new }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing × Planted k.old.family k.new.family }
     ensures frames { NoLeak (H-Hal.mem h.new) k.new }
+    ensures breaks { Breaks k.new.sched.live k.new.tasks }
     ensures pool {
         2 ^ 31 ≤ m.ekernel → m.ekernel + 4096 ≤ 557056 * 4096 →
             k.new.frames.base ≡ (m.ekernel + 4095) / 4096 × k.new.frames.count ≡ 557056 - (m.ekernel + 4095) / 4096
@@ -165,6 +166,7 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: 
         × (Live k.old.sched.live i → ⊥)
     }
     ensures frames { NoLeak (H-Hal.mem h.old) k.old → NoLeak (H-Hal.mem h.new) k.new }
+    ensures breaks { Breaks k.old.sched.live k.old.tasks → Breaks k.new.sched.live k.new.tasks }
     ensures sched {
         (result ≡ true → Admitted k.old.sched k.new.sched i) × (result ≡ false → k.new.sched ≡ k.old.sched)
         × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
@@ -231,6 +233,7 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> boo
         Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × Live k.old.sched.live i × H-Hal.lent h.old ≡ None
     }
     ensures frames { NoLeak (H-Hal.mem h.old) k.old → NoLeak (H-Hal.mem h.new) k.new }
+    ensures breaks { Breaks k.old.sched.live k.old.tasks → Breaks k.new.sched.live k.new.tasks }
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.sched ≡ k.old.sched
         × k.new.kernel_root ≡ k.old.kernel_root × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
@@ -279,6 +282,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     requires {
         AtTrap k.old.sched × Inv (H-Hal.mem h.old) k.old × LentCurrent (H-Hal.lent h.old) k.old × Entry (H-Hal.mem h.old) k.old
         × Procs k.old × k.old.request ≡ types.Nothing × NoLeak (H-Hal.mem h.old) k.old
+        × Breaks k.old.sched.live k.old.tasks
     }
     ensures { Handled k.old.sched k.new.sched result }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
@@ -287,8 +291,10 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × (cause ≢ types.UserEcall → H-Hal.mem h.new ≡ H-Hal.mem h.old × k.new.tasks ≡ k.old.tasks × k.new.frames ≡ k.old.frames)
         × (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Quiet id →
              H-Hal.mem h.new ≡ H-Hal.mem h.old × k.new.tasks ≡ k.old.tasks × k.new.frames ≡ k.old.frames)
+        × (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 214 → k.new.tasks ≡ k.old.tasks)
     }
     ensures procs { Procs k.new }
+    ensures breaks { Breaks k.new.sched.live k.new.tasks }
     ensures request {
         (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Asked id types.Nothing k.new.request)
         × (cause ≢ types.UserEcall → k.new.request ≡ types.Nothing) × (k.new.request ≢ types.Nothing → AtTrap k.new.sched)
@@ -380,6 +386,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
         Picked k.old.sched next × LiveUnlessExited k.old.sched × Reapable k.old.sched × Inv (H-Hal.mem h.old) k.old
         × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old × Swept k.old.sched × Procs k.old
         × (k.old.request ≢ types.Nothing → AtTrap k.old.sched) × NoLeak (H-Hal.mem h.old) k.old
+        × Breaks k.old.sched.live k.old.tasks
     }
     ensures { Resumable k.new.sched next }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
@@ -400,6 +407,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing }
     ensures frames { NoLeak (H-Hal.mem h.new) k.new }
+    ensures breaks { Breaks k.new.sched.live k.new.tasks }
 {
     bury(k, h);
     let request = k.request;
@@ -420,6 +428,7 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures isolated { Inv (H-Hal.mem h.new) k.new }
     ensures entry { Entry (H-Hal.mem h.new) k.new }
     ensures frames { NoLeak (H-Hal.mem h.old) k.old → NoLeak (H-Hal.mem h.new) k.new }
+    ensures breaks { Breaks k.old.sched.live k.old.tasks → Breaks k.new.sched.live k.new.tasks }
     ensures others {
         (j : ℕ) → k.old.sched.reaping ≢ Some j → get_elem? k.new.tasks j ≡ get_elem? k.old.tasks j
     }

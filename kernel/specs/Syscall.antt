@@ -13,6 +13,7 @@ abbrev pub Failed : ℕ → Type 0
 Failed r = r ≡ 18446744073709551615
 
 -- Why a call fails, said of the state in which it was made. If none of its reasons holds, it succeeds.
+-- The other way round, a call whose arguments are not valid fails: `Answer` lets none succeed.
 
 -- [va, va + len) is not within user memory, the addresses below 2^38. An empty range at 2^38 and the
 -- range of all of user memory are refused as well.
@@ -48,16 +49,14 @@ MunmapFails m r va len =
   (va % 4096 ≢ 0) ⊎ ((len % 4096 ≢ 0) ⊎ (Past va len ⊎ Closed m r (va / 4096) ((va + len) / 4096)))
 
 -- sbrk: the break would go below the heap's bottom; or it would go past user memory, over a page that is
--- mapped already, or over more pages than there are frames for. The last case is that of a break that
--- lies outside [heap_bottom, 2^38] before the call. No task has one: it starts at the bottom, which is at
--- most 2^38 (`Runs` in Perform.antt, `Image`), and this call is what moves it.
+-- mapped already, or over more pages than there are frames for. The break is within [heap_bottom, 2^38]
+-- before the call (`Breaks`, Account.antt).
 abbrev pub SbrkFails : (ℕ → ℕ) → frame-Frames → kernel-Task → ℕ → Type 0
 SbrkFails m fr t a0 =
   ((2 ^ 31 ≤ a0 % 2 ^ 32) × (t.brk < t.heap_bottom + (2 ^ 32 - a0 % 2 ^ 32)))
-  ⊎ (((a0 % 2 ^ 32 < 2 ^ 31) × ((2 ^ 38 < t.brk + a0 % 2 ^ 32)
+  ⊎ ((a0 % 2 ^ 32 < 2 ^ 31) × ((2 ^ 38 < t.brk + a0 % 2 ^ 32)
         ⊎ (InUse m t.root ((t.brk + 4095) / 4096) ((t.brk + a0 % 2 ^ 32 + 4095) / 4096)
            ⊎ Short fr ((t.brk + a0 % 2 ^ 32 + 4095) / 4096 - (t.brk + 4095) / 4096))))
-     ⊎ ((t.brk < t.heap_bottom) ⊎ (2 ^ 38 < t.brk)))
 
 -- sbrk's argument is an i32 in the low 32 bits of a0: the break moves up by it, or down by its
 -- magnitude.
@@ -77,10 +76,12 @@ Moved mo mn r old new =
      Clears mn r ((new + 4095) / 4096) ((old + 4095) / 4096)
      × Outside mo mn r ((new + 4095) / 4096) ((old + 4095) / 4096))
 
+-- sbrk: nothing of the task changes but its break.
 abbrev pub Sbrk : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → kernel-Task → kernel-Task → ℕ → ℕ → Type 0
 Sbrk mo fo mn t t' a0 r =
-  ((r ≡ t.brk) × Shifted t.brk a0 t'.brk × (t.heap_bottom ≤ t'.brk) × Moved mo mn t.root t.brk t'.brk)
-  ⊎ (Failed r × (t'.brk ≡ t.brk) × Same mo mn t.root × SbrkFails mo fo t a0)
+  (t'.root ≡ t.root) × (t'.trap_frame ≡ t.trap_frame) × (t'.heap_bottom ≡ t.heap_bottom)
+  × (((r ≡ t.brk) × Shifted t.brk a0 t'.brk × (t.heap_bottom ≤ t'.brk) × (t'.brk ≤ 2 ^ 38) × Moved mo mn t.root t.brk t'.brk)
+     ⊎ (Failed r × (t'.brk ≡ t.brk) × Same mo mn t.root × SbrkFails mo fo t a0))
 
 -- The calls that `reap` answers: fork, exec and spawn.
 abbrev pub Later : ℕ → Type 0
@@ -103,15 +104,17 @@ Asked id old new =
 abbrev pub Answer : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → ℕ → kernel-Task → kernel-Task → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
 Answer mo fo mn clock pid t t' id a0 a1 a2 r =
   (id ≡ 64 → ((a0 ≡ 1) × (r ≡ a2) × UserChecked mo t.root a1 a2 1) ⊎ (Failed r × WriteFails mo t.root a0 a1 a2))
-  × (id ≡ 169 → ((r ≡ 0) × TimeVal mn t.root a0 (clock / 10)) ⊎ (Failed r × Barred mo t.root a0 16 2))
+  × (id ≡ 169 → ((r ≡ 0) × TimeVal mn t.root a0 (clock / 10) × UserChecked mo t.root a0 16 2) ⊎ (Failed r × Barred mo t.root a0 16 2))
   × (id ≡ 169 → OnlyBytes mo mn t.root a0 16)
   × (id ≡ 222 →
        ((r ≡ 0) × Fills mo mn t.root (a0 / 4096) ((a0 + a1 + 4095) / 4096) (a2 + 8)
-          × Outside mo mn t.root (a0 / 4096) ((a0 + a1 + 4095) / 4096))
+          × Outside mo mn t.root (a0 / 4096) ((a0 + a1 + 4095) / 4096)
+          × (a0 % 4096 ≡ 0) × (1 ≤ a2) × (a2 < 8))
        ⊎ (Failed r × Same mo mn t.root × MmapFails mo fo t.root a0 a1 a2))
   × (id ≡ 215 →
        ((r ≡ 0) × Clears mn t.root (a0 / 4096) ((a0 + a1) / 4096)
-          × Outside mo mn t.root (a0 / 4096) ((a0 + a1) / 4096) × UserMapped mo t.root (a0 / 4096) ((a0 + a1) / 4096))
+          × Outside mo mn t.root (a0 / 4096) ((a0 + a1) / 4096) × UserMapped mo t.root (a0 / 4096) ((a0 + a1) / 4096)
+          × (a0 % 4096 ≡ 0) × (a1 % 4096 ≡ 0))
        ⊎ (Failed r × Same mo mn t.root × MunmapFails mo t.root a0 a1))
   × (id ≡ 214 → Sbrk mo fo mn t t' a0 r)
   × (id ≡ 172 → r ≡ pid)

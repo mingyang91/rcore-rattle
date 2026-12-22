@@ -1,4 +1,4 @@
--- No frame leaks: every frame that the allocator has handed out is a table of the kernel's tree or
+-- Two invariants beside `Inv`. No frame leaks: every frame that the allocator has handed out is a table of the kernel's tree or
 -- belongs to a live task's space. `boot` makes this hold, and `trap` and `reap` keep it, so a fork, exec
 -- or spawn that fails gives back all that it took, and an exit or exec all that the old space had.
 --
@@ -6,9 +6,9 @@
 -- mode (Trampoline.antt). `round_accounted` there says that the same run keeps this too: user mode writes
 -- only data frames of the task, and the trampoline only the TrapContext page.
 
-from RattleGenerated.Prelude use Bool, List, None, Some, false, length, true, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Some, false, length, true, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌≢◌, ◌⊎◌
 from native.List use get_elem?, set
-from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, at_bound, at_set_other, at_set_same
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, at_bound, at_set, at_set_other, at_set_same
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym
 from Rattle.kernel.types use frame-Frames, kernel-Task, kernel-Kernel, hal-Machine
@@ -154,3 +154,17 @@ accounted_replaced m0 m1 m2 fo f1 f2 kr mc i live tasks t t' iso li ti fr home o
       (fresh_newcomer m0 m1 fo f1 kr mc live tasks t'.root iso fr only) freed eb ec)
     li (at_set_same tasks i t' (at_bound tasks i ti)) wrote
     (accounted_swapped m0 m1 fo f1 f2 kr mc i live tasks t t' iso li ti fr grown freed all eb ec acc)
+
+-- Every live task's break lies from the bottom of its heap to the end of user memory. `boot`, exec and
+-- spawn start it at the bottom, fork copies it, and sbrk alone moves it. It says nothing of memory, so a
+-- run in user mode keeps it. `SbrkFails` (Syscall.antt) rests on it: no task finds itself with a break
+-- that sbrk refuses to move.
+abbrev pub Breaks : List Bool → List kernel-Task → Type 0
+Breaks live tasks = (i : ℕ) (t : kernel-Task) → Live live i → get_elem? tasks i ≡ Some t → (t.heap_bottom ≤ t.brk) × (t.brk ≤ 2 ^ 38)
+
+-- Entry c gets the task t', and no other entry comes alive.
+pub breaks_set : (live live' : List Bool) (tasks : List kernel-Task) (c : ℕ) (t' : kernel-Task) → Breaks live tasks →
+    (t'.heap_bottom ≤ t'.brk) × (t'.brk ≤ 2 ^ 38) → ((j : ℕ) → j ≢ c → Live live' j → Live live j) → Breaks live' (set tasks c t')
+breaks_set live live' tasks c t' old fit others = λ j u lj uj. elim (at_set tasks c j t' uj) [
+  | inl s ↦ subst (λ y. (y.heap_bottom ≤ y.brk) × (y.brk ≤ 2 ^ 38)) (sym s.1) fit
+  | inr o ↦ old j u (others j o.0 lj) o.1 ]
