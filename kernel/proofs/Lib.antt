@@ -74,11 +74,11 @@ from Rattle.kernel.types use trampoline-Instr, Csrrw, Addi, Ld, Sd, Stvec, Sstat
 from Rattle.kernel.crate.contracts use trampoline-ALLTRAPS-value, trampoline-RESTORE-value
 from Rattle.kernel.specs.Paging use
     link_top_ok, link_mid_ok, put_leaf_ok, unlink_mid_ok, unlink_top_ok, pointer, slot, store, Good, Shape,
-    NoEmptyBut, PutLeaf, entry, index, leaf, t0, t1, valid, map_leaf_ok, map_mid_ok, map_top_ok, map_scarce_ok, unmap_ok, prune_both_ok,
+    NoEmptyBut, PutLeaf, entry, as_leaf, index, leaf, t0, t1, valid, map_leaf_ok, map_mid_ok, map_top_ok, map_scarce_ok, unmap_ok, prune_both_ok,
     IsTable, taken, index_below, translate, noempty_weaken, writes_leaf, writes_mid, writes_top, writes_clear, writes_unmap
 from std.Path use refl, subst, sym
 from Rattle.kernel.specs.Space use
-    freed_step, leaf_data, Owned, UserAt, LentHigh, read_step, write_step, user_not_lent, local_of_low, low_of_user,
+    freed_step, leaf_data, top_free, mid_free, leaves_free, gone_free, all_gone, Owned, UserAt, LentHigh, read_step, write_step, user_not_lent, local_of_low, low_of_user,
     unmap_fresh_some, unmap_fresh_none, map_fresh_undo, map_fresh_step, map_fresh_fail_iter, local_same,
     took_lent, lent_tab, lent_kept, range_mono, Lent, InPool, bool_split, local_map_foreign, local_map_fail,
     copy_step, map_then_copy, local_chain4, fresh_of, fresh_destroy, step_refl, step_user,
@@ -309,27 +309,43 @@ pub page_table-destroy-loop-k-preserved {𝓁} : page_table-destroy-loop-k-prese
 page_table-destroy-loop-k-preserved gen known =
   let inv = known.loop-k.invariant in
   let read = known.read_entry-pte.ensures.value in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let fo = known.args.frames.old in
+  let r = known.args.root in
+  let g = known.in-Some-down_of.field-0 in
+  let k = known.loop-k.k in
+  let pte : known.read_entry-pte.result ≡ entry mo g k = grind (read.0, inv.0) in
   elim known.after-if-is_valid.branch [
   | inl way ↦
       let fr = way.free.ensures.value in
-      let pte : known.read_entry-pte.result ≡ entry (gen.H-Hal.mem known.args.h.old) known.in-Some-down_of.field-0 known.loop-k.k =
-        grind (read.0, inv.0) in
-      let own : Owned (gen.H-Hal.mem known.args.h.old) known.args.frames.old known.args.root way.ppn_of-then-owns.result =
+      let x = way.ppn_of-then-owns.result in
+      let own : Owned mo fo r x =
         inr (rw (way.ppn_of-then-owns.ensures.value, pte)
-          (leaf_data (gen.H-Hal.mem known.args.h.old) known.args.frames.old known.args.root known.loop-i.i known.loop-j.j
-            known.loop-k.k known.in-Some-down_of.field-0 inv.7 inv.8 known.loop-k-test.is inv.11
+          (leaf_data mo fo r known.loop-i.i known.loop-j.j k g inv.7 inv.8 known.loop-k-test.is inv.11
             (grind (known.is_valid.ensures.value, way.if-is_valid.is, pte))
             (grind (way.is_leaf.ensures.value, way.if-is_leaf.is, pte))
             (grind (way.owns.ensures.value, way.if-owns.is, way.ppn_of.ensures.value, way.ppn_of-then-owns.ensures.value, pte, inv.2, inv.3)))) in
-      rw (way.frames-is)
+      rw (way.frames-is, known.k.is)
       ( grind (read.1, inv.0), grind (read.2, inv.1), grind (fr.3, inv.2), grind (fr.4, inv.3), inv.4, inv.5
-      , freed_step (gen.H-Hal.mem known.args.h.old) known.args.frames.old known.loop-k.frames way.borrow-free.new
-          known.args.root way.ppn_of-then-owns.result inv.6 fr own
-      , inv.7, inv.8, grind (known.k.is, known.loop-k-test.is), inv.10, inv.11 )
+      , freed_step mo fo known.loop-k.frames way.borrow-free.new r x inv.6 fr own
+      , inv.7, inv.8, grind (known.loop-k-test.is), inv.10, inv.11
+      , top_free mo fo known.loop-k.frames way.borrow-free.new x r known.loop-i.i fr inv.12
+      , mid_free mo fo known.loop-k.frames way.borrow-free.new x known.in-Some.field-0 known.loop-j.j fr inv.13
+      , λ d f q lt e pool. elim (same_or_not d k) [
+          | inl dk ↦ grind (dk, e, way.ppn_of-then-owns.ensures.value, pte, fr.1)
+          | inr ne ↦ leaves_free mo fo known.loop-k.frames way.borrow-free.new x g k fr inv.14 d f q (omega (lt, ne)) e pool ] )
   | inr way ↦
-      rw (way.frames-is)
+      let away : (f q : ℕ) → as_leaf (entry mo g k) ≡ Some (f, q) → InPool fo f → ⊥ = λ f q e pool. elim way.not-then-is_valid.branch [
+        | inl v ↦ absurd (grind (v.if-is_valid.is, known.is_valid.ensures.value, pte, e))
+        | inr rest ↦ elim rest [
+          | inl v ↦ absurd (grind (v.if-is_leaf.is, v.is_leaf.ensures.value, pte, e))
+          | inr v ↦ absurd (grind (v.if-owns.is, v.owns.ensures.value, v.ppn_of.ensures.value, pte, e, pool, inv.2, inv.3)) ] ] in
+      rw (way.frames-is, known.k.is)
       ( grind (read.1, inv.0), grind (read.2, inv.1), inv.2, inv.3, inv.4, inv.5, inv.6
-      , inv.7, inv.8, grind (known.k.is, known.loop-k-test.is), inv.10, inv.11 ) ]
+      , inv.7, inv.8, grind (known.loop-k-test.is), inv.10, inv.11, inv.12, inv.13
+      , λ d f q lt e pool. elim (same_or_not d k) [
+          | inl dk ↦ absurd (away f q (grind (dk, e)) pool)
+          | inr ne ↦ inv.14 d f q (omega (lt, ne)) e pool ] ) ]
 
 -- print_user: each page printed is user memory readable by the user.
 pub space-print_user-loop-at-preserved {𝓁} : space-print_user-loop-at-preserved-goal {𝓁}

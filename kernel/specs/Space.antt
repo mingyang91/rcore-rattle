@@ -17,7 +17,7 @@ from Rattle.kernel.specs.Paging use
     taken, translate, IsTable, Good, Shape, NoEmpty, NoEmptyBut, Covered, entry, slot, index, t1, t0, walk,
     Unread, unread_by, Same, SameTables, option_split, Took, Mapped, Unmapped, Others, Tracked, SameTaken,
     fresh_ok, clear_away, not_free, Writes, Loose, store_byte, LentTab, clear_same, down, next, valid, leaf,
-    as_leaf, ppn, perm, MapCore, LentOff, byte, octet, byte_store_same, byte_store_other, octet_zero
+    as_leaf, ppn, perm, MapCore, LentOff, byte, octet, byte_store_same, byte_store_other, octet_zero, index_below
 
 -- The frames that the allocator manages, whether handed out or not.
 abbrev pub InPool : frame-Frames → ℕ → Type 0
@@ -963,6 +963,55 @@ pub freed_step : (m : ℕ → ℕ) (fo f1 f2 : frame-Frames) (r p : ℕ) → Fre
 freed_step m fo f1 f2 r p fown fr own = λ f held lost. elim (same_or_not f p) [
   | inl e ↦ subst (λ y. Owned m fo r y) (sym e) own
   | inr ne ↦ fown f held (grind (fr.2 f ne, lost)) ]
+
+-- destroy: what is given back so far, in the order in which it walks the tree. LeavesGone: the frames of
+-- the allocator's that the entries of the level-0 table g before k map. MidGone: the tables under the
+-- slots of the level-1 table p before j, each with its leaves' frames. TopGone: the same for the root.
+abbrev pub LeavesGone : (ℕ → ℕ) → frame-Frames → frame-Frames → ℕ → ℕ → Type 0
+LeavesGone m fo fn g k = (d f p : ℕ) → d < k → as_leaf (entry m g d) ≡ Some (f, p) → InPool fo f → taken fn f ≡ false
+
+abbrev pub MidGone : (ℕ → ℕ) → frame-Frames → frame-Frames → ℕ → ℕ → Type 0
+MidGone m fo fn p j = (c g : ℕ) → c < j → down m p c ≡ Some g → (taken fn g ≡ false) × LeavesGone m fo fn g 512
+
+abbrev pub TopGone : (ℕ → ℕ) → frame-Frames → frame-Frames → ℕ → ℕ → Type 0
+TopGone m fo fn r i = (a p : ℕ) → a < i → t1 m r a ≡ Some p → (taken fn p ≡ false) × MidGone m fo fn p 512
+
+-- A frame that is free stays free as others are given back.
+pub gone_free : (f1 f2 : frame-Frames) (p f : ℕ) → Freed f1 f2 p → taken f1 f ≡ false → taken f2 f ≡ false
+gone_free f1 f2 p f fr free = elim (same_or_not f p) [ | inl e ↦ grind (e, fr.1) | inr ne ↦ grind (fr.2 f ne, free) ]
+
+pub leaves_free : (m : ℕ → ℕ) (fo f1 f2 : frame-Frames) (p g k : ℕ) → Freed f1 f2 p → LeavesGone m fo f1 g k → LeavesGone m fo f2 g k
+leaves_free m fo f1 f2 p g k fr gone = λ d f q lt e pool. gone_free f1 f2 p f fr (gone d f q lt e pool)
+
+pub mid_free : (m : ℕ → ℕ) (fo f1 f2 : frame-Frames) (p q j : ℕ) → Freed f1 f2 p → MidGone m fo f1 q j → MidGone m fo f2 q j
+mid_free m fo f1 f2 p q j fr gone = λ c g lt e.
+  let w = gone c g lt e in (gone_free f1 f2 p g fr w.0, leaves_free m fo f1 f2 p g 512 fr w.1)
+
+pub top_free : (m : ℕ → ℕ) (fo f1 f2 : frame-Frames) (p r i : ℕ) → Freed f1 f2 p → TopGone m fo f1 r i → TopGone m fo f2 r i
+top_free m fo f1 f2 p r i fr gone = λ a q lt e.
+  let w = gone a q lt e in (gone_free f1 f2 p q fr w.0, mid_free m fo f1 f2 p q 512 fr w.1)
+
+-- Once the whole tree is walked and the root given back, the space owns no frame that is handed out.
+pub all_gone : (m : ℕ → ℕ) (fo f1 f2 : frame-Frames) (r : ℕ) → TopGone m fo f1 r 512 → Freed f1 f2 r →
+    (f : ℕ) → Owned m fo r f → taken f2 f ≡ false
+all_gone m fo f1 f2 r gone fr f own =
+  let top = top_free m fo f1 f2 r r 512 fr gone in
+  let below : (i j g : ℕ) → i < 512 → j < 512 → t0 m r i j ≡ Some g → (taken f2 g ≡ false) × LeavesGone m fo f2 g 512 = λ i j g hi hj e.
+    elim (option_split (t1 m r i)) [
+    | inl none ↦ absurd (grind (none, e))
+    | inr p ↦ (top i p.0 hi p.1).1 j g hj (grind (p.1, e)) ] in
+  elim own [
+  | inl tab ↦ elim tab [
+    | inl e ↦ grind (e, fr.1)
+    | inr rest ↦ elim rest [
+      | inl w ↦ (top w.0 f w.1 w.2).0
+      | inr w ↦ (below w.0 w.1 f w.2 w.3 w.4).0 ] ]
+  | inr d ↦
+      let i = index 2 d.0 in
+      let j = index 1 d.0 in
+      elim (option_split (t0 m r i j)) [
+      | inl none ↦ absurd (grind (none, d.2))
+      | inr g ↦ (below i j g.0 (index_below 2 d.0) (index_below 1 d.0) g.1).1 (index 0 d.0) f d.1 (index_below 0 d.0) (grind (g.1, d.2)) d.3 ] ]
 
 -- The frame that a valid leaf of the tree maps is a data frame of the space, if it is in the pool.
 pub leaf_data : (m : ℕ → ℕ) (fr : frame-Frames) (r i j k g : ℕ) → i < 512 → j < 512 → k < 512 →
