@@ -153,6 +153,35 @@ leaf_pte p r = p * 2 ^ 10 + 192 + r * 2 + 1
 abbrev pub pointer : ℕ → ℕ
 pointer g = g * 2 ^ 10 + 1
 
+-- The encodings of a pointer and of a leaf, bit by bit. They leave only the PPN free in a pointer,
+-- and only the PPN and R, W, X and U in a leaf. The specification reserves U, A and D in a pointer
+-- and bits 54 to 60 in both; the kernel uses neither G, RSW, PBMT nor N, so they are 0 as well.
+abbrev pub PointerCode : ℕ → Type 0
+PointerCode pte =
+  (pte % 2 ≡ 1)             -- V
+  × (pte / 2 % 8 ≡ 0)       -- R, W and X, which make it a pointer
+  × (pte / 2 ^ 4 % 2 ≡ 0)   -- U
+  × (pte / 2 ^ 5 % 2 ≡ 0)   -- G
+  × (pte / 2 ^ 6 % 4 ≡ 0)   -- A and D
+  × (pte / 2 ^ 8 % 4 ≡ 0)   -- RSW
+  × (pte / 2 ^ 54 ≡ 0)      -- the reserved bits, PBMT and N
+
+abbrev pub LeafCode : ℕ → Type 0
+LeafCode pte =
+  (pte % 2 ≡ 1)             -- V
+  × (pte / 2 % 8 ≢ 0)       -- R, W and X
+  × (pte / 2 ^ 5 % 2 ≡ 0)   -- G
+  × (pte / 2 ^ 6 % 2 ≡ 1)   -- A
+  × (pte / 2 ^ 7 % 2 ≡ 1)   -- D
+  × (pte / 2 ^ 8 % 4 ≡ 0)   -- RSW
+  × (pte / 2 ^ 54 ≡ 0)      -- the reserved bits, PBMT and N
+
+-- A leaf with W but not R is a reserved encoding, and the hardware faults on every access through
+-- it. LeafCode allows it because mmap with prot 2 must succeed (the reference test ch4_mmap2), so a
+-- translation with these permissions is one that user mode cannot use.
+abbrev pub Inaccessible : ℕ → Type 0
+Inaccessible pte = (pte / 2 % 2 ≡ 0) × (pte / 2 ^ 2 % 2 ≡ 1)
+
 -- The index into the table at `level` (2, 1 or 0) of a virtual page number. Only the low 27 bits
 -- of the page number count.
 abbrev pub index : ℕ → ℕ → ℕ
@@ -197,8 +226,9 @@ IsTable mem root f =
   ⊎ (((i : ℕ) × (i < 512) × (t1 mem root i ≡ Some f))
      ⊎ ((i : ℕ) × (j : ℕ) × (i < 512) × (j < 512) × (t0 mem root i j ≡ Some f)))
 
--- The shape of a tree: each table is reached by one route only, the levels are apart, and no
--- level-2 or level-1 entry is a leaf.
+-- The shape of a tree: each table is reached by one route only, the levels are apart, and every
+-- valid entry has a legal encoding: a pointer's at levels 2 and 1, so there is no superpage, and a
+-- leaf's at level 0.
 abbrev pub Shape : (ℕ → ℕ) → ℕ → Type 0
 Shape mem root =
   (root < 2 ^ 44)
@@ -208,9 +238,11 @@ Shape mem root =
   × ((i f : ℕ) → i < 512 → t1 mem root i ≡ Some f → f ≢ root)
   × ((i j f : ℕ) → i < 512 → j < 512 → t0 mem root i j ≡ Some f → f ≢ root)
   × ((i i' j' f : ℕ) → i < 512 → i' < 512 → j' < 512 → t1 mem root i ≡ Some f → t0 mem root i' j' ≢ Some f)
-  × ((i : ℕ) → i < 512 → valid (entry mem root i) ≡ true → leaf (entry mem root i) ≡ false)
+  × ((i : ℕ) → i < 512 → valid (entry mem root i) ≡ true → PointerCode (entry mem root i))
   × ((i j f : ℕ) → i < 512 → j < 512 → t1 mem root i ≡ Some f →
-       valid (entry mem f j) ≡ true → leaf (entry mem f j) ≡ false)
+       valid (entry mem f j) ≡ true → PointerCode (entry mem f j))
+  × ((i j f k : ℕ) → i < 512 → j < 512 → k < 512 → t0 mem root i j ≡ Some f →
+       valid (entry mem f k) ≡ true → LeafCode (entry mem f k))
 
 -- Frame f holds no valid entry.
 abbrev pub Empty : (ℕ → ℕ) → ℕ → Type 0
@@ -343,8 +375,28 @@ entry_same mem f j v = grind
 pub next_pointer : (f : ℕ) → f < 2 ^ 44 → next (pointer f) ≡ Some f
 next_pointer f below = grind
 
-pub leaf_pointer : (f : ℕ) → leaf (pointer f) ≡ false
-leaf_pointer f = grind
+-- `pointer` and `leaf_pte` give legal encodings, and every legal encoding is one of theirs.
+pub pointer_code : (g : ℕ) → g < 2 ^ 44 → PointerCode (pointer g)
+pointer_code g hg = (omega, omega, omega, omega, omega, omega, omega (hg))
+
+pub leaf_code : (p r : ℕ) → p < 2 ^ 44 → r < 16 → r % 8 ≢ 0 → LeafCode (leaf_pte p r)
+leaf_code p r hp hr hn =
+  (omega, λ e. hn (omega (e)), omega (hr), omega (hr), omega (hr), omega (hr), omega (hp, hr))
+
+pub pointer_form : (pte : ℕ) → PointerCode pte → (pte ≡ pointer (ppn pte)) × (ppn pte < 2 ^ 44)
+pointer_form pte c = (omega (c.0, c.1, c.2, c.3, c.4, c.5, c.6), omega)
+
+pub leaf_form : (pte : ℕ) → LeafCode pte →
+    (pte ≡ leaf_pte (ppn pte) (perm pte)) × (ppn pte < 2 ^ 44) × (perm pte < 16)
+leaf_form pte c = (omega (c.0, c.2, c.3, c.4, c.5, c.6), omega, omega)
+
+-- A leaf is readable, or execute-only, or inaccessible.
+pub leaf_access : (pte : ℕ) → LeafCode pte → (pte / 2 % 2 ≡ 1) ⊎ ((pte / 2 % 8 ≡ 4) ⊎ Inaccessible pte)
+leaf_access pte c = elim (same_or_not (pte / 2 % 2) 1) [
+  | inl r ↦ inl r
+  | inr nr ↦ elim (same_or_not (pte / 2 ^ 2 % 2) 1) [
+    | inl w ↦ inr (inr (omega (nr), w))
+    | inr nw ↦ inr (inl (omega (nr, nw, c.1))) ] ]
 
 pub index_below : (l b : ℕ) → index l b < 512
 index_below l b = omega
@@ -425,11 +477,11 @@ link_top_ok mo root i f hi shape ne invalid loose =
         | inl ai ↦ loose.0 (inr (inr (b, d, hb, hd, grind (old0, ea, ai, new_i))))
         | inr an ↦ shape.5 a b d x ha hb hd (grind (t1o a ha an, ea)) old0 ]
     , λ a ha valid_a. elim (same_or_not a i) [
-      | inl ai ↦ grind (ai, entry_same mo root i (pointer f), leaf_pointer f)
+      | inl ai ↦ rw (ai, entry_same mo root i (pointer f)) (pointer_code f loose.2)
       | inr an ↦
           let same : entry (store mo (slot root i) (pointer f)) root a ≡ entry mo root a =
             entry_other mo root a root i (pointer f) ha hi (inr an) in
-          grind (same, shape.6 a ha (grind (same, valid_a))) ]
+          rw (same) (shape.6 a ha (grind (same, valid_a))) ]
     , λ a c x ha hc ea valid_c. elim (same_or_not a i) [
       | inl ai ↦
           let xf : x ≡ f = grind (ai, ea, new_i) in
@@ -438,7 +490,12 @@ link_top_ok mo root i f hi shape ne invalid loose =
           let old1 : t1 mo root a ≡ Some x = grind (t1o a ha an, ea) in
           let same : entry (store mo (slot root i) (pointer f)) x c ≡ entry mo x c =
             entry_other mo x c root i (pointer f) hc hi (inl (shape.3 a x ha old1)) in
-          grind (same, shape.7 a c x ha hc old1 (grind (same, valid_c))) ] )
+          rw (same) (shape.7 a c x ha hc old1 (grind (same, valid_c))) ]
+    , λ a c x d ha hc hd ea valid_d.
+        let old0 : t0 mo root a c ≡ Some x = grind (t0o a c ha hc (not_i a c x hc ea), ea) in
+        let same : entry (store mo (slot root i) (pointer f)) x d ≡ entry mo x d =
+          entry_other mo x d root i (pointer f) hd hi (inl (shape.4 a c x ha hc old0)) in
+        rw (same) (shape.8 a c x d ha hc hd old0 (grind (same, valid_d))) )
   , ( λ a x ha ea. elim (same_or_not a i) [
       | inl ai ↦ inl (grind (ai, ea, new_i))
       | inr an ↦
@@ -556,14 +613,21 @@ link_mid_ok mo root i j p g hi hj shape ne found invalid loose =
     , λ a ha valid_a.
         let same : entry (store mo (slot p j) (pointer g)) root a ≡ entry mo root a =
           entry_other mo root a p j (pointer g) ha hj (inl (λ e. shape.3 i p hi found (sym e))) in
-        grind (same, shape.6 a ha (grind (same, valid_a)))
+        rw (same) (shape.6 a ha (grind (same, valid_a)))
     , λ a c x ha hc ea valid_c.
         let old1 : t1 mo root a ≡ Some x = grind (t1s a ha, ea) in
         elim (pair_split x c p j) [
-        | inl xc ↦ grind (xc, entry_same mo p j (pointer g), leaf_pointer g)
+        | inl xc ↦ rw (xc.0, xc.1, entry_same mo p j (pointer g)) (pointer_code g loose.2)
         | inr xn ↦
             let same : entry (store mo (slot p j) (pointer g)) x c ≡ entry mo x c = entry_other mo x c p j (pointer g) hc hj xn in
-            grind (same, shape.7 a c x ha hc old1 (grind (same, valid_c))) ] )
+            rw (same) (shape.7 a c x ha hc old1 (grind (same, valid_c))) ]
+    , λ a c x d ha hc hd ea valid_d. elim (pair_split a c i j) [
+      | inl ac ↦ absurd (grind (ac, ea, new_ij, valid_d, gsame d hd, loose.1 d hd))
+      | inr an ↦
+          let old0 : t0 mo root a c ≡ Some x = grind (t0o a c ha hc an, ea) in
+          let same : entry (store mo (slot p j) (pointer g)) x d ≡ entry mo x d =
+            entry_other mo x d p j (pointer g) hd hj (inl (λ e. shape.5 i a c p hi ha hc found (grind (e, old0)))) in
+          rw (same) (shape.8 a c x d ha hc hd old0 (grind (same, valid_d))) ] )
   , ( λ a x ha ea.
         let old1 : t1 mo root a ≡ Some x = grind (t1s a ha, ea) in
         elim (ne.0 a x ha old1) [
@@ -645,9 +709,10 @@ PutLeaf mo mn root i j k g v =
   × ((a c d : ℕ) → a < 512 → c < 512 → d < 512 → (a ≢ i) ⊎ ((c ≢ j) ⊎ (d ≢ k)) → walk mn root a c d ≡ walk mo root a c d)
   × ((d : ℕ) → d < 512 → d ≢ k → entry mn g d ≡ entry mo g d)
 
-pub put_leaf_ok : (mo : ℕ → ℕ) (root i j k g v : ℕ) → i < 512 → j < 512 → k < 512 → Shape mo root →
-    NoEmptyBut mo root g → t0 mo root i j ≡ Some g → PutLeaf mo (store mo (slot g k) v) root i j k g v
-put_leaf_ok mo root i j k g v hi hj hk shape ne found =
+pub put_leaf_ok : (mo : ℕ → ℕ) (root i j k g v : ℕ) → i < 512 → j < 512 → k < 512 →
+    (valid v ≡ true → LeafCode v) → Shape mo root → NoEmptyBut mo root g → t0 mo root i j ≡ Some g →
+    PutLeaf mo (store mo (slot g k) v) root i j k g v
+put_leaf_ok mo root i j k g v hi hj hk code shape ne found =
   let t1s : (a : ℕ) → a < 512 → t1 (store mo (slot g k) v) root a ≡ t1 mo root a =
     λ a ha. leaf_t1 mo root i j g k v a shape hi hj hk ha found in
   let t0s : (a c : ℕ) → a < 512 → c < 512 → t0 (store mo (slot g k) v) root a c ≡ t0 mo root a c =
@@ -676,10 +741,17 @@ put_leaf_ok mo root i j k g v hi hj hk shape ne found =
     , λ a ha valid_a.
         let same : entry (store mo (slot g k) v) root a ≡ entry mo root a =
           entry_other mo root a g k v ha hk (inl (λ e. shape.4 i j g hi hj found (sym e))) in
-        grind (same, shape.6 a ha (grind (same, valid_a)))
+        rw (same) (shape.6 a ha (grind (same, valid_a)))
     , λ a c x ha hc ea valid_c.
         let old1 : t1 mo root a ≡ Some x = grind (t1s a ha, ea) in
-        grind (other1 a x c ha hc old1, shape.7 a c x ha hc old1 (grind (other1 a x c ha hc old1, valid_c))) )
+        rw (other1 a x c ha hc old1) (shape.7 a c x ha hc old1 (grind (other1 a x c ha hc old1, valid_c)))
+    , λ a c x d ha hc hd ea valid_d.
+        let old0 : t0 mo root a c ≡ Some x = grind (t0s a c ha hc, ea) in
+        elim (pair_split x d g k) [
+        | inl xd ↦ rw (xd.0, xd.1, entry_same mo g k v) (code (grind (xd, entry_same mo g k v, valid_d)))
+        | inr xn ↦
+            let same : entry (store mo (slot g k) v) x d ≡ entry mo x d = entry_other mo x d g k v hd hk xn in
+            rw (same) (shape.8 a c x d ha hc hd old0 (grind (same, valid_d))) ] )
   , λ valid_v.
       ( λ a x ha ea. inr (nonempty1 a x ha (grind (t1s a ha, ea)))
       , λ a c x ha hc ea. elim (nonempty0 a c x ha hc (grind (t0s a c ha hc, ea))) [
@@ -734,14 +806,19 @@ unlink_mid_ok mo root i j p g hi hj shape ne found found0 empty =
     , λ a ha valid_a.
         let same : entry (store mo (slot p j) 0) root a ≡ entry mo root a =
           entry_other mo root a p j 0 ha hj (inl (λ e. shape.3 i p hi found (sym e))) in
-        grind (same, shape.6 a ha (grind (same, valid_a)))
+        rw (same) (shape.6 a ha (grind (same, valid_a)))
     , λ a c x ha hc ea valid_c.
         let old1 : t1 mo root a ≡ Some x = grind (t1s a ha, ea) in
         elim (pair_split x c p j) [
         | inl xc ↦ absurd (grind (xc, valid_c, entry_same mo p j 0))
         | inr xn ↦
             let same : entry (store mo (slot p j) 0) x c ≡ entry mo x c = entry_other mo x c p j 0 hc hj xn in
-            grind (same, shape.7 a c x ha hc old1 (grind (same, valid_c))) ] )
+            rw (same) (shape.7 a c x ha hc old1 (grind (same, valid_c))) ]
+    , λ a c x d ha hc hd ea valid_d.
+        let older : t0 mo root a c ≡ Some x = old0 a c x ha hc ea in
+        let same : entry (store mo (slot p j) 0) x d ≡ entry mo x d =
+          entry_other mo x d p j 0 hd hj (inl (λ e. shape.5 i a c p hi ha hc found (grind (e, older)))) in
+        rw (same) (shape.8 a c x d ha hc hd older (grind (same, valid_d))) )
   , ( λ a x ha ea.
         let old1 : t1 mo root a ≡ Some x = grind (t1s a ha, ea) in
         elim (same_or_not x p) [
@@ -813,12 +890,17 @@ unlink_top_ok mo root i p hi shape ne found empty =
       | inr an ↦
           let same : entry (store mo (slot root i) 0) root a ≡ entry mo root a =
             entry_other mo root a root i 0 ha hi (inr an) in
-          grind (same, shape.6 a ha (grind (same, valid_a))) ]
+          rw (same) (shape.6 a ha (grind (same, valid_a))) ]
     , λ a c x ha hc ea valid_c.
         let older : t1 mo root a ≡ Some x = old1 a x ha ea in
         let same : entry (store mo (slot root i) 0) x c ≡ entry mo x c =
           entry_other mo x c root i 0 hc hi (inl (shape.3 a x ha older)) in
-        grind (same, shape.7 a c x ha hc older (grind (same, valid_c))) )
+        rw (same) (shape.7 a c x ha hc older (grind (same, valid_c)))
+    , λ a c x d ha hc hd ea valid_d.
+        let older : t0 mo root a c ≡ Some x = old0 a c x ha hc ea in
+        let same : entry (store mo (slot root i) 0) x d ≡ entry mo x d =
+          entry_other mo x d root i 0 hd hi (inl (shape.4 a c x ha hc older)) in
+        rw (same) (shape.8 a c x d ha hc hd older (grind (same, valid_d))) )
   , ( λ a x ha ea.
         let older : t1 mo root a ≡ Some x = old1 a x ha ea in
         elim (ne.0 a x ha older) [
@@ -891,11 +973,15 @@ unread_by mo mn root shape tab =
     , λ a y ha ea. shape.3 a y ha (grind (t1s a ha, ea))
     , λ a c y ha hc ea. shape.4 a c y ha hc (grind (t0s a c ha hc, ea))
     , λ a b d y ha hb hd ea eb. shape.5 a b d y ha hb hd (grind (t1s a ha, ea)) (grind (t0s b d hb hd, eb))
-    , λ a ha valid_a. grind (tab root a (inl refl) ha, shape.6 a ha (grind (tab root a (inl refl) ha, valid_a)))
+    , λ a ha valid_a. rw (tab root a (inl refl) ha) (shape.6 a ha (grind (tab root a (inl refl) ha, valid_a)))
     , λ a c y ha hc ea valid_c.
         let old1 : t1 mo root a ≡ Some y = grind (t1s a ha, ea) in
         let same : entry mn y c ≡ entry mo y c = tab y c (inr (inl (a, ha, old1))) hc in
-        grind (same, shape.7 a c y ha hc old1 (grind (same, valid_c))) )
+        rw (same) (shape.7 a c y ha hc old1 (grind (same, valid_c)))
+    , λ a c y d ha hc hd ea valid_d.
+        let old0 : t0 mo root a c ≡ Some y = grind (t0s a c ha hc, ea) in
+        let same : entry mn y d ≡ entry mo y d = tab y d (inr (inr (a, c, ha, hc, old0))) hd in
+        rw (same) (shape.8 a c y d ha hc hd old0 (grind (same, valid_d))) )
   , λ e ne.
       ( λ a y ha ea.
           let old1 : t1 mo root a ≡ Some y = grind (t1s a ha, ea) in
