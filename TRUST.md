@@ -36,7 +36,7 @@ T6. 社区构建的 `rattle`、`antt`、`antt-core`（`suryarajendhran/rattle-bu
 | --- | --- | --- |
 | `hex_char`、`hex_digit` | `kernel/specs/Lib.antt` | ASCII 码表；小写十六进制，高位在前 |
 | 系统调用号 64、93、124、140、169、172、214、215、220、221、222、260、400 | `kernel/src/syscall.rt` | rCore-Tutorial 用户库 `user/src/syscall.rs`（与 Linux RISC-V 编号一致，400 为课程自定义） |
-| 系统调用的语义（mmap 的 prot 位、对齐与已映射检查，munmap 的对齐检查，sbrk 的下界；waitpid 的 pid 为 −1 时等任意子进程，没有这样的子进程返回 −1，有但都未退出返回 −2；set_priority 只接受不小于 2 的 isize；fork 的子进程得到 0；被内核结束的进程的退出码是 −2，非法指令是 −3；初始进程退出时关机） | `kernel/src/space.rt`、`kernel/src/syscall.rt`、`kernel/src/process.rt`、`kernel/src/kernel.rt` | 参考实现 ch5 分支与课程测例 `ch4_*`、`ch4b_sbrk`、`ch5_*`、`ch5b_*` |
+| 系统调用的语义（mmap 的 prot 位、对齐与已映射检查，munmap 的对齐检查，sbrk 的下界；waitpid 的 pid 为 −1 时等任意子进程，没有这样的子进程返回 −1，有但都未退出返回 −2；退出码先写给调用者再回收子进程，地址不可写时返回 −1、子进程留着，而参考内核先移除子进程再写回，地址无效时 panic，这是读它 ch5 分支的 `os/src/syscall/process.rs` 得到的；set_priority 只接受不小于 2 的 isize；fork 的子进程得到 0；被内核结束的进程的退出码是 −2，非法指令是 −3；初始进程退出时关机） | `kernel/src/space.rt`、`kernel/src/syscall.rt`、`kernel/src/process.rt`、`kernel/src/kernel.rt` | 参考实现 ch5 分支与课程测例 `ch4_*`、`ch4b_sbrk`、`ch5_*`、`ch5b_*` |
 | `scause` 的译码：中断码 5，异常码 8、2、1、5、7、12、13、15 | `os/src/main.rs` 的 `decode` | RISC-V 特权规范的 `scause` 表 |
 | `TrapContext` 布局 | `kernel/src/trap.rt`、`kernel/src/trampoline.rt` 的偏移、`kernel/src/hal.rt` 中 `trap_context` 的合约 | 三处必须一致：x0 到 x31，再是 sstatus、sepc、kernel_satp、kernel_sp、trap_handler。`enter` 的 `saved` 与 `starts` 子句经 `trap_context` 的合约说明各字段在哪个偏移，定理 `Saves`、`Restores` 用同一组偏移；`#[repr(C)]` 的布局由 rustc 保证 |
 | Sv39 的 PTE 位（V、R、W、X、U、A、D，PPN 在第 10 到 53 位）、三级下标、`satp` 的模式值 8 | `kernel/specs/Paging.antt` 的 `valid`、`leaf`、`ppn`、`perm`、`leaf_pte`、`pointer`、`index`；`kernel/src/page_table.rt` | RISC-V 特权规范 Sv39 一节与 `satp` 一节 |
