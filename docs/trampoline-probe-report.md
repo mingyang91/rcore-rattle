@@ -45,7 +45,7 @@ Rattle 的 `.rt` 文件只接受 `cfg(test)`。上游 `tests/errors/tests/condit
 
 状态包括通用寄存器、pc、satp、`old`、stvec、sscratch、sepc、sstatus 和是否在用户态。每步取指和读内存都经 `specs.paging.translate` 查页表并检查权限。
 
-**写 satp 之后的 `sfence.vma`。** 写 satp 时，旧值记入 `old`。`old` 有值时，取指要求新旧两个地址空间都把 pc 翻译到同一物理地址，并且都允许执行；读内存和再次写 satp 都不通过。`sfence.vma` 清除 `old`。依据是特权规范对 SFENCE.VMA 的说明：实现可以使用自上一次相关 SFENCE.VMA 以来任何时刻有效过的翻译。这是凭记忆引用的，条文待核对。`KernelMap` 和 `Home` 的最后一项给出两个空间都把跳板页映射到 `strampoline / 4096`，权限为 5（R、X），预计足以满足这个要求。
+**写 satp 之后的 `sfence.vma`。** 写 satp 时，旧值记入 `old`。`old` 有值时，取指要求新旧两个地址空间都把 pc 翻译到同一物理地址，并且都允许执行；读内存和再次写 satp 都不通过。`sfence.vma` 清除 `old`。依据是特权规范对 SFENCE.VMA 的说明：实现可以使用自上一次相关 SFENCE.VMA 以来任何时刻有效过的翻译。条文已核对（riscv-isa-manual 主分支的 `src/priv/supervisor.adoc`，2026-12-22 读取）：“An implicit read of the memory-management data structures may return any translation for an address that was valid at any time since the most recent SFENCE.VMA that subsumes that address.” 同一文件还写明，写 satp 本身不使任何地址翻译缓存失效。`KernelMap` 和 `Home` 的最后一项给出两个空间都把跳板页映射到 `strampoline / 4096`，权限为 5（R、X），预计足以满足这个要求。
 
 **相对规范的简化：**
 
