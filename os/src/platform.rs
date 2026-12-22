@@ -96,8 +96,9 @@ impl Hal for Platform {
 
     fn app(&self, index: usize) -> &'static [u8] {
         assert!(index < self.app_count());
-        // SAFETY: link_app.S places after _num_app the start and the end of each application, as
-        // 2 * num_app u64 values, and the images themselves in .data, which nothing writes.
+        // SAFETY: link_app.S places after _num_app the start and the end of each blob, as 2 * _num_app
+        // u64 values, and the blobs themselves in .data, which nothing writes. Each application is
+        // two blobs, its name and its ELF image.
         unsafe {
             let start = table().add(1 + 2 * index).read();
             let end = table().add(2 + 2 * index).read();

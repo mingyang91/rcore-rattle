@@ -199,7 +199,7 @@ extern "C" fn trap_handler() -> ! {
     let frame = k::current_trap_frame(kernel());
     // SAFETY: the current task's TrapContext page (current_trap_frame's contract): a page-aligned
     // frame after the kernel image and below MEMORY_END (specs.isolation.Inv), which the kernel's
-    // address space maps to itself, writable (KernelMap), that load_task initialized, and no Rust
+    // address space maps to itself, writable (KernelMap), that load_task or fork initialized, and no Rust
     // reference points into it. While kernel::trap runs it is the HAL's lent frame (TRUST.md A3),
     // every HAL method that reaches memory by physical address or frame number requires another
     // frame (A4), traps do not nest (A1, A2) and only the boot hart runs (A9). ctx is not used
