@@ -15,7 +15,7 @@ from native.List use get_elem?, set, length-set
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym
-from Rattle.kernel.types use process-Family, process-Life, Free, Alive, Zombie
+from Rattle.kernel.types use process-Family, process-Life, Free, Alive, Zombie, process-Waited, NoChild, Busy
 
 -- Entry i is in state l, and records the pid p and the parent q.
 abbrev pub Entry : process-Family → ℕ → process-Life → ℕ → ℕ → Type 0
@@ -198,6 +198,37 @@ tree_collected old new j tree nz zombie eq =
       -- The parent is not j: that is a zombie, and only the initial process may be one with children.
       let apart : q ≢ j = λ e. nz (grind (e, up.5 (grind (e, zombie, up.3.0.0)))) in
       (up.0, up.1, up.2, on q up.0 up.1 up.2 apart up.3, up.4, up.5) )
+
+-- look: what the search for a child of `me` knows of the entries before j. None of them holds a wanted
+-- zombie, and `found` tells whether one holds a wanted child that is alive.
+abbrev pub Looked : process-Family → ℕ → Option ℕ → process-Waited → ℕ → Type 0
+Looked f me want found j =
+  (1 ≤ j)
+  × ((i p : ℕ) → i < j → Child f me i p → Wanted want p → get_elem? f.life i ≢ Some Zombie)
+  × (((found ≡ NoChild) × ((i p : ℕ) → i < j → Child f me i p → Wanted want p → ⊥))
+     ⊎ ((found ≡ Busy) × ((i : ℕ) × (p : ℕ) × Child f me i p × Wanted want p)))
+
+pub look_past : (f : process-Family) (me : ℕ) (want : Option ℕ) (found : process-Waited) (j : ℕ) → Looked f me want found j →
+    ((p : ℕ) → Child f me j p → Wanted want p → ⊥) → Looked f me want found (j + 1)
+look_past f me want found j known here =
+  ( omega (known.0)
+  , λ i p lt c w. elim (same_or_not i j) [
+      | inl e ↦ absurd (here p (subst (λ y. Child f me y p) e c) w)
+      | inr ne ↦ known.1 i p (omega (lt, ne)) c w ]
+  , elim known.2 [
+      | inl none ↦ inl (none.0, λ i p lt c w. elim (same_or_not i j) [
+          | inl e ↦ here p (subst (λ y. Child f me y p) e c) w
+          | inr ne ↦ none.1 i p (omega (lt, ne)) c w ])
+      | inr some ↦ inr some ] )
+
+pub look_busy : (f : process-Family) (me : ℕ) (want : Option ℕ) (found : process-Waited) (j p : ℕ) → Looked f me want found j →
+    Child f me j p → Wanted want p → get_elem? f.life j ≡ Some Alive → Looked f me want Busy (j + 1)
+look_busy f me want found j p known child wanted alive =
+  ( omega (known.0)
+  , λ i q lt c w. elim (same_or_not i j) [
+      | inl e ↦ λ z. absurd (grind (e, z, alive))
+      | inr ne ↦ known.1 i q (omega (lt, ne)) c w ]
+  , inr (refl, (j, p, child, wanted)) )
 
 -- Entry i is the initial process, or a child of a process that descends from it, at most n steps down.
 abbrev pub Descends : process-Family → ℕ → ℕ → Type 0

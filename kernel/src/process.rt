@@ -43,12 +43,16 @@ impl Family {
         Family { life: [Life::Free; 64], pid: [0; 64], parent: [0; 64], code: [0; 64], next_pid: 1 };
 }
 
-/// The first free entry, if there is one.
+/// The first free entry, if there is one and the pids have not run out: where a new process may go.
+/// fork and spawn ask before they build the child's space, so that `add` cannot fail afterwards.
 #[total]
-fn free_entry(f: &Family) -> Option<usize>
-    ensures some { (n : ℕ) → result ≡ Some n → get_elem? f.now.life n ≡ Some types.Free }
-    ensures none { result ≡ None → (i : ℕ) → get_elem? f.now.life i ≢ Some types.Free }
+pub fn room(f: &Family) -> Option<usize>
+    ensures some { (n : ℕ) → result ≡ Some n → get_elem? f.now.life n ≡ Some types.Free × f.now.next_pid < 2 ^ 63 }
+    ensures none { result ≡ None → Full f.now }
 {
+    if f.next_pid >= PID_LIMIT {
+        return None;
+    }
     let mut i: usize = 0;
     while i < 64 {
         if let Life::Free = f.life[i] {
@@ -71,25 +75,22 @@ pub fn plant(f: &mut Family)
     f.next_pid = 2;
 }
 
-/// Adds a child of the live process `parent`, with a pid of its own, if an entry is free.
+/// Makes the free entry `i` a child of the live process `parent`, and returns its pid.
 #[total]
-pub fn add(f: &mut Family, parent: usize) -> Option<usize>
-    requires { Tree f.old × get_elem? f.old.life parent ≡ Some types.Alive }
-    ensures added { (i : ℕ) → result ≡ Some i → Added f.old f.new parent i }
-    ensures full { result ≡ None → f.new ≡ f.old × Full f.old }
+pub fn add(f: &mut Family, parent: usize, i: usize) -> u64
+    requires {
+        Tree f.old × get_elem? f.old.life parent ≡ Some types.Alive × get_elem? f.old.life i ≡ Some types.Free
+        × f.old.next_pid < 2 ^ 63
+    }
+    ensures added { Added f.old f.new parent i × result ≡ f.old.next_pid }
     ensures tree { Tree f.new }
 {
-    if f.next_pid >= PID_LIMIT {
-        return None;
-    }
-    let Some(i) = free_entry(f) else {
-        return None;
-    };
+    let pid = f.next_pid;
     f.life[i] = Life::Alive;
-    f.pid[i] = f.next_pid;
+    f.pid[i] = pid;
     f.parent[i] = parent;
-    f.next_pid += 1;
-    Some(i)
+    f.next_pid = pid + 1;
+    pid
 }
 
 /// Gives the children of `me` to the initial process.
@@ -97,7 +98,7 @@ pub fn add(f: &mut Family, parent: usize) -> Option<usize>
 fn disown(f: &mut Family, me: usize)
     ensures {
         f.new.life ≡ f.old.life × f.new.pid ≡ f.old.pid × f.new.code ≡ f.old.code × f.new.next_pid ≡ f.old.next_pid
-        × Adopted f.old.parent f.new.parent me
+        × Adopted f.old.parent f.new.parent me × length f.new.parent ≡ length f.old.parent
     }
 {
     let mut j: usize = 0;

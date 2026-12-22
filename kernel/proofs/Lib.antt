@@ -36,6 +36,17 @@ from Rattle.kernel.crate.needs use
     kernel-trap-returns-clause-entry-goal, kernel-load_task-returns-clause-start-goal, space-identity-loop-vpn-preserved-goal,
     space-kernel_space-returns-clause-mapped-goal, loader-fill-returns-clause-trampoline-goal,
     kernel-trap-dispatch-outcome-requires-goal, kernel-trap-returns-clause-answer-goal, kernel-trap-returns-clause-others-goal,
+    kernel-enter-returns-clause-starts-goal, kernel-replace_task-at-returns-clause-isolated,
+    kernel-replace_task-returns-else-load-clause-isolated-goal, kernel-replace_task-returns-else-load-clause-entry-goal,
+    kernel-replace_task-returns-else-load-clause-others-goal, kernel-replace_task-returns-clause-isolated-goal,
+    kernel-replace_task-returns-clause-entry-goal, kernel-replace_task-returns-clause-others-goal,
+    process-plant-returns-goal, process-room-returns-clause-none-goal, process-add-in_bounds-f-life-goal, process-add-returns-clause-tree-goal,
+    process-disown-returns-goal, process-leave-in_bounds-f-life-goal, process-leave-returns-clause-left-goal, process-leave-returns-clause-tree-goal,
+    process-look-returns-in-Zombie-clause-done-goal, process-look-loop-j-preserved-goal, process-look-returns-clause-none-goal,
+    process-look-returns-clause-busy-goal, process-collect-in_bounds-f-life-goal, process-collect-returns-clause-tree-goal,
+    space-copy_user-returns-then-not-map_fresh-clause-local-goal, space-copy_user-returns-then-not-map_fresh-clause-source-goal,
+    space-copy_user-returns-else-translate-clause-source-goal, space-copy_user-copy_page-requires-goal,
+    space-copy_user-loop-vpn-preserved-goal, space-copy_user-returns-clause-source-goal,
     trampoline-code-returns-clause-saves-goal, trampoline-code-returns-clause-restores-goal, trampoline-code-returns-clause-round-goal
 from Rattle.kernel.specs.Trampoline use
     saves_by, restores_by, round, restored_by, filed_by, Saves, Restores, Setting, restoring, saving,
@@ -60,12 +71,12 @@ from Rattle.kernel.specs.Space use
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, at_set
 from Rattle.core.specs.Lemmas.Lists use at_replicate
 from Prim.Native.Nat use zero
-from Rattle.kernel.specs.Copy use copy_word, copy_apart, copy_mapped, copy_skipped, apart_kept
-from Rattle.kernel.specs.Process use tree_planted, tree_added, tree_left, tree_collected, life_cases
+from Rattle.kernel.specs.Copy use copy_apart, copy_mapped, copy_skipped, copy_stopped, apart_kept
+from Rattle.kernel.specs.Process use tree_planted, tree_added, tree_left, tree_collected, look_past, look_busy, Wanted, Added
 
 from Rattle.kernel.specs use exited_unless, Effect
-from Rattle.kernel.types use kernel-Task, sched-Outcome, Exit, Yield, Resume
-from Rattle.kernel.specs.Isolation use home_lent, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
+from Rattle.kernel.types use Alive, Zombie, kernel-Task, sched-Outcome, Exit, Yield, Resume
+from Rattle.kernel.specs.Isolation use home_lent, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, replaced, Replaced, fresh_untouched, fresh_unread, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
 from Rattle.kernel.specs.Paging use Same, octet, octet_first, octet_next, store_byte
 from native.List use length, get_elem?, length-set, get_or, get_elem?-eq-get_or, length-replicate
 from Rattle.kernel.specs.Elf use le_zero, le_step, segment_same, bytes_kept
@@ -895,7 +906,8 @@ pub kernel-load_task-returns-clause-start {𝓁} : kernel-load_task-returns-clau
 kernel-load_task-returns-clause-start gen known _ t ti =
   let img = known.in-Some.field-0 in
   let e = rw (known.end-k) at ti in
-  let same = at_set_same known.args.k.old.tasks known.args.i _ (grind (known.ranges.k-tasks-length, known.requires.0)) in
+  let t' : kernel-Task = record { root = img.root; trap_frame = img.trap_frame; heap_bottom = img.stack_top; brk = img.stack_top; calls = replicate 500 0 } in
+  let same = at_set_same known.args.k.old.tasks known.args.i t' (grind (known.ranges.k-tasks-length, known.requires.0)) in
   let tf : t.trap_frame ≡ img.trap_frame = grind (e, same) in
   let hb : t.heap_bottom ≡ img.stack_top = grind (e, same) in
   rw (tf, hb) (img.entry, known.enter.ensures.starts)
@@ -915,6 +927,281 @@ kernel-enter-returns-clause-starts gen known =
         grind (at_set_other (replicate 32 0) 2 j sp ne, at_replicate 32 j (zero) lt) in
       let xj' = rw (ec) at (tc.7 j lt) in
       grind (xj, xj') )
+
+-- replace_task: the load failed, which leaves every live task alone.
+pub kernel-replace_task-returns-else-load-clause-isolated {𝓁} : kernel-replace_task-returns-else-load-clause-isolated-goal {𝓁}
+kernel-replace_task-returns-else-load-clause-isolated gen known =
+  let k = known.args.k.old in
+  let m0 = gen.H-Hal.mem known.args.h.old in
+  let m1 = gen.H-Hal.mem known.borrow-load-2.new in
+  let fr = rw (known.read_u64-sstatus.ensures.value.1) at known.load-image.ensures.fresh in
+  rw (known.end-k, known.end-h)
+    ( iso_fresh m0 m1 k.frames known.borrow-load.new k.kernel_root k.machine k.sched.live k.tasks known.requires.0 fr
+    , known.load-image.ensures.lent, refl, refl
+    , (fresh_unread m0 m1 k.frames known.borrow-load.new k.kernel_root known.requires.0.0 fr).2, refl )
+
+pub kernel-replace_task-returns-else-load-clause-entry {𝓁} : kernel-replace_task-returns-else-load-clause-entry-goal {𝓁}
+kernel-replace_task-returns-else-load-clause-entry gen known =
+  let k = known.args.k.old in
+  rw (known.end-k, known.end-h)
+    (saved_fresh UserMode (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) k.frames known.borrow-load.new
+      k.kernel_root k.machine k.machine.kernel_stack_top k.machine.trap_handler k.sched.live k.tasks known.requires.0 known.requires.1
+      (rw (known.read_u64-sstatus.ensures.value.1) at known.load-image.ensures.fresh))
+
+pub kernel-replace_task-returns-else-load-clause-others {𝓁} : kernel-replace_task-returns-else-load-clause-others-goal {𝓁}
+kernel-replace_task-returns-else-load-clause-others gen known j u _ lj uj =
+  let k = known.args.k.old in
+  rw (known.end-k, known.end-h)
+    ( uj
+    , fresh_untouched (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) k.frames known.borrow-load.new
+        k.kernel_root k.machine k.sched.live k.tasks j u known.requires.0
+        (rw (known.read_u64-sstatus.ensures.value.1) at known.load-image.ensures.fresh) lj uj )
+
+-- replace_task: the new space took the place of the old one, which was destroyed, and its page was filled.
+replaced-here {𝓁} : (gen : _) (known : kernel-replace_task-at-returns-clause-isolated {𝓁} gen) →
+    Replaced (gen.H-Hal.mem known.args.h.old) known.args.k.old.frames (gen.H-Hal.mem known.args.h.new) known.borrow-destroy.new
+      known.args.k.old.kernel_root known.args.k.old.machine known.args.i known.args.k.old.sched.live known.args.k.old.tasks
+      (record { root = known.in-Some.field-0.root; trap_frame = known.in-Some.field-0.trap_frame; heap_bottom = known.in-Some.field-0.stack_top
+              ; brk = known.in-Some.field-0.stack_top; calls = replicate 500 0 })
+replaced-here gen known =
+  let k = known.args.k.old in
+  let img = known.in-Some.field-0 in
+  let t = known.element-k-tasks.value in
+  let rd = known.read_u64-sstatus.ensures.value in
+  let le = known.load-image.ensures in
+  let de = known.destroy.ensures in
+  let en = known.enter.ensures in
+  let ld = le.loaded img (grind (known.in-Some.is)) in
+  let was = known.requires.1 known.args.i t known.requires.2 known.element-k-tasks.is in
+  let status : UserMode (gen.H-Hal.mem known.args.h.new (img.trap_frame * 4096 + 256)) = rw (en.saved.0, rd.0) was.0 in
+  replaced (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) (gen.H-Hal.mem known.args.h.new)
+    k.frames known.borrow-load.new known.borrow-destroy.new k.kernel_root k.machine known.args.i k.sched.live k.tasks t _
+    known.requires.0 known.requires.1 known.requires.2 known.element-k-tasks.is (rw (rd.1) at le.fresh)
+    (ld.0, ld.2, ld.3, ld.4, ld.8) ld.1 de.freed de.pool.0 de.pool.1 (λ a ne. grind (en.only a ne, de.memory))
+    (status, en.saved.1, en.saved.2, en.saved.3)
+
+pub kernel-replace_task-returns-clause-isolated {𝓁} : kernel-replace_task-returns-clause-isolated-goal {𝓁}
+kernel-replace_task-returns-clause-isolated gen known =
+  let r = replaced-here gen known in
+  rw (known.end-k) (r.0, known.enter.ensures.lent, refl, refl, r.1, refl)
+
+pub kernel-replace_task-returns-clause-entry {𝓁} : kernel-replace_task-returns-clause-entry-goal {𝓁}
+kernel-replace_task-returns-clause-entry gen known = rw (known.end-k) (replaced-here gen known).2
+
+pub kernel-replace_task-returns-clause-others {𝓁} : kernel-replace_task-returns-clause-others-goal {𝓁}
+kernel-replace_task-returns-clause-others gen known j u other lj uj = elim other [
+  | inl ne ↦ rw (known.end-k) (grind (at_set_other known.args.k.old.tasks known.args.i j _ ne, uj), (replaced-here gen known).3 j u ne lj uj)
+  | inr no ↦ absurd (grind (no)) ]
+
+-- The process table: each change keeps the tree (specs/Process.antt).
+pub process-plant-returns {𝓁} : process-plant-returns-goal {𝓁}
+process-plant-returns known =
+  let f = known.args.f.old in
+  let r = known.ranges in
+  let l0 = at_set_same f.life 0 Alive (grind (r.f-life-length)) in
+  rw (known.end-f)
+  ( tree_planted _ l0 (at_set_same f.pid 0 1 (grind (r.f-pid-length))) (at_set_same f.parent 0 0 (grind (r.f-parent-length))) refl
+      (λ i l ne e. known.requires i l (grind (at_set_other f.life 0 i Alive ne, e)))
+  , l0 )
+
+pub process-room-returns-clause-none {𝓁} : process-room-returns-clause-none-goal {𝓁}
+process-room-returns-clause-none known _ = inl (λ i e.
+  let lt : i < 64 = grind (at_bound known.args.f.now.life i e, known.ranges.f-life-length) in
+  known.loop-i.invariant i (omega (lt, known.loop-i-test.is)) e)
+
+pub process-add-in_bounds-f-life {𝓁} : process-add-in_bounds-f-life-goal {𝓁}
+process-add-in_bounds-f-life known = grind (at_bound known.args.f.old.life known.args.i known.requires.2, known.ranges.f-life-length)
+
+pub process-add-returns-clause-tree {𝓁} : process-add-returns-clause-tree-goal {𝓁}
+process-add-returns-clause-tree known =
+  let f = known.args.f.old in
+  let i = known.args.i in
+  let r = known.ranges in
+  let q = known.requires in
+  let lt : i < 64 = grind (at_bound f.life i q.2, r.f-life-length) in
+  let added : Added f known.args.f.new known.args.parent i = rw (known.end-f) (q.2, refl, refl, refl, refl, refl, q.3) in
+  tree_added f known.args.f.new known.args.parent i q.0 q.1 (grind (lt, r.f-pid-length)) (grind (lt, r.f-parent-length))
+    (grind (r.f-pid-length, r.f-life-length)) (grind (r.f-parent-length, r.f-life-length)) added
+
+pub process-disown-returns {𝓁} : process-disown-returns-goal {𝓁}
+process-disown-returns known =
+  let pl = known.ranges-loop-j.f-parent-length in
+  rw (known.end-f)
+  ( refl, refl, refl, refl
+  , λ i q e.
+      let lt : i < 64 = grind (at_bound known.loop-j.f-parent i e, pl) in
+      known.loop-j.invariant.4 i q (omega (lt, known.loop-j-test.is)) e
+  , grind (pl, known.ranges.f-parent-length) )
+
+pub process-leave-in_bounds-f-life {𝓁} : process-leave-in_bounds-f-life-goal {𝓁}
+process-leave-in_bounds-f-life known = grind (at_bound known.args.f.old.life known.args.me known.requires.1, known.ranges.f-life-length)
+
+pub process-leave-returns-clause-left {𝓁} : process-leave-returns-clause-left-goal {𝓁}
+process-leave-returns-clause-left known = let de = known.disown.ensures.value in (de.0, de.2, de.1, de.3, de.4, de.5)
+
+pub process-leave-returns-clause-tree {𝓁} : process-leave-returns-clause-tree-goal {𝓁}
+process-leave-returns-clause-tree known =
+  let de = known.disown.ensures.value in
+  tree_left known.args.f.old known.args.f.new known.args.me known.args.code known.requires.0 known.requires.1
+    (grind (known.ranges.f-parent-length, known.ranges.f-life-length)) (de.0, de.2, de.1, de.3, de.4, de.5)
+
+pub process-collect-in_bounds-f-life {𝓁} : process-collect-in_bounds-f-life-goal {𝓁}
+process-collect-in_bounds-f-life known = grind (at_bound known.args.f.old.life known.args.j known.requires.2, known.ranges.f-life-length)
+
+pub process-collect-returns-clause-tree {𝓁} : process-collect-returns-clause-tree-goal {𝓁}
+process-collect-returns-clause-tree known =
+  tree_collected known.args.f.old known.args.f.new known.args.j known.requires.0 known.requires.1 known.requires.2 known.end-f
+
+-- look: entry j is a wanted zombie, a wanted child that is alive, or neither.
+pub process-look-returns-in-Zombie-clause-done {𝓁} : process-look-returns-in-Zombie-clause-done-goal {𝓁}
+process-look-returns-in-Zombie-clause-done known i e =
+  let f = known.args.f.now in
+  let j = known.loop-j.j in
+  let pid = has_some f.pid j (grind (known.ranges.f-pid-length, known.loop-j-test.is)) in
+  let here : i ≡ j = grind (e) in
+  let life : get_elem? f.life j ≡ Some Zombie = grind (known.element-f-life.is, known.in-Zombie.is) in
+  let parent : get_elem? f.parent j ≡ Some known.args.me = grind (known.element-f-parent.is, known.if-parent-me.is) in
+  let wanted : Wanted known.args.want pid.0 = elim known.match-want.branch [
+    | inl way ↦ rw (way.in-Some.is) (grind (way.wanted-is, way.wanted.is, known.if-wanted.is, way.element-f-pid.is, pid.1))
+    | inr way ↦ rw (way.in-None.is) tt ] in
+  rw (here)
+    (pid.0, (λ z. absurd (omega (z, known.loop-j.invariant.0)), Zombie, ((life, pid.1, parent), λ z. absurd (grind (z)))), wanted, life)
+
+pub process-look-loop-j-preserved {𝓁} : process-look-loop-j-preserved-goal {𝓁}
+process-look-loop-j-preserved known =
+  let f = known.args.f.now in
+  let me = known.args.me in
+  let want = known.args.want in
+  let j = known.loop-j.j in
+  let inv = known.loop-j.invariant in
+  let pid = has_some f.pid j (grind (known.ranges.f-pid-length, known.loop-j-test.is)) in
+  let says : (known.match-want.wanted ≡ true → Wanted want pid.0) × (known.match-want.wanted ≡ false → Wanted want pid.0 → ⊥) =
+    elim known.match-want.branch [
+    | inl way ↦ rw (way.in-Some.is)
+        ( λ t. grind (t, way.wanted-is, way.wanted.is, way.element-f-pid.is, pid.1)
+        , λ n e. grind (n, e, way.wanted-is, way.wanted.is, way.element-f-pid.is, pid.1) )
+    | inr way ↦ rw (way.in-None.is) (λ _. tt, λ n _. absurd (grind (n, way.wanted-is))) ] in
+  rw (known.j.is)
+  (elim known.after-if-parent-me.branch [
+  | inl way ↦ elim way.match-life.branch [
+      | inl w ↦
+          let alive : get_elem? f.life j ≡ Some Alive = grind (way.element-f-life.is, w.in-Alive.is) in
+          rw (way.found-is, w.found-is)
+            (look_busy f me want known.loop-j.found j pid.0 inv
+              ( λ z. absurd (omega (z, inv.0)), Alive
+              , ((alive, pid.1, grind (known.element-f-parent.is, way.if-parent-me.is)), λ z. absurd (grind (z))) )
+              (says.0 way.if-wanted.is) alive)
+      | inr w ↦
+          rw (way.found-is, w.found-is)
+            (look_past f me want known.loop-j.found j inv (λ p c _. c.2.1 (grind (c.2.0.0, way.element-f-life.is, w.in-Free.is)))) ]
+  | inr way ↦
+      rw (way.found-is)
+        (look_past f me want known.loop-j.found j inv (λ p c w. elim way.not-then-parent-me.branch [
+          | inl v ↦ v.if-parent-me.is (grind (c.2.0.2, known.element-f-parent.is))
+          | inr v ↦ says.1 v.if-wanted.is (subst (λ y. Wanted want y) (grind (c.2.0.1, pid.1)) w) ])) ])
+
+pub process-look-returns-clause-none {𝓁} : process-look-returns-clause-none-goal {𝓁}
+process-look-returns-clause-none known e i p c w = elim known.loop-j.invariant.2 [
+  | inl none ↦
+      let lt : i < 64 = grind (at_bound known.args.f.now.life i c.2.0.0, known.ranges.f-life-length) in
+      none.1 i p (omega (lt, known.loop-j-test.is)) c w
+  | inr some ↦ absurd (grind (e, some.0)) ]
+
+pub process-look-returns-clause-busy {𝓁} : process-look-returns-clause-busy-goal {𝓁}
+process-look-returns-clause-busy known e = elim known.loop-j.invariant.2 [
+  | inl none ↦ absurd (grind (e, none.0))
+  | inr some ↦
+      ( some.1
+      , λ i p c w.
+          let lt : i < 64 = grind (at_bound known.args.f.now.life i c.2.0.0, known.ranges.f-life-length) in
+          known.loop-j.invariant.1 i p (omega (lt, known.loop-j-test.is)) c w ) ]
+
+-- copy_user: each step is a lemma of specs/Copy.antt.
+pub space-copy_user-returns-then-not-map_fresh-clause-local {𝓁} : space-copy_user-returns-then-not-map_fresh-clause-local-goal {𝓁}
+space-copy_user-returns-then-not-map_fresh-clause-local gen known =
+  rw (known.end-h, known.end-frames)
+    (copy_stopped (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.loop-vpn.h) (gen.H-Hal.mem known.borrow-map_fresh.new)
+      known.args.frames.old known.loop-vpn.frames known.borrow-map_fresh-in-Some.new _ known.args.src known.args.dst known.loop-vpn.vpn _ _
+      known.requires.0 known.requires.2 known.loop-vpn.invariant.2 (omega (known.loop-vpn-test.is))
+      (rw (known.translate.ensures.memory) at known.map_fresh.ensures.post)).0
+
+pub space-copy_user-returns-then-not-map_fresh-clause-source {𝓁} : space-copy_user-returns-then-not-map_fresh-clause-source-goal {𝓁}
+space-copy_user-returns-then-not-map_fresh-clause-source gen known =
+  rw (known.end-h)
+    (copy_stopped (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.loop-vpn.h) (gen.H-Hal.mem known.borrow-map_fresh.new)
+      known.args.frames.old known.loop-vpn.frames known.borrow-map_fresh-in-Some.new _ known.args.src known.args.dst known.loop-vpn.vpn _ _
+      known.requires.0 known.requires.2 known.loop-vpn.invariant.2 (omega (known.loop-vpn-test.is))
+      (rw (known.translate.ensures.memory) at known.map_fresh.ensures.post)).1
+
+pub space-copy_user-returns-else-translate-clause-source {𝓁} : space-copy_user-returns-else-translate-clause-source-goal {𝓁}
+space-copy_user-returns-else-translate-clause-source gen known =
+  rw (known.end-h, known.translate-to.ensures.memory)
+    (copy_stopped (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.loop-vpn.h) (gen.H-Hal.mem known.borrow-map_fresh.new)
+      known.args.frames.old known.loop-vpn.frames known.borrow-map_fresh-in-Some.new _ known.args.src known.args.dst known.loop-vpn.vpn _ _
+      known.requires.0 known.requires.2 known.loop-vpn.invariant.2 (omega (known.loop-vpn-test.is))
+      (rw (known.translate.ensures.memory) at known.map_fresh.ensures.post)).1
+
+pub space-copy_user-copy_page-requires {𝓁} : space-copy_user-copy_page-requires-goal {𝓁}
+space-copy_user-copy_page-requires gen known =
+  let inv = known.loop-vpn.invariant in
+  let q = known.requires in
+  let v = known.loop-vpn.vpn in
+  let lt : v < 2 ^ 26 = omega (known.loop-vpn-test.is) in
+  let low : v % 2 ^ 27 < 2 ^ 26 = omega (lt) in
+  let post = rw (known.translate.ensures.memory) at known.map_fresh.ensures.post in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let m1 = gen.H-Hal.mem known.loop-vpn.h in
+  let m2 = gen.H-Hal.mem known.borrow-map_fresh.new in
+  let f = known.in-Some.field-0 in
+  let g = known.in-Some-translate.field-0 in
+  let here : translate m1 known.args.src v ≡ Some (f.0, f.1) = grind (known.translate.ensures.mapping q.0.0.0.0, known.in-Some.is) in
+  let there : translate m2 known.args.dst v ≡ Some (g.0, g.1) =
+    grind (known.translate-to.ensures.mapping q.1.0.0.0, known.in-Some-translate.is) in
+  let fp = (apart_kept mo m1 known.args.frames.old known.loop-vpn.frames known.args.src known.args.dst q.0 q.2 inv.2.0).0.4 v f.0 f.1 here low in
+  let gp = post.0.5.4 v g.0 g.1 there low in
+  ( grind (fp.1, known.ranges-loop-vpn.frames-base), grind (gp.1, known.ranges-returned-frames.frames-base)
+  , copy_apart mo m1 m2 known.args.frames.old known.loop-vpn.frames known.borrow-map_fresh-in-Some.new
+      known.args.src known.args.dst v f.0 f.1 g.0 g.1 q.0 q.2 inv.2 lt here post.0 there
+  , grind (known.translate-to.ensures.lent, known.map_fresh.ensures.lent, known.translate.ensures.lent, inv.0) )
+
+pub space-copy_user-loop-vpn-preserved {𝓁} : space-copy_user-loop-vpn-preserved-goal {𝓁}
+space-copy_user-loop-vpn-preserved gen known =
+  let inv = known.loop-vpn.invariant in
+  let q = known.requires in
+  let v = known.loop-vpn.vpn in
+  let lt : v < 2 ^ 26 = omega (known.loop-vpn-test.is) in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let m1 = gen.H-Hal.mem known.loop-vpn.h in
+  let tr = known.translate.ensures in
+  elim known.after-match-translate.branch [
+  | inl way ↦
+      let f = way.in-Some.field-0 in
+      let g = way.in-Some-translate.field-0 in
+      let t2 = way.translate-to.ensures in
+      let ok = way.if-not-map_fresh.is in
+      let post = rw (tr.memory, ok) at way.map_fresh.ensures.post in
+      let fresh = rw (tr.memory) at (way.map_fresh.ensures.fresh ok) in
+      let here : translate m1 known.args.src v ≡ Some (f.0, f.1) = grind (tr.mapping q.0.0.0.0, way.in-Some.is) in
+      let there : translate (gen.H-Hal.mem way.borrow-map_fresh.new) known.args.dst v ≡ Some (g.0, g.1) =
+        grind (t2.mapping q.1.0.0.0, way.in-Some-translate.is) in
+      rw (way.h-is, way.frames-is, way.vpn-is, way.vpn.is)
+        ( way.copy_page.ensures.lent, omega (lt)
+        , copy_mapped mo m1 (gen.H-Hal.mem way.borrow-map_fresh.new) (gen.H-Hal.mem way.borrow-copy_page.new) known.args.frames.old
+            known.loop-vpn.frames way.borrow-map_fresh-in-Some.new _ known.args.src known.args.dst v f.0 f.1 g.0 g.1 q.0 q.2 inv.2 lt here
+            post fresh.0 there (rw (t2.memory) at way.copy_page.ensures.copied) )
+  | inr way ↦
+      let sk = way.skip-vpn.ensures in
+      let next = rw (tr.memory) at sk.next in
+      rw (way.h-is, way.frames-is, way.vpn-is, sk.memory.0, tr.memory)
+        ( grind (sk.memory.1, tr.lent, inv.0), next.1
+        , copy_skipped mo m1 known.args.frames.old known.loop-vpn.frames known.args.src known.args.dst v way.skip-vpn.result
+            q.0 q.2 inv.2 next.0 next.1 next.2 ) ]
+
+pub space-copy_user-returns-clause-source {𝓁} : space-copy_user-returns-clause-source-goal {𝓁}
+space-copy_user-returns-clause-source gen known =
+  rw (known.end-h)
+    (apart_kept (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.loop-vpn.h) known.args.frames.old known.loop-vpn.frames
+      known.args.src known.args.dst known.requires.0 known.requires.2 known.loop-vpn.invariant.2.0).1
 
 -- trap: the current task's space is a space, and the lent frame is its TrapContext page.
 pub kernel-trap-dispatch-outcome-requires {𝓁} : kernel-trap-dispatch-outcome-requires-goal {𝓁}
