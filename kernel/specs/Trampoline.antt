@@ -327,11 +327,11 @@ abbrev pub judge : Plan → List trampoline-Instr → ℕ → (State → trampol
 judge g table m p =
   bind (traced g table m 0 begin) (λ y. bind (get_elem? table m) (λ c. check (g.quiet y.sstatus && p y c) (Some true)))
 
--- Whether s is in the phase, for the state s0 at the start and the new root q.
-abbrev pub InPhase : Cpu → ℕ → ℕ → Cpu → Type 0
-InPhase s0 q zero s = (s.satp ≡ s0.satp) × (s.old ≡ None)
-InPhase s0 q (suc zero) s = (s.satp ≡ satp q) × (s.old ≡ Some s0.satp)
-InPhase s0 q (suc (suc _)) s = (s.satp ≡ satp q) × (s.old ≡ None)
+-- What `satp` and `old` are in each phase, for the satp value v0 at the start and the new root q.
+abbrev pub InPhase : ℕ → ℕ → ℕ → ℕ → Option ℕ → Type 0
+InPhase v0 q zero v old = (v ≡ v0) × (old ≡ None)
+InPhase v0 q (suc zero) v old = (v ≡ satp q) × (old ≡ Some v0)
+InPhase v0 q (suc (suc _)) v old = (v ≡ satp q) × (old ≡ None)
 
 -- What a run needs of the hart: the table lies in frame tp at `off`; the page tables p, in force at
 -- the start, and q, written to satp, both map the trampoline's page to tp; h, the one of them in
@@ -354,7 +354,7 @@ pub record Setting : Type 0 where
   pub fits : off + 4 * length table ≤ 4096
   pub placed : (n : ℕ) (c : trampoline-Instr) → get_elem? table n ≡ Some c → code (tp * 4096 + (off + 4 * n)) ≡ Some c
   pub enters : (start.pc ≡ trampoline_at + off) × (start.satp ≡ satp p) × (start.old ≡ None) × (start.user ≡ false)
-  pub at_home : (s : Cpu) → InPhase start q plan.home s → (s.satp ≡ satp h) × (s.old ≡ None)
+  pub at_home : (v : ℕ) (old : Option ℕ) → InPhase start.satp q plan.home v old → (v ≡ satp h) × (old ≡ None)
   pub base_is : den start f plan.base ≡ context_at
   pub target_is : den start f plan.target ≡ satp q
   pub still : (v : Val) → plan.quiet v ≡ true → den start f v / 2 % 2 ≡ 0
@@ -374,7 +374,7 @@ mod _ (e : Setting) where
   -- The state s is what the symbolic state y says; pc is apart.
   abbrev pub Holds : State → Cpu → Type 0
   Holds y s =
-    (s.user ≡ false) × InPhase e.start e.q y.phase s
+    (s.user ≡ false) × InPhase e.start.satp e.q y.phase s.satp s.old
     × ((j : ℕ) → 0 < j → s.x j ≡ val (y.x j))
     × ((o : ℕ) → o < 4096 → s.mem (e.f * 4096 + o) ≡ val (y.page o))
     × ((a : ℕ) → a / 4096 ≢ e.f → s.mem a ≡ e.start.mem a)
@@ -384,7 +384,7 @@ mod _ (e : Setting) where
   begins = (e.enters.3, (refl, e.enters.2), λ j _. refl, λ o _. refl, λ a _. refl, refl, refl, refl, refl)
 
   -- Before instruction n, which is c, the hart fetches c, in whichever phase.
-  pub step_at : (ph n : ℕ) (c : trampoline-Instr) (s : Cpu) → InPhase e.start e.q ph s →
+  pub step_at : (ph n : ℕ) (c : trampoline-Instr) (s : Cpu) → InPhase e.start.satp e.q ph s.satp s.old →
       ((a : ℕ) → a / 4096 ≢ e.f → s.mem a ≡ e.start.mem a) → s.user ≡ false → s.sstatus / 2 % 2 ≡ 0 →
       s.pc ≡ trampoline_at + (e.off + 4 * n) → n < length e.table → get_elem? e.table n ≡ Some c →
       step e.code s ≡ exec c (moved s)
@@ -432,7 +432,7 @@ mod _ (e : Setting) where
     let lt : o < 4096 = grind (a.0) in
     let al : o % 8 ≡ 0 = grind (a.1) in
     let ph : y.phase ≡ e.plan.home = grind (l.0) in
-    let hm = e.at_home s (subst (λ z. InPhase e.start e.q z s) ph hold.1) in
+    let hm = e.at_home s.satp s.old (subst (λ z. InPhase e.start.satp e.q z s.satp s.old) ph hold.1) in
     let base : reg s r ≡ context_at = holds_reg r y s n.0 hold ∙ ap val (same_is (y.x r) e.plan.base l.1) ∙ e.base_is in
     let va : (reg s r + o) % 2 ^ 64 ≡ 18446744073709543424 + o = rw (base) (omega (lt)) in
     let aligned : (e.f * 4096 + o) % 8 ≡ 0 = omega (al) in
@@ -466,7 +466,7 @@ mod _ (e : Setting) where
     let c = checked _ _ y' h in
     let b = both (eqb y.phase 0) (same v e.plan.target) c.0 in
     let ph : y.phase ≡ 0 = grind (b.0) in
-    let i : InPhase e.start e.q 0 s = subst (λ z. InPhase e.start e.q z s) ph hold.1 in
+    let i : InPhase e.start.satp e.q 0 s.satp s.old = subst (λ z. InPhase e.start.satp e.q z s.satp s.old) ph hold.1 in
     let new : w ≡ satp e.q = ew ∙ ap val (same_is v e.plan.target b.1) ∙ e.target_is in
     let mode : w / 2 ^ 60 ≡ 8 = rw (new) (satp_mode e.q e.small.1) in
     let s' : Cpu = record s { satp = w; old = Some s.satp } in
@@ -526,7 +526,7 @@ mod _ (e : Setting) where
   sound SfenceVma y y' s h hold =
     let k = checked _ _ y' h in
     let ph : y.phase ≡ 1 = grind (k.0) in
-    let i : InPhase e.start e.q 1 s = subst (λ z. InPhase e.start e.q z s) ph hold.1 in
+    let i : InPhase e.start.satp e.q 1 s.satp s.old = subst (λ z. InPhase e.start.satp e.q z s.satp s.old) ph hold.1 in
     let s' : Cpu = record s { old = None } in
     ( s', refl
     , subst (λ z. Holds z s') (got (record y { phase = 2 }) y' k.1)
@@ -640,7 +640,7 @@ restored_by e h pos a0 a2 spp =
   let hold = d.3 in
   let ok = each _ d.4 in
   let ph : y.phase ≡ 2 = grind (ok 1 _ refl) in
-  let i : InPhase e.start e.q 2 s = subst (λ z. InPhase e.start e.q z s) ph hold.1 in
+  let i : InPhase e.start.satp e.q 2 s.satp s.old = subst (λ z. InPhase e.start.satp e.q z s.satp s.old) ph hold.1 in
   let xs = all_from (λ j. same (y.x j) (Slot (8 * j))) 31 (ok 2 _ refl) in
   let pc = hold.7 ∙ ap (val e) (same_is y.sepc (Even (Slot 264)) (ok 3 _ refl)) in
   let status = hold.6 ∙ ap (val e) (same_is y.sstatus (Slot 256) (ok 4 _ refl)) in
@@ -674,7 +674,7 @@ filed_by e ks kh h pos f2 f0 f8 =
   let hold = d.3 in
   let ok = each _ d.4 in
   let ph : y.phase ≡ 2 = grind (ok 1 _ refl) in
-  let i : InPhase e.start e.q 2 s = subst (λ z. InPhase e.start e.q z s) ph hold.1 in
+  let i : InPhase e.start.satp e.q 2 s.satp s.old = subst (λ z. InPhase e.start.satp e.q z s.satp s.old) ph hold.1 in
   let xs = all_from (λ j. same (y.page (8 * j)) (Reg j)) 31 (ok 2 _ refl) in
   let j = jumps_is d.1 y (Slot 288) (ok 0 _ refl) in
   let slot : (o : ℕ) (v : Val) → o < 4096 → same (y.page o) v ≡ true → s.mem (e.f * 4096 + o) ≡ val e v =
@@ -721,7 +721,7 @@ restores_by table h pos = λ code k i t off s cur placed en.
     maps = λ m only. mapped s.mem m k i t cur only;
     fits = placed.0; placed = placed.1;
     enters = (en.0, en.1, en.2, en.3);
-    at_home = λ z ph. ph;
+    at_home = λ v old ph. ph;
     base_is = rw (en.5) refl;
     target_is = en.6;
     still = λ v c. calm_is s t.trap_frame v c en.4 saved.0.1 } in
@@ -750,7 +750,7 @@ saves_by table h pos = λ code k i t s cur placed tr.
     maps = λ m only. let w = mapped s.mem m k i t cur only in (w.1, w.0, w.2);
     fits = placed.0; placed = placed.1;
     enters = (tr.0, tr.1, tr.2, tr.3);
-    at_home = λ z ph. (ph.0 ∙ tr.1, ph.1);
+    at_home = λ v old ph. (ph.0 ∙ tr.1, ph.1);
     base_is = tr.4;
     target_is = saved.1;
     still = λ v c. calm_is s t.trap_frame v c tr.5.1 saved.0.1 } in
