@@ -3,25 +3,27 @@
 
 #![dialect(Rust)]
 
-use crate::config::{CLOCK_FREQ, MAX_APP, MEMORY_END, PAGE_SIZE, TICKS_PER_SEC};
+use crate::config::{CLOCK_FREQ, MEMORY_END, PAGE_SIZE, TICKS_PER_SEC};
 use crate::frame::Frames;
 use crate::hal::{Hal, Machine};
 use crate::loader::{self, Image};
 use crate::log::Message;
 use crate::page_table;
+use crate::process::{self, Family};
 use crate::sched::{self, Next, Outcome, Sched};
 use crate::space;
-use crate::syscall;
+use crate::syscall::{self, Request, FAIL};
 use crate::trap::{Cause, TrapContext};
 
-ghost { from Rattle.kernel.specs use AtTrap, Effect, Handled, Picked, Reapable, LiveUnlessExited, Resumable };
+ghost { from Rattle.kernel.specs use AtTrap, Effect, Handled, Picked, Reapable, LiveUnlessExited, Swept, Resumable, Procs, Settled, Admitted };
 ghost { from Rattle.kernel.specs.Paging use Same };
 ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, Starts, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set };
-ghost { from Rattle.kernel.specs.Syscall use Answer };
+ghost { from Rattle.kernel.specs.Syscall use Answer, Asked };
+ghost { from Rattle.kernel.specs.Process use Unused };
 
-/// A task's memory and accounting.
+/// A task's memory.
 #[derive(Clone, Copy)]
 pub struct Task {
     /// The root of its page table.
@@ -30,24 +32,36 @@ pub struct Task {
     pub trap_frame: u64,
     pub heap_bottom: u64,
     pub brk: u64,
-    /// How many times it made each system call.
-    pub calls: [u32; 500],
 }
 
+/// Entry i of `sched`, `family` and `tasks` is about the same process.
 pub struct Kernel {
     pub sched: Sched,
-    pub tasks: [Task; 32],
+    pub family: Family,
+    /// What the last trap left for `reap` to do.
+    pub request: Request,
+    pub tasks: [Task; 64],
     pub frames: Frames,
     pub kernel_root: u64,
     pub machine: Machine,
 }
 
-const NO_TASK: Task = Task { root: 0, trap_frame: 0, heap_bottom: 0, brk: 0, calls: [0; 500] };
+const NO_TASK: Task = Task { root: 0, trap_frame: 0, heap_bottom: 0, brk: 0 };
+
+/// The name of the initial process's image.
+const INITPROC: &[u8] = b"ch5b_initproc";
+
+/// The exit codes of a process that the kernel ends, i32 as their bits: -2 after a page fault or another
+/// trap that it cannot survive, -3 after an illegal instruction.
+const FAULTED: u32 = 0xffff_fffe;
+const ILLEGAL: u32 = 0xffff_fffd;
 
 impl Kernel {
     pub const EMPTY: Kernel = Kernel {
         sched: Sched::EMPTY,
-        tasks: [NO_TASK; 32],
+        family: Family::EMPTY,
+        request: Request::Nothing,
+        tasks: [NO_TASK; 64],
         frames: Frames::EMPTY,
         kernel_root: 0,
         machine: Machine {
@@ -96,16 +110,18 @@ fn arm_timer<H: Hal>(h: &mut H)
     h.set_timer(now + CLOCK_FREQ / TICKS_PER_SEC);
 }
 
-/// Builds the kernel's address space, loads every application into a task of its own and starts
-/// the first. Runs with paging off; the glue then switches to the kernel's address space. The glue
-/// calls it on `Kernel::EMPTY`, whose tasks are not live, with no TrapContext page lent (TRUST.md A3).
+/// Builds the kernel's address space and starts the initial process. Runs with paging off; the glue then
+/// switches to the kernel's address space. The glue calls it on `Kernel::EMPTY`, whose tasks are not
+/// live, with no TrapContext page lent (TRUST.md A3).
 pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     requires {
         specs.Idle k.old.sched × ((i : ℕ) → Live k.old.sched.live i → ⊥) × H-Hal.lent h.old ≡ None × UserMode m.user_sstatus
+        × Unused k.old.family × ((i : ℕ) → i < 64 → get_elem? k.old.sched.status i ≡ Some types.Exited) × k.old.request ≡ types.Nothing
     }
     ensures { Resumable k.new.sched result }
     ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None }
     ensures entry { Initial (H-Hal.mem h.new) k.new × Entry (H-Hal.mem h.new) k.new }
+    ensures procs { Procs k.new × k.new.request ≡ types.Nothing }
 {
     Message::new().text(b"[kernel] Hello, world!").send(h);
     k.machine = m;
@@ -114,46 +130,49 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
         Some(root) => k.kernel_root = root,
         None => panic!("no memory for the kernel's page table"),
     }
-    let count = h.app_count();
-    let mut i: usize = 0;
-    while i < count && i < MAX_APP {
-        load_task(k, h, i);
-        i += 1;
+    let Some(data) = loader::find(h, INITPROC) else {
+        panic!("no image for the initial process");
+    };
+    if !load_task(k, h, 0, data, m.user_sstatus) {
+        panic!("cannot load the initial process");
     }
-    Message::new().text(b"[kernel] loaded applications: ").hex(i as u64).send(h);
+    process::plant(&mut k.family);
     arm_timer(h);
     sched::start(&mut k.sched)
 }
 
-/// Loads application `i` into task `i` and marks it ready, or reports why it could not.
-fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize)
+/// Loads the ELF image `data` into entry `i`, whose task then is ready and enters user mode with
+/// `sstatus`. If the image cannot be loaded, every task is as it was.
+fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: u64) -> bool
     requires {
-        i < 32 × specs.Idle k.old.sched × Inv (H-Hal.mem h.old) k.old × (Live k.old.sched.live i → ⊥)
-        × H-Hal.lent h.old ≡ None × Initial (H-Hal.mem h.old) k.old
+        i < 64 × Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × UserMode sstatus
     }
-    ensures { specs.Idle k.new.sched }
-    ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None }
-    ensures initial { Initial (H-Hal.mem h.new) k.new × k.new.machine ≡ k.old.machine × k.new.kernel_root ≡ k.old.kernel_root }
+    ensures sched {
+        (result ≡ true → Admitted k.old.sched k.new.sched i) × (result ≡ false → k.new.sched ≡ k.old.sched)
+        × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
+    }
+    ensures isolated {
+        Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.kernel_root ≡ k.old.kernel_root
+        × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
+    }
+    ensures entry { Entry (H-Hal.mem h.new) k.new }
+    ensures others {
+        (j : ℕ) (u : TaskState) → (j ≢ i ⊎ result ≡ false) → Live k.old.sched.live j → get_elem? k.old.tasks j ≡ Some u →
+            get_elem? k.new.tasks j ≡ Some u × Untouched (H-Hal.mem h.old) k.old.frames (H-Hal.mem h.new) u.root
+    }
     ensures start {
-        Live k.new.sched.live i → (t : TaskState) → get_elem? k.new.tasks i ≡ Some t →
-            (entry : ℕ) × Starts (H-Hal.mem h.new) t.trap_frame entry t.heap_bottom
+        result ≡ true → (t : TaskState) → get_elem? k.new.tasks i ≡ Some t →
+            Saved (Is sstatus) (H-Hal.mem h.new) k.new.kernel_root k.new.machine.kernel_stack_top k.new.machine.trap_handler t.trap_frame
+            × Starts (H-Hal.mem h.new) t.trap_frame (specs.elf.le data.now 24 8) t.heap_bottom
     }
-    ensures others { (j : ℕ) → j ≢ i → get_elem? k.new.sched.live j ≡ get_elem? k.old.sched.live j }
 {
-    let data = h.app(i);
     let Some(image) = loader::load(h, &mut k.frames, data, &k.machine) else {
-        Message::new().text(b"[kernel] cannot load application ").hex(i as u64).send(h);
-        return;
+        return false;
     };
-    k.tasks[i] = Task {
-        root: image.root,
-        trap_frame: image.trap_frame,
-        heap_bottom: image.stack_top,
-        brk: image.stack_top,
-        calls: [0; 500],
-    };
-    enter(h, &image, k.machine.user_sstatus, k.kernel_root, &k.machine);
+    k.tasks[i] = Task { root: image.root, trap_frame: image.trap_frame, heap_bottom: image.stack_top, brk: image.stack_top };
+    enter(h, &image, sstatus, k.kernel_root, &k.machine);
     sched::admit(&mut k.sched, i);
+    true
 }
 
 /// Fills the TrapContext page of a loaded image, so that the task starts at the image's entry point on
@@ -184,14 +203,14 @@ fn enter<H: Hal>(h: &mut H, image: &Image, sstatus: u64, kernel_root: u64, m: &M
 /// frees the old one. It builds the new space first, so if that fails, the task and every other are as
 /// they were. No page is lent: the caller is `reap`, after the trap that asked has returned, since the
 /// old space holds the TrapContext page that the trap borrows. The page's sstatus carries over.
-pub fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> bool
+fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> bool
     requires {
         Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × Live k.old.sched.live i × H-Hal.lent h.old ≡ None
     }
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.sched ≡ k.old.sched
         × k.new.kernel_root ≡ k.old.kernel_root × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
-        × k.new.machine ≡ k.old.machine
+        × k.new.machine ≡ k.old.machine × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
     }
     ensures entry { Entry (H-Hal.mem h.new) k.new }
     ensures others {
@@ -209,26 +228,27 @@ pub fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) ->
         return false;
     };
     page_table::destroy(h, &mut k.frames, old.root);
-    k.tasks[i] = Task {
-        root: image.root,
-        trap_frame: image.trap_frame,
-        heap_bottom: image.stack_top,
-        brk: image.stack_top,
-        calls: [0; 500],
-    };
+    k.tasks[i] = Task { root: image.root, trap_frame: image.trap_frame, heap_bottom: image.stack_top, brk: image.stack_top };
     enter(h, &image, sstatus, k.kernel_root, &k.machine);
     true
 }
 
 /// Handles a trap of the current task, whose TrapContext page `ctx` the glue lends in place, and
-/// names the task to run next. An exited task's memory is freed by `reap`, after this returns.
+/// names the task to run next. An exited task's memory is freed by `reap`, after this returns, and
+/// `reap` carries out what fork, exec and spawn ask.
 /// The HAL's `lent` frame is that page, so no access through the HAL reaches it while `ctx` lives.
 /// The glue gives the invariant and the lent frame (TRUST.md A3), and relies on `ctx`'s kernel fields.
 pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cause, stval: u64) -> Next
     requires {
         AtTrap k.old.sched × Inv (H-Hal.mem h.old) k.old × LentCurrent (H-Hal.lent h.old) k.old × Entry (H-Hal.mem h.old) k.old
+        × Procs k.old × k.old.request ≡ types.Nothing
     }
     ensures { Handled k.old.sched k.new.sched result }
+    ensures procs { Procs k.new }
+    ensures request {
+        (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Asked id types.Nothing k.new.request)
+        × (cause ≢ types.UserEcall → k.new.request ≡ types.Nothing) × (k.new.request ≢ types.Nothing → AtTrap k.new.sched)
+    }
     ensures fate {
         (cause ≡ types.Timer → Effect k.old.sched k.new.sched types.Yield)
         × (cause ≢ types.Timer → cause ≢ types.UserEcall → Effect k.old.sched k.new.sched types.Exit)
@@ -256,12 +276,12 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     ensures answer {
         cause ≡ types.UserEcall → (t t' : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
         get_elem? k.new.tasks k.old.sched.current ≡ Some t' →
-        (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
-            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+        (id a0 a1 a2 pid : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
+            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? k.old.family.pid k.old.sched.current ≡ Some pid →
             (id ≡ 124 → ctx.new.x ≡ set ctx.old.x 10 0)
             × (id ≢ 93 → id ≢ 124 →
                  (r : ℕ) × (ctx.new.x ≡ set ctx.old.x 10 r)
-                 × Answer (H-Hal.mem h.old) (H-Hal.mem h.new) (H-Hal.clock h.old) t t' id a0 a1 a2 r)
+                 × Answer (H-Hal.mem h.old) (H-Hal.mem h.new) (H-Hal.clock h.old) pid t t' id a0 a1 a2 r)
     }
     ensures entry {
         (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
@@ -271,8 +291,16 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     }
 {
     let current = k.sched.current;
+    // What the process exits with, if this trap ends it: exit's argument, or the kernel's reason.
+    let code = match cause {
+        Cause::UserEcall => ctx.x[10] as u32,
+        Cause::IllegalInstruction => ILLEGAL,
+        _ => FAULTED,
+    };
     let outcome = match cause {
-        Cause::UserEcall => syscall::dispatch(h, &mut k.frames, &mut k.tasks[current], ctx),
+        Cause::UserEcall => {
+            syscall::dispatch(h, &mut k.frames, &mut k.tasks[current], &mut k.family, current, &mut k.request, ctx)
+        }
         Cause::Timer => {
             arm_timer(h);
             Outcome::Yield
@@ -296,33 +324,123 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
             Outcome::Exit
         }
     };
-    let next = sched::switch(&mut k.sched, outcome);
-    if let Next::Shutdown = next {
-        Message::new().text(b"[kernel] All applications completed! Frames in use: ").hex(k.frames.in_use()).send(h);
+    if let Outcome::Exit = outcome {
+        process::leave(&mut k.family, current, code);
     }
-    next
+    sched::switch(&mut k.sched, outcome)
 }
 
-/// Frees the memory of the task that exited in the last trap, now that no borrow of its
-/// TrapContext page is left, so no page is lent. `next` is what that trap returned. The glue gives
-/// these premises (TRUST.md A3).
+/// Finishes the last trap, now that no borrow of the task's TrapContext page is left, so no page is lent.
+/// It frees the memory of the task that exited, or carries out the fork, exec or spawn that the current
+/// task asked for, which it then resumes with the answer in a0. `next` is what that trap returned. The
+/// glue gives these premises (TRUST.md A3).
 pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     ghost next: { types.sched-Next }
     requires {
         Picked k.old.sched next × LiveUnlessExited k.old.sched × Reapable k.old.sched × Inv (H-Hal.mem h.old) k.old
-        × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old
+        × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old × Swept k.old.sched × Procs k.old
+        × (k.old.request ≢ types.Nothing → AtTrap k.old.sched)
     }
     ensures { Resumable k.new.sched next }
-    ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old }
+    ensures memory { k.old.request ≡ types.Nothing → H-Hal.mem h.new ≡ H-Hal.mem h.old }
     ensures entry { Entry (H-Hal.mem h.new) k.new }
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ H-Hal.lent h.old
         × k.new.kernel_root ≡ k.old.kernel_root × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
         × k.new.machine ≡ k.old.machine
     }
+    ensures procs { Procs k.new × k.new.request ≡ types.Nothing }
 {
     if let Some(task) = sched::reap(&mut k.sched) {
         page_table::destroy(h, &mut k.frames, k.tasks[task].root);
         k.tasks[task] = NO_TASK;
+        if task == 0 {
+            Message::new().text(b"[kernel] the initial process exited; frames in use: ").hex(k.frames.in_use()).send(h);
+        }
     }
+    let request = k.request;
+    k.request = Request::Nothing;
+    let result = match request {
+        Request::Nothing => return,
+        Request::Fork => fork(k, h),
+        Request::Exec => exec(k, h),
+        Request::Spawn => spawn(k, h),
+    };
+    let context = k.tasks[k.sched.current].trap_frame;
+    h.write_u64(context * PAGE_SIZE + 80, result);
+}
+
+/// The image that the current process names by the user address in its a0.
+fn named<H: Hal>(k: &Kernel, h: &mut H) -> Option<&'static [u8]>
+    requires { Settled (H-Hal.mem h.old) k.now × H-Hal.lent h.old ≡ None }
+    ensures { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None }
+{
+    let task = k.tasks[k.sched.current];
+    let va = h.read_u64(task.trap_frame * PAGE_SIZE + 80);
+    let mut name = [0u8; 64];
+    let length = space::read_name(h, task.root, va, &mut name)?;
+    loader::find(h, &name[..length])
+}
+
+/// fork: adds a child whose space is a copy of the current process's, and returns its pid. The child
+/// resumes where its parent does, with 0 in a0.
+fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
+    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
+    ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
+    ensures kept {
+        k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
+        × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
+    }
+{
+    let me = k.sched.current;
+    let Some(i) = process::room(&k.family) else {
+        return FAIL;
+    };
+    let parent = k.tasks[me];
+    let Some((root, trap_frame)) = loader::fork(h, &mut k.frames, parent.root, parent.trap_frame, &k.machine) else {
+        return FAIL;
+    };
+    h.write_u64(trap_frame * PAGE_SIZE + 80, 0);
+    k.tasks[i] = Task { root, trap_frame, heap_bottom: parent.heap_bottom, brk: parent.brk };
+    sched::admit(&mut k.sched, i);
+    process::add(&mut k.family, me, i)
+}
+
+/// spawn: adds a child that starts the image that the current process names, and returns its pid.
+fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
+    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
+    ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
+    ensures kept {
+        k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
+        × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
+    }
+{
+    let me = k.sched.current;
+    let Some(i) = process::room(&k.family) else {
+        return FAIL;
+    };
+    let Some(data) = named(k, h) else {
+        return FAIL;
+    };
+    let sstatus = h.read_u64(k.tasks[me].trap_frame * PAGE_SIZE + 256);
+    if !load_task(k, h, i, data, sstatus) {
+        return FAIL;
+    }
+    process::add(&mut k.family, me, i)
+}
+
+/// exec: the current process starts the image that it names, in a space of its own. Returns 0, the a0
+/// that the image starts with.
+fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
+    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
+    ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
+    ensures kept {
+        k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
+        × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
+    }
+{
+    let Some(data) = named(k, h) else {
+        return FAIL;
+    };
+    if replace_task(k, h, k.sched.current, data) { 0 } else { FAIL }
 }

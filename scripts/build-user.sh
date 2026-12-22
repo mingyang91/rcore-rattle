@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Build the ch4 user tests and their checker from the reference repositories, at pinned commits.
+# Build the ch5 user tests and their checker from the reference repositories, at pinned commits.
 #
 # Usage: scripts/build-user.sh WORKDIR
 #
 # WORKDIR/user and WORKDIR/checker are clones of the two repositories; the script clones them if
 # they are missing and checks out the pinned commits. It then builds the tests offline, with the
 # crates and Cargo.lock that the checker ships, and leaves:
-#   WORKDIR/elf/NAME.elf   the ch2, ch3 and ch4 tests (what the checker's `make test CHAPTER=4` runs)
-#   WORKDIR/check/         the checker's patterns, with ch4.py the one for this chapter
+#   WORKDIR/elf/NAME.elf   the ch2 to ch5 tests (what the checker's `make test CHAPTER=5` builds)
+#   WORKDIR/check/         the checker's patterns, with ch5b.py and ch5.py the ones for this chapter
 # As the checker does, every "OK" and "passed" in the tests and patterns gets a random suffix, so
 # that a kernel cannot print them itself.
 set -euo pipefail
@@ -46,7 +46,7 @@ find "$build/src/bin" "$work/check" -type f \( -name '*.rs' -o -name '*.py' \) \
 
 (cd "$build" && cargo "+$TOOLCHAIN" build --quiet --release --offline)
 
-for source in "$build"/src/bin/ch[234]*.rs; do
+for source in "$build"/src/bin/ch[2345]*.rs; do
   name=$(basename "$source" .rs)
   cp "$build/target/$TARGET/release/$name" "$work/elf/$name.elf"
 done

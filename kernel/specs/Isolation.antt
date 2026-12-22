@@ -5,13 +5,13 @@
 -- free frame belongs to no task. `boot` makes the invariant hold, and `trap` and `reap` keep it.
 
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, false, length, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, set
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, at_bound, at_set, at_set_other, at_set_same
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym
 from Rattle.kernel.types use frame-Frames, kernel-Task, kernel-Kernel, hal-Machine
-from Rattle.kernel.specs.Paging use taken, translate, IsTable, Good, Same, Unread, unread_by, slot, satp
+from Rattle.kernel.specs.Paging use taken, translate, IsTable, Good, Same, Unread, unread_by, slot, satp, store
 from Rattle.kernel.specs.Space use
     InPool, Owned, Space, Lent, Step, Fresh, FreedOwned, bool_split, owned_taken, pool_move, pool_back,
     owned_pool, kept_by, good_kept, space_kept, space_unread, local_data, lent_none, HighKernel, high_kernel_kept,
@@ -519,3 +519,43 @@ replaced m0 m1 m2 fo f1 f2 kr mc i live tasks t t' iso all li ti fr home only fr
         λ a own. owned_taken m0 fo u.root (a / 4096) (iso.2 j u lj uj).0.0 own in
       ( λ b. grind (un2.0 b, un1.0 b)
       , λ a own. grind (wrote a (λ e. grind (e, own_taken a own, free)), un1.1 a own) ) )
+
+-- load_task and fork: the space built from m0 to m1 becomes the task t' of entry i, whose page is then
+-- filled, which gives m2. The invariant and every live task's saved fields hold, and the kernel's tree
+-- and every other live task are as they were. Entry i had no task: the callers take one whose process
+-- is free, and such an entry has no memory either (`Swept`).
+abbrev pub Joined : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → hal-Machine → ℕ → List Bool → List kernel-Task → kernel-Task → Type 0
+Joined m0 fo m2 f1 kr mc i live tasks t' =
+  Isolated m2 f1 kr mc (set live i true) (set tasks i t') × Same m0 m2 kr
+  × AllSaved UserMode m2 kr mc.kernel_stack_top mc.trap_handler (set live i true) (set tasks i t')
+  × ((j : ℕ) (u : kernel-Task) → j ≢ i → Live live j → get_elem? tasks j ≡ Some u → Untouched m0 fo m2 u.root)
+
+pub joined : (m0 m1 m2 : ℕ → ℕ) (fo f1 : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool)
+    (tasks : List kernel-Task) (t' : kernel-Task) → i < length live → i < length tasks → Isolated m0 fo kr mc live tasks →
+    AllSaved UserMode m0 kr mc.kernel_stack_top mc.trap_handler live tasks → Fresh m0 fo m1 f1 → Home m1 f1 mc t' →
+    ((f : ℕ) → Owned m1 f1 t'.root f → taken fo f ≡ false) → ((a : ℕ) → a / 4096 ≢ t'.trap_frame → m2 a ≡ m1 a) →
+    Saved UserMode m2 kr mc.kernel_stack_top mc.trap_handler t'.trap_frame → Joined m0 fo m2 f1 kr mc i live tasks t'
+joined m0 m1 m2 fo f1 kr mc i live tasks t' bl bt iso all fr home only wrote cur =
+  let ad = iso_admit m0 m1 fo f1 kr mc i live tasks t' iso fr home only in
+  let w = trap_write m1 m2 f1 kr mc i (set live i true) (set tasks i t') t' ad (at_set_same live i true bl) (at_set_same tasks i t' bt) wrote in
+  let free : taken fo t'.trap_frame ≡ false = only t'.trap_frame (inr (4503599627370494, 3, home.1, home.2)) in
+  ( w.0
+  , λ b. grind (w.1 b, (fresh_unread m0 m1 fo f1 kr iso.0 fr).2 b)
+  , saved_admit UserMode m0 m1 m2 fo kr mc mc.kernel_stack_top mc.trap_handler i live tasks t' iso
+      (saved_fresh UserMode m0 m1 fo f1 kr mc mc.kernel_stack_top mc.trap_handler live tasks iso all fr) free wrote cur
+  , λ j u ne lj uj.
+      let un1 = fresh_untouched m0 m1 fo f1 kr mc live tasks j u iso fr lj uj in
+      let un2 = w.2 j u ne (live_set live i j lj) (grind (at_set_other tasks i j t' ne, uj)) in
+      let own_taken : (a : ℕ) → Owned m0 fo u.root (a / 4096) → taken fo (a / 4096) ≡ true =
+        λ a own. owned_taken m0 fo u.root (a / 4096) (iso.2 j u lj uj).0.0 own in
+      ( λ b. grind (un2.0 b, un1.0 b)
+      , λ a own. grind (wrote a (λ e. grind (e, own_taken a own, free)), un1.1 a own) ) )
+
+-- reap: writing a0, at offset 80 of the live task i's page, keeps every task's saved fields.
+pub saved_answer : (m : ℕ → ℕ) (fr : frame-Frames) (kr : ℕ) (mc : hal-Machine) (ks kh i r : ℕ) (live : List Bool) (tasks : List kernel-Task)
+    (t : kernel-Task) → Isolated m fr kr mc live tasks → Live live i → get_elem? tasks i ≡ Some t →
+    AllSaved UserMode m kr ks kh live tasks → AllSaved UserMode (store m (t.trap_frame * 4096 + 80) r) kr ks kh live tasks
+saved_answer m fr kr mc ks kh i r live tasks t iso li ti all = λ j u lj uj.
+  let s = all j u lj uj in
+  let apart : (o : ℕ) → 256 ≤ o → o < 4096 → u.trap_frame * 4096 + o ≢ t.trap_frame * 4096 + 80 = λ o lo hi e. absurd (omega (e, lo, hi)) in
+  ( grind (apart 256 omega omega, s.0), grind (apart 272 omega omega, s.1), grind (apart 280 omega omega, s.2), grind (apart 288 omega omega, s.3) )

@@ -14,6 +14,7 @@ use crate::space;
 ghost { from Rattle.kernel.types use loader-Image as Loaded, elf-Segment as Loadable };
 ghost { from Rattle.kernel.specs.Paging use translate, taken };
 ghost { from Rattle.kernel.specs.Space use Space, Local, Fresh, Owned, InPool, LowWrites, High, HighKernel, Outwith, Copied, Kept };
+ghost { from Rattle.kernel.specs.Copy use Forked };
 
 /// The page of the TrapContext, TRAP_CONTEXT_BASE / 4096.
 const TRAP_PAGE: u64 = TRAP_CONTEXT_BASE / PAGE_SIZE;
@@ -52,6 +53,48 @@ pub fn load<H: Hal>(h: &mut H, frames: &mut Frames, data: &[u8], m: &Machine) ->
     if let Some((stack_top, trap_frame)) = fill(h, frames, root, data, m) {
         if frames.owns(trap_frame) {
             return Some(Image { root, entry, stack_top, trap_frame });
+        }
+    }
+    page_table::destroy(h, frames, root);
+    None
+}
+
+/// The ELF image of the application `name`. The glue links each application as two blobs, its name and
+/// then its image.
+pub fn find<H: Hal>(h: &H, name: &[u8]) -> Option<&'static [u8]> {
+    let count = h.app_count() / 2;
+    let mut i: usize = 0;
+    while i < count {
+        if h.app(2 * i) == name {
+            return Some(h.app(2 * i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// fork: builds a copy of the space `parent`, whose TrapContext page is the frame `context`: the
+/// trampoline, the user memory and the TrapContext page, in frames of its own. Returns the copy's root
+/// and its TrapContext page's frame. On failure the copy is freed. The parent is left as it is.
+pub fn fork<H: Hal>(h: &mut H, frames: &mut Frames, parent: u64, context: u64, m: &Machine) -> Option<(u64, u64)>
+    requires {
+        Space (H-Hal.mem h.old) frames.old parent × H-Hal.lent h.old ≡ None
+        × translate (H-Hal.mem h.old) parent 4503599627370494 ≡ Some (context, 3) × InPool frames.old context
+    }
+    ensures lent { H-Hal.lent h.new ≡ None }
+    ensures fresh { Fresh (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new }
+    ensures copied {
+        (r tf : ℕ) → result ≡ Some (r, tf) → Forked (H-Hal.mem h.old) frames.old parent context (H-Hal.mem h.new) frames.new r tf m.now
+    }
+{
+    let root = page_table::new_root(h, frames)?;
+    if space::map_trampoline(h, frames, root, m)
+        && space::copy_user(h, frames, parent, root)
+        && space::map_fresh(h, frames, root, TRAP_PAGE, space::floor(TRAMPOLINE), R + W)
+    {
+        if let Some((frame, _)) = page_table::translate(h, root, TRAP_PAGE) {
+            space::copy_page(h, context, frame);
+            return Some((root, frame));
         }
     }
     page_table::destroy(h, frames, root);

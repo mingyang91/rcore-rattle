@@ -6,7 +6,7 @@ from std.Logic use inl, inr
 from std.Path use refl
 from Rattle.kernel.types use
     sched-Sched, sched-Status, Ready, Running, Exited, sched-Next, Run, Shutdown,
-    sched-Outcome, Resume, Yield, Exit
+    sched-Outcome, Resume, Yield, Exit, kernel-Kernel, Alive
 
 -- Paging: physical memory, the frame allocator and Sv39 page tables.
 pub mod Paging
@@ -44,6 +44,9 @@ pub use Rattle.kernel.specs.Trampoline as trampoline
 pub mod Mistakes
 pub use Rattle.kernel.specs.Mistakes as mistakes
 
+from Rattle.kernel.specs.Isolation use Inv, Entry
+from Rattle.kernel.specs.Process use Tree
+
 -- fmt: ASCII '0' to '9', then 'a' to 'f'.
 abbrev pub hex_char : ℕ → ℕ
 hex_char d = cond (ltb d 10) (48 + d) (97 + (d - 10))
@@ -54,55 +57,78 @@ hex_digit value j = hex_char (value / 2 ^ (60 - 4 * j) % 16)
 
 -- sched: every task that has not exited still has its memory.
 abbrev pub LiveUnlessExited : sched-Sched → Type 0
-LiveUnlessExited s = (i : ℕ) → i < 32 → get_elem? s.status i ≢ Some Exited → get_elem? s.live i ≡ Some true
+LiveUnlessExited s = (i : ℕ) → i < 64 → get_elem? s.status i ≢ Some Exited → get_elem? s.live i ≡ Some true
+
+-- sched: an entry whose task has exited, or that never had one, has no memory, unless that memory waits
+-- to be freed. So a new task never takes the place of memory that is still allocated.
+abbrev pub Swept : sched-Sched → Type 0
+Swept s = (i : ℕ) → i < 64 → get_elem? s.status i ≡ Some Exited → get_elem? s.live i ≡ Some true → s.reaping ≡ Some i
 
 -- sched: before the first task runs, no task runs and no memory waits to be freed.
 abbrev pub Idle : sched-Sched → Type 0
 Idle s =
-  ((i : ℕ) → i < 32 → get_elem? s.status i ≢ Some Running)
+  ((i : ℕ) → i < 64 → get_elem? s.status i ≢ Some Running)
   × LiveUnlessExited s
   × s.reaping ≡ None
+  × Swept s
 
--- sched: as the glue enters a trap of the current task, it alone runs, and no memory waits.
+-- sched: as the glue enters a trap of the current task, it alone runs, no memory waits, and the initial
+-- process, task 0, has not exited.
 abbrev pub AtTrap : sched-Sched → Type 0
 AtTrap s =
-  s.current < 32
+  s.current < 64
   × get_elem? s.status s.current ≡ Some Running
-  × ((i : ℕ) → i < 32 → i ≢ s.current → get_elem? s.status i ≢ Some Running)
+  × ((i : ℕ) → i < 64 → i ≢ s.current → get_elem? s.status i ≢ Some Running)
   × LiveUnlessExited s
   × s.reaping ≡ None
+  × Swept s
+  × get_elem? s.status 0 ≢ Some Exited
 
 -- sched: the memory that waits to be freed, if any, is an exited task's and is still allocated.
 abbrev pub Reapable : sched-Sched → Type 0
 Reapable s = elim s.reaping [
-  | Some gone ↦ gone < 32 × get_elem? s.status gone ≡ Some Exited × get_elem? s.live gone ≡ Some true
+  | Some gone ↦ gone < 64 × get_elem? s.status gone ≡ Some Exited × get_elem? s.live gone ≡ Some true
   | None ↦ ⊤ ]
 
-abbrev pub AllExited : sched-Sched → Type 0
-AllExited s = (i : ℕ) → i < 32 → get_elem? s.status i ≡ Some Exited
-
--- sched: an exited task stays exited, so it is never picked again.
+-- sched: a trap makes no exited task run again; only `admit` puts a new task in its entry.
 abbrev pub StaysExited : sched-Sched → sched-Sched → Type 0
 StaysExited old new = (i : ℕ) → get_elem? old.status i ≡ Some Exited → get_elem? new.status i ≡ Some Exited
 
--- sched: the task to run next runs alone; or no task is left.
+-- sched: but for the task that trapped, a trap ends no task.
+abbrev pub OthersStay : sched-Sched → sched-Sched → Type 0
+OthersStay old new = (i : ℕ) → i < 64 → i ≢ old.current → get_elem? old.status i ≢ Some Exited → get_elem? new.status i ≢ Some Exited
+
+abbrev pub SameExited : sched-Sched → sched-Sched → Type 0
+SameExited old new = (i : ℕ) → i < 64 →
+  (get_elem? old.status i ≡ Some Exited → get_elem? new.status i ≡ Some Exited)
+  × (get_elem? new.status i ≡ Some Exited → get_elem? old.status i ≡ Some Exited)
+
+-- sched: a new task in entry i is ready and has its memory.
+abbrev pub Admitted : sched-Sched → sched-Sched → ℕ → Type 0
+Admitted old new i =
+  (new.status ≡ set old.status i Ready) × (new.live ≡ set old.live i true) × (new.current ≡ old.current)
+  × (new.reaping ≡ old.reaping)
+
+-- sched: the task to run next runs alone, and the initial process has not exited; or it has, and then
+-- the kernel shuts down.
 abbrev pub Picked : sched-Sched → sched-Next → Type 0
 Picked s (Run n) =
-  n < 32 × s.current ≡ n
+  n < 64 × s.current ≡ n
   × get_elem? s.status n ≡ Some Running
-  × ((i : ℕ) → i < 32 → i ≢ n → get_elem? s.status i ≢ Some Running)
-Picked s Shutdown = AllExited s
+  × ((i : ℕ) → i < 64 → i ≢ n → get_elem? s.status i ≢ Some Running)
+  × get_elem? s.status 0 ≢ Some Exited
+Picked s Shutdown = get_elem? s.status 0 ≡ Some Exited
 
 -- sched: n is the first ready task after `from` in round-robin order, d steps on; `from` comes last,
 -- after a full round, and then every other task was found not ready.
 abbrev pub FirstReady : List sched-Status → ℕ → ℕ → Type 0
 FirstReady st from n =
-  (d : ℕ) × (1 ≤ d) × (d ≤ 32) × (n ≡ (from + d) % 32) × (d < 32 → get_elem? st n ≡ Some Ready)
-  × ((s : ℕ) → 1 ≤ s → s < d → get_elem? st ((from + s) % 32) ≢ Some Ready)
+  (d : ℕ) × (1 ≤ d) × (d ≤ 64) × (n ≡ (from + d) % 64) × (d < 64 → get_elem? st n ≡ Some Ready)
+  × ((s : ℕ) → 1 ≤ s → s < d → get_elem? st ((from + s) % 64) ≢ Some Ready)
 
 -- sched: what the outcome does to the task that trapped. A task that yields or exits hands over to
--- the first task that was ready after it. If none was, a task that yields runs on, and after an exit
--- no task is left (`Picked`).
+-- the first task that was ready after it. If none was, a task that yields runs on. After the exit of the
+-- initial process none runs (`Picked`), and after another's one does, since the initial one is ready.
 abbrev pub Effect : sched-Sched → sched-Sched → sched-Outcome → Type 0
 Effect old new Resume = new ≡ old
 Effect old new Yield =
@@ -110,7 +136,7 @@ Effect old new Yield =
   × FirstReady old.status old.current new.current
 Effect old new Exit =
   (get_elem? new.status old.current ≡ Some Exited) × (new.reaping ≡ Some old.current)
-  × ((i : ℕ) → i < 32 → get_elem? old.status i ≡ Some Ready → FirstReady old.status old.current new.current)
+  × (old.current ≢ 0 → FirstReady old.status old.current new.current)
 
 -- sched: after a trap, before its exited task's memory is freed.
 abbrev pub Handled : sched-Sched → sched-Sched → sched-Next → Type 0
@@ -120,6 +146,8 @@ Handled old new next =
   × LiveUnlessExited new
   × Reapable new
   × Picked new next
+  × Swept new
+  × OthersStay old new
 
 abbrev pub Switched : sched-Sched → sched-Sched → sched-Outcome → sched-Next → Type 0
 Switched old new outcome next = Effect old new outcome × Handled old new next
@@ -137,7 +165,7 @@ Reaped old new =
 -- sched: the state in which the glue may run the task that `next` names, or shut down.
 abbrev pub Resumable : sched-Sched → sched-Next → Type 0
 Resumable s (Run n) = AtTrap s × s.current ≡ n
-Resumable s Shutdown = AllExited s
+Resumable s Shutdown = get_elem? s.status 0 ≡ Some Exited
 
 -- sched: the task that the glue resumes has its memory.
 pub resumable_live : (s : sched-Sched) (n : ℕ) → Resumable s (Run n) → get_elem? s.live n ≡ Some true
@@ -159,3 +187,13 @@ exited_unless st i below not_ready not_running =
     | inl running ↦ absurd (not_running (grind (found, running)))
     | inr exited ↦ grind (found, exited) ] ]
 
+-- The process table and the scheduler agree: a process is alive exactly if its task has not exited.
+abbrev pub Procs : kernel-Kernel → Type 0
+Procs k = Tree k.family
+  × ((i : ℕ) → i < 64 →
+       (get_elem? k.family.life i ≡ Some Alive → get_elem? k.sched.status i ≢ Some Exited)
+       × (get_elem? k.sched.status i ≢ Some Exited → get_elem? k.family.life i ≡ Some Alive))
+
+-- What holds between two traps, when no page is lent.
+abbrev pub Settled : (ℕ → ℕ) → kernel-Kernel → Type 0
+Settled mem k = AtTrap k.sched × Inv mem k × Entry mem k × Procs k

@@ -1,33 +1,51 @@
-//! The system calls of ch4. Each works on the calling task's memory and its TrapContext page.
+//! The system calls of ch5. Each works on the calling process: its memory, its TrapContext page and its
+//! records in the process table.
 
 #![dialect(Rust)]
 
-use crate::config::{CLOCK_FREQ, MAX_SYSCALL};
+use crate::config::CLOCK_FREQ;
 use crate::frame::Frames;
 use crate::hal::Hal;
 use crate::kernel::Task;
-use crate::page_table::PERM_R as R;
+use crate::process::{self, Family, Waited};
 use crate::sched::Outcome;
 use crate::space;
 use crate::trap::TrapContext;
 
 ghost { from Rattle.kernel.types use frame-Frames as Allocator };
 ghost { from Rattle.kernel.specs.Space use Space, Lent, Step, TimeVal, OnlyBytes };
-ghost { from Rattle.kernel.specs.Syscall use Answer, Traced, Sbrk };
+ghost { from Rattle.kernel.specs.Process use Tree, Reclaimed };
+ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Sbrk };
 ghost { from native.List use get_elem?, set };
 
 pub const SYSCALL_WRITE: u64 = 64;
 pub const SYSCALL_EXIT: u64 = 93;
 pub const SYSCALL_YIELD: u64 = 124;
+pub const SYSCALL_SET_PRIORITY: u64 = 140;
 pub const SYSCALL_GET_TIME: u64 = 169;
+pub const SYSCALL_GETPID: u64 = 172;
 pub const SYSCALL_SBRK: u64 = 214;
 pub const SYSCALL_MUNMAP: u64 = 215;
+pub const SYSCALL_FORK: u64 = 220;
+pub const SYSCALL_EXEC: u64 = 221;
 pub const SYSCALL_MMAP: u64 = 222;
-pub const SYSCALL_TRACE: u64 = 410;
+pub const SYSCALL_WAITPID: u64 = 260;
+pub const SYSCALL_SPAWN: u64 = 400;
 
 const FD_STDOUT: u64 = 1;
 /// -1 as a register value.
-const FAIL: u64 = u64::MAX;
+pub const FAIL: u64 = u64::MAX;
+/// -2: a child that `waitpid` may wait for still runs, so the caller tries again.
+const AGAIN: u64 = u64::MAX - 1;
+
+/// What a system call leaves for `reap` to do, once the trap has returned and no page is lent.
+#[derive(Clone, Copy)]
+pub enum Request {
+    Nothing,
+    Fork,
+    Exec,
+    Spawn,
+}
 
 fn status(ok: bool) -> u64
     ensures { (ok ≡ true × result ≡ 0) ⊎ (ok ≡ false × result ≡ 18446744073709551615) }
@@ -35,23 +53,38 @@ fn status(ok: bool) -> u64
     if ok { 0 } else { FAIL }
 }
 
-/// Carries out the system call in `ctx`: counts it, resumes after the `ecall`, and puts the result
-/// in a0 for the calls that return to the task. `exit` ends the task and `yield` returns 0.
-pub fn dispatch<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, ctx: &mut TrapContext) -> Outcome
-    requires { Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old) }
+/// Carries out the system call in `ctx`: resumes after the `ecall`, and puts the result in a0 for the
+/// calls that return to the task. `exit` ends the task and `yield` returns 0. The calls that make a
+/// space or replace the task's own only leave a request: `reap` answers it once the trap has returned.
+/// `me` is the entry of the calling process.
+pub fn dispatch<H: Hal>(
+    h: &mut H,
+    frames: &mut Frames,
+    task: &mut Task,
+    family: &mut Family,
+    me: usize,
+    request: &mut Request,
+    ctx: &mut TrapContext,
+) -> Outcome
+    requires {
+        Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old)
+        × Tree family.old
+    }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
     ensures task { task.new.root ≡ task.old.root × task.new.trap_frame ≡ task.old.trap_frame }
+    ensures family { Reclaimed family.old family.new }
     ensures answer {
-        (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
-            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+        (id a0 a1 a2 pid : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
+            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? family.old.pid me ≡ Some pid →
             (id ≡ 93 → result ≡ types.Exit)
             × (id ≡ 124 → result ≡ types.Yield × ctx.new.x ≡ set ctx.old.x 10 0)
             × (id ≢ 93 → id ≢ 124 →
                  (r : ℕ) × (result ≡ types.Resume) × (ctx.new.x ≡ set ctx.old.x 10 r)
-                 × Answer (H-Hal.mem h.old) (H-Hal.mem h.new) (H-Hal.clock h.old) task.old task.new id a0 a1 a2 r)
+                 × Answer (H-Hal.mem h.old) (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
             × (ctx.new.sepc ≡ ctx.old.sepc + 4)
     }
+    ensures request { (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Asked id request.old request.new }
     ensures resume { ctx.new.sepc ≡ ctx.old.sepc + 4 }
     ensures context {
         ctx.new.sstatus ≡ ctx.old.sstatus × ctx.new.kernel_satp ≡ ctx.old.kernel_satp × ctx.new.kernel_sp ≡ ctx.old.kernel_sp
@@ -60,9 +93,6 @@ pub fn dispatch<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, ctx: &m
 {
     let id = ctx.x[17];
     let (a0, a1, a2) = (ctx.x[10], ctx.x[11], ctx.x[12]);
-    if id < MAX_SYSCALL as u64 {
-        task.calls[id as usize] += 1;
-    }
     ctx.sepc += 4;
     let result = match id {
         SYSCALL_EXIT => return Outcome::Exit,
@@ -74,14 +104,61 @@ pub fn dispatch<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, ctx: &m
             if a0 == FD_STDOUT && space::print_user(h, task.root, a1, a2) { a2 } else { FAIL }
         }
         SYSCALL_GET_TIME => get_time(h, task, a0),
-        SYSCALL_TRACE => trace(h, task, a0, a1, a2),
         SYSCALL_MMAP => status(space::mmap(h, frames, task.root, a0, a1, a2)),
         SYSCALL_MUNMAP => status(space::munmap(h, frames, task.root, a0, a1)),
         SYSCALL_SBRK => sbrk(h, frames, task, a0),
+        SYSCALL_WAITPID => waitpid(h, task, family, me, a0, a1),
+        SYSCALL_GETPID => family.pid[me],
+        SYSCALL_SET_PRIORITY => {
+            if a0 >= 2 && a0 < 1 << 63 { a0 } else { FAIL }
+        }
+        SYSCALL_FORK => {
+            *request = Request::Fork;
+            0
+        }
+        SYSCALL_EXEC => {
+            *request = Request::Exec;
+            0
+        }
+        SYSCALL_SPAWN => {
+            *request = Request::Spawn;
+            0
+        }
         _ => FAIL,
     };
     ctx.x[10] = result;
     Outcome::Resume
+}
+
+/// Reclaims a child that has exited, the one with pid `pid` or any if that is -1: writes its exit code,
+/// an i32, at user address `code_at` and returns its pid. It returns -1 if there is no such child or
+/// the address is not writable, and -2 if there is one but none has exited; then nothing is reclaimed.
+fn waitpid<H: Hal>(h: &mut H, task: &Task, family: &mut Family, me: usize, pid: u64, code_at: u64) -> u64
+    requires {
+        ((fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old))
+        × Tree family.old
+    }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
+    }
+    ensures family { Reclaimed family.old family.new }
+{
+    let want = if pid == FAIL { None } else { Some(pid) };
+    match process::look(family, me, want) {
+        Waited::NoChild => FAIL,
+        Waited::Busy => AGAIN,
+        Waited::Done(j) => {
+            let code = family.code[j];
+            let bytes = [code as u8, (code >> 8) as u8, (code >> 16) as u8, (code >> 24) as u8];
+            if !space::write_user(h, task.root, code_at, &bytes) {
+                return FAIL;
+            }
+            process::collect(family, j);
+            family.pid[j]
+        }
+    }
 }
 
 /// Writes the time as a `TimeVal { sec, usec }` of two u64 at user address `ts`.
@@ -114,32 +191,6 @@ fn get_time<H: Hal>(h: &mut H, task: &Task, ts: u64) -> u64
     status(space::write_user(h, task.root, ts, &bytes))
 }
 
-/// Request 0 reads the user byte at `id`, request 1 writes `data` there, and request 2 counts the
-/// task's calls of system call `id`, this one included.
-fn trace<H: Hal>(h: &mut H, task: &Task, request: u64, id: u64, data: u64) -> u64
-    requires {
-        (fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old)
-    }
-    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
-    ensures step {
-        (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
-            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
-    }
-    ensures answer { Traced (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root task.now.calls request id «data» result }
-{
-    match request {
-        0 => match space::user_pa(h, task.root, id, R) {
-            Some(pa) => h.read_u8(pa) as u64,
-            None => FAIL,
-        },
-        1 => status(space::write_user(h, task.root, id, &[data as u8])),
-        2 => {
-            if id < MAX_SYSCALL as u64 { task.calls[id as usize] as u64 } else { FAIL }
-        }
-        _ => FAIL,
-    }
-}
-
 /// Moves the program break by the i32 in the low 32 bits of `a0` and returns the old one; fails
 /// below the heap's bottom.
 fn sbrk<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, a0: u64) -> u64
@@ -148,7 +199,7 @@ fn sbrk<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, a0: u64) -> u64
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
     ensures task {
         task.new.root ≡ task.old.root × task.new.trap_frame ≡ task.old.trap_frame
-        × task.new.heap_bottom ≡ task.old.heap_bottom × task.new.calls ≡ task.old.calls
+        × task.new.heap_bottom ≡ task.old.heap_bottom
     }
     ensures answer { Sbrk (H-Hal.mem h.old) (H-Hal.mem h.new) task.old task.new a0 result }
 {

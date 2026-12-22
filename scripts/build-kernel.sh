@@ -16,13 +16,15 @@ scripts/rt2rs-check.sh
 shopt -s nullglob
 apps=("$elf_dir"/*.elf)
 [ ${#apps[@]} -gt 0 ] || { echo "no applications in $elf_dir" >&2; exit 1; }
-# _num_app, then the start and the end of each application, as u64 values.
+# _num_app, then the start and the end of each blob, as u64 values. Each application is two blobs, its
+# name and its ELF image (kernel/src/loader.rt, find).
 link_app=$PWD/target/riscv/link_app.S
 {
-  printf '    .section .data\n    .align 3\n    .global _num_app\n_num_app:\n    .quad %d\n' "${#apps[@]}"
-  for i in "${!apps[@]}"; do printf '    .quad app_%d_start, app_%d_end\n' "$i" "$i"; done
+  printf '    .section .data\n    .align 3\n    .global _num_app\n_num_app:\n    .quad %d\n' "$((2 * ${#apps[@]}))"
+  for i in "${!apps[@]}"; do printf '    .quad name_%d, name_%d_end, app_%d, app_%d_end\n' "$i" "$i" "$i" "$i"; done
   for i in "${!apps[@]}"; do
-    printf '    .align 3\napp_%d_start:\n    .incbin "%s"\napp_%d_end:\n' "$i" "${apps[$i]}" "$i"
+    printf 'name_%d:\n    .ascii "%s"\nname_%d_end:\n' "$i" "$(basename "${apps[$i]}" .elf)" "$i"
+    printf '    .align 3\napp_%d:\n    .incbin "%s"\napp_%d_end:\n' "$i" "${apps[$i]}" "$i"
   done
 } > "$link_app"
 
