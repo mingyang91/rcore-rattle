@@ -1,15 +1,63 @@
 -- What each system call returns in a0, stated with the definitions of Space.antt. A call that
--- fails returns -1 as a register value, 2^64 - 1.
+-- fails returns -1 as a register value, 2^64 - 1, and says why (`MmapFails` and the others).
 
 from RattleGenerated.Prelude use
-    Some, ℕ, ◌*◌, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from Rattle.kernel.types use kernel-Task, syscall-Request, Fork, Exec, Spawn
+    None, Some, ℕ, ◌*◌, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, bit_and, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.kernel.types use frame-Frames, kernel-Task, syscall-Request, Fork, Exec, Spawn
 from Rattle.kernel.specs.Paging use Same, translate, byte, octet
 from Rattle.kernel.specs.Space use
-    UserChecked, TimeVal, Fills, Clears, Outside, UserMapped, OnlyBytes
+    UserAt, UserChecked, TimeVal, Fills, Clears, Outside, UserMapped, OnlyBytes
+from Rattle.kernel.specs.Count use Short
 
 abbrev pub Failed : ℕ → Type 0
 Failed r = r ≡ 18446744073709551615
+
+-- Why a call fails, said of the state in which it was made. If none of its reasons holds, it succeeds.
+
+-- [va, va + len) is not within user memory, the addresses below 2^38. An empty range at 2^38 and the
+-- range of all of user memory are refused as well.
+abbrev pub Past : ℕ → ℕ → Type 0
+Past va len = (2 ^ 38 ≤ va) ⊎ ((2 ^ 38 ≤ len) ⊎ (2 ^ 38 < va + len))
+
+-- A page of [s, e) is mapped; a page of it is not mapped for user mode.
+abbrev pub InUse : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+InUse m r s e = (v : ℕ) × (s ≤ v) × (v < e) × (translate m r v ≢ None)
+
+abbrev pub Closed : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+Closed m r s e = (v : ℕ) × (s ≤ v) × (v < e) × ((f p : ℕ) → translate m r v ≡ Some (f, p) → bit_and p 8 ≡ 0)
+
+-- User mode may not access a byte of [va, va + len) with need (R is 1, W is 2).
+abbrev pub Barred : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Type 0
+Barred m r va len need = (x : ℕ) × (va ≤ x) × (x < va + len) × ((pa : ℕ) → UserAt m r x need pa → ⊥)
+
+-- write: the descriptor is not standard output, or the buffer is not the caller's to read. The pages
+-- before the first unreadable one are printed all the same.
+abbrev pub WriteFails : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Type 0
+WriteFails m r fd va len = (fd ≢ 1) ⊎ (Past va len ⊎ Barred m r va len 1)
+
+-- mmap: no permission asked for, or others than R, W and X; a start that is not a page's; a range past user
+-- memory; a page that is mapped already; or too few frames.
+abbrev pub MmapFails : (ℕ → ℕ) → frame-Frames → ℕ → ℕ → ℕ → ℕ → Type 0
+MmapFails m fr r va len prot =
+  (prot ≡ 0) ⊎ ((8 ≤ prot) ⊎ ((va % 4096 ≢ 0) ⊎ (Past va len
+  ⊎ (InUse m r (va / 4096) ((va + len + 4095) / 4096) ⊎ Short fr ((va + len + 4095) / 4096 - va / 4096)))))
+
+-- munmap needs no frame, since it frees a table that it empties.
+abbrev pub MunmapFails : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+MunmapFails m r va len =
+  (va % 4096 ≢ 0) ⊎ ((len % 4096 ≢ 0) ⊎ (Past va len ⊎ Closed m r (va / 4096) ((va + len) / 4096)))
+
+-- sbrk: the break would go below the heap's bottom; or it would go past user memory, over a page that is
+-- mapped already, or over more pages than there are frames for. The last case is that of a break that
+-- lies outside [heap_bottom, 2^38] before the call. No task has one: it starts at the bottom, which is at
+-- most 2^38 (`Runs` in Perform.antt, `Image`), and this call is what moves it.
+abbrev pub SbrkFails : (ℕ → ℕ) → frame-Frames → kernel-Task → ℕ → Type 0
+SbrkFails m fr t a0 =
+  ((2 ^ 31 ≤ a0 % 2 ^ 32) × (t.brk < t.heap_bottom + (2 ^ 32 - a0 % 2 ^ 32)))
+  ⊎ (((a0 % 2 ^ 32 < 2 ^ 31) × ((2 ^ 38 < t.brk + a0 % 2 ^ 32)
+        ⊎ (InUse m t.root ((t.brk + 4095) / 4096) ((t.brk + a0 % 2 ^ 32 + 4095) / 4096)
+           ⊎ Short fr ((t.brk + a0 % 2 ^ 32 + 4095) / 4096 - (t.brk + 4095) / 4096))))
+     ⊎ ((t.brk < t.heap_bottom) ⊎ (2 ^ 38 < t.brk)))
 
 -- sbrk's argument is an i32 in the low 32 bits of a0: the break moves up by it, or down by its
 -- magnitude.
@@ -29,10 +77,10 @@ Moved mo mn r old new =
      Clears mn r ((new + 4095) / 4096) ((old + 4095) / 4096)
      × Outside mo mn r ((new + 4095) / 4096) ((old + 4095) / 4096))
 
-abbrev pub Sbrk : (ℕ → ℕ) → (ℕ → ℕ) → kernel-Task → kernel-Task → ℕ → ℕ → Type 0
-Sbrk mo mn t t' a0 r =
+abbrev pub Sbrk : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → kernel-Task → kernel-Task → ℕ → ℕ → Type 0
+Sbrk mo fo mn t t' a0 r =
   ((r ≡ t.brk) × Shifted t.brk a0 t'.brk × (t.heap_bottom ≤ t'.brk) × Moved mo mn t.root t.brk t'.brk)
-  ⊎ (Failed r × (t'.brk ≡ t.brk) × Same mo mn t.root)
+  ⊎ (Failed r × (t'.brk ≡ t.brk) × Same mo mn t.root × SbrkFails mo fo t a0)
 
 -- The calls that `reap` answers: fork, exec and spawn.
 abbrev pub Later : ℕ → Type 0
@@ -45,22 +93,22 @@ Asked id old new =
   × ((Later id → ⊥) → new ≡ old)
 
 -- The value r that system call id leaves in a0, given its arguments a0, a1, a2. The task is t
--- before the call and t' after it, and its process has the pid `pid`; the clock is the `time` CSR as the
+-- before the call and t' after it, fo is the allocator before it, and its process has the pid `pid`; the clock is the `time` CSR as the
 -- call starts. It is not one of `Later`.
-abbrev pub Answer : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → kernel-Task → kernel-Task → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
-Answer mo mn clock pid t t' id a0 a1 a2 r =
-  (id ≡ 64 → ((a0 ≡ 1) × (r ≡ a2) × UserChecked mo t.root a1 a2 1) ⊎ Failed r)
-  × (id ≡ 169 → ((r ≡ 0) × TimeVal mn t.root a0 (clock / 10)) ⊎ Failed r)
+abbrev pub Answer : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → ℕ → kernel-Task → kernel-Task → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Answer mo fo mn clock pid t t' id a0 a1 a2 r =
+  (id ≡ 64 → ((a0 ≡ 1) × (r ≡ a2) × UserChecked mo t.root a1 a2 1) ⊎ (Failed r × WriteFails mo t.root a0 a1 a2))
+  × (id ≡ 169 → ((r ≡ 0) × TimeVal mn t.root a0 (clock / 10)) ⊎ (Failed r × Barred mo t.root a0 16 2))
   × (id ≡ 169 → OnlyBytes mo mn t.root a0 16)
   × (id ≡ 222 →
        ((r ≡ 0) × Fills mo mn t.root (a0 / 4096) ((a0 + a1 + 4095) / 4096) (a2 + 8)
           × Outside mo mn t.root (a0 / 4096) ((a0 + a1 + 4095) / 4096))
-       ⊎ (Failed r × Same mo mn t.root))
+       ⊎ (Failed r × Same mo mn t.root × MmapFails mo fo t.root a0 a1 a2))
   × (id ≡ 215 →
        ((r ≡ 0) × Clears mn t.root (a0 / 4096) ((a0 + a1) / 4096)
           × Outside mo mn t.root (a0 / 4096) ((a0 + a1) / 4096) × UserMapped mo t.root (a0 / 4096) ((a0 + a1) / 4096))
-       ⊎ (Failed r × Same mo mn t.root))
-  × (id ≡ 214 → Sbrk mo mn t t' a0 r)
+       ⊎ (Failed r × Same mo mn t.root × MunmapFails mo t.root a0 a1))
+  × (id ≡ 214 → Sbrk mo fo mn t t' a0 r)
   × (id ≡ 172 → r ≡ pid)
   × (id ≡ 140 → ((2 ≤ a0) × (a0 < 2 ^ 63) × (r ≡ a0)) ⊎ (((a0 < 2) ⊎ (2 ^ 63 ≤ a0)) × Failed r))
   × (id ≢ 64 → id ≢ 169 → id ≢ 222 → id ≢ 215 → id ≢ 214 → id ≢ 172 → id ≢ 140 → id ≢ 260 → Failed r)

@@ -18,6 +18,8 @@ ghost {
 ghost { from Rattle.kernel.specs.Isolation use Apart, Untouched };
 ghost { from Rattle.kernel.specs.Copy use PageCopy, NoUser, Twin };
 ghost { from Rattle.kernel.specs.Perform use UserString };
+ghost { from Rattle.kernel.specs.Count use free, Short };
+ghost { from Rattle.kernel.specs.Syscall use Past, InUse, Barred, MmapFails, MunmapFails };
 ghost { from native.List use take };
 
 #[total]
@@ -127,6 +129,11 @@ pub fn map_fresh<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, start: u64, 
         result ≡ true →
             Grows (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) root × Zeroed (H-Hal.mem h.new) frames.new root start end
     }
+    ensures used { result ≡ true → free frames.old ≤ free frames.new + 3 * (end - start) }
+    ensures reason {
+        result ≡ false → end ≤ start + 2 ^ 27 →
+            InUse (H-Hal.mem h.old) root start end ⊎ (Short frames.old (end - start) ⊎ ((16 ≤ flags) ⊎ (flags % 8 ≡ 0)))
+    }
 {
     let mut vpn = start;
     while vpn < end {
@@ -193,6 +200,7 @@ pub fn write_user<H: Hal>(h: &mut H, root: u64, va: u64, bytes: &[u8]) -> bool
     ensures checked { result ≡ true → UserChecked (H-Hal.mem h.old) root va (length bytes.now) 2 }
     ensures wrote { result ≡ true → UserBytes (H-Hal.mem h.new) root va bytes.now }
     ensures only { OnlyBytes (H-Hal.mem h.old) (H-Hal.mem h.new) root va (length bytes.now) }
+    ensures reason { result ≡ false → Past va (length bytes.now) ⊎ Barred (H-Hal.mem h.old) root va (length bytes.now) 2 }
 {
     if va >= USER_END || bytes.len() as u64 >= USER_END {
         return false;
@@ -240,6 +248,7 @@ pub fn print_user<H: Hal>(h: &mut H, root: u64, va: u64, len: u64) -> bool
     }
     ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures checked { result ≡ true → UserChecked (H-Hal.mem h.old) root va len 1 }
+    ensures reason { result ≡ false → Past va len ⊎ Barred (H-Hal.mem h.old) root va len 1 }
 {
     if va >= USER_END || len >= USER_END {
         return false;
@@ -276,6 +285,7 @@ pub fn mmap<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, start: u64, len: 
             × Outside (H-Hal.mem h.old) (H-Hal.mem h.new) root (start / 4096) ((start + len + 4095) / 4096)
     }
     ensures unchanged { result ≡ false → Same (H-Hal.mem h.old) (H-Hal.mem h.new) root }
+    ensures reason { result ≡ false → MmapFails (H-Hal.mem h.old) frames.old root start len prot }
 {
     if prot == 0 || prot >= 8 || start % PAGE_SIZE != 0 || start >= USER_END || len >= USER_END {
         return false;
@@ -306,6 +316,7 @@ pub fn munmap<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, start: u64, len
             × UserMapped (H-Hal.mem h.old) root (start / 4096) ((start + len) / 4096)
     }
     ensures unchanged { result ≡ false → Same (H-Hal.mem h.old) (H-Hal.mem h.new) root }
+    ensures reason { result ≡ false → MunmapFails (H-Hal.mem h.old) root start len }
 {
     if start % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 || start >= USER_END || len >= USER_END {
         return false;
@@ -353,6 +364,11 @@ pub fn move_break<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, old: u64, n
             × Outside (H-Hal.mem h.old) (H-Hal.mem h.new) root ((new + 4095) / 4096) ((old + 4095) / 4096)
     }
     ensures unchanged { result ≡ false → Same (H-Hal.mem h.old) (H-Hal.mem h.new) root }
+    ensures reason {
+        result ≡ false → (2 ^ 38 < old) ⊎ ((2 ^ 38 < new) ⊎ ((old ≤ new)
+            × (InUse (H-Hal.mem h.old) root ((old + 4095) / 4096) ((new + 4095) / 4096)
+               ⊎ Short frames.old ((new + 4095) / 4096 - (old + 4095) / 4096))))
+    }
 {
     if old > USER_END || new > USER_END {
         return false;
