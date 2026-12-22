@@ -2,10 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other, at_bound
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other, at_bound, has_some
 from native.List use lengths
 from Rattle.kernel.crate.needs use
-    sched-pick-returns-clause-none-goal, page_table-link_top-returns-clause-step-goal,
+    sched-pick-returns-clause-none-goal, sched-pick-returns-in-Ready-clause-last-goal, kernel-trap-returns-clause-fate-goal,
+    page_table-link_top-returns-clause-step-goal,
     page_table-link_mid-returns-clause-step-goal, page_table-put_leaf-returns-clause-step-goal,
     page_table-unlink_mid-returns-clause-step-goal, page_table-unlink_top-returns-clause-step-goal,
     page_table-map-returns-clause-mapped-goal, page_table-map-map_leaf-requires-goal,
@@ -47,8 +48,8 @@ from Rattle.kernel.specs.Space use
     high_trans, high_of, high_kernel_kept, high_kernel_fill, high_kernel_none, wrote_step, only_step, touch, local_trans, idmap_step, keeps_trans, keeps_map, idmap_keep, kernel_map_keep, Keeps, copy_byte_step, fresh_step, zero_outside, kept_copy, kept_of_grows, LowWrites, store_byte_away, checked_one, user_read, lent_user, lent_off, lent_high
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 
-from Rattle.kernel.specs use exited_unless
-from Rattle.kernel.types use kernel-Task
+from Rattle.kernel.specs use exited_unless, Effect
+from Rattle.kernel.types use kernel-Task, sched-Outcome, Exit, Yield, Resume
 from Rattle.kernel.specs.Isolation use home_lent, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
 from Rattle.kernel.specs.Paging use Same, octet, octet_first, octet_next, store_byte
 from native.List use length, get_elem?, length-set, get_or, get_elem?-eq-get_or, length-replicate
@@ -67,6 +68,16 @@ sched-pick-returns-clause-none known _ i below ready =
   let wraps : (known.args.from + step) % 32 ≡ i = omega (known.requires, below) in
   known.loop-step.invariant.2 step (omega) (omega (known.loop-step.invariant.1, known.loop-step-test.is))
     (grind (wraps, ready))
+
+pub sched-pick-returns-in-Ready-clause-last {𝓁} : sched-pick-returns-in-Ready-clause-last-goal {𝓁}
+-- Only the last step, 32, comes back to `from`, and the loop passed every other task before it.
+sched-pick-returns-in-Ready-clause-last known same i below ne ready =
+  let inv = known.loop-step.invariant in
+  let back : known.i.result ≡ known.args.from = grind (same) in
+  let last : known.loop-step.step ≡ 32 = omega (back, known.i.is, known.requires, inv.0, known.loop-step-test.is) in
+  let step : ℕ = (i + 31 - known.args.from) % 32 + 1 in
+  let wraps : (known.args.from + step) % 32 ≡ i = omega (known.requires, below) in
+  inv.2 step (omega) (omega (last, below, ne, known.requires)) (grind (wraps, ready))
 
 -- Each step of the page table is one write, and its lemma in specs/Paging.antt says what that
 -- write does.
@@ -1217,3 +1228,36 @@ kernel-trap-returns-clause-answer gen known ue t t' tc tc' id a0 a1 a2 e17 e10 e
   | inr r3 ↦ elim r3 [
   | inl way ↦ absurd (grind (ue, way.in-IllegalInstruction.is))
   | inr way ↦ absurd (grind (ue, way.in-Other.is)) ] ] ] ]
+
+-- trap: the cause, and for a system call its number, choose the outcome that switch carries out.
+pub kernel-trap-returns-clause-fate {𝓁} : kernel-trap-returns-clause-fate-goal {𝓁}
+kernel-trap-returns-clause-fate gen known =
+  let effect : (o : sched-Outcome) → known.match-cause.outcome ≡ o → Effect known.args.k.old.sched known.args.k.new.sched o =
+    λ o e. rw (known.end-k)
+      (subst (λ y. Effect known.args.k.old.sched known.borrow-switch.new y) e known.switch-next.ensures.value.0) in
+  elim known.match-cause.branch [
+  | inl way ↦
+      let x = known.args.ctx.old.x in
+      let a = λ (i : ℕ) (lt : i < 32). has_some x i (grind (lt, known.ranges.ctx-x-length)) in
+      let a0 = a 10 omega in
+      let a1 = a 11 omega in
+      let a2 = a 12 omega in
+      ( λ e. absurd (grind (e, way.in-UserEcall.is)), λ _ ne. absurd (ne way.in-UserEcall.is)
+      , λ _ id e17.
+          let an = way.dispatch-outcome.ensures.answer id a0.0 a1.0 a2.0 e17 a0.1 a1.1 a2.1 in
+          ( λ e. effect Exit (grind (way.outcome-is, an.0 e)), λ e. effect Yield (grind (way.outcome-is, (an.1 e).0))
+          , λ n1 n2. effect Resume (grind (way.outcome-is, (an.2 n1 n2).1)) ) )
+  | inr r1 ↦ elim r1 [
+  | inl way ↦
+      ( λ _. effect Yield way.outcome-is, λ ne _. absurd (ne way.in-Timer.is), λ e. absurd (grind (e, way.in-Timer.is)) )
+  | inr r2 ↦ elim r2 [
+  | inl way ↦
+      ( λ e. absurd (grind (e, way.in-PageFault.is)), λ _ _. effect Exit way.outcome-is
+      , λ e. absurd (grind (e, way.in-PageFault.is)) )
+  | inr r3 ↦ elim r3 [
+  | inl way ↦
+      ( λ e. absurd (grind (e, way.in-IllegalInstruction.is)), λ _ _. effect Exit way.outcome-is
+      , λ e. absurd (grind (e, way.in-IllegalInstruction.is)) )
+  | inr way ↦
+      ( λ e. absurd (grind (e, way.in-Other.is)), λ _ _. effect Exit way.outcome-is
+      , λ e. absurd (grind (e, way.in-Other.is)) ) ] ] ] ]
