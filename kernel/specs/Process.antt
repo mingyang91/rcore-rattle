@@ -30,14 +30,22 @@ Unused f = (i : ℕ) (l : process-Life) → get_elem? f.life i ≡ Some l → l 
 
 abbrev pub Tree : process-Family → Type 0
 Tree f =
-  -- The initial process.
-  ((l : process-Life) × (q : ℕ) × Holds f 0 l 1 q)
+  -- The initial process, with pid 1, which is its own parent.
+  ((l : process-Life) × (q : ℕ) × Holds f 0 l 1 q × (q ≡ 0))
   -- Pids are positive and below next_pid, and no two processes share one.
   × ((i : ℕ) (l : process-Life) (p q : ℕ) → Holds f i l p q → (1 ≤ p) × (p < f.next_pid))
   × ((i j : ℕ) (l m : process-Life) (p q r : ℕ) → Holds f i l p q → Holds f j m p r → i ≡ j)
   -- Every other process has a parent, an older process, which is alive or the initial one.
   × ((i : ℕ) (l : process-Life) (p q : ℕ) → Holds f i l p q → i ≢ 0 →
        (m : process-Life) × (p' : ℕ) × (q' : ℕ) × Holds f q m p' q' × (p' < p) × (m ≡ Zombie → q ≡ 0))
+  -- Every pid is positive as the isize that a system call returns.
+  × (f.next_pid ≤ 2 ^ 63)
+
+-- boot: the table then has the initial process and no other.
+abbrev pub Planted : process-Family → process-Family → Type 0
+Planted old new =
+  (new.life ≡ set old.life 0 Alive) × (new.pid ≡ set old.pid 0 1) × (new.parent ≡ set old.parent 0 0)
+  × (new.code ≡ old.code) × (new.next_pid ≡ 2)
 
 -- j is a child of `me`, with pid p. The initial process is nobody's child.
 abbrev pub Child : process-Family → ℕ → ℕ → ℕ → Type 0
@@ -78,6 +86,9 @@ abbrev pub Reclaimed : process-Family → process-Family → Type 0
 Reclaimed old new =
   (new ≡ old) ⊎ ((j : ℕ) × (j ≢ 0) × (get_elem? old.life j ≡ Some Zombie) × Collected old new j × Tree new)
 
+pub reclaimed_tree : (old new : process-Family) → Tree old → Reclaimed old new → Tree new
+reclaimed_tree old new tree done = elim done [ | inl same ↦ subst (λ y. Tree y) (sym same) tree | inr w ↦ w.4 ]
+
 pub tree_planted : (f : process-Family) → (get_elem? f.life 0 ≡ Some Alive) → get_elem? f.pid 0 ≡ Some 1 →
     get_elem? f.parent 0 ≡ Some 0 → f.next_pid ≡ 2 →
     ((i : ℕ) (l : process-Life) → i ≢ 0 → get_elem? f.life i ≡ Some l → l ≡ Free) → Tree f
@@ -85,10 +96,11 @@ tree_planted f l0 p0 q0 nx rest =
   let only : (i : ℕ) (l : process-Life) (p q : ℕ) → Holds f i l p q → i ≡ 0 = λ i l p q h. elim (same_or_not i 0) [
     | inl e ↦ e
     | inr ne ↦ absurd (h.1 (rest i l ne h.0.0)) ] in
-  ( (Alive, 0, ((l0, p0, q0), λ e. absurd (grind (e))))
+  ( (Alive, 0, ((l0, p0, q0), λ e. absurd (grind (e))), refl)
   , λ i l p q h. let e = only i l p q h in let ep : p ≡ 1 = grind (e, h.0.1, p0) in (omega (ep), omega (ep, nx))
   , λ i j l m p q r h g. grind (only i l p q h, only j m p r g)
-  , λ i l p q h ne. absurd (ne (only i l p q h)) )
+  , λ i l p q h ne. absurd (ne (only i l p q h))
+  , omega (nx) )
 
 pub tree_added : (old new : process-Family) (par i : ℕ) → Tree old → get_elem? old.life par ≡ Some Alive →
     i < length old.pid → i < length old.parent → length old.pid ≡ length old.life → length old.parent ≡ length old.life →
@@ -116,7 +128,7 @@ tree_added old new par i tree alive bp bq lp lq add =
   let par_parent = has_some old.parent par (grind (lq, at_bound old.life par alive)) in
   let hpar : Holds old par Alive par_pid.0 par_parent.0 = ((alive, par_pid.1, par_parent.1), nf) in
   let root = tree.0 in
-  ( (root.0, root.1, keep 0 root.0 1 root.1 root.2)
+  ( (root.0, root.1, keep 0 root.0 1 root.1 root.2, root.3)
   , λ j l p q h. elim (which j l p q h) [
       | inl w ↦ (omega (w.1, tree.1 par Alive par_pid.0 par_parent.0 hpar), omega (w.1, add.5))
       | inr o ↦ let b = tree.1 j l p q o in (b.0, omega (b.1, add.5)) ]
@@ -132,7 +144,8 @@ tree_added old new par i tree alive bp bq lp lq add =
           ( Alive, par_pid.0, par_parent.0
           , subst (λ y. Holds new y Alive par_pid.0 par_parent.0) (sym w.2) (keep par Alive par_pid.0 par_parent.0 hpar)
           , omega (w.1, (tree.1 par Alive par_pid.0 par_parent.0 hpar).1), λ e. absurd (grind (e)) )
-      | inr o ↦ let up = tree.3 j l p q o ne in (up.0, up.1, up.2, keep q up.0 up.1 up.2 up.3, up.4, up.5) ] )
+      | inr o ↦ let up = tree.3 j l p q o ne in (up.0, up.1, up.2, keep q up.0 up.1 up.2 up.3, up.4, up.5) ]
+  , omega (add.5, add.6) )
 
 pub tree_left : (old new : process-Family) (me c : ℕ) → Tree old → get_elem? old.life me ≡ Some Alive →
     length old.parent ≡ length old.life → Left old new me c → Tree new
@@ -159,7 +172,10 @@ tree_left old new me c tree alive lq left =
     | inr ne ↦ (l0, some.0, ((grind (left.0, at_set_other old.life me j Zombie ne, h.0.0), ep, some.1), h.1), inr (ne, refl)) ] in
   let root = tree.0 in
   let r = on 0 root.0 1 root.1 root.2 in
-  ( (r.0, r.1, r.2)
+  let zero_root : r.1 ≡ 0 =
+    let a = left.4 0 r.1 r.2.0.2 in
+    elim a.2 [ | inl s ↦ s.1 | inr s ↦ grind (s.1, a.1, root.2.0.2, root.3) ] in
+  ( (r.0, r.1, r.2, zero_root)
   , λ j l p q h. let b = back j l p q h in let o = tree.1 j b.0 p b.1 b.2 in (o.0, omega (o.1, left.3))
   , λ j k l m p q s h g. let b = back j l p q h in let d = back k m p s g in tree.2 j k b.0 d.0 p b.1 d.1 b.2 d.2
   , λ j l p q h ne.
@@ -177,7 +193,8 @@ tree_left old new me c tree alive lq left =
           ( u.0, up.1, u.1, subst (λ y. Holds new y u.0 up.1 u.1) (sym other.1) u.2, up.4
           , λ z. elim u.3 [
               | inl s ↦ absurd (other.0 s.0)
-              | inr s ↦ grind (other.1, up.5 (grind (s.1, z))) ] ) ] )
+              | inr s ↦ grind (other.1, up.5 (grind (s.1, z))) ] ) ]
+  , omega (left.3, tree.4) )
 
 pub tree_collected : (old new : process-Family) (j : ℕ) → Tree old → j ≢ 0 → get_elem? old.life j ≡ Some Zombie →
     Collected old new j → Tree new
@@ -190,14 +207,15 @@ tree_collected old new j tree nz zombie eq =
   let on : (i : ℕ) (l : process-Life) (p q : ℕ) → i ≢ j → Holds old i l p q → Holds new i l p q = λ i l p q ne h.
     ((grind (eq, at_set_other old.life j i Free ne, h.0.0), grind (eq, h.0.1), grind (eq, h.0.2)), h.1) in
   let root = tree.0 in
-  ( (root.0, root.1, on 0 root.0 1 root.1 (λ e. nz (sym e)) root.2)
+  ( (root.0, root.1, on 0 root.0 1 root.1 (λ e. nz (sym e)) root.2, root.3)
   , λ i l p q h. let b = tree.1 i l p q (back i l p q h).1 in (b.0, grind (eq, b.1))
   , λ i k l m p q r h g. tree.2 i k l m p q r (back i l p q h).1 (back k m p r g).1
   , λ i l p q h ne.
       let up = tree.3 i l p q (back i l p q h).1 ne in
       -- The parent is not j: that is a zombie, and only the initial process may be one with children.
       let apart : q ≢ j = λ e. nz (grind (e, up.5 (grind (e, zombie, up.3.0.0)))) in
-      (up.0, up.1, up.2, on q up.0 up.1 up.2 apart up.3, up.4, up.5) )
+      (up.0, up.1, up.2, on q up.0 up.1 up.2 apart up.3, up.4, up.5)
+  , grind (eq, tree.4) )
 
 -- look: what the search for a child of `me` knows of the entries before j. None of them holds a wanted
 -- zombie, and `found` tells whether one holds a wanted child that is alive.

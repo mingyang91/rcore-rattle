@@ -3,10 +3,10 @@ from RattleGenerated.Prelude use
     ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_elem?-eq-get_or, get_or, set
 from std.Logic use inl, inr
-from std.Path use refl
+from std.Path use refl, subst, sym
 from Rattle.kernel.types use
     sched-Sched, sched-Status, Ready, Running, Exited, sched-Next, Run, Shutdown,
-    sched-Outcome, Resume, Yield, Exit, kernel-Kernel, Alive
+    sched-Outcome, Resume, Yield, Exit, kernel-Kernel, process-Family, process-Life, Alive, Free, Zombie
 
 -- Paging: physical memory, the frame allocator and Sv39 page tables.
 pub mod Paging
@@ -45,7 +45,8 @@ pub mod Mistakes
 pub use Rattle.kernel.specs.Mistakes as mistakes
 
 from Rattle.kernel.specs.Isolation use Inv, Entry
-from Rattle.kernel.specs.Process use Tree
+from Rattle.kernel.specs.Process use Tree, Reclaimed
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
 
 -- fmt: ASCII '0' to '9', then 'a' to 'f'.
 abbrev pub hex_char : ℕ → ℕ
@@ -188,12 +189,98 @@ exited_unless st i below not_ready not_running =
     | inr exited ↦ grind (found, exited) ] ]
 
 -- The process table and the scheduler agree: a process is alive exactly if its task has not exited.
+abbrev pub Matched : List process-Life → List sched-Status → Type 0
+Matched life status = (i : ℕ) → i < 64 →
+  (get_elem? life i ≡ Some Alive → get_elem? status i ≢ Some Exited)
+  × (get_elem? status i ≢ Some Exited → get_elem? life i ≡ Some Alive)
+
 abbrev pub Procs : kernel-Kernel → Type 0
-Procs k = Tree k.family
-  × ((i : ℕ) → i < 64 →
-       (get_elem? k.family.life i ≡ Some Alive → get_elem? k.sched.status i ≢ Some Exited)
-       × (get_elem? k.sched.status i ≢ Some Exited → get_elem? k.family.life i ≡ Some Alive))
+Procs k = Tree k.family × Matched k.family.life k.sched.status
 
 -- What holds between two traps, when no page is lent.
 abbrev pub Settled : (ℕ → ℕ) → kernel-Kernel → Type 0
 Settled mem k = AtTrap k.sched × Inv mem k × Entry mem k × Procs k
+
+-- A new process: alive in the process table, ready in the scheduler.
+pub matched_added : (life life' : List process-Life) (st st' : List sched-Status) (i : ℕ) → Matched life st → i < length life →
+    i < length st → life' ≡ set life i Alive → st' ≡ set st i Ready → Matched life' st'
+matched_added life life' st st' i match bl bs el es = λ j lt. elim (same_or_not j i) [
+  | inl e ↦
+      ( λ _ x. absurd (grind (e, x, es, at_set_same st i Ready bs))
+      , λ _. grind (e, el, at_set_same life i Alive bl) )
+  | inr ne ↦
+      let sl = at_set_other life i j Alive ne in
+      let ss = at_set_other st i j Ready ne in
+      ( λ a x. (match j lt).0 (grind (a, el, sl)) (grind (x, es, ss))
+      , λ n. grind ((match j lt).1 (λ x. n (grind (x, es, ss))), el, sl) ) ]
+
+pub matched_reclaimed : (f f' : process-Family) (st : List sched-Status) → Matched f.life st → Reclaimed f f' → Matched f'.life st
+matched_reclaimed f f' st match done = elim done [
+  | inl same ↦ subst (λ y. Matched y.life st) (sym same) match
+  | inr w ↦ λ i lt. elim (same_or_not i w.0) [
+      | inl e ↦
+          ( λ a. absurd (grind (a, e, w.3, at_set_same f.life w.0 Free (at_bound f.life w.0 w.2)))
+          , λ n. absurd (grind ((match i lt).1 n, e, w.2)) )
+      | inr ne ↦
+          let sl = at_set_other f.life w.0 i Free ne in
+          ( λ a. (match i lt).0 (grind (a, w.3, sl)), λ n. grind ((match i lt).1 n, w.3, sl) ) ] ]
+
+-- A trap that does not end its process, and one that does.
+pub matched_stays : (life : List process-Life) (old new : sched-Sched) → Matched life old.status → StaysExited old new →
+    OthersStay old new → get_elem? new.status old.current ≢ Some Exited → Matched life new.status
+matched_stays life old new match stays others here = λ i lt.
+  ( λ a. elim (same_or_not i old.current) [
+      | inl e ↦ λ x. here (grind (x, e))
+      | inr ne ↦ others i lt ne ((match i lt).0 a) ]
+  , λ n. (match i lt).1 (λ x. n (stays i x)) )
+
+pub matched_left : (life life' : List process-Life) (old new : sched-Sched) → Matched life old.status → StaysExited old new →
+    OthersStay old new → get_elem? new.status old.current ≡ Some Exited → old.current < length life →
+    life' ≡ set life old.current Zombie → Matched life' new.status
+matched_left life life' old new match stays others gone bl el = λ i lt. elim (same_or_not i old.current) [
+  | inl e ↦ (λ a. absurd (grind (a, e, el, at_set_same life old.current Zombie bl)), λ n. absurd (n (grind (e, gone))))
+  | inr ne ↦
+      let sl = at_set_other life old.current i Zombie ne in
+      ( λ a. others i lt ne ((match i lt).0 (grind (a, el, sl)))
+      , λ n. grind ((match i lt).1 (λ x. n (stays i x)), el, sl) ) ]
+
+-- fork and spawn: a new task beside the current one, which goes on.
+pub at_trap_admitted : (s s' : sched-Sched) (i : ℕ) → AtTrap s → Admitted s s' i → i ≢ s.current → i < length s.status →
+    i < length s.live → AtTrap s'
+at_trap_admitted s s' i at ad ne bs bl =
+  let st : (j : ℕ) → j ≢ i → get_elem? s'.status j ≡ get_elem? s.status j = λ j nj. grind (ad.0, at_set_other s.status i j Ready nj) in
+  let si : get_elem? s'.status i ≡ Some Ready = grind (ad.0, at_set_same s.status i Ready bs) in
+  let lv : (j : ℕ) → j ≢ i → get_elem? s'.live j ≡ get_elem? s.live j = λ j nj. grind (ad.1, at_set_other s.live i j true nj) in
+  let li : get_elem? s'.live i ≡ Some true = grind (ad.1, at_set_same s.live i true bl) in
+  let cur : s.current ≢ i = λ e. ne (sym e) in
+  ( grind (ad.2, at.0), grind (ad.2, st s.current cur, at.1)
+  , λ j lt nj. elim (same_or_not j i) [
+      | inl e ↦ λ x. absurd (grind (e, x, si))
+      | inr o ↦ λ x. at.2 j lt (λ e. nj (grind (e, ad.2))) (grind (x, st j o)) ]
+  , λ j lt nx. elim (same_or_not j i) [
+      | inl e ↦ grind (e, li)
+      | inr o ↦ grind (lv j o, at.3 j lt (λ x. nx (grind (x, st j o)))) ]
+  , grind (ad.3, at.4)
+  , λ j lt x l. elim (same_or_not j i) [
+      | inl e ↦ absurd (grind (e, x, si))
+      | inr o ↦ grind (ad.3, at.5 j lt (grind (x, st j o)) (grind (l, lv j o))) ]
+  , elim (same_or_not 0 i) [
+      | inl e ↦ λ x. absurd (grind (e, x, si))
+      | inr o ↦ λ x. at.6 (grind (x, st 0 o)) ] )
+
+pub idle_admitted : (s s' : sched-Sched) (i : ℕ) → Idle s → Admitted s s' i → i < length s.status → i < length s.live →
+    Idle s' × get_elem? s'.status i ≡ Some Ready
+idle_admitted s s' i idle ad bs bl =
+  let st : (j : ℕ) → j ≢ i → get_elem? s'.status j ≡ get_elem? s.status j = λ j nj. grind (ad.0, at_set_other s.status i j Ready nj) in
+  let si : get_elem? s'.status i ≡ Some Ready = grind (ad.0, at_set_same s.status i Ready bs) in
+  let lv : (j : ℕ) → j ≢ i → get_elem? s'.live j ≡ get_elem? s.live j = λ j nj. grind (ad.1, at_set_other s.live i j true nj) in
+  let li : get_elem? s'.live i ≡ Some true = grind (ad.1, at_set_same s.live i true bl) in
+  ( ( λ j lt. elim (same_or_not j i) [ | inl e ↦ λ x. absurd (grind (e, x, si)) | inr o ↦ λ x. idle.0 j lt (grind (x, st j o)) ]
+    , λ j lt nx. elim (same_or_not j i) [
+        | inl e ↦ grind (e, li)
+        | inr o ↦ grind (lv j o, idle.1 j lt (λ x. nx (grind (x, st j o)))) ]
+    , grind (ad.3, idle.2)
+    , λ j lt x l. elim (same_or_not j i) [
+        | inl e ↦ absurd (grind (e, x, si))
+        | inr o ↦ grind (ad.3, idle.3 j lt (grind (x, st j o)) (grind (l, lv j o))) ] )
+  , si )

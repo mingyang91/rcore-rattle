@@ -20,7 +20,7 @@ ghost { from Rattle.kernel.specs.Paging use Same };
 ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, Starts, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set };
-ghost { from Rattle.kernel.specs.Syscall use Answer, Asked };
+ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later };
 ghost { from Rattle.kernel.specs.Process use Unused };
 
 /// A task's memory.
@@ -233,6 +233,15 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> boo
     true
 }
 
+/// What the process exits with, if this trap ends it: exit's argument, or the kernel's reason.
+fn exit_code(cause: Cause, a0: u64) -> u32 {
+    match cause {
+        Cause::UserEcall => a0 as u32,
+        Cause::IllegalInstruction => ILLEGAL,
+        _ => FAULTED,
+    }
+}
+
 /// Handles a trap of the current task, whose TrapContext page `ctx` the glue lends in place, and
 /// names the task to run next. An exited task's memory is freed by `reap`, after this returns, and
 /// `reap` carries out what fork, exec and spawn ask.
@@ -279,7 +288,8 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         (id a0 a1 a2 pid : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? k.old.family.pid k.old.sched.current ≡ Some pid →
             (id ≡ 124 → ctx.new.x ≡ set ctx.old.x 10 0)
-            × (id ≢ 93 → id ≢ 124 →
+            × (Later id → ctx.new.x ≡ ctx.old.x)
+            × (id ≢ 93 → id ≢ 124 → (Later id → ⊥) →
                  (r : ℕ) × (ctx.new.x ≡ set ctx.old.x 10 r)
                  × Answer (H-Hal.mem h.old) (H-Hal.mem h.new) (H-Hal.clock h.old) pid t t' id a0 a1 a2 r)
     }
@@ -291,12 +301,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     }
 {
     let current = k.sched.current;
-    // What the process exits with, if this trap ends it: exit's argument, or the kernel's reason.
-    let code = match cause {
-        Cause::UserEcall => ctx.x[10] as u32,
-        Cause::IllegalInstruction => ILLEGAL,
-        _ => FAULTED,
-    };
+    let code = exit_code(cause, ctx.x[10]);
     let outcome = match cause {
         Cause::UserEcall => {
             syscall::dispatch(h, &mut k.frames, &mut k.tasks[current], &mut k.family, current, &mut k.request, ctx)
@@ -351,6 +356,28 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing }
 {
+    bury(k, h);
+    let request = k.request;
+    k.request = Request::Nothing;
+    if let Request::Nothing = request {
+        return;
+    }
+    let result = perform(k, h, request);
+    let context = k.tasks[k.sched.current].trap_frame;
+    h.write_u64(context * PAGE_SIZE + 80, result);
+}
+
+/// Frees the memory of the task that exited in the last trap, if one did.
+fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
+    requires { Reapable k.old.sched × Inv (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old }
+    ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None }
+    ensures isolated { Inv (H-Hal.mem h.new) k.new }
+    ensures entry { Entry (H-Hal.mem h.new) k.new }
+    ensures rest {
+        specs.Reaped k.old.sched k.new.sched × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
+        × k.new.kernel_root ≡ k.old.kernel_root × k.new.machine ≡ k.old.machine
+    }
+{
     if let Some(task) = sched::reap(&mut k.sched) {
         page_table::destroy(h, &mut k.frames, k.tasks[task].root);
         k.tasks[task] = NO_TASK;
@@ -358,16 +385,23 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
             Message::new().text(b"[kernel] the initial process exited; frames in use: ").hex(k.frames.in_use()).send(h);
         }
     }
-    let request = k.request;
-    k.request = Request::Nothing;
-    let result = match request {
-        Request::Nothing => return,
+}
+
+/// Carries out what the current process asked for, and returns its answer.
+fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
+    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
+    ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
+    ensures kept {
+        k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
+        × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
+    }
+{
+    match request {
+        Request::Nothing => FAIL,
         Request::Fork => fork(k, h),
         Request::Exec => exec(k, h),
         Request::Spawn => spawn(k, h),
-    };
-    let context = k.tasks[k.sched.current].trap_frame;
-    h.write_u64(context * PAGE_SIZE + 80, result);
+    }
 }
 
 /// The image that the current process names by the user address in its a0.

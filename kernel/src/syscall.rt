@@ -15,7 +15,7 @@ use crate::trap::TrapContext;
 ghost { from Rattle.kernel.types use frame-Frames as Allocator };
 ghost { from Rattle.kernel.specs.Space use Space, Lent, Step, TimeVal, OnlyBytes };
 ghost { from Rattle.kernel.specs.Process use Tree, Reclaimed };
-ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Sbrk };
+ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later, Sbrk };
 ghost { from native.List use get_elem?, set };
 
 pub const SYSCALL_WRITE: u64 = 64;
@@ -55,7 +55,8 @@ fn status(ok: bool) -> u64
 
 /// Carries out the system call in `ctx`: resumes after the `ecall`, and puts the result in a0 for the
 /// calls that return to the task. `exit` ends the task and `yield` returns 0. The calls that make a
-/// space or replace the task's own only leave a request: `reap` answers it once the trap has returned.
+/// space or replace the task's own only leave a request and the registers as they are: `reap` reads the
+/// arguments there and answers once the trap has returned.
 /// `me` is the entry of the calling process.
 pub fn dispatch<H: Hal>(
     h: &mut H,
@@ -79,7 +80,8 @@ pub fn dispatch<H: Hal>(
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? family.old.pid me ≡ Some pid →
             (id ≡ 93 → result ≡ types.Exit)
             × (id ≡ 124 → result ≡ types.Yield × ctx.new.x ≡ set ctx.old.x 10 0)
-            × (id ≢ 93 → id ≢ 124 →
+            × (Later id → result ≡ types.Resume × ctx.new.x ≡ ctx.old.x)
+            × (id ≢ 93 → id ≢ 124 → (Later id → ⊥) →
                  (r : ℕ) × (result ≡ types.Resume) × (ctx.new.x ≡ set ctx.old.x 10 r)
                  × Answer (H-Hal.mem h.old) (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
             × (ctx.new.sepc ≡ ctx.old.sepc + 4)
@@ -114,15 +116,15 @@ pub fn dispatch<H: Hal>(
         }
         SYSCALL_FORK => {
             *request = Request::Fork;
-            0
+            return Outcome::Resume;
         }
         SYSCALL_EXEC => {
             *request = Request::Exec;
-            0
+            return Outcome::Resume;
         }
         SYSCALL_SPAWN => {
             *request = Request::Spawn;
-            0
+            return Outcome::Resume;
         }
         _ => FAIL,
     };
