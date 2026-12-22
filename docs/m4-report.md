@@ -207,6 +207,28 @@ PR 5 合并后，对修订版（提交 `0819879`）的盲审列了 F1 到 F9，�
 
 **结果。** 胶水层改了两个文件：`os/src/main.rs` +12 −7 行（清 UBE 的一行代码和一个常量，其余是注释），`os/src/platform.rs` +5 −3 行（只有注释）。TRUST.md +6 −6 行（A1、A2、A3、A4 和胶水登记表的两行）。全部验证通过，97 个反例全部在写明的目标上失败（本轮新增 12 个），共 808 秒；冷启动验证 10.3 秒；`scripts/rt2rs-check.sh` 通过。QEMU 检查器 ch2b 5/5、ch3b 4/4、ch4b 5/5、ch4 16/16，内核栈实测最大深度仍是 776 字节。预算：代码 109,009 / 200,000（54.5%），其他 9,691 / 20,000（48.5%）；比本轮开始时代码多 3,336，其他多 502（全部来自 12 个新反例）。本轮代理墙钟约 15 分钟写代码和文档，机器时间见上。
 
+## 第三轮审阅修订
+
+PR 6 合并后，对它（提交 `c71d228`）的盲审列了 F1 到 F7，主人决定再开一个 PR 处理。本轮从 12-22 08:36 开始，08:43 提交全部代码，之后在 FEVM 上跑反例、QEMU 和冷启动验证。审阅里"验证仍会通过"的改法是推断，我先在 main（`d6e8852`）上实测：时钟中断清零 `ra`、分配器越过 `MEMORY_END`、任务从入口之后 4 字节开始，三个都通过验证；系统调用之后把 a0 清零构建失败，但只是因为插入的代码让手写证明引用的名字对不上，Rattle 没有报告任何未证的合约目标。
+
+**F2　`trap` 的通用寄存器。** 证出来了。`trap` 新增两个子句：`registers` 说系统调用以外的陷入原因不改 `ctx.x`，由默认策略证明；`answer` 把 `dispatch` 的 `answer` 子句带出来，即系统调用之后 a0 是 `Answer` 规定的值（`yield` 为 0），其余寄存器不变，手写答案约 20 行，按五种陷入原因分支，非系统调用的四支由 `cause` 不等推出矛盾。反例 4 个：时钟中断清零 `ra`、缺页时清零栈指针（`registers`），系统调用后把 a0 或 a1 清零（`answer`，写在 `match` 之后，所以手写证明的名字不变，失败的原因是寄存器的值与 `dispatch` 留下的不同）。
+
+**F3　固件留下的 CSR 状态。** 改了胶水代码，另把仍取固件值的部分写进 A1。胶水代码的改动有两处：`user_sstatus` 不再从进入内核时的 `sstatus` 清位得到，而是从零构造（UXL 为 2，SPIE 为 1，其余可写位为 0），所以 SUM、MXR、SPELP、SDT、UBE 都不再取固件的值；打开分页后 `sie` 改用 `csrw` 写成只开 STIE，固件即使开了 SSIE 或 SEIE 也被覆盖。`main.rs` 因此删去了读 `sstatus` 的三行和五个不再用的常量。仍取固件值的是 `senvcfg` 和 `scounteren`，它们只影响用户程序在自己的空间里能做什么，A1 写明了这一点和实测值。我没有用 `csrw` 把 `senvcfg` 清零，因为没有实现 Ssenvcfg 的 CPU 上这条指令本身会引发非法指令。
+
+**F1　A2 的 `stvec` 窗口。** 改为三段：`trap_return` 写 `stvec` 到 `sret`；整个 `__alltraps`；`trap_handler` 的序言。访问对象加上内核 text，"位置"一栏加上 `os/src/trap.S`，并写明这些窗口里的异常会重新进入 `__alltraps` 而不是 `__kernel_trap`：内核不报告，在任务空间的窗口里还会让 TrapContext 页的 SPP 为 1，A3 的结论失效。所以三段代码不引发异常仍靠审阅。
+
+**F4　`mstatus.SBE`。** 写进 A1：S 态的显式访问和页表遍历按小端进行，这由 `mstatus.SBE = 0` 决定，S 态读不到也改不了，靠固件设定；QEMU 只支持小端，SBE 固定为 0。"属于"一栏加上 T2。转写清单里 HAL 内存模型一行也引用了 A1。
+
+**F5　转写清单。** 新增一行：`sstatus` 的 SIE、SPIE、UBE、SPP、VS、FS、SUM、MXR、SPELP、SDT、UXL 各位，`sie.STIE`，以及规格中的 `UserMode`。
+
+**F6　TrapContext 帧的上界。** 证出来了：`Frames::init` 的 `pool` 子句加了 `f < end`，`Isolated` 的第二项从"在内核映像之后"加强为"在内核映像之后、帧号小于 557056（`MEMORY_END / 4096`）"。这两处都由默认策略证明，各条 `iso_*` 引理不用改。`trap_handler` 的 SAFETY 注释写上了上界和 `KernelMap` 的可写映射，并引用 `current_trap_frame` 的合约。反例"分配器越过 `MEMORY_END`"失败在 `boot` 循环不变式的初始化上。审阅提到的 ASID 依赖根表帧号小于 2^44，这一点由 `Good` 中 `Shape` 的第一项保证，不靠 `Platform::check`。
+
+**F7　措辞。** `trap_return` 的注释改为"每个活任务的空间，而 `run` 恢复的任务是活的（`Resumable`）"；A3 改为"除 `boot`、`trap`、`reap` 外，胶水层还用到三个读取函数"；`hal.rt` 和 `main.rs` 改为"每个按物理地址或帧号访问内存的方法"。
+
+**两件核对事项。** 第一，`trap_handler` 的序言：在 FEVM 上用 Rust 工具链带的 `llvm-objdump`（LLVM 23.1.5）反汇编本仓库构建的 `target/riscv/os`，`trap_handler` 从 `0x8020436a` 开始，依次是 `addi sp, sp, -0x20` 和三条 `sd`（`ra`、`s0`、`s1` 存到栈上），然后 `auipc`、`addi` 算出 `__kernel_trap`（`0x80202000`）并 `csrw stvec`。序言只调整 `sp` 并写栈，没有栈探测之类访问别处的指令。第二，Ssdbltrp：我在一个不提交的副本里给 `rust_main` 和 `trap_handler` 加了打印 CSR 的代码，在 FEVM 的 QEMU 10.2.1 上运行。OpenSBI v1.8 报告的 hart 扩展是 `sstc, zicntr, zihpm, zicboz, zicbom, sdtrig, svadu`，没有 Ssdbltrp；每次从 U 态陷入时读到的 `sstatus` 都是 `0x200000020`，SDT（第 24 位）为 0。所以在已测平台上，内核态的第二次异常不会变成交给 M 态的双重陷入。同一次运行测得 `entry.S` 清过之后 `sstatus = 0x200000000`、`sie = 0`、`senvcfg = 0`，已写进 A1。扩展列表里有 Svadu，A8 已经说明叶子 PTE 都置了 A、D 位，所以硬件不会写页表。
+
+**结果。** 胶水层只改了 `os/src/main.rs`（+23 −25 行：`user_sstatus` 从零构造、`sie` 用 `csrw`，删去读 `sstatus` 的三行和五个常量，其余是注释），`platform.rs` 未改。TRUST.md +6 −5 行（A1、A2、A3、转写清单新增一行和 HAL 内存模型一行、胶水登记表 `main.rs` 一行）。全部验证通过，102 个反例全部在写明的目标上失败（本轮新增 5 个），共 866 秒；冷启动验证 10.2 秒；`scripts/rt2rs-check.sh` 通过。QEMU 检查器 ch2b 5/5、ch3b 4/4、ch4b 5/5、ch4 16/16，内核栈实测最大深度仍是 776 字节。预算：代码 109,549 / 200,000（54.8%），其他 9,969 / 20,000（49.8%）；比本轮开始时代码多 540，其他多 278（全部来自 5 个新反例）。本轮代理墙钟约 8 分钟写代码和文档，加上 FEVM 上的核对和运行。
+
 ## 全实验总结
 
 ### 实测耗时
