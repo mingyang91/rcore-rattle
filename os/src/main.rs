@@ -151,11 +151,15 @@ extern "C" fn rust_main() -> ! {
     // SAFETY: satp is the kernel's address space (kernel_satp's contract), which maps the kernel
     // image and all frames to themselves (KernelMap, TRUST.md A2), so the code keeps running after
     // the switch. sie enables the timer interrupt alone, whatever the firmware left there; it takes
-    // effect only in user mode, since sstatus.SIE stays clear in S-mode.
+    // effect only in user mode, since sstatus.SIE stays clear in S-mode. Reading satp back shows
+    // that the hart took Sv39: a mode it lacks leaves satp as it was (TRUST.md A10).
+    let taken: u64;
     unsafe {
         asm!("csrw satp, {}", "sfence.vma", in(reg) satp);
+        asm!("csrr {}, satp", out(reg) taken, options(nomem, nostack));
         asm!("csrw sie, {}", in(reg) SIE_STIE);
     }
+    assert!(taken == satp, "the hart does not take Sv39 paging");
     run(next)
 }
 
