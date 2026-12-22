@@ -1,12 +1,12 @@
 # rcore-rattle
 
-Personal experiment: formal verification of rCore ch4 with Rattle (`anthropics/rattle@3237c1496`,
+Personal experiment: formal verification of rCore ch4, and then ch5, with Rattle (`anthropics/rattle@3237c1496`,
 community build). `.rt` files are the only source; `tools/rt2rs` erases contracts and ghost code to
 produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 -machine virt`.
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the ch4 kernel as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the ch5 kernel as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
 - `mutants/`: changes that must fail verification (`scripts/mutants.sh`).
 - `.github/workflows/`: on every PR and on main, CI checks the proofs, erases and compiles the kernel,
