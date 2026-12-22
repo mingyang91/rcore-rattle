@@ -1,52 +1,121 @@
--- What `__restore` does on the CPU model: from the state in which the glue's trap_return jumps to
--- it, it runs to the end without an exception and enters user mode with the task's registers.
+-- What the trampoline does on the CPU model: `__restore` takes the kernel to user mode with the
+-- task's registers, and `__alltraps` takes a trap from user mode to the kernel with the registers
+-- saved, both without an exception (`Restores`, `Saves`, `Round`).
+--
+-- The proof runs a table symbolically (`traced`). A `Val` names what a register or a u64 of the
+-- TrapContext page holds in terms of the state at the start, and `sound` shows that each symbolic
+-- step is a step of the model. What a table does is then computed from the table, for the real
+-- tables here and for wrong ones in Mistakes.antt.
 
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, cond, eqb, false, length, leb, ltb, not, true, ℕ,
-    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌, ◌⊎◌, bit_or
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, leb, ltb, true, ℕ, ◌∷◌,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌, ◌⊎◌
 from Prim.Native.Nat use suc, zero
 from native.List use get_elem?
 from native.Bits use mul-two-pow-bit_or
 from std.Logic use inl, inr
-from std.Path use refl, subst, sym
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from Rattle.kernel.types use
-    kernel-Kernel, kernel-Task, trampoline-Instr, Satp, Sscratch, Sstatus, Sepc, Csrw, SfenceVma, Mv, Ld, Sret
-from Rattle.kernel.specs.Paging use translate, satp
-from Rattle.kernel.specs.Isolation use Inv, Entry, Live
-from Rattle.kernel.specs.Space use bool_split
-from Rattle.kernel.specs.Cpu use Cpu, run, step, exec, fetch, reach, allows, canonical, put, reg
+    kernel-Kernel, kernel-Task, trampoline-Csr, Satp, Stvec, Sscratch, Sstatus, Sepc,
+    trampoline-Instr, Csrrw, Csrr, SfenceVma, Addi, Ld, Sd, Jr, Sret
+from Rattle.kernel.specs.Paging use translate, satp, store, IsTable
+from Rattle.kernel.specs.Isolation use
+    Inv, Entry, Live, Saved, UserMode, home_lent, iso_step, iso_trap_write, saved_same, trap_entry
+from Rattle.kernel.specs.Space use bool_split, band_split, local_data, lent_none, Data, Owned
+from Rattle.kernel.specs.Cpu use
+    Cpu, run, step, exec, reach, place, canonical, put, reg, read_csr, write_csr, sret, trap, trap_status, Ran, Writes, WritesFor
 
--- The state in which trap_return enters: at offset `off` of the trampoline's page, in the kernel's
--- address space, with no stale translation. a0 and a1 are x 10 and x 11.
-abbrev pub entered : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → Cpu
-entered x off kr ss se st = record {
-  x = x; pc = 18446744073709547520 + off; satp = satp kr; old = None; stvec = 18446744073709547520;
-  sscratch = ss; sepc = se; sstatus = st; user = false }
+-- TRAMPOLINE and TRAP_CONTEXT_BASE of src/config.rt.
+abbrev pub trampoline_at : ℕ
+trampoline_at = 18446744073709547520
 
--- The state that a task with TrapContext frame f and root r resumes in.
-abbrev pub Restored : (ℕ → ℕ) → ℕ → ℕ → Cpu → Type 0
-Restored mem f r s =
-  ((j : ℕ) → 0 < j → j < 32 → s.x j ≡ mem (f * 4096 + 8 * j))
-  × (s.pc ≡ mem (f * 4096 + 264) - mem (f * 4096 + 264) % 2)
-  × (s.sepc ≡ mem (f * 4096 + 264) - mem (f * 4096 + 264) % 2)
-  × (s.satp ≡ satp r) × (s.old ≡ None) × (s.user ≡ true)
-  × (s.sscratch ≡ 18446744073709543424) × (s.stvec ≡ 18446744073709547520)
+abbrev pub context_at : ℕ
+context_at = 18446744073709543424
 
--- The table runs to its end from `entered` and restores the live task i. Besides the kernel's
--- invariants it needs: the trampoline starts a page, and the table lies in that page and in the
--- kernel's text at `off`; SIE is clear on entry and in the saved sstatus; a0 and a1 are what
--- trap_return passes.
+-- The statements.
+
+-- Task i is live, it is t, and the kernel's invariants hold of the memory: what `boot` and `reap`
+-- ensure of the task that they resume (`resumable_live`), and what `trap` requires.
+abbrev pub Current : (ℕ → ℕ) → kernel-Kernel → ℕ → kernel-Task → Type 0
+Current mem k i t = Inv mem k × Entry mem k × Live k.sched.live i × (get_elem? k.tasks i ≡ Some t)
+
+-- The table lies in the trampoline's frame, from offset `off` on, and ends in that frame.
+abbrev pub Placed : (ℕ → Option trampoline-Instr) → kernel-Kernel → List trampoline-Instr → ℕ → Type 0
+Placed code k table off =
+  (off + 4 * length table ≤ 4096)
+  × ((n : ℕ) (c : trampoline-Instr) → get_elem? table n ≡ Some c → code (k.machine.strampoline / 4096 * 4096 + (off + 4 * n)) ≡ Some c)
+
+-- The state in which the glue's trap_return jumps to offset `off` of the trampoline's page, to run t.
+abbrev pub Enters : kernel-Kernel → kernel-Task → ℕ → Cpu → Type 0
+Enters k t off s =
+  (s.pc ≡ trampoline_at + off) × (s.satp ≡ satp k.kernel_root) × (s.old ≡ None) × (s.user ≡ false)
+  × (s.sstatus / 2 % 2 ≡ 0) × (s.x 10 ≡ context_at) × (s.x 11 ≡ satp t.root) × (s.x 12 ≡ trampoline_at)
+
+-- The state right after a trap from t in user mode.
+abbrev pub Trapped : kernel-Task → Cpu → Type 0
+Trapped t s =
+  (s.pc ≡ trampoline_at) × (s.satp ≡ satp t.root) × (s.old ≡ None) × (s.user ≡ false)
+  × (s.sscratch ≡ context_at) × UserMode s.sstatus
+
+-- From s to s', the hart loaded x1 to x31 and pc from the TrapContext page in frame f and entered
+-- user mode in the address space with root r, with stvec at the trampoline.
+abbrev pub Restored : Cpu → ℕ → ℕ → Cpu → Type 0
+Restored s f r s' =
+  ((j : ℕ) → 0 < j → j < 32 → s'.x j ≡ s.mem (f * 4096 + 8 * j))
+  × (s'.pc ≡ s.mem (f * 4096 + 264) - s.mem (f * 4096 + 264) % 2)
+  × (s'.satp ≡ satp r) × (s'.old ≡ None) × (s'.user ≡ true)
+  × (s'.sscratch ≡ context_at) × (s'.stvec ≡ trampoline_at) × (s'.mem ≡ s.mem)
+
+-- From s to s', the hart stored x1 to x31, sstatus and sepc in the page and nothing outside it, left
+-- the kernel's fields as they are, and went to the kernel's address space, stack and trap entry, with
+-- stvec at the entry for traps from kernel mode.
+abbrev pub Filed : Cpu → ℕ → ℕ → ℕ → ℕ → Cpu → Type 0
+Filed s f kr ks kh s' =
+  ((j : ℕ) → 0 < j → j < 32 → s'.mem (f * 4096 + 8 * j) ≡ s.x j)
+  × (s'.mem (f * 4096 + 256) ≡ s.sstatus) × (s'.mem (f * 4096 + 264) ≡ s.sepc)
+  × (s'.mem (f * 4096 + 272) ≡ satp kr) × (s'.mem (f * 4096 + 280) ≡ ks) × (s'.mem (f * 4096 + 288) ≡ kh)
+  × ((a : ℕ) → a / 4096 ≢ f → s'.mem a ≡ s.mem a)
+  × (s'.satp ≡ satp kr) × (s'.old ≡ None) × (s'.x 2 ≡ ks) × (s'.pc ≡ kh - kh % 2)
+  × (s'.stvec ≡ (kh + 4) % 2 ^ 64) × (s'.user ≡ false) × (s'.sstatus ≡ s.sstatus)
+
+-- Frame f is no page table: not the kernel's, nor any live task's.
+abbrev pub NoTable : (ℕ → ℕ) → kernel-Kernel → ℕ → Type 0
+NoTable mem k f =
+  (IsTable mem k.kernel_root f → ⊥)
+  × ((j : ℕ) (u : kernel-Task) → Live k.sched.live j → get_elem? k.tasks j ≡ Some u → IsTable mem u.root f → ⊥)
+
+-- `__restore`: from trap_return's jump, the table runs to its end without an exception.
 abbrev pub Restores : List trampoline-Instr → Type 0
 Restores table =
-  (code : ℕ → Option trampoline-Instr) (mem : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task)
-  (x : ℕ → ℕ) (off ss se st : ℕ) →
-  Inv mem k → Entry mem k → Live k.sched.live i → get_elem? k.tasks i ≡ Some t →
-  k.machine.strampoline % 4096 ≡ 0 → off + 4 * length table ≤ 4096 →
-  ((n : ℕ) (c : trampoline-Instr) → get_elem? table n ≡ Some c → code (k.machine.strampoline + (off + 4 * n)) ≡ Some c) →
-  st / 2 % 2 ≡ 0 → mem (t.trap_frame * 4096 + 256) / 2 % 2 ≡ 0 →
-  x 10 ≡ 18446744073709543424 → x 11 ≡ satp t.root →
-  (s : Cpu) × (run code mem (length table) (entered x off k.kernel_root ss se st) ≡ Some s) × Restored mem t.trap_frame t.root s
+  (code : ℕ → Option trampoline-Instr) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) (off : ℕ) (s : Cpu) →
+  Current s.mem k i t → Placed code k table off → Enters k t off s →
+  (s' : Cpu) × (run code (length table) s ≡ Some s') × Restored s t.trap_frame t.root s'
+
+-- `__alltraps`: from the trap, the table runs to its end without an exception. The frame that it
+-- writes is no page table, and the kernel's invariants hold of the memory that it leaves.
+abbrev pub Saves : List trampoline-Instr → Type 0
+Saves table =
+  (code : ℕ → Option trampoline-Instr) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) (s : Cpu) →
+  Current s.mem k i t → Placed code k table 0 → Trapped t s →
+  (s' : Cpu) × (run code (length table) s ≡ Some s')
+  × Filed s t.trap_frame k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler s'
+  × Current s'.mem k i t × NoTable s.mem k t.trap_frame
+
+-- Both, with user mode and the hardware's trap between them: task i is restored, runs in user mode
+-- to any state u that `Ran` allows, and traps; then the page holds the registers and pc of u.
+abbrev pub Round : List trampoline-Instr → List trampoline-Instr → Type 0
+Round alltraps restore =
+  (code : ℕ → Option trampoline-Instr) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) (s : Cpu) →
+  Current s.mem k i t → Placed code k alltraps 0 → Placed code k restore (4 * length alltraps) →
+  Enters k t (4 * length alltraps) s →
+  (s1 : Cpu) × (run code (length restore) s ≡ Some s1) × Restored s t.trap_frame t.root s1
+  × ((u : Cpu) → Ran s1 u →
+       (v : Cpu) × (w : Cpu) × (trap u ≡ Some v) × (run code (length alltraps) v ≡ Some w)
+       × ((j : ℕ) → 0 < j → j < 32 → w.mem (t.trap_frame * 4096 + 8 * j) ≡ u.x j)
+       × (w.mem (t.trap_frame * 4096 + 264) ≡ u.pc - u.pc % 2)
+       × Filed v t.trap_frame k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler w
+       × Current w.mem k i t)
 
 -- Translation of an address in a mapped page.
 
@@ -69,275 +138,681 @@ reach_code mem r f o small tr lt =
   rw (satp_mode r small, satp_root r small, canon, page, tr, rest) refl
 
 pub reach_context : (mem : ℕ → ℕ) (r f o : ℕ) → r < 2 ^ 44 → translate mem r 4503599627370494 ≡ Some (f, 3) → o < 4096 →
-    reach mem (satp r) (18446744073709543424 + o) 1 ≡ Some (f * 4096 + o)
+    (reach mem (satp r) (18446744073709543424 + o) 1 ≡ Some (f * 4096 + o))
+    × (reach mem (satp r) (18446744073709543424 + o) 2 ≡ Some (f * 4096 + o))
 reach_context mem r f o small tr lt =
   let page : (18446744073709543424 + o) / 4096 ≡ 4503599627370494 = omega (lt) in
   let rest : (18446744073709543424 + o) % 4096 ≡ o = omega (lt) in
   let canon : canonical (18446744073709543424 + o) ≡ true = grind (lt) in
-  rw (satp_mode r small, satp_root r small, canon, page, tr, rest) refl
+  ( rw (satp_mode r small, satp_root r small, canon, page, tr, rest) refl
+  , rw (satp_mode r small, satp_root r small, canon, page, tr, rest) refl )
 
--- What the model says of two mistakes. A load with a stale translation in play is refused, so a
--- table that loads before the sfence.vma never ends; and sret with SPP set stays in S-mode.
+-- Options and checks. These stay shut in the proofs, and compute where a table is run.
 
-pub stale_load : (mem : ℕ → ℕ) (d o r v : ℕ) (s : Cpu) → s.old ≡ Some v → exec mem (Ld d o r) s ≡ None
-stale_load mem d o r v s e = rw (e) refl
+unfoldable pub bind : {A B : Type 0} → Option A → (A → Option B) → Option B
+bind None g = None
+bind (Some a) g = g a
 
-pub sret_spp : (mem : ℕ → ℕ) (s : Cpu) → s.sstatus / 256 % 2 ≡ 1 →
-    (s' : Cpu) × (exec mem Sret s ≡ Some s') × (s'.user ≡ false)
-sret_spp mem s spp = (_, refl, rw (spp) refl)
+unfoldable pub check : {A : Type 0} → Bool → Option A → Option A
+check true o = o
+check false o = None
 
--- Checks that run over a table: f holds of every number, or of some number, below n.
+unfoldable pub every : List Bool → Bool
+every [] = true
+every (b ∷ rest) = b && every rest
 
-abbrev pub all : (ℕ → Bool) → ℕ → Bool
+pub bound : {A B : Type 0} (o : Option A) (g : A → Option B) (b : B) → bind o g ≡ Some b → (a : A) × (o ≡ Some a) × (g a ≡ Some b)
+unfolding bind
+bound None g b e = absurd (grind (e))
+bound (Some a) g b e = (a, refl, e)
+
+pub checked : {A : Type 0} (b : Bool) (o : Option A) (a : A) → check b o ≡ Some a → (b ≡ true) × (o ≡ Some a)
+unfolding check
+checked true o a e = (refl, e)
+checked false o a e = absurd (grind (e))
+
+pub both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both a b e = (grind (e), grind (e))
+
+pub each : (l : List Bool) → every l ≡ true → (n : ℕ) (b : Bool) → get_elem? l n ≡ Some b → b ≡ true
+unfolding every
+each [] e n b at = absurd (grind (at))
+each (c ∷ rest) e zero b at = grind (at, (both c (every rest) e).0)
+each (c ∷ rest) e (suc n) b at = each rest (both c (every rest) e).1 n b at
+
+abbrev pub or_else : {A : Type 0} → A → Option A → A
+or_else a (Some b) = b
+or_else a None = a
+
+pub got : {A : Type 0} (a b : A) → Some a ≡ Some b → a ≡ b
+got a b e = ap (or_else a) e
+
+-- f holds of every number below n.
+unfoldable pub all : (ℕ → Bool) → ℕ → Bool
 all f zero = true
 all f (suc n) = f n && all f n
 
-abbrev pub some : (ℕ → Bool) → ℕ → Bool
-some f zero = false
-some f (suc n) = f n || some f n
-
 pub all_at : (f : ℕ → Bool) (n k : ℕ) → all f n ≡ true → k < n → f k ≡ true
+unfolding all
 all_at f zero k held lt = absurd omega
 all_at f (suc n) k held lt = elim (same_or_not k n) [
   | inl e ↦ grind (e, held)
   | inr ne ↦ all_at f n k (grind (held)) (omega (lt, ne)) ]
 
-pub some_at : (f : ℕ → Bool) (n : ℕ) → some f n ≡ true → (k : ℕ) × (k < n) × (f k ≡ true)
-some_at f zero held = absurd (grind (held))
-some_at f (suc n) held = elim (bool_split (f n)) [
-  | inl e ↦ (n, omega, e)
-  | inr e ↦ let r = some_at f n (grind (held, e)) in (r.0, omega (r.1), r.2) ]
+pub all_from : (f : ℕ → Bool) (n : ℕ) → all (λ j. f (suc j)) n ≡ true → (j : ℕ) → 0 < j → j < suc n → f j ≡ true
+all_from f n held zero pos lt = absurd omega
+all_from f n held (suc j) pos lt = all_at (λ j. f (suc j)) n j held (omega (lt))
 
--- An instruction that loads a register other than x0 and x2 from its slot of the TrapContext page,
--- whose address is in x2; and the register that a load writes.
-abbrev pub slot_load : trampoline-Instr → Bool
-slot_load (Ld d o r) = eqb o (8 * d) && eqb r 2 && ltb 0 d && ltb d 32 && not (eqb d 2)
-slot_load (Csrw _ _) = false
-slot_load SfenceVma = false
-slot_load (Mv _ _) = false
-slot_load Sret = false
+-- Symbolic values: register r, the u64 at offset o of the TrapContext page, and a CSR, each at the
+-- start; the sum that addi makes; and what sepc keeps of a value.
+pub data Val : Type 0 where
+  Reg : ℕ → Val
+  Slot : ℕ → Val
+  Was : trampoline-Csr → Val
+  Plus : Val → ℕ → Val
+  Even : Val → Val
 
-abbrev pub target : trampoline-Instr → ℕ
-target (Ld d _ _) = d
-target (Csrw _ _) = 0
-target SfenceVma = 0
-target (Mv _ _) = 0
-target Sret = 0
+-- The number that a value stands for, from the state s at the start and the page's frame f.
+abbrev pub den : Cpu → ℕ → Val → ℕ
+den s f (Reg r) = s.x r
+den s f (Slot o) = s.mem (f * 4096 + o)
+den s f (Was c) = read_csr c s
+den s f (Plus v i) = (den s f v + i) % 2 ^ 64
+den s f (Even v) = den s f v - den s f v % 2
 
-abbrev pub loads_slot : List trampoline-Instr → ℕ → Bool
-loads_slot table n = elim (get_elem? table n) [ | Some c ↦ slot_load c | None ↦ false ]
+abbrev pub same : Val → Val → Bool
+same (Reg a) (Reg b) = eqb a b
+same (Slot a) (Slot b) = eqb a b
+same (Was Stvec) (Was Stvec) = true
+same (Was Sscratch) (Was Sscratch) = true
+same (Was Sstatus) (Was Sstatus) = true
+same (Was Sepc) (Was Sepc) = true
+same (Plus a i) (Plus b j) = same a b && eqb i j
+same (Even a) (Even b) = same a b
+same _ _ = false
 
-abbrev pub loads_reg : List trampoline-Instr → ℕ → ℕ → Bool
-loads_reg table d n = elim (get_elem? table n) [ | Some c ↦ eqb (target c) d | None ↦ false ]
+pub same_is : (a b : Val) → same a b ≡ true → a ≡ b
+same_is (Reg a) (Reg b) h = ap (λ n. Reg n) (grind (h))
+same_is (Slot a) (Slot b) h = ap (λ n. Slot n) (grind (h))
+same_is (Was Stvec) (Was Stvec) h = refl
+same_is (Was Sscratch) (Was Sscratch) h = refl
+same_is (Was Sstatus) (Was Sstatus) h = refl
+same_is (Was Sepc) (Was Sepc) h = refl
+same_is (Plus a i) (Plus b j) h =
+  let p = both (same a b) (eqb i j) h in
+  let e : i ≡ j = grind (p.1) in
+  rw (same_is a b p.0, e) refl
+same_is (Even a) (Even b) h = ap (λ v. Even v) (same_is a b h)
+same_is _ _ h = absurd (grind (h))
 
--- The table: a prologue that switches the address space and restores the CSRs, 30 loads that cover
--- x1 and x3 to x31, then x2, and sret.
-abbrev pub Prologue : List trampoline-Instr → Type 0
-Prologue table =
-  (get_elem? table 0 ≡ Some (Csrw Satp 11)) × (get_elem? table 1 ≡ Some SfenceVma)
-  × (get_elem? table 2 ≡ Some (Csrw Sscratch 10)) × (get_elem? table 3 ≡ Some (Mv 2 10))
-  × (get_elem? table 4 ≡ Some (Ld 5 256 2)) × (get_elem? table 5 ≡ Some (Ld 6 264 2))
-  × (get_elem? table 6 ≡ Some (Csrw Sstatus 5)) × (get_elem? table 7 ≡ Some (Csrw Sepc 6))
+-- The symbolic state. The phase counts the change of address space: 0 before the write of satp, 1
+-- between it and the sfence.vma, 2 after.
+pub record State : Type 0 where
+  pub x : ℕ → Val
+  pub page : ℕ → Val
+  pub sscratch : Val
+  pub sstatus : Val
+  pub sepc : Val
+  pub stvec : Val
+  pub phase : ℕ
 
-abbrev pub Epilogue : List trampoline-Instr → Type 0
-Epilogue table = (get_elem? table 38 ≡ Some (Ld 2 16 2)) × (get_elem? table 39 ≡ Some Sret)
+abbrev pub begin : State
+begin = record {
+  x = λ r. Reg r; page = λ o. Slot o; sscratch = Was Sscratch; sstatus = Was Sstatus; sepc = Was Sepc;
+  stvec = Was Stvec; phase = 0 }
 
-pub slot_load_shape : (c : trampoline-Instr) → slot_load c ≡ true →
-    (c ≡ Ld (target c) (8 * target c) 2) × (0 < target c) × (target c < 32) × (target c ≢ 2)
-slot_load_shape (Ld d o r) held =
-  let eo : o ≡ 8 * d = grind (held) in
-  let er : r ≡ 2 = grind (held) in
-  (rw (eo, er) refl, grind (held), grind (held), grind (held))
-slot_load_shape (Csrw _ _) held = absurd (grind (held))
-slot_load_shape SfenceVma held = absurd (grind (held))
-slot_load_shape (Mv _ _) held = absurd (grind (held))
-slot_load_shape Sret held = absurd (grind (held))
+-- What a table is run with: the value of the TrapContext page's address, the satp value to write, the
+-- phase in which that page is mapped, and the values of sstatus whose SIE is known to be clear.
+pub record Plan : Type 0 where
+  pub base : Val
+  pub target : Val
+  pub home : ℕ
+  pub quiet : Val → Bool
 
--- The instruction that a true loads_slot is about.
-pub found : (o : Option trampoline-Instr) → elim o [ | Some c ↦ slot_load c | None ↦ false ] ≡ true →
-    (c : trampoline-Instr) × (o ≡ Some c) × (slot_load c ≡ true)
-found None held = absurd (grind (held))
-found (Some c) held = (c, refl, held)
+-- SIE is clear in sstatus at the start and in the page's saved sstatus.
+abbrev pub calm : Val → Bool
+calm (Was Sstatus) = true
+calm (Slot o) = eqb o 256
+calm _ = false
 
--- What follows is about one table, placed in the trampoline's page, frame tp, at `off`, and about
--- one task, with root r and TrapContext frame f.
-mod _ (table : List trampoline-Instr) (code : ℕ → Option trampoline-Instr) (mem : ℕ → ℕ) (tp f r off : ℕ)
-      (small : r < 2 ^ 44) (fits : off + 160 ≤ 4096)
-      (here : (n : ℕ) (c : trampoline-Instr) → get_elem? table n ≡ Some c → code (tp * 4096 + (off + 4 * n)) ≡ Some c)
-      (tramp : translate mem r 4503599627370495 ≡ Some (tp, 5))
-      (context : translate mem r 4503599627370494 ≡ Some (f, 3)) where
+abbrev pub restoring : Plan
+restoring = record { base = Plus (Reg 10) 0; target = Reg 11; home = 2; quiet = calm }
 
-  -- Before instruction n, in the task's address space: nothing stale, S-mode, SIE clear.
-  abbrev pub Ready : ℕ → Cpu → Type 0
-  Ready n s =
-    (s.pc ≡ 18446744073709547520 + (off + 4 * n)) × (s.satp ≡ satp r) × (s.old ≡ None) × (s.user ≡ false)
-    × (s.sstatus / 2 % 2 ≡ 0)
+abbrev pub saving : Plan
+saving = record { base = Was Sscratch; target = Slot 272; home = 0; quiet = calm }
 
-  pub step_ready : (n : ℕ) (c : trampoline-Instr) (s : Cpu) → n < 40 → Ready n s → get_elem? table n ≡ Some c →
-      step code mem s ≡ exec mem c (record s { pc = (s.pc + 4) % 2 ^ 64 })
-  step_ready n c s lt rd at =
-    let there : reach mem (satp r) (18446744073709547520 + (off + 4 * n)) 4 ≡ Some (tp * 4096 + (off + 4 * n)) =
-      reach_code mem r tp (off + 4 * n) small tramp (omega (lt, fits)) in
-    grind (rd.0, rd.1, rd.2, rd.3, rd.4, there, here n c at)
+abbrev pub set_reg : ℕ → Val → State → State
+set_reg d v y = record y { x = λ r. cond (eqb r d) v (y.x r) }
 
-  -- A load relative to x2, which holds the TrapContext page's address.
-  pub exec_load : (d o : ℕ) (s : Cpu) → s.old ≡ None → s.satp ≡ satp r → s.x 2 ≡ 18446744073709543424 → o < 4096 → o % 8 ≡ 0 →
-      exec mem (Ld d o 2) s ≡ Some (put d (mem (f * 4096 + o)) s)
-  exec_load d o s eo es ex lt al =
-    let va : (18446744073709543424 + o) % 2 ^ 64 ≡ 18446744073709543424 + o = omega (lt) in
-    let aligned : (f * 4096 + o) % 8 ≡ 0 = omega (al) in
-    rw (eo, es, ex, va, reach_context mem r f o small context lt, aligned) refl
+abbrev pub see : trampoline-Csr → State → Option Val
+see Satp y = None
+see Stvec y = Some y.stvec
+see Sscratch y = Some y.sscratch
+see Sstatus y = Some y.sstatus
+see Sepc y = Some y.sepc
 
-  pub pc_next : (n : ℕ) (s : Cpu) → n < 39 → Ready n s →
-      (s.pc + 4) % 2 ^ 64 ≡ 18446744073709547520 + (off + 4 * suc n)
-  pc_next n s lt rd = omega (rd.0, lt, fits)
+abbrev pub assign : Plan → trampoline-Csr → Val → State → Option State
+assign g Satp v y = check (eqb y.phase 0 && same v g.target) (Some (record y { phase = 1 }))
+assign g Stvec v y = Some (record y { stvec = v })
+assign g Sscratch v y = Some (record y { sscratch = v })
+assign g Sstatus v y = Some (record y { sstatus = v })
+assign g Sepc v y = Some (record y { sepc = Even v })
 
-  -- Before load n: the CSRs are restored, and so is every register that a load before n writes.
-  abbrev pub Mid : ℕ → Cpu → Type 0
-  Mid n s =
-    Ready n s × (s.x 2 ≡ 18446744073709543424)
-    × (s.sstatus ≡ mem (f * 4096 + 256)) × (s.sepc ≡ mem (f * 4096 + 264) - mem (f * 4096 + 264) % 2)
-    × (s.sscratch ≡ 18446744073709543424) × (s.stvec ≡ 18446744073709547520)
-    × ((m d : ℕ) → 8 ≤ m → m < n → loads_reg table d m ≡ true → s.x d ≡ mem (f * 4096 + 8 * d))
+-- Offset o from register r is an aligned slot of the page, and the page is mapped now.
+abbrev pub usable : Plan → ℕ → ℕ → State → Bool
+usable g o r y = (eqb y.phase g.home && same (y.x r) g.base) && (ltb 0 r && (ltb o 4096 && eqb (o % 8) 0))
 
-  pub load_next : (n : ℕ) (s : Cpu) → 8 ≤ n → n < 38 → Mid n s → loads_slot table n ≡ true →
-      (s' : Cpu) × (step code mem s ≡ Some s') × Mid (suc n) s'
-  load_next n s lo hi mid held =
-    let c = found (get_elem? table n) held in
-    let sh = slot_load_shape c.0 c.2 in
-    let d : ℕ = target c.0 in
-    let moved : Cpu = record s { pc = (s.pc + 4) % 2 ^ 64 } in
-    let done : exec mem (Ld d (8 * d) 2) moved ≡ Some (put d (mem (f * 4096 + 8 * d)) moved) =
-      exec_load d (8 * d) moved mid.0.2 mid.0.1 mid.1 (omega (sh.2)) omega in
-    let at : get_elem? table n ≡ Some (Ld d (8 * d) 2) = grind (c.1, sh.0) in
-    ( put d (mem (f * 4096 + 8 * d)) moved
-    , rw (step_ready n (Ld d (8 * d) 2) s (omega (hi)) mid.0 at) done
-    , ( (pc_next n s (omega (hi)) mid.0, mid.0.1, mid.0.2, mid.0.3, mid.0.4)
-      , grind (sh.3, mid.1), mid.2, mid.3, mid.4, mid.5
-      , λ m e lm um le. elim (same_or_not e d) [
-          | inl same ↦ grind (same)
-          | inr other ↦ elim (same_or_not m n) [
-              | inl mn ↦ absurd (other (grind (mn, at, le)))
-              | inr ne ↦ grind (other, mid.6 m e lm (omega (um, ne)) le) ] ] ) )
+-- One instruction, but for the two that end a table.
+abbrev pub trace : Plan → trampoline-Instr → State → Option State
+trace g (Csrrw zero c r) y = check (ltb 0 r) (assign g c (y.x r) y)
+trace g (Csrrw (suc d) c r) y =
+  check (ltb 0 r) (bind (see c y) (λ v. bind (assign g c (y.x r) y) (λ y'. Some (set_reg (suc d) v y'))))
+trace g (Csrr d c) y = bind (see c y) (λ v. Some (set_reg d v y))
+trace g SfenceVma y = check (eqb y.phase 1) (Some (record y { phase = 2 }))
+trace g (Addi d r i) y = check (ltb 0 r) (Some (set_reg d (Plus (y.x r) i) y))
+trace g (Ld d o r) y = check (usable g o r y) (Some (set_reg d (y.page o) y))
+trace g (Sd v o r) y =
+  check (ltb 0 v && usable g o r y) (Some (record y { page = λ p. cond (eqb p o) (y.x v) (y.page p) }))
+trace g (Jr r) y = None
+trace g Sret y = None
 
-  -- The loads from n on, x2 last, and sret.
-  pub finish : (m n : ℕ) (s : Cpu) → n + m ≡ 38 → 8 ≤ n → Mid n s → Epilogue table →
-      ((k : ℕ) → 8 ≤ k → k < 38 → loads_slot table k ≡ true) →
-      ((j : ℕ) → 0 < j → j < 32 → j ≢ 2 → (k : ℕ) × (8 ≤ k) × (k < 38) × (loads_reg table j k ≡ true)) →
-      mem (f * 4096 + 256) / 256 % 2 ≡ 0 →
-      (s' : Cpu) × (run code mem (suc (suc m)) s ≡ Some s') × Restored mem f r s'
-  finish zero n s e lo mid ep loads covers spp =
-    let n38 : n ≡ 38 = omega (e) in
-    let rd : Ready 38 s = subst (λ y. Ready y s) n38 mid.0 in
-    let moved : Cpu = record s { pc = (s.pc + 4) % 2 ^ 64 } in
-    let s1 : Cpu = put 2 (mem (f * 4096 + 16)) moved in
-    let e1 : step code mem s ≡ Some s1 =
-      rw (step_ready 38 (Ld 2 16 2) s omega rd ep.0) (exec_load 2 16 moved rd.2 rd.1 mid.1 omega refl) in
-    let rd1 : Ready 39 s1 = (pc_next 38 s omega rd, rd.1, rd.2, rd.3, rd.4) in
-    let last = exec mem Sret (record s1 { pc = (s1.pc + 4) % 2 ^ 64 }) in
-    let e2 : step code mem s1 ≡ last = step_ready 39 Sret s1 omega rd1 ep.1 in
-    ( elim last [ | Some z ↦ z | None ↦ s1 ]
-    , rw (e1, e2) refl
-    , ( λ j pos lt. elim (same_or_not j 2) [
-          | inl two ↦ grind (two)
-          | inr ne ↦ let w = covers j pos lt ne in grind (ne, mid.6 w.0 j w.1 (omega (w.2, n38)) w.3) ]
-      , mid.3, mid.3, rd.1, rd.2, grind (mid.2, spp), mid.4, mid.5 ) )
-  finish (suc m) n s e lo mid ep loads covers spp =
-    let one = load_next n s lo (omega (e)) mid (loads n lo (omega (e))) in
-    let rest = finish m (suc n) one.0 (omega (e)) (omega (lo)) one.2 ep loads covers spp in
-    (rest.0, rw (one.1) rest.1, rest.2)
+-- m instructions, from the n-th on.
+abbrev pub traced : Plan → List trampoline-Instr → ℕ → ℕ → State → Option State
+traced g table zero n y = Some y
+traced g table (suc m) n y =
+  check (g.quiet y.sstatus) (bind (get_elem? table n) (λ c. bind (trace g c y) (λ y'. traced g table m (suc n) y')))
 
-  -- The step at the kernel's satp, and the one between the write of satp and sfence.vma, whose
-  -- fetch both address spaces must lead to the same place.
-  pub step_kernel : (kr : ℕ) (c : trampoline-Instr) (s : Cpu) → kr < 2 ^ 44 →
-      translate mem kr 4503599627370495 ≡ Some (tp, 5) → s.pc ≡ 18446744073709547520 + (off + 4 * 0) →
-      s.satp ≡ satp kr → s.old ≡ None → s.user ≡ false → s.sstatus / 2 % 2 ≡ 0 → get_elem? table 0 ≡ Some c →
-      step code mem s ≡ exec mem c (record s { pc = (s.pc + 4) % 2 ^ 64 })
-  step_kernel kr c s sk tk epc es eo eu ei at =
-    let there = reach_code mem kr tp (off + 4 * 0) sk tk (omega (fits)) in
-    grind (epc, es, eo, eu, ei, there, here 0 c at)
+-- The first m instructions lead to a state in which p holds of it and of the next instruction.
+abbrev pub judge : Plan → List trampoline-Instr → ℕ → (State → trampoline-Instr → Bool) → Option Bool
+judge g table m p =
+  bind (traced g table m 0 begin) (λ y. bind (get_elem? table m) (λ c. check (g.quiet y.sstatus && p y c) (Some true)))
 
-  pub step_stale : (kr : ℕ) (c : trampoline-Instr) (s : Cpu) → kr < 2 ^ 44 →
-      translate mem kr 4503599627370495 ≡ Some (tp, 5) → s.pc ≡ 18446744073709547520 + (off + 4 * 1) →
-      s.satp ≡ satp r → s.old ≡ Some (satp kr) → s.user ≡ false → s.sstatus / 2 % 2 ≡ 0 → get_elem? table 1 ≡ Some c →
-      step code mem s ≡ exec mem c (record s { pc = (s.pc + 4) % 2 ^ 64 })
-  step_stale kr c s sk tk epc es eo eu ei at =
-    let old = reach_code mem kr tp (off + 4 * 1) sk tk (omega (fits)) in
-    let new = reach_code mem r tp (off + 4 * 1) small tramp (omega (fits)) in
-    grind (epc, es, eo, eu, ei, old, new, here 1 c at)
+-- Whether s is in the phase, for the state s0 at the start and the new root q.
+abbrev pub InPhase : Cpu → ℕ → ℕ → Cpu → Type 0
+InPhase s0 q zero s = (s.satp ≡ s0.satp) × (s.old ≡ None)
+InPhase s0 q (suc zero) s = (s.satp ≡ satp q) × (s.old ≡ Some s0.satp)
+InPhase s0 q (suc (suc _)) s = (s.satp ≡ satp q) × (s.old ≡ None)
 
-  -- The first eight instructions: to the task's address space, then the CSRs.
-  pub prologue : (kr : ℕ) (x : ℕ → ℕ) (ss se st : ℕ) → kr < 2 ^ 44 → translate mem kr 4503599627370495 ≡ Some (tp, 5) →
-      Prologue table → st / 2 % 2 ≡ 0 → mem (f * 4096 + 256) / 2 % 2 ≡ 0 →
-      x 10 ≡ 18446744073709543424 → x 11 ≡ satp r →
-      (s : Cpu) × Mid 8 s
-      × ((m : ℕ) → run code mem (suc (suc (suc (suc (suc (suc (suc (suc m)))))))) (entered x off kr ss se st) ≡ run code mem m s)
-  prologue kr x ss se st sk tk pro si sie a0 a1 =
-    let on : Cpu → Cpu = λ s. record s { pc = (s.pc + 4) % 2 ^ 64 } in
-    let s0 : Cpu = entered x off kr ss se st in
-    let s1 : Cpu = record (on s0) { satp = satp r; old = Some (satp kr) } in
-    let e1 : step code mem s0 ≡ Some s1 =
-      rw (step_kernel kr (Csrw Satp 11) s0 sk tk omega refl refl refl si pro.0) (rw (a1, satp_mode r small) refl) in
-    let p1 : s1.pc ≡ 18446744073709547520 + (off + 4 * 1) = omega (fits) in
-    let s2 : Cpu = record (on s1) { old = None } in
-    let e2 : step code mem s1 ≡ Some s2 = step_stale kr SfenceVma s1 sk tk p1 refl refl refl si pro.1 in
-    let r2 : Ready 2 s2 = (omega (p1, fits), refl, refl, refl, si) in
-    let s3 : Cpu = record (on s2) { sscratch = 18446744073709543424 } in
-    let e3 : step code mem s2 ≡ Some s3 = rw (step_ready 2 (Csrw Sscratch 10) s2 omega r2 pro.2) (rw (a0) refl) in
-    let r3 : Ready 3 s3 = (pc_next 2 s2 omega r2, refl, refl, refl, si) in
-    let s4 : Cpu = put 2 18446744073709543424 (on s3) in
-    let e4 : step code mem s3 ≡ Some s4 = rw (step_ready 3 (Mv 2 10) s3 omega r3 pro.3) (rw (a0) refl) in
-    let r4 : Ready 4 s4 = (pc_next 3 s3 omega r3, refl, refl, refl, si) in
-    let s5 : Cpu = put 5 (mem (f * 4096 + 256)) (on s4) in
-    let e5 : step code mem s4 ≡ Some s5 =
-      rw (step_ready 4 (Ld 5 256 2) s4 omega r4 pro.4) (exec_load 5 256 (on s4) refl refl refl omega refl) in
-    let r5 : Ready 5 s5 = (pc_next 4 s4 omega r4, refl, refl, refl, si) in
-    let s6 : Cpu = put 6 (mem (f * 4096 + 264)) (on s5) in
-    let e6 : step code mem s5 ≡ Some s6 =
-      rw (step_ready 5 (Ld 6 264 2) s5 omega r5 pro.5) (exec_load 6 264 (on s5) refl refl refl omega refl) in
-    let r6 : Ready 6 s6 = (pc_next 5 s5 omega r5, refl, refl, refl, si) in
-    let s7 : Cpu = record (on s6) { sstatus = mem (f * 4096 + 256) } in
-    let e7 : step code mem s6 ≡ Some s7 = step_ready 6 (Csrw Sstatus 5) s6 omega r6 pro.6 in
-    let r7 : Ready 7 s7 = (pc_next 6 s6 omega r6, refl, refl, refl, sie) in
-    let s8 : Cpu = record (on s7) { sepc = mem (f * 4096 + 264) - mem (f * 4096 + 264) % 2 } in
-    let e8 : step code mem s7 ≡ Some s8 = step_ready 7 (Csrw Sepc 6) s7 omega r7 pro.7 in
-    let r8 : Ready 8 s8 = (pc_next 7 s7 omega r7, refl, refl, refl, sie) in
-    ( s8, (r8, refl, refl, refl, refl, refl, λ m d lo hi _. absurd (omega (lo, hi)))
-    , λ m. rw (e1, e2, e3, e4, e5, e6, e7, e8) refl )
+-- What a run needs of the hart: the table lies in frame tp at `off`; the page tables p, in force at
+-- the start, and q, written to satp, both map the trampoline's page to tp; h, the one of them in
+-- force in the plan's phase, maps the TrapContext page to frame f; and no write to frame f changes that.
+pub record Setting : Type 0 where
+  pub plan : Plan
+  pub table : List trampoline-Instr
+  pub code : ℕ → Option trampoline-Instr
+  pub start : Cpu
+  pub tp : ℕ
+  pub f : ℕ
+  pub p : ℕ
+  pub q : ℕ
+  pub h : ℕ
+  pub off : ℕ
+  pub small : (p < 2 ^ 44) × (q < 2 ^ 44) × (h < 2 ^ 44)
+  pub maps : (m : ℕ → ℕ) → ((a : ℕ) → a / 4096 ≢ f → m a ≡ start.mem a) →
+    (translate m p 4503599627370495 ≡ Some (tp, 5)) × (translate m q 4503599627370495 ≡ Some (tp, 5))
+    × (translate m h 4503599627370494 ≡ Some (f, 3))
+  pub fits : off + 4 * length table ≤ 4096
+  pub placed : (n : ℕ) (c : trampoline-Instr) → get_elem? table n ≡ Some c → code (tp * 4096 + (off + 4 * n)) ≡ Some c
+  pub enters : (start.pc ≡ trampoline_at + off) × (start.satp ≡ satp p) × (start.old ≡ None) × (start.user ≡ false)
+  pub at_home : (s : Cpu) → InPhase start q plan.home s → (s.satp ≡ satp h) × (s.old ≡ None)
+  pub base_is : den start f plan.base ≡ context_at
+  pub target_is : den start f plan.target ≡ satp q
+  pub still : (v : Val) → plan.quiet v ≡ true → den start f v / 2 % 2 ≡ 0
 
--- Every table of this shape restores the task.
-abbrev pub covered : List trampoline-Instr → ℕ → Bool
-covered table j = eqb j 0 || eqb j 2 || some (λ k. loads_reg table j (8 + k)) 30
+abbrev pub moved : Cpu → Cpu
+moved s = record s { pc = (s.pc + 4) % 2 ^ 64 }
 
-pub covered_by : (table : List trampoline-Instr) (j : ℕ) → covered table j ≡ true → 0 < j → j ≢ 2 →
-    some (λ k. loads_reg table j (8 + k)) 30 ≡ true
-covered_by table j held pos ne = go (some (λ k. loads_reg table j (8 + k)) 30) held
-  where
-    go : (b : Bool) → (eqb j 0 || eqb j 2 || b) ≡ true → b ≡ true
-    go true _ = refl
-    go false h = absurd (grind (h, pos, ne))
+pub single : (o : Option Cpu) → elim o [ | None ↦ None | Some s ↦ Some s ] ≡ o
+single None = refl
+single (Some s) = refl
 
-pub restores_by : (table : List trampoline-Instr) → length table ≡ 40 → Prologue table → Epilogue table →
-    all (λ k. loads_slot table (8 + k)) 30 ≡ true → all (covered table) 32 ≡ true → Restores table
-restores_by table len pro ep loads covers = λ code mem k i t x off ss se st inv entry li ti page fits here si sie a0 a1.
-  let home = (inv.2 i t li ti).0 in
-  let tp : ℕ = k.machine.strampoline / 4096 in
-  let base : tp * 4096 ≡ k.machine.strampoline = omega (page) in
-  let small : t.root < 2 ^ 44 = home.0.0.0.0 in
-  let smallk : k.kernel_root < 2 ^ 44 = inv.0.0.0 in
-  let fits40 : off + 160 ≤ 4096 = omega (fits, len) in
-  let placed : (n : ℕ) (c : trampoline-Instr) → get_elem? table n ≡ Some c → code (tp * 4096 + (off + 4 * n)) ≡ Some c =
-    λ n c at. rw (base) (here n c at) in
-  let first = prologue table code mem tp t.trap_frame t.root off small fits40 placed home.4 home.1
-    k.kernel_root x ss se st smallk inv.4.0 pro si sie a0 a1 in
-  let load : (n : ℕ) → 8 ≤ n → n < 38 → loads_slot table n ≡ true =
-    λ n lo hi.
-      let e : 8 + (n - 8) ≡ n = omega (lo) in
-      subst (λ y. loads_slot table y ≡ true) e (all_at (λ k. loads_slot table (8 + k)) 30 (n - 8) loads (omega (lo, hi))) in
-  let cover : (j : ℕ) → 0 < j → j < 32 → j ≢ 2 → (n : ℕ) × (8 ≤ n) × (n < 38) × (loads_reg table j n ≡ true) =
-    λ j pos lt ne.
-      let w = some_at (λ k. loads_reg table j (8 + k)) 30 (covered_by table j (all_at (covered table) 32 j covers lt) pos ne) in
-      (8 + w.0, omega, omega (w.1), w.2) in
-  let rest = finish table code mem tp t.trap_frame t.root off small fits40 placed home.4 home.1
-    30 8 first.0 refl omega first.1 ep load cover (entry i t li ti).0 in
-  (rest.0, rw (len, first.2 32) rest.1, rest.2)
+mod _ (e : Setting) where
+
+  abbrev pub val : Val → ℕ
+  val v = den e.start e.f v
+
+  -- The state s is what the symbolic state y says; pc is apart.
+  abbrev pub Holds : State → Cpu → Type 0
+  Holds y s =
+    (s.user ≡ false) × InPhase e.start e.q y.phase s
+    × ((j : ℕ) → 0 < j → s.x j ≡ val (y.x j))
+    × ((o : ℕ) → o < 4096 → s.mem (e.f * 4096 + o) ≡ val (y.page o))
+    × ((a : ℕ) → a / 4096 ≢ e.f → s.mem a ≡ e.start.mem a)
+    × (s.sscratch ≡ val y.sscratch) × (s.sstatus ≡ val y.sstatus) × (s.sepc ≡ val y.sepc) × (s.stvec ≡ val y.stvec)
+
+  pub begins : Holds begin e.start
+  begins = (e.enters.3, (refl, e.enters.2), λ j _. refl, λ o _. refl, λ a _. refl, refl, refl, refl, refl)
+
+  -- Before instruction n, which is c, the hart fetches c, in whichever phase.
+  pub step_at : (ph n : ℕ) (c : trampoline-Instr) (s : Cpu) → InPhase e.start e.q ph s →
+      ((a : ℕ) → a / 4096 ≢ e.f → s.mem a ≡ e.start.mem a) → s.user ≡ false → s.sstatus / 2 % 2 ≡ 0 →
+      s.pc ≡ trampoline_at + (e.off + 4 * n) → n < length e.table → get_elem? e.table n ≡ Some c →
+      step e.code s ≡ exec c (moved s)
+  step_at zero n c s ph out us sie pc lt at =
+    let w = e.maps s.mem out in
+    let there = reach_code s.mem e.p e.tp (e.off + 4 * n) e.small.0 w.0 (omega (lt, e.fits)) in
+    grind (pc, ph.0, e.enters.1, ph.1, us, sie, there, e.placed n c at)
+  step_at (suc zero) n c s ph out us sie pc lt at =
+    let w = e.maps s.mem out in
+    let old = reach_code s.mem e.p e.tp (e.off + 4 * n) e.small.0 w.0 (omega (lt, e.fits)) in
+    let new = reach_code s.mem e.q e.tp (e.off + 4 * n) e.small.1 w.1 (omega (lt, e.fits)) in
+    grind (pc, ph.0, e.enters.1, ph.1, us, sie, old, new, e.placed n c at)
+  step_at (suc (suc _)) n c s ph out us sie pc lt at =
+    let w = e.maps s.mem out in
+    let there = reach_code s.mem e.q e.tp (e.off + 4 * n) e.small.1 w.1 (omega (lt, e.fits)) in
+    grind (pc, ph.0, ph.1, us, sie, there, e.placed n c at)
+
+  pub holds_reg : (r : ℕ) (y : State) (s : Cpu) → ltb 0 r ≡ true → Holds y s → reg s r ≡ val (y.x r)
+  holds_reg r y s pos hold =
+    let ne : eqb r 0 ≡ false = grind (pos) in
+    let lt : 0 < r = grind (pos) in
+    rw (ne) (hold.2 r lt)
+
+  pub holds_put : (d : ℕ) (v : Val) (w : ℕ) (y : State) (s : Cpu) → Holds y s → w ≡ val v → Holds (set_reg d v y) (put d w s)
+  holds_put d v w y s hold ev =
+    ( hold.0, hold.1
+    , λ j pos. elim (bool_split (eqb j d)) [ | inl b ↦ rw (b) ev | inr b ↦ rw (b) (hold.2 j pos) ]
+    , hold.3, hold.4, hold.5, hold.6, hold.7, hold.8 )
+
+  -- Writing x0 does nothing.
+  pub holds_zero : (w : ℕ) (y : State) (s : Cpu) → Holds y s → Holds y (put 0 w s)
+  holds_zero w y s hold =
+    ( hold.0, hold.1, λ j pos. let ne : eqb j 0 ≡ false = grind (pos) in rw (ne) (hold.2 j pos)
+    , hold.3, hold.4, hold.5, hold.6, hold.7, hold.8 )
+
+  -- A usable slot is one that a load and a store reach.
+  pub reached : (o r : ℕ) (y : State) (s : Cpu) → usable e.plan o r y ≡ true → Holds y s →
+      (place s ((reg s r + o) % 2 ^ 64) 1 ≡ Some (e.f * 4096 + o))
+      × (place s ((reg s r + o) % 2 ^ 64) 2 ≡ Some (e.f * 4096 + o)) × (o < 4096)
+  reached o r y s ok hold =
+    let u = both (eqb y.phase e.plan.home && same (y.x r) e.plan.base) (ltb 0 r && (ltb o 4096 && eqb (o % 8) 0)) ok in
+    let l = both (eqb y.phase e.plan.home) (same (y.x r) e.plan.base) u.0 in
+    let n = both (ltb 0 r) (ltb o 4096 && eqb (o % 8) 0) u.1 in
+    let a = both (ltb o 4096) (eqb (o % 8) 0) n.1 in
+    let lt : o < 4096 = grind (a.0) in
+    let al : o % 8 ≡ 0 = grind (a.1) in
+    let ph : y.phase ≡ e.plan.home = grind (l.0) in
+    let hm = e.at_home s (subst (λ z. InPhase e.start e.q z s) ph hold.1) in
+    let base : reg s r ≡ context_at = holds_reg r y s n.0 hold ∙ ap val (same_is (y.x r) e.plan.base l.1) ∙ e.base_is in
+    let va : (reg s r + o) % 2 ^ 64 ≡ 18446744073709543424 + o = rw (base) (omega (lt)) in
+    let aligned : (e.f * 4096 + o) % 8 ≡ 0 = omega (al) in
+    let rc = reach_context s.mem e.h e.f o e.small.2 (e.maps s.mem hold.4).2 lt in
+    (rw (hm.1, va, hm.0, rc.0, aligned) refl, rw (hm.1, va, hm.0, rc.1, aligned) refl, lt)
+
+  pub holds_store : (o : ℕ) (v : Val) (w : ℕ) (y : State) (s : Cpu) → Holds y s → o < 4096 → w ≡ val v →
+      Holds (record y { page = λ p. cond (eqb p o) v (y.page p) }) (record s { mem = store s.mem (e.f * 4096 + o) w })
+  holds_store o v w y s hold lt ev =
+    ( hold.0, hold.1, hold.2
+    , λ p small.
+        let shift : eqb (e.f * 4096 + p) (e.f * 4096 + o) ≡ eqb p o = elim (same_or_not p o) [
+          | inl i ↦ rw (i) (grind)
+          | inr ne ↦ grind (ne) ] in
+        rw (shift) (elim (bool_split (eqb p o)) [ | inl b ↦ rw (b) ev | inr b ↦ rw (b) (hold.3 p small) ])
+    , λ a away.
+        let ne : eqb a (e.f * 4096 + o) ≡ false = let n : a ≢ e.f * 4096 + o = λ i. away (omega (i, lt)) in grind (n) in
+        rw (ne) (hold.4 a away)
+    , hold.5, hold.6, hold.7, hold.8 )
+
+  pub see_sound : (c : trampoline-Csr) (y : State) (v : Val) (s : Cpu) → see c y ≡ Some v → Holds y s → read_csr c s ≡ val v
+  see_sound Satp y v s h hold = absurd (grind (h))
+  see_sound Stvec y v s h hold = hold.8 ∙ ap val (got y.stvec v h)
+  see_sound Sscratch y v s h hold = hold.5 ∙ ap val (got y.sscratch v h)
+  see_sound Sstatus y v s h hold = hold.6 ∙ ap val (got y.sstatus v h)
+  see_sound Sepc y v s h hold = hold.7 ∙ ap val (got y.sepc v h)
+
+  pub assign_sound : (c : trampoline-Csr) (v : Val) (y y' : State) (w : ℕ) (s : Cpu) → assign e.plan c v y ≡ Some y' →
+      Holds y s → w ≡ val v → (s' : Cpu) × (write_csr c w s ≡ Some s') × Holds y' s' × (s'.pc ≡ s.pc)
+  assign_sound Satp v y y' w s h hold ew =
+    let c = checked _ _ y' h in
+    let b = both (eqb y.phase 0) (same v e.plan.target) c.0 in
+    let ph : y.phase ≡ 0 = grind (b.0) in
+    let i : InPhase e.start e.q 0 s = subst (λ z. InPhase e.start e.q z s) ph hold.1 in
+    let new : w ≡ satp e.q = ew ∙ ap val (same_is v e.plan.target b.1) ∙ e.target_is in
+    let mode : w / 2 ^ 60 ≡ 8 = rw (new) (satp_mode e.q e.small.1) in
+    let s' : Cpu = record s { satp = w; old = Some s.satp } in
+    ( s', rw (i.1, mode) refl
+    , subst (λ z. Holds z s') (got (record y { phase = 1 }) y' c.1)
+        (hold.0, (new, ap (λ z. Some z) i.0), hold.2, hold.3, hold.4, hold.5, hold.6, hold.7, hold.8)
+    , refl )
+  assign_sound Stvec v y y' w s h hold ew =
+    let s' : Cpu = record s { stvec = w } in
+    ( s', refl
+    , subst (λ z. Holds z s') (got (record y { stvec = v }) y' h)
+        (hold.0, hold.1, hold.2, hold.3, hold.4, hold.5, hold.6, hold.7, ew)
+    , refl )
+  assign_sound Sscratch v y y' w s h hold ew =
+    let s' : Cpu = record s { sscratch = w } in
+    ( s', refl
+    , subst (λ z. Holds z s') (got (record y { sscratch = v }) y' h)
+        (hold.0, hold.1, hold.2, hold.3, hold.4, ew, hold.6, hold.7, hold.8)
+    , refl )
+  assign_sound Sstatus v y y' w s h hold ew =
+    let s' : Cpu = record s { sstatus = w } in
+    ( s', refl
+    , subst (λ z. Holds z s') (got (record y { sstatus = v }) y' h)
+        (hold.0, hold.1, hold.2, hold.3, hold.4, hold.5, ew, hold.7, hold.8)
+    , refl )
+  assign_sound Sepc v y y' w s h hold ew =
+    let s' : Cpu = record s { sepc = w - w % 2 } in
+    ( s', refl
+    , subst (λ z. Holds z s') (got (record y { sepc = Even v }) y' h)
+        (hold.0, hold.1, hold.2, hold.3, hold.4, hold.5, hold.6, ap (λ n. n - n % 2) ew, hold.8)
+    , refl )
+
+  -- Each symbolic step is a step of the model.
+  pub sound : (c : trampoline-Instr) (y y' : State) (s : Cpu) → trace e.plan c y ≡ Some y' → Holds y s →
+      (s' : Cpu) × (exec c s ≡ Some s') × Holds y' s' × (s'.pc ≡ s.pc)
+  sound (Csrrw zero c r) y y' s h hold =
+    let k = checked _ _ y' h in
+    let a = assign_sound c (y.x r) y y' (reg s r) s k.1 hold (holds_reg r y s k.0 hold) in
+    (put 0 (read_csr c s) a.0, rw (a.1) refl, holds_zero (read_csr c s) y' a.0 a.2, a.3)
+  sound (Csrrw (suc d) c r) y y' s h hold =
+    let k = checked _ _ y' h in
+    let v = bound _ _ y' k.1 in
+    let n = bound _ _ y' v.2 in
+    let a = assign_sound c (y.x r) y n.0 (reg s r) s n.1 hold (holds_reg r y s k.0 hold) in
+    let s' : Cpu = put (suc d) (read_csr c s) a.0 in
+    ( s', rw (a.1) refl
+    , subst (λ z. Holds z s') (got (set_reg (suc d) v.0 n.0) y' n.2)
+        (holds_put (suc d) v.0 (read_csr c s) n.0 a.0 a.2 (see_sound c y v.0 s v.1 hold))
+    , a.3 )
+  sound (Csrr d c) y y' s h hold =
+    let v = bound _ _ y' h in
+    let s' : Cpu = put d (read_csr c s) s in
+    ( s', refl
+    , subst (λ z. Holds z s') (got (set_reg d v.0 y) y' v.2)
+        (holds_put d v.0 (read_csr c s) y s hold (see_sound c y v.0 s v.1 hold))
+    , refl )
+  sound SfenceVma y y' s h hold =
+    let k = checked _ _ y' h in
+    let ph : y.phase ≡ 1 = grind (k.0) in
+    let i : InPhase e.start e.q 1 s = subst (λ z. InPhase e.start e.q z s) ph hold.1 in
+    let s' : Cpu = record s { old = None } in
+    ( s', refl
+    , subst (λ z. Holds z s') (got (record y { phase = 2 }) y' k.1)
+        (hold.0, (i.0, refl), hold.2, hold.3, hold.4, hold.5, hold.6, hold.7, hold.8)
+    , refl )
+  sound (Addi d r i) y y' s h hold =
+    let k = checked _ _ y' h in
+    let w : ℕ = (reg s r + i) % 2 ^ 64 in
+    let s' : Cpu = put d w s in
+    ( s', refl
+    , subst (λ z. Holds z s') (got (set_reg d (Plus (y.x r) i) y) y' k.1)
+        (holds_put d (Plus (y.x r) i) w y s hold (ap (λ n. (n + i) % 2 ^ 64) (holds_reg r y s k.0 hold)))
+    , refl )
+  sound (Ld d o r) y y' s h hold =
+    let k = checked _ _ y' h in
+    let u = reached o r y s k.0 hold in
+    let w : ℕ = s.mem (e.f * 4096 + o) in
+    let s' : Cpu = put d w s in
+    ( s', rw (u.0) refl
+    , subst (λ z. Holds z s') (got (set_reg d (y.page o) y) y' k.1) (holds_put d (y.page o) w y s hold (hold.3 o u.2))
+    , refl )
+  sound (Sd v o r) y y' s h hold =
+    let k = checked _ _ y' h in
+    let b = both (ltb 0 v) (usable e.plan o r y) k.0 in
+    let u = reached o r y s b.1 hold in
+    let s' : Cpu = record s { mem = store s.mem (e.f * 4096 + o) (reg s v) } in
+    ( s', rw (u.1) refl
+    , subst (λ z. Holds z s') (got (record y { page = λ p. cond (eqb p o) (y.x v) (y.page p) }) y' k.1)
+        (holds_store o (y.x v) (reg s v) y s hold u.2 (holds_reg v y s b.0 hold))
+    , refl )
+  sound (Jr r) y y' s h hold = absurd (grind (h))
+  sound Sret y y' s h hold = absurd (grind (h))
+
+  -- So the model runs the first m instructions, and is where the symbolic run is.
+  pub follow : (m n : ℕ) (y y' : State) (s : Cpu) → n + m < length e.table → traced e.plan e.table m n y ≡ Some y' →
+      s.pc ≡ trampoline_at + (e.off + 4 * n) → Holds y s →
+      (s' : Cpu) × (s'.pc ≡ trampoline_at + (e.off + 4 * (n + m))) × Holds y' s'
+      × ((k : ℕ) → run e.code (m + k) s ≡ run e.code k s')
+  follow zero n y y' s lt h pc hold =
+    ( s, omega (pc), subst (λ z. Holds z s) (got y y' h) hold
+    , λ k. ap (λ z. run e.code z s) (let z : zero + k ≡ k = omega in z) )
+  follow (suc m) n y y' s lt h pc hold =
+    let q = checked _ _ y' h in
+    let c = bound _ _ y' q.1 in
+    let t = bound _ _ y' c.2 in
+    let sie : s.sstatus / 2 % 2 ≡ 0 = rw (hold.6) (e.still y.sstatus q.0) in
+    let st = step_at y.phase n c.0 s hold.1 hold.4 hold.0 sie pc (omega (lt)) c.1 in
+    let a = sound c.0 y t.0 (moved s) t.1 hold in
+    let pc1 : a.0.pc ≡ trampoline_at + (e.off + 4 * suc n) = omega (a.3, pc, lt, e.fits) in
+    let r = follow m (suc n) t.0 y' a.0 (omega (lt)) t.2 pc1 a.2 in
+    let one : step e.code s ≡ Some a.0 = st ∙ a.1 in
+    ( r.0, omega (r.1), r.2
+    , λ k. ap (λ z. run e.code z s) (let z : suc m + k ≡ suc (m + k) = omega in z) ∙ rw (one) (r.3 k) )
+
+  -- After the first m instructions, about which `judge` computed p, the next one is c, which runs
+  -- from the state s.
+  pub judged : (m : ℕ) (p : State → trampoline-Instr → Bool) → judge e.plan e.table m p ≡ Some true → m < length e.table →
+      (y : State) × (c : trampoline-Instr) × (s : Cpu) × Holds y s × (p y c ≡ true)
+      × ((k : ℕ) → run e.code (m + suc k) e.start ≡ elim (exec c s) [ | None ↦ None | Some s' ↦ run e.code k s' ])
+  judged m p h lt =
+    let y = bound _ _ true h in
+    let c = bound _ _ true y.2 in
+    let q = checked _ _ true c.2 in
+    let b = both (e.plan.quiet y.0.sstatus) (p y.0 c.0) q.0 in
+    let r = follow m 0 begin y.0 e.start (omega (lt)) y.1 (omega (e.enters.0)) begins in
+    let sie : r.0.sstatus / 2 % 2 ≡ 0 = rw (r.2.6) (e.still y.0.sstatus b.0) in
+    let st = step_at y.0.phase m c.0 r.0 r.2.1 r.2.4 r.2.0 sie (omega (r.1)) lt c.1 in
+    (y.0, c.0, moved r.0, r.2, b.1, λ k. r.3 (suc k) ∙ rw (st) refl)
+
+  -- The same of the whole table, whose last instruction is c.
+  pub ends : (p : State → trampoline-Instr → Bool) → judge e.plan e.table (length e.table - 1) p ≡ Some true → 0 < length e.table →
+      (y : State) × (c : trampoline-Instr) × (s : Cpu) × Holds y s × (p y c ≡ true)
+      × (run e.code (length e.table) e.start ≡ exec c s)
+  ends p h pos =
+    let j = judged (length e.table - 1) p h (omega (pos)) in
+    let n : length e.table ≡ length e.table - 1 + suc 0 = omega (pos) in
+    (j.0, j.1, j.2, j.3, j.4, ap (λ z. run e.code z e.start) n ∙ j.5 0 ∙ single (exec j.1 j.2))
+
+-- How a table must end.
+
+abbrev pub leaves : trampoline-Instr → Bool
+leaves Sret = true
+leaves _ = false
+
+pub leaves_is : (c : trampoline-Instr) → leaves c ≡ true → c ≡ Sret
+leaves_is Sret h = refl
+leaves_is _ h = absurd (grind (h))
+
+-- c jumps to the value v.
+abbrev pub jumps : trampoline-Instr → State → Val → Bool
+jumps (Jr r) y v = ltb 0 r && same (y.x r) v
+jumps _ y v = false
+
+pub jumps_is : (c : trampoline-Instr) (y : State) (v : Val) → jumps c y v ≡ true →
+    (r : ℕ) × (c ≡ Jr r) × (ltb 0 r ≡ true) × (y.x r ≡ v)
+jumps_is (Jr r) y v h = let b = both (ltb 0 r) (same (y.x r) v) h in (r, refl, b.0, same_is (y.x r) v b.1)
+jumps_is _ y v h = absurd (grind (h))
+
+abbrev pub restored_ok : State → trampoline-Instr → Bool
+restored_ok y c = every
+  [ leaves c, eqb y.phase 2, all (λ j. same (y.x (suc j)) (Slot (8 * suc j))) 31, same y.sepc (Even (Slot 264))
+  , same y.sstatus (Slot 256), same y.sscratch (Reg 10), same y.stvec (Reg 12), all (λ o. same (y.page o) (Slot o)) 4096 ]
+
+pub restored_by : (e : Setting) → judge e.plan e.table (length e.table - 1) restored_ok ≡ Some true → 0 < length e.table →
+    e.start.x 10 ≡ context_at → e.start.x 12 ≡ trampoline_at → e.start.mem (e.f * 4096 + 256) / 256 % 2 ≡ 0 →
+    (s' : Cpu) × (run e.code (length e.table) e.start ≡ Some s') × Restored e.start e.f e.q s'
+restored_by e h pos a0 a2 spp =
+  let d = ends e restored_ok h pos in
+  let y = d.0 in
+  let s = d.2 in
+  let hold = d.3 in
+  let ok = each _ d.4 in
+  let ph : y.phase ≡ 2 = grind (ok 1 _ refl) in
+  let i : InPhase e.start e.q 2 s = subst (λ z. InPhase e.start e.q z s) ph hold.1 in
+  let xs = all_from (λ j. same (y.x j) (Slot (8 * j))) 31 (ok 2 _ refl) in
+  let pc = hold.7 ∙ ap (val e) (same_is y.sepc (Even (Slot 264)) (ok 3 _ refl)) in
+  let status = hold.6 ∙ ap (val e) (same_is y.sstatus (Slot 256) (ok 4 _ refl)) in
+  let kept : (a : ℕ) → s.mem a ≡ e.start.mem a = λ a. elim (same_or_not (a / 4096) e.f) [
+    | inl here ↦
+        let whole : e.f * 4096 + a % 4096 ≡ a = omega (here) in
+        let lt : a % 4096 < 4096 = omega in
+        let o = same_is (y.page (a % 4096)) (Slot (a % 4096)) (all_at (λ o. same (y.page o) (Slot o)) 4096 (a % 4096) (ok 7 _ refl) lt) in
+        subst (λ z. s.mem z ≡ e.start.mem z) whole (hold.3 (a % 4096) lt ∙ ap (val e) o)
+    | inr away ↦ hold.4 a away ] in
+  ( sret s, d.5 ∙ ap (λ c. exec c s) (leaves_is d.1 (ok 0 _ refl))
+  , ( λ j lo hi. hold.2 j lo ∙ ap (val e) (same_is (y.x j) (Slot (8 * j)) (xs j lo hi))
+    , pc, i.0, i.1, rw (status, spp) refl
+    , hold.5 ∙ ap (val e) (same_is y.sscratch (Reg 10) (ok 5 _ refl)) ∙ a0
+    , hold.8 ∙ ap (val e) (same_is y.stvec (Reg 12) (ok 6 _ refl)) ∙ a2
+    , fun_ext kept ) )
+
+abbrev pub filed_ok : State → trampoline-Instr → Bool
+filed_ok y c = every
+  [ jumps c y (Slot 288), eqb y.phase 2, all (λ j. same (y.page (8 * suc j)) (Reg (suc j))) 31, same (y.page 256) (Was Sstatus)
+  , same (y.page 264) (Was Sepc), same (y.page 272) (Slot 272), same (y.page 280) (Slot 280), same (y.page 288) (Slot 288)
+  , same (y.x 2) (Slot 280), same y.stvec (Plus (Slot 288) 4), same y.sstatus (Was Sstatus) ]
+
+pub filed_by : (e : Setting) (ks kh : ℕ) → judge e.plan e.table (length e.table - 1) filed_ok ≡ Some true → 0 < length e.table →
+    e.start.mem (e.f * 4096 + 272) ≡ satp e.q → e.start.mem (e.f * 4096 + 280) ≡ ks → e.start.mem (e.f * 4096 + 288) ≡ kh →
+    (s' : Cpu) × (run e.code (length e.table) e.start ≡ Some s') × Filed e.start e.f e.q ks kh s'
+filed_by e ks kh h pos f2 f0 f8 =
+  let d = ends e filed_ok h pos in
+  let y = d.0 in
+  let s = d.2 in
+  let hold = d.3 in
+  let ok = each _ d.4 in
+  let ph : y.phase ≡ 2 = grind (ok 1 _ refl) in
+  let i : InPhase e.start e.q 2 s = subst (λ z. InPhase e.start e.q z s) ph hold.1 in
+  let xs = all_from (λ j. same (y.page (8 * j)) (Reg j)) 31 (ok 2 _ refl) in
+  let j = jumps_is d.1 y (Slot 288) (ok 0 _ refl) in
+  let slot : (o : ℕ) (v : Val) → o < 4096 → same (y.page o) v ≡ true → s.mem (e.f * 4096 + o) ≡ val e v =
+    λ o v lt b. hold.3 o lt ∙ ap (val e) (same_is (y.page o) v b) in
+  let to : reg s j.0 ≡ kh = holds_reg e j.0 y s j.2 hold ∙ ap (val e) j.3 ∙ f8 in
+  ( record s { pc = reg s j.0 - reg s j.0 % 2 }, d.5 ∙ ap (λ c. exec c s) j.1
+  , ( λ n lo hi. slot (8 * n) (Reg n) (omega (hi)) (xs n lo hi)
+    , slot 256 (Was Sstatus) omega (ok 3 _ refl), slot 264 (Was Sepc) omega (ok 4 _ refl)
+    , slot 272 (Slot 272) omega (ok 5 _ refl) ∙ f2, slot 280 (Slot 280) omega (ok 6 _ refl) ∙ f0
+    , slot 288 (Slot 288) omega (ok 7 _ refl) ∙ f8, hold.4, i.0, i.1
+    , hold.2 2 omega ∙ ap (val e) (same_is (y.x 2) (Slot 280) (ok 8 _ refl)) ∙ f0
+    , ap (λ n. n - n % 2) to
+    , hold.8 ∙ ap (val e) (same_is y.stvec (Plus (Slot 288) 4) (ok 9 _ refl)) ∙ ap (λ n. (n + 4) % 2 ^ 64) f8
+    , hold.0, hold.6 ∙ ap (val e) (same_is y.sstatus (Was Sstatus) (ok 10 _ refl)) ) )
+
+-- The settings that the kernel's invariants give.
+
+pub calm_is : (s : Cpu) (f : ℕ) (v : Val) → calm v ≡ true → s.sstatus / 2 % 2 ≡ 0 → s.mem (f * 4096 + 256) / 2 % 2 ≡ 0 →
+    den s f v / 2 % 2 ≡ 0
+calm_is s f (Was Sstatus) h now saved = now
+calm_is s f (Slot o) h now saved = let e : o ≡ 256 = grind (h) in rw (e) saved
+calm_is s f _ h now saved = absurd (grind (h))
+
+-- Writes to the task's TrapContext page leave the pages that the trampoline uses mapped.
+pub mapped : (mem m : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current mem k i t →
+    ((a : ℕ) → a / 4096 ≢ t.trap_frame → m a ≡ mem a) →
+    (translate m k.kernel_root 4503599627370495 ≡ Some (k.machine.strampoline / 4096, 5))
+    × (translate m t.root 4503599627370495 ≡ Some (k.machine.strampoline / 4096, 5))
+    × (translate m t.root 4503599627370494 ≡ Some (t.trap_frame, 3))
+mapped mem m k i t cur only =
+  let iso = iso_trap_write mem m k.frames k.kernel_root k.machine i k.sched.live k.tasks t cur.0 cur.2 cur.3 only in
+  let home = (iso.2 i t cur.2 cur.3).0 in
+  (iso.4.0, home.4, home.1)
+
+pub restores_by : (table : List trampoline-Instr) → judge restoring table (length table - 1) restored_ok ≡ Some true →
+    0 < length table → Restores table
+restores_by table h pos = λ code k i t off s cur placed en.
+  let saved = cur.1 i t cur.2 cur.3 in
+  let smallt : t.root < 2 ^ 44 = (cur.0.2 i t cur.2 cur.3).0.0.0.0.0 in
+  let e : Setting = record {
+    plan = restoring; table = table; code = code; start = s; tp = k.machine.strampoline / 4096; f = t.trap_frame;
+    p = k.kernel_root; q = t.root; h = t.root; off = off;
+    small = (cur.0.0.0.0, smallt, smallt);
+    maps = λ m only. mapped s.mem m k i t cur only;
+    fits = placed.0; placed = placed.1;
+    enters = (en.0, en.1, en.2, en.3);
+    at_home = λ z ph. ph;
+    base_is = rw (en.5) refl;
+    target_is = en.6;
+    still = λ v c. calm_is s t.trap_frame v c en.4 saved.0.1 } in
+  restored_by e h pos en.5 en.7 saved.0.0
+
+pub no_table : (mem : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current mem k i t → NoTable mem k t.trap_frame
+no_table mem k i t cur =
+  let here = cur.0.2 i t cur.2 cur.3 in
+  let own : Owned mem k.frames t.root t.trap_frame = inr (4503599627370494, 3, here.0.1, here.0.2) in
+  ( λ tab. here.1 t.trap_frame tab own
+  , λ j u lj uj tab. elim (same_or_not i j) [
+      | inl ij ↦
+          let ut : u ≡ t = grind (ij, uj, cur.3) in
+          here.0.0.2 4503599627370494 t.trap_frame 3 here.0.1 here.0.2 (subst (λ z. IsTable mem z.root t.trap_frame) ut tab)
+      | inr ne ↦ cur.0.3 i j t u ne cur.2 lj cur.3 uj t.trap_frame own (inl tab) ] )
+
+pub saves_by : (table : List trampoline-Instr) → judge saving table (length table - 1) filed_ok ≡ Some true →
+    0 < length table → Saves table
+saves_by table h pos = λ code k i t s cur placed tr.
+  let saved = cur.1 i t cur.2 cur.3 in
+  let smallt : t.root < 2 ^ 44 = (cur.0.2 i t cur.2 cur.3).0.0.0.0.0 in
+  let e : Setting = record {
+    plan = saving; table = table; code = code; start = s; tp = k.machine.strampoline / 4096; f = t.trap_frame;
+    p = t.root; q = k.kernel_root; h = t.root; off = 0;
+    small = (smallt, cur.0.0.0.0, smallt);
+    maps = λ m only. let w = mapped s.mem m k i t cur only in (w.1, w.0, w.2);
+    fits = placed.0; placed = placed.1;
+    enters = (tr.0, tr.1, tr.2, tr.3);
+    at_home = λ z ph. (ph.0 ∙ tr.1, ph.1);
+    base_is = tr.4;
+    target_is = saved.1;
+    still = λ v c. calm_is s t.trap_frame v c tr.5.1 saved.0.1 } in
+  let r = filed_by e k.machine.kernel_stack_top k.machine.trap_handler h pos saved.1 saved.2 saved.3 in
+  let now : Saved UserMode r.0.mem k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler t.trap_frame =
+    (subst (λ z. UserMode z) (sym r.2.1) tr.5, r.2.3, r.2.4, r.2.5) in
+  let kept = trap_entry UserMode s.mem s.mem r.0.mem k.frames k.frames k.kernel_root k.machine k.machine.kernel_stack_top
+    k.machine.trap_handler i k.sched.live k.tasks k.tasks t t cur.0 cur.0 cur.1 cur.2 cur.3 cur.3 refl (λ j ne. refl)
+    (λ j u ne lj uj a own. refl) r.2.6 now in
+  (r.0, r.1, r.2, (kept.0, kept.1, cur.2, cur.3), no_table s.mem k i t cur)
+
+-- User mode's writes keep the kernel's invariants: they reach only pages below 2^26, which map data
+-- frames of the task's own space, and the TrapContext page lies above.
+pub user_keeps : (m mn : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current m k i t → Writes m t.root mn →
+    Current mn k i t
+user_keeps m mn k i t cur w =
+  let home = (cur.0.2 i t cur.2 cur.3).0 in
+  let low : (b g p : ℕ) → translate m t.root b ≡ Some (g, p) → p / 8 % 2 ≡ 1 → b % 2 ^ 27 < 2 ^ 26 =
+    λ b g p tr u. elim (band_split b) [ | inl l ↦ l | inr up ↦ absurd (omega (home.3 b g p tr up, u)) ] in
+  let only : (a : ℕ) → (Data m k.frames t.root (a / 4096) → ⊥) → mn a ≡ m a = λ a nod. elim (w a) [
+    | inl same ↦ same
+    | inr u ↦ absurd (nod (u.0, u.1, u.2, home.0.4 u.0 (a / 4096) u.1 u.2 (low u.0 (a / 4096) u.1 u.2 u.4))) ] in
+  let loc = local_data m mn k.frames t.root home.0 only in
+  let st = iso_step m mn k.frames k.frames k.kernel_root k.machine i k.sched.live k.tasks k.tasks t t None cur.0 cur.2 cur.3
+    (loc.0, lent_none mn k.frames t.root, λ b _. loc.1 b) cur.3 refl refl (λ j _. refl) in
+  let page : (o : ℕ) → o < 4096 → mn (t.trap_frame * 4096 + o) ≡ m (t.trap_frame * 4096 + o) =
+    λ o lt. elim (w (t.trap_frame * 4096 + o)) [
+      | inl same ↦ same
+      | inr u ↦
+          let fr : (t.trap_frame * 4096 + o) / 4096 ≡ t.trap_frame = omega (lt) in
+          let tr : translate m t.root u.0 ≡ Some (t.trap_frame, u.1) = rw (fr) at u.2 in
+          let up = (home_lent m k.frames k.machine t home t.trap_frame refl).2 u.0 u.1 tr in
+          absurd (omega (up, low u.0 t.trap_frame u.1 tr u.4)) ] in
+  let now = saved_same UserMode m mn k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler t.trap_frame page
+    (cur.1 i t cur.2 cur.3) in
+  let kept = trap_entry UserMode m mn mn k.frames k.frames k.kernel_root k.machine k.machine.kernel_stack_top
+    k.machine.trap_handler i k.sched.live k.tasks k.tasks t t cur.0 st.0 cur.1 cur.2 cur.3 cur.3 refl (λ j ne. refl)
+    (λ j u ne lj uj a own. (st.2 j u ne lj uj).1 a own) (λ a ne. refl) now in
+  (kept.0, kept.1, cur.2, cur.3)
+
+pub user_runs : (n : ℕ) (m mn : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current m k i t →
+    WritesFor n m t.root mn → Current mn k i t
+user_runs zero m mn k i t cur w = subst (λ z. Current z k i t) (sym w) cur
+user_runs (suc n) m mn k i t cur w = user_runs n w.0 mn k i t (user_keeps m w.0 k i t cur w.1) w.2
+
+pub round : (alltraps restore : List trampoline-Instr) → Saves alltraps → Restores restore → Round alltraps restore
+round alltraps restore saves restores = λ code k i t s cur pa pr en.
+  let r = restores code k i t (4 * length alltraps) s cur pr en in
+  let small : t.root < 2 ^ 44 = (cur.0.2 i t cur.2 cur.3).0.0.0.0.0 in
+  let cur1 : Current r.0.mem k i t = subst (λ z. Current z k i t) (sym r.2.7) cur in
+  ( r.0, r.1, r.2
+  , λ u ran.
+      let root : r.0.satp % 2 ^ 44 ≡ t.root = rw (r.2.2) (satp_root t.root small) in
+      let cur2 = user_runs ran.0.0 r.0.mem u.mem k i t cur1 (subst (λ z. WritesFor ran.0.0 r.0.mem z u.mem) root ran.0.1) in
+      let vec : u.stvec ≡ trampoline_at = ran.5 ∙ r.2.6 in
+      let v : Cpu = record u {
+        pc = u.stvec; sepc = u.pc - u.pc % 2;
+        sstatus = u.sstatus - u.sstatus / 256 % 2 * 256 - u.sstatus / 32 % 2 * 32 - u.sstatus / 2 % 2 * 2
+          + u.sstatus / 2 % 2 * 32;
+        user = false } in
+      let tv : trap u ≡ Some v = rw (ran.2, vec) refl in
+      let status = trap_status u v tv in
+      let f = saves code k i t v cur2 pa
+        (vec, ran.3 ∙ r.2.2, ran.4 ∙ r.2.3, refl, ran.6 ∙ r.2.5, (status.0, status.1)) in
+      (v, f.0, tv, f.1, f.2.0, f.2.2, f.2, f.3) )

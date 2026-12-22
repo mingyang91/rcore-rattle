@@ -1,15 +1,32 @@
--- A model of one RISC-V hart in S-mode, as far as the trampoline needs it (RISC-V privileged
--- specification). An instruction either gives the next state or None, which stands for an
--- exception, an interrupt, or a state in which the hart's behavior depends on stale translations.
--- Only the instructions of src/trampoline.rt are modelled, each four bytes long.
+-- A model of one RISC-V hart, as far as the trampoline needs it (RISC-V privileged specification).
+-- In S-mode an instruction either gives the next state or None, which stands for an exception, an
+-- interrupt, or a state in which what the hart does depends on stale translations. Only the
+-- instructions of src/trampoline.rt are modelled, each four bytes long. User mode (`Ran`) and the
+-- hardware's part of a trap (`trap`) are at the end.
+--
+-- Where the model is simpler than the specification:
+-- * One hart, which executes in order. No PMP, debug triggers, endianness bits or menvcfg (TRUST.md A1, A10).
+-- * satp takes only mode 8 (Sv39). Its ASID bits are ignored: every value that is written has ASID 0
+--   (`satp`), and every sfence.vma is a full one.
+-- * A superpage has no translation, as in `translate`. G, A and D play no part (TRUST.md A8).
+-- * SUM and MXR are taken as clear: S-mode may not use a page with U set, and a load needs R.
+-- * A CSR holds the value written to it, but for sepc's lowest bit. The other WARL fields are not
+--   modelled: the values written are legal ones, or come from a trap.
+-- * Loads and stores are of 8 bytes at addresses that are multiples of 8, and others are refused.
+-- * Memory is the u64 at each multiple of 8. The instructions are apart from it: no store of the
+--   trampoline's or of user mode reaches the kernel's text (TRUST.md A2).
+-- * scause and stval are not modelled: the trampoline does not touch them.
 
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, cond, eqb, false, leb, ltb, true, ℕ,
-    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌, ◌⊎◌
 from Prim.Native.Nat use suc, zero
+from std.Logic use inl, inr
+from std.Path use refl
 from Rattle.kernel.types use
-    trampoline-Csr, Satp, Sscratch, Sstatus, Sepc, trampoline-Instr, Csrw, SfenceVma, Mv, Ld, Sret
-from Rattle.kernel.specs.Paging use translate
+    trampoline-Csr, Satp, Stvec, Sscratch, Sstatus, Sepc,
+    trampoline-Instr, Csrrw, Csrr, SfenceVma, Addi, Ld, Sd, Jr, Sret
+from Rattle.kernel.specs.Paging use translate, store
 
 -- `old` is the satp value that was in force before a write of satp that no sfence.vma followed
 -- yet. Until then the hart may use a translation of either address space: the specification lets
@@ -18,6 +35,7 @@ from Rattle.kernel.specs.Paging use translate
 pub record Cpu : Type 0 where
   pub x : ℕ → ℕ
   pub pc : ℕ
+  pub mem : ℕ → ℕ
   pub satp : ℕ
   pub old : Option ℕ
   pub stvec : ℕ
@@ -31,7 +49,7 @@ abbrev pub canonical : ℕ → Bool
 canonical va = ltb va (2 ^ 38) || (leb (2 ^ 64 - 2 ^ 38) va && ltb va (2 ^ 64))
 
 -- S-mode's access to a page with permissions p. `need` is the bit of p that the access asks for: 1
--- to load, 4 to fetch. A page with U set is refused, as with sstatus.SUM clear; MXR is taken as clear.
+-- to load (R), 2 to store (W), 4 to fetch (X). Bit 3 is U.
 abbrev pub allows : ℕ → ℕ → Bool
 allows p need = eqb (p / need % 2) 1 && eqb (p / 8 % 2) 0
 
@@ -46,12 +64,19 @@ reach mem v va need = cond (eqb (v / 2 ^ 60) 8 && canonical va)
 
 -- The instruction at pc; `code` is the instruction at each physical address of the kernel's text.
 -- While a stale translation may be in use, both address spaces must lead to the same place.
-abbrev pub fetch : (ℕ → Option trampoline-Instr) → (ℕ → ℕ) → Cpu → Option trampoline-Instr
-fetch code mem s = elim (reach mem s.satp s.pc 4) [
+abbrev pub fetch : (ℕ → Option trampoline-Instr) → Cpu → Option trampoline-Instr
+fetch code s = elim (reach s.mem s.satp s.pc 4) [
   | None ↦ None
   | Some pa ↦ elim s.old [
       | None ↦ code pa
-      | Some v ↦ elim (reach mem v s.pc 4) [ | None ↦ None | Some pa' ↦ cond (eqb pa' pa) (code pa) None ] ] ]
+      | Some v ↦ elim (reach s.mem v s.pc 4) [ | None ↦ None | Some pa' ↦ cond (eqb pa' pa) (code pa) None ] ] ]
+
+-- The physical address that a load or store reaches, which must be a multiple of 8. With a stale
+-- translation in play the access is refused.
+abbrev pub place : Cpu → ℕ → ℕ → Option ℕ
+place s va need = elim s.old [
+  | Some _ ↦ None
+  | None ↦ elim (reach s.mem s.satp va need) [ | None ↦ None | Some pa ↦ cond (eqb (pa % 8) 0) (Some pa) None ] ]
 
 -- Register r, and register d set to v. x0 is always 0.
 abbrev pub reg : Cpu → ℕ → ℕ
@@ -60,42 +85,140 @@ reg s r = cond (eqb r 0) 0 (s.x r)
 abbrev pub put : ℕ → ℕ → Cpu → Cpu
 put d v s = record s { x = λ r. cond (eqb r d) v (s.x r) }
 
--- csrw. satp takes only mode 8 here, and no second write before the sfence.vma that the first needs.
--- sepc's lowest bit is always 0.
+abbrev pub read_csr : trampoline-Csr → Cpu → ℕ
+read_csr Satp s = s.satp
+read_csr Stvec s = s.stvec
+read_csr Sscratch s = s.sscratch
+read_csr Sstatus s = s.sstatus
+read_csr Sepc s = s.sepc
+
+-- satp takes only mode 8 here, and no second write before the sfence.vma that the first needs.
 abbrev pub write_csr : trampoline-Csr → ℕ → Cpu → Option Cpu
 write_csr Satp v s = elim s.old [
   | None ↦ cond (eqb (v / 2 ^ 60) 8) (Some (record s { satp = v; old = Some s.satp })) None
   | Some _ ↦ None ]
+write_csr Stvec v s = Some (record s { stvec = v })
 write_csr Sscratch v s = Some (record s { sscratch = v })
 write_csr Sstatus v s = Some (record s { sstatus = v })
 write_csr Sepc v s = Some (record s { sepc = v - v % 2 })
 
--- What the instruction does; pc already points at the next one. A load needs an aligned address
--- and no stale translation. sret goes to the mode that SPP (bit 8) names, moves SPIE (bit 5) to SIE
--- (bit 1), sets SPIE and clears SPP.
-abbrev pub exec : (ℕ → ℕ) → trampoline-Instr → Cpu → Option Cpu
-exec mem (Csrw c r) s = write_csr c (reg s r) s
-exec mem SfenceVma s = Some (record s { old = None })
-exec mem (Mv d r) s = Some (put d (reg s r) s)
-exec mem (Ld d o r) s = elim s.old [
-  | Some _ ↦ None
-  | None ↦ elim (reach mem s.satp ((reg s r + o) % 2 ^ 64) 1) [
-      | None ↦ None
-      | Some pa ↦ cond (eqb (pa % 8) 0) (Some (put d (mem pa) s)) None ] ]
-exec mem Sret s = Some (record s {
+-- sret goes to the mode that SPP (bit 8) names, moves SPIE (bit 5) to SIE (bit 1), sets SPIE and
+-- clears SPP.
+abbrev pub sret : Cpu → Cpu
+sret s = record s {
   pc = s.sepc;
   user = eqb (s.sstatus / 256 % 2) 0;
   sstatus = s.sstatus - s.sstatus / 256 % 2 * 256 - s.sstatus / 32 % 2 * 32 - s.sstatus / 2 % 2 * 2
-    + 32 + s.sstatus / 32 % 2 * 2 })
+    + 32 + s.sstatus / 32 % 2 * 2 }
 
--- One step in S-mode. With SIE set an interrupt may come first, so that is refused too. User mode
--- is outside this model.
-abbrev pub step : (ℕ → Option trampoline-Instr) → (ℕ → ℕ) → Cpu → Option Cpu
-step code mem s = cond (s.user || eqb (s.sstatus / 2 % 2) 1) None
-  (elim (fetch code mem s) [
+-- What the instruction does; pc already points at the next one.
+abbrev pub exec : trampoline-Instr → Cpu → Option Cpu
+exec (Csrrw d c r) s = elim (write_csr c (reg s r) s) [ | None ↦ None | Some s' ↦ Some (put d (read_csr c s) s') ]
+exec (Csrr d c) s = Some (put d (read_csr c s) s)
+exec SfenceVma s = Some (record s { old = None })
+exec (Addi d r i) s = Some (put d ((reg s r + i) % 2 ^ 64) s)
+exec (Ld d o r) s = elim (place s ((reg s r + o) % 2 ^ 64) 1) [ | None ↦ None | Some pa ↦ Some (put d (s.mem pa) s) ]
+exec (Sd v o r) s =
+  elim (place s ((reg s r + o) % 2 ^ 64) 2) [ | None ↦ None | Some pa ↦ Some (record s { mem = store s.mem pa (reg s v) }) ]
+exec (Jr r) s = Some (record s { pc = reg s r - reg s r % 2 })
+exec Sret s = Some (sret s)
+
+-- One step in S-mode. With SIE set an interrupt may come first, so that is refused too.
+abbrev pub step : (ℕ → Option trampoline-Instr) → Cpu → Option Cpu
+step code s = cond (s.user || eqb (s.sstatus / 2 % 2) 1) None
+  (elim (fetch code s) [
     | None ↦ None
-    | Some i ↦ exec mem i (record s { pc = (s.pc + 4) % 2 ^ 64 }) ])
+    | Some i ↦ exec i (record s { pc = (s.pc + 4) % 2 ^ 64 }) ])
 
-abbrev pub run : (ℕ → Option trampoline-Instr) → (ℕ → ℕ) → ℕ → Cpu → Option Cpu
-run code mem zero s = Some s
-run code mem (suc n) s = elim (step code mem s) [ | None ↦ None | Some s' ↦ run code mem n s' ]
+abbrev pub run : (ℕ → Option trampoline-Instr) → ℕ → Cpu → Option Cpu
+run code zero s = Some s
+run code (suc n) s = elim (step code s) [ | None ↦ None | Some s' ↦ run code n s' ]
+
+-- User mode. What is assumed of it: it may set x1 to x31 and pc to anything, and it writes memory
+-- only through pages that the page table in force maps with W (bit 1) and U (bit 3) set. It changes
+-- no CSR of this model, since each belongs to S-mode, nor the FS, VS and SD fields of sstatus, since
+-- the floating-point and vector units are off (TRUST.md A7).
+
+-- Some writes of user mode in the address space with root r.
+abbrev pub Writes : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → Type 0
+Writes mem r mem' = (a : ℕ) → (mem' a ≡ mem a)
+  ⊎ ((b : ℕ) × (p : ℕ) × (translate mem r b ≡ Some (a / 4096, p)) × (p / 2 % 2 ≡ 1) × (p / 8 % 2 ≡ 1))
+
+-- n rounds of them, each translated by the page table as the round finds it.
+abbrev pub WritesFor : ℕ → (ℕ → ℕ) → ℕ → (ℕ → ℕ) → Type 0
+WritesFor zero mem r mem' = mem' ≡ mem
+WritesFor (suc n) mem r mem' = (m : ℕ → ℕ) × Writes mem r m × WritesFor n m r mem'
+
+-- s' is a state that user mode may reach from s.
+abbrev pub Ran : Cpu → Cpu → Type 0
+Ran s s' =
+  ((n : ℕ) × WritesFor n s.mem (s.satp % 2 ^ 44) s'.mem)
+  × (s.user ≡ true) × (s'.user ≡ true) × (s'.satp ≡ s.satp) × (s'.old ≡ s.old) × (s'.stvec ≡ s.stvec)
+  × (s'.sscratch ≡ s.sscratch) × (s'.sepc ≡ s.sepc) × (s'.sstatus ≡ s.sstatus)
+
+-- What the hardware does on a trap from user mode, an exception or an interrupt: sepc gets pc, SPP
+-- becomes 0 for user mode, SPIE gets SIE, SIE becomes 0, and the hart goes on in S-mode at stvec, whose
+-- low two bits are the mode: only 0 (direct) is modelled. Registers and memory stay as they are.
+abbrev pub trap : Cpu → Option Cpu
+trap s = cond (s.user && eqb (s.stvec % 4) 0)
+  (Some (record s {
+    pc = s.stvec;
+    sepc = s.pc - s.pc % 2;
+    sstatus = s.sstatus - s.sstatus / 256 % 2 * 256 - s.sstatus / 32 % 2 * 32 - s.sstatus / 2 % 2 * 2
+      + s.sstatus / 2 % 2 * 32;
+    user = false }))
+  None
+
+-- What the model refuses, and what it does with SPP and stale translations. The proof of the real
+-- tables needs none of these facts, so a model that is too lenient fails here (mutants/model.tsv).
+
+-- No access without its permission, or to a user page; and none to an address that is not canonical.
+pub denied : (mem : ℕ → ℕ) (v va need : ℕ) (t : ℕ × ℕ) → translate mem (v % 2 ^ 44) (va / 4096) ≡ Some t →
+    (t.1 / need % 2 ≡ 0) ⊎ (t.1 / 8 % 2 ≡ 1) → reach mem v va need ≡ None
+denied mem v va need t e no = grind (e, no)
+
+pub not_canonical : (mem : ℕ → ℕ) (v va need : ℕ) → 2 ^ 38 ≤ va → va < 2 ^ 64 - 2 ^ 38 → reach mem v va need ≡ None
+not_canonical mem v va need lo hi = grind (lo, hi)
+
+pub load_needs_r : (d o r : ℕ) (s : Cpu) → reach s.mem s.satp ((reg s r + o) % 2 ^ 64) 1 ≡ None → exec (Ld d o r) s ≡ None
+load_needs_r d o r s e = grind_qf (e)
+
+pub store_needs_w : (v o r : ℕ) (s : Cpu) → reach s.mem s.satp ((reg s r + o) % 2 ^ 64) 2 ≡ None → exec (Sd v o r) s ≡ None
+store_needs_w v o r s e = grind_qf (e)
+
+pub fetch_needs_x : (code : ℕ → Option trampoline-Instr) (s : Cpu) → reach s.mem s.satp s.pc 4 ≡ None → step code s ≡ None
+fetch_needs_x code s e = grind_qf (e)
+
+-- Between a write of satp and the sfence.vma no load or store passes, and no second write of satp.
+pub stale_place : (s : Cpu) (v va need : ℕ) → s.old ≡ Some v → place s va need ≡ None
+stale_place s v va need e = rw (e) refl
+
+pub satp_stales : (d r : ℕ) (s s' : Cpu) → exec (Csrrw d Satp r) s ≡ Some s' → s'.old ≡ Some s.satp
+satp_stales d r s s' e = grind_qf (e)
+
+pub fence_clears : (s s' : Cpu) → exec SfenceVma s ≡ Some s' → s'.old ≡ None
+fence_clears s s' e = grind_qf (e)
+
+-- While both address spaces may be in use, a fetch that the old one does not allow is refused.
+pub stale_fetch : (code : ℕ → Option trampoline-Instr) (s : Cpu) (v : ℕ) → s.old ≡ Some v → reach s.mem v s.pc 4 ≡ None →
+    step code s ≡ None
+stale_fetch code s v e no = grind_qf (e, no)
+
+-- With SIE set no instruction passes, and sret with SPP set stays in S-mode.
+pub sie_set : (code : ℕ → Option trampoline-Instr) (s : Cpu) → s.sstatus / 2 % 2 ≡ 1 → step code s ≡ None
+sie_set code s e = grind_qf (e)
+
+pub sret_spp : (s : Cpu) → s.sstatus / 256 % 2 ≡ 1 → (sret s).user ≡ false
+sret_spp s spp = rw (spp) refl
+
+-- After sret, SIE is what SPIE was, and SPIE is set. After a trap from user mode, SPP and SIE are
+-- clear, and SPIE is what SIE was.
+pub sret_status : (s : Cpu) → ((sret s).sstatus / 2 % 2 ≡ s.sstatus / 32 % 2) × ((sret s).sstatus / 32 % 2 ≡ 1)
+sret_status s = (omega, omega)
+
+pub trap_status : (s s' : Cpu) → trap s ≡ Some s' →
+    (s'.sstatus / 256 % 2 ≡ 0) × (s'.sstatus / 2 % 2 ≡ 0) × (s'.sstatus / 32 % 2 ≡ s.sstatus / 2 % 2)
+trap_status s s' e =
+  let st : s'.sstatus ≡ s.sstatus - s.sstatus / 256 % 2 * 256 - s.sstatus / 32 % 2 * 32 - s.sstatus / 2 % 2 * 2
+      + s.sstatus / 2 % 2 * 32 = grind_qf (e) in
+  (omega (st), omega (st), omega (st))

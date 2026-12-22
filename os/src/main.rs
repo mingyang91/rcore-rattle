@@ -18,8 +18,8 @@ use kernel::trap::{Cause, TrapContext};
 use platform::Platform;
 
 global_asm!(include_str!("entry.S"));
-// One block, so that __restore follows __alltraps in the trampoline's section.
-global_asm!(include_str!("trap.S"), include_str!(env!("RCORE_RESTORE")));
+// The trampoline, which tools/trampoline-asm prints from the tables in kernel/src/trampoline.rt.
+global_asm!(include_str!(env!("RCORE_TRAMPOLINE")));
 global_asm!(include_str!(env!("RCORE_LINK_APP")));
 
 /// The kernel object and the platform: one instance each, reached only from rust_main and
@@ -53,6 +53,7 @@ unsafe extern "C" {
     fn __alltraps();
     fn __restore();
     fn __trampoline_end();
+    fn __trap_entry();
     fn __kernel_trap();
 }
 
@@ -125,6 +126,8 @@ extern "C" fn rust_main() -> ! {
     // and trap_return computes __restore's address from __alltraps.
     assert!(code(__alltraps) == addr(&strampoline), "__alltraps is not at the trampoline's start");
     assert!(code(__trampoline_end) - addr(&strampoline) <= PAGE_SIZE, "the trampoline is longer than a page");
+    // __alltraps points stvec four bytes after the trap entry, and stvec takes multiples of four.
+    assert!(code(__trap_entry) % 4 == 0 && code(__kernel_trap) == code(__trap_entry) + 4, "the trap entries are misplaced");
     platform().frames_start = addr(&ekernel);
     let machine = Machine {
         stext: addr(&stext),
@@ -138,7 +141,7 @@ extern "C" fn rust_main() -> ! {
         ekernel: addr(&ekernel),
         strampoline: addr(&strampoline),
         kernel_stack_top: addr(&boot_stack_top),
-        trap_handler: trap_handler as *const () as u64,
+        trap_handler: code(__trap_entry),
         // Built from zero, so no bit comes from the firmware. UXL 2: user mode runs 64-bit. SPIE
         // set, which sret copies into SIE (user mode takes S-mode interrupts either way). Every
         // other writable bit clear: SPP, so sret enters user mode; SIE, so the rest of __restore
@@ -175,17 +178,14 @@ fn run(next: Next) -> ! {
     }
 }
 
-/// The trampoline jumps here on every trap from user mode, on a fresh kernel stack and in the
-/// kernel's address space. Until the first instruction below sets stvec, the function's prologue
-/// runs with stvec still at the trampoline; it only stores to the kernel stack, which the
-/// kernel's address space maps, so it raises no exception.
+/// The trampoline comes here through entry.S's __trap_entry on every trap from user mode, on a fresh
+/// kernel stack and in the kernel's address space, with stvec at __kernel_trap already.
 #[unsafe(no_mangle)]
 extern "C" fn trap_handler() -> ! {
     let scause: u64;
     let stval: u64;
-    // SAFETY: points traps from kernel mode at __kernel_trap and reads two CSRs.
+    // SAFETY: reads two CSRs.
     unsafe {
-        asm!("csrw stvec, {}", in(reg) __kernel_trap as *const () as usize);
         asm!("csrr {}, scause", out(reg) scause, options(nomem, nostack));
         asm!("csrr {}, stval", out(reg) stval, options(nomem, nostack));
     }
@@ -220,20 +220,19 @@ fn decode(scause: u64) -> Cause {
 /// registers from its TrapContext page and enters user mode.
 fn trap_return(satp: u64) -> ! {
     let restore = code(__restore) - code(__alltraps) + TRAMPOLINE;
-    // SAFETY: one block, so that no code runs between pointing stvec at the trampoline and leaving
-    // for it; __restore is mapped at the same address in the kernel's and every live task's
-    // address space, and the task that run resumes is live (Resumable; specs.isolation.Inv:
-    // KernelMap and Home, TRUST.md A2); fence.i makes the
-    // loaded user code visible to instruction fetch.
+    // SAFETY: __restore is mapped at the same address in the kernel's and every live task's address
+    // space, and the task that run resumes is live (Resumable; specs.isolation.Inv: KernelMap and
+    // Home, TRUST.md A2). a0 to a2 are what its theorem asks for (specs.trampoline.Enters). It
+    // points stvec at the trampoline itself. fence.i makes the loaded user code visible to
+    // instruction fetch.
     unsafe {
         asm!(
-            "csrw stvec, {trampoline}",
             "fence.i",
             "jr {restore}",
-            trampoline = in(reg) TRAMPOLINE as usize,
             restore = in(reg) restore as usize,
             in("a0") TRAP_CONTEXT_BASE as usize,
             in("a1") satp as usize,
+            in("a2") TRAMPOLINE as usize,
             options(noreturn)
         );
     }

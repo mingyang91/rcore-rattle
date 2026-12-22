@@ -23,10 +23,18 @@ boot_stack_lower_bound:
     .globl boot_stack_top
 boot_stack_top:
 
-# stvec while the kernel runs. stvec needs a 4-byte-aligned address, so the entry is here and not a
-# Rust function, which the C extension may align to 2 bytes only.
+# Where traps enter the kernel's own code. The trampoline jumps to __trap_entry after a trap from user
+# mode, having set stvec to the address four bytes on, which must be __kernel_trap: the entry for
+# traps from kernel mode (kernel/src/trampoline.rt). stvec needs a multiple of four, and the C
+# extension would shorten the jumps, so it is off here. rust_main checks both addresses.
     .section .text
+    .option push
+    .option norvc
+    .balign 4
+    .globl __trap_entry
+__trap_entry:
+    j trap_handler
     .globl __kernel_trap
-    .align 2
 __kernel_trap:
     j trap_from_kernel
+    .option pop
