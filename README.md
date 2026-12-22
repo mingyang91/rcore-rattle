@@ -14,4 +14,5 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `tools/trampoline-asm`, `scripts/check-trampoline.py`: print the trampoline's assembly from the proved tables, and
   compare the kernel image with them.
 - `docs/trampoline-report.md`: the proof of the trampoline on a CPU model.
-- `docs/m0-report.md` to `docs/m4-report.md`: milestone reports; M4's ends with a summary of the whole experiment.
+- `docs/m0-report.md` to `docs/m4-report.md`: milestone reports; M4's ends with a summary of ch4 and the known gaps.
+- `docs/ch5-report.md`: processes, waitpid and stride scheduling.
