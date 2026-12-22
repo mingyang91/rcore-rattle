@@ -8,7 +8,9 @@ erased crate nor tools/trampoline-asm takes part. The image must hold exactly th
 __alltraps at the start of the trampoline's page and those of __restore right after, each four bytes
 long. Beyond the tables it checks what the proof leaves to the image: the theorems are about these
 tables, the trap entries lie where __alltraps expects them and jump to the glue's handlers, and no
-other code uses gp or tp (x3 and x4), which hold the user's values after a trap.
+other code uses gp or tp (x3 and x4), which hold the user's values after a trap. Code that the
+disassembler does not know could use them, so there must be none. Zero bytes are the exception: a
+disassembler prints a run of them as `...`, with no address, and they are no legal instruction.
 """
 
 import os
@@ -41,7 +43,7 @@ def table(source: str, name: str) -> list[str]:
 
 
 def disassemble(objdump: str, elf: str) -> dict[int, tuple[str, int]]:
-    """The text and the size of each instruction of the image, by address."""
+    """The text and the size of each instruction of the image, by address; no text if it can't be read."""
     listing = subprocess.run([objdump, "-d", "-M", "no-aliases,numeric", elf], capture_output=True, text=True, check=True)
     found = {}
     for line in listing.stdout.splitlines():
@@ -51,6 +53,8 @@ def disassemble(objdump: str, elf: str) -> dict[int, tuple[str, int]]:
             text = re.sub(r"^jal x0,(?:0x)?([0-9a-f]+)$", lambda jump: f"jal x0,{int(jump[1], 16)}", text)
             text = re.sub(r"\b0x[0-9a-f]+", lambda number: str(int(number[0], 16)), text)
             found[int(fields[1], 16)] = (text, len(fields[2].replace(" ", "")) // 2)
+        elif fields := re.match(r"\s*([0-9a-f]+):", line):
+            found[int(fields[1], 16)] = ("", 0)
     return found
 
 
@@ -88,8 +92,8 @@ def main() -> None:
         if found.get(at) != (expected.get(at), 4):
             wrong.append(f"{at:#x}: the image has {found.get(at)}, the table {expected.get(at)} in 4 bytes")
     for at, (text, _) in found.items():
-        if at not in expected and re.search(r"\bx[34]\b", text):
-            wrong.append(f"{at:#x}: {text} uses gp or tp outside the trampoline")
+        if at not in expected and re.search(r"^$|^\.|\bx[34]\b", text):
+            wrong.append(f"{at:#x}: {text or 'an unknown instruction'} uses gp or tp outside the trampoline, or may")
     if wrong:
         sys.exit("\n".join(wrong))
     print(f"the image holds the {len(alltraps)} + {len(restore)} instructions of the tables")

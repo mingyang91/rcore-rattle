@@ -7,6 +7,8 @@
 # ch2b, ch3b, ch4b and ch4 files matches: the tests of those chapters are all in the image.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# As scripts/build-kernel.sh does, but before scripts/build-user.sh may fail.
+rm -f target/riscv/os
 work=$(cd "${1:?WORKDIR}" && pwd)
 
 scripts/build-user.sh "$work"

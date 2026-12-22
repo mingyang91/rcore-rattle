@@ -138,7 +138,7 @@ TrapContext 页另有四个字段，其中 `sstatus` 由 `__alltraps` 重写，�
 
 ## 生成与核对
 
-`tools/trampoline-asm` 读取擦除后的表，打印整段跳板；手写的 `os/src/trap.S` 已删除。`scripts/check-trampoline.py` 直接从 `.rt` 源码读表，用 GNU objdump 反汇编最终的 ELF 逐条比较，还核对起点按页对齐、两段的位置、每条四字节、两个陷入入口的位置和跳转目标，确认 `code()` 原样返回这两张表，并确认跳板之外没有指令使用 gp 和 tp。它不用生成器，也不用擦除后的代码。两个入口的对齐和间距另由 `linker.ld` 断言，`user_sstatus` 满足 `UserMode` 由 `main.rs` 在编译期断言。CI 的 `qemu` 工作流每次都运行它，并用一张改错一个偏移的表确认它会失败。
+`tools/trampoline-asm` 读取擦除后的表，打印整段跳板；手写的 `os/src/trap.S` 已删除。`scripts/check-trampoline.py` 直接从 `.rt` 源码读表，用 GNU objdump 反汇编最终的 ELF 逐条比较，还核对起点按页对齐、两段的位置、每条四字节、两个陷入入口的位置和跳转目标，确认 `code()` 原样返回这两张表，并确认跳板之外没有指令使用 gp 和 tp，也没有反汇编器认不出的指令。它不用生成器，也不用擦除后的代码。两个入口的对齐和间距另由 `linker.ld` 断言，`user_sstatus` 满足 `UserMode` 由 `rust_main` 在调用 `kernel::boot` 之前对实际传入的值断言。CI 的 `qemu` 工作流每次都运行它，并用一张改错一个偏移的表确认它会失败。
 
 ## 数字
 

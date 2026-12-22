@@ -45,8 +45,6 @@ const SIE_STIE: u64 = 1 << 5;
 /// since the trap path saves no such registers, so a task that uses them gets an illegal instruction
 /// trap; SUM, MXR, SPELP and SDT.
 const USER_SSTATUS: u64 = SSTATUS_UXL_64 | SSTATUS_SPIE;
-// The premise of kernel::boot, specs.isolation.UserMode, which no proof checks here.
-const _: () = assert!(USER_SSTATUS & SSTATUS_MUST_BE_0 == 0 && USER_SSTATUS >> 32 & 3 == 2);
 
 unsafe extern "C" {
     safe static stext: u8;
@@ -153,6 +151,10 @@ extern "C" fn rust_main() -> ! {
         trap_handler: code(__trap_entry),
         user_sstatus: USER_SSTATUS,
     };
+    // The premise of kernel::boot, specs.isolation.UserMode, which no proof checks here. It is about the
+    // value that boot gets, so nothing may stand between this check and the call.
+    let status = machine.user_sstatus;
+    assert!(status & SSTATUS_MUST_BE_0 == 0 && status >> 32 & 3 == 2, "user_sstatus is not one for user mode");
     let next = k::boot(kernel(), platform(), machine);
     let satp = k::kernel_satp(kernel());
     // SAFETY: satp is the kernel's address space (kernel_satp's contract), which maps the kernel
