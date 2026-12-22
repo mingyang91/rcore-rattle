@@ -2,12 +2,15 @@
 -- fails returns -1 as a register value, 2^64 - 1, and says why (`MmapFails` and the others).
 
 from RattleGenerated.Prelude use
-    None, Some, ℕ, ◌*◌, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, bit_and, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from Rattle.kernel.types use frame-Frames, kernel-Task, syscall-Request, Fork, Exec, Spawn
-from Rattle.kernel.specs.Paging use Same, translate, byte, octet
+    None, Option, Some, tt, ℕ, ◌*◌, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, bit_and, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Logic use inl, inr
+from Rattle.kernel.types use process-Family, Zombie, frame-Frames, kernel-Task, syscall-Request, Fork, Exec, Spawn
+from Rattle.kernel.specs.Paging use Same, translate, byte, octet, octet_first, octet_next
 from Rattle.kernel.specs.Space use
-    UserAt, UserChecked, TimeVal, Fills, Clears, Outside, UserMapped, OnlyBytes, Intact, Wiped
+    UserAt, UserChecked, TimeVal, Fills, Clears, Outside, UserMapped, UserByte, OnlyBytes, Intact, Wiped
 from Rattle.kernel.specs.Count use Short
+from Rattle.kernel.specs.Process use Child, Collected, Wanted
+from native.List use get_elem?
 
 abbrev pub Failed : ℕ → Type 0
 Failed r = r ≡ 18446744073709551615
@@ -87,6 +90,44 @@ Sbrk mo fo mn t t' a0 r =
 -- The calls that `reap` answers: fork, exec and spawn.
 abbrev pub Later : ℕ → Type 0
 Later id = (id ≡ 220) ⊎ ((id ≡ 221) ⊎ (id ≡ 400))
+
+-- waitpid on behalf of the process in entry me: `want` is a pid, or -1 for any child, and the exit code goes
+-- to the user address `at` as four bytes. The four outcomes:
+--   no such child: -1;
+--   there is one, but none has exited: -2, and the caller tries again;
+--   one has exited: its code is written, then its entry is free, and its pid is returned;
+--   one has exited, but `at` is not the caller's to write: -1, and it stays to be waited for.
+-- The code is written first and the entry freed after, so no exit code is lost. The reference kernel frees
+-- the entry first, and panics on such an address.
+abbrev pub WaitsFor : ℕ → ℕ → Type 0
+WaitsFor want p = (want ≡ 18446744073709551615) ⊎ ((want ≢ 18446744073709551615) × (p ≡ want))
+
+abbrev pub Waits : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → process-Family → process-Family → ℕ → ℕ → ℕ → ℕ → Type 0
+Waits mo mn root old new me want at r =
+  (Failed r × (mn ≡ mo) × (new ≡ old) × ((j p : ℕ) → Child old me j p → WaitsFor want p → ⊥))
+  ⊎ (((r ≡ 18446744073709551614) × (mn ≡ mo) × (new ≡ old) × ((j : ℕ) × (p : ℕ) × Child old me j p × WaitsFor want p)
+        × ((j p : ℕ) → Child old me j p → WaitsFor want p → get_elem? old.life j ≢ Some Zombie))
+  ⊎ ((j : ℕ) × (p : ℕ) × (c : ℕ) × Child old me j p × WaitsFor want p × (get_elem? old.life j ≡ Some Zombie) × (get_elem? old.code j ≡ Some c)
+        × OnlyBytes mo mn root at 4
+        × (((r ≡ p) × Collected old new j × ((k : ℕ) → k < 4 → UserByte mn root (at + k) (octet c k)) × UserChecked mo root at 4 2)
+           ⊎ (Failed r × (new ≡ old) × Barred mo root at 4 2))))
+
+-- How `waitpid` hands `want` to the search for a child (process::look).
+pub waits_for : (o : Option ℕ) (want p : ℕ) → ((want ≡ 18446744073709551615) × (o ≡ None)) ⊎ ((want ≢ 18446744073709551615) × (o ≡ Some want)) →
+    (Wanted o p → WaitsFor want p) × (WaitsFor want p → Wanted o p)
+waits_for o want p way = elim way [
+  | inl any ↦ rw (any.1) (λ _. inl any.0, λ _. tt)
+  | inr one ↦ rw (one.1) (λ e. inr (one.0, e), λ w. elim w [ | inl a ↦ absurd (one.0 a) | inr b ↦ b.1 ]) ]
+
+-- The four bytes of an exit code, as waitpid shifts them out.
+pub code_bytes : (c : ℕ) → (octet c 0 ≡ c % 2 ^ 8) × (octet c 1 ≡ c / 2 ^ 8 % 2 ^ 8) × (octet c 2 ≡ c / 2 ^ 16 % 2 ^ 8) × (octet c 3 ≡ c / 2 ^ 24 % 2 ^ 8)
+code_bytes c =
+  let e2 : c / 2 ^ 8 / 2 ^ 8 ≡ c / 2 ^ 16 = omega in
+  let e3 : c / 2 ^ 16 / 2 ^ 8 ≡ c / 2 ^ 24 = omega in
+  let two : octet c 2 ≡ octet (c / 2 ^ 16) 0 = grind (octet_next c 1, octet_next (c / 2 ^ 8) 0, e2) in
+  let three : octet c 3 ≡ octet (c / 2 ^ 24) 0 = grind (octet_next c 2, octet_next (c / 2 ^ 8) 1, octet_next (c / 2 ^ 8 / 2 ^ 8) 0, e2, e3) in
+  ( grind (octet_first c), grind (octet_next c 0, octet_first (c / 2 ^ 8)), grind (two, octet_first (c / 2 ^ 16))
+  , grind (three, octet_first (c / 2 ^ 24)) )
 
 -- The calls that change neither memory nor the caller's task nor the allocator: all but get_time, sbrk,
 -- munmap, mmap and waitpid. So what `reap` finds for a fork, exec or spawn is what the caller left.

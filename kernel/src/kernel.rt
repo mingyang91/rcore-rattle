@@ -20,12 +20,12 @@ ghost { from Rattle.kernel.specs.Account use NoLeak, Breaks };
 ghost { from Rattle.kernel.specs.Perform use AppAt, Named, Unnamed, Runs, Performed, Answered };
 ghost { from Rattle.kernel.specs.Elf use LoadFails };
 ghost { from Rattle.kernel.specs.Count use free };
-ghost { from Rattle.kernel.specs.Process use Planted };
+ghost { from Rattle.kernel.specs.Process use Planted, Left };
 ghost { from Rattle.kernel.specs.Paging use Same };
 ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, Starts, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set };
-ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later, Quiet };
+ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later, Quiet, Waits };
 ghost { from Rattle.kernel.specs.Process use Unused };
 
 /// A task's memory.
@@ -265,7 +265,12 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> boo
 }
 
 /// What the process exits with, if this trap ends it: exit's argument, or the kernel's reason.
-fn exit_code(cause: Cause, a0: u64) -> u32 {
+fn exit_code(cause: Cause, a0: u64) -> u32
+    ensures {
+        (cause ≡ types.UserEcall → result ≡ a0 % 2 ^ 32) × (cause ≡ types.IllegalInstruction → result ≡ 4294967293)
+        × (cause ≢ types.UserEcall → cause ≢ types.IllegalInstruction → result ≡ 4294967294)
+    }
+{
     match cause {
         Cause::UserEcall => a0 as u32,
         Cause::IllegalInstruction => ILLEGAL,
@@ -294,6 +299,20 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 214 → k.new.tasks ≡ k.old.tasks)
     }
     ensures procs { Procs k.new }
+    ensures family {
+        (cause ≡ types.Timer → k.new.family ≡ k.old.family)
+        × (cause ≡ types.IllegalInstruction → Left k.old.family k.new.family k.old.sched.current 4294967293)
+        × ((cause ≡ types.PageFault) ⊎ (cause ≡ types.Other) → Left k.old.family k.new.family k.old.sched.current 4294967294)
+        × (cause ≡ types.UserEcall → (id a0 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 →
+             (id ≡ 93 → Left k.old.family k.new.family k.old.sched.current (a0 % 2 ^ 32))
+             × (id ≢ 93 → id ≢ 260 → k.new.family ≡ k.old.family))
+    }
+    ensures waits {
+        cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
+        (a0 a1 : ℕ) → get_elem? ctx.old.x 17 ≡ Some 260 → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1 →
+            (r : ℕ) × (ctx.new.x ≡ set ctx.old.x 10 r)
+            × Waits (H-Hal.mem h.old) (H-Hal.mem h.new) t.root k.old.family k.new.family k.old.sched.current a0 a1 r
+    }
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
     ensures request {
         (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Asked id types.Nothing k.new.request)
