@@ -19,7 +19,9 @@ from Rattle.kernel.crate.needs use
     space-unmap_fresh-loop-vpn-preserved-goal, space-map_fresh-returns-else-alloc-clause-post-goal,
     space-map_fresh-map-requires-goal, space-map_fresh-unmap_fresh-then-not-map-requires-goal,
     space-map_fresh-returns-then-not-map-clause-post-goal, space-map_fresh-loop-vpn-preserved-goal,
-    space-map_fresh-returns-else-alloc-clause-reason-goal, space-map_fresh-returns-then-not-map-clause-reason-goal,
+    frame-impl-Frames-alloc-returns-then-not-used-clause-fewer-goal, frame-impl-Frames-alloc-returns-then-not-used-2-clause-fewer-goal,
+    frame-impl-Frames-alloc-returns-clause-empty-goal, frame-impl-Frames-free-returns-clause-more-goal,
+    space-write_user-returns-else-user_pa-clause-reason-goal, space-map_fresh-returns-else-alloc-clause-reason-goal, space-map_fresh-returns-then-not-map-clause-reason-goal,
     space-munmap-loop-vpn-preserved-goal, space-map_trampoline-returns-clause-space-goal,
     loader-map_segment-returns-clause-local-goal,
     loader-map_segment-returns-then-not-copy_segment-clause-local-goal,
@@ -106,7 +108,7 @@ from Rattle.kernel.specs.Process use tree_planted, tree_added, tree_left, tree_c
 from Rattle.kernel.specs.Perform use
     Performed, UserString, Reads, NoApp, saved_reg, same_list, string_reaches, string_same, map_found
 from Rattle.kernel.specs.Syscall use Later, Barred
-from Rattle.kernel.specs.Count use free, free_scarce, free_same
+from Rattle.kernel.specs.Count use free, free_flip, free_full, free_scarce, free_same
 from Rattle.kernel.specs.Account use
     Accounted, accounted_step, accounted_page, accounted_failed, accounted_loaded, accounted_replaced, accounted_buried
 
@@ -114,7 +116,7 @@ from Rattle.kernel.specs use
     exited_unless, Effect, matched_added, matched_reclaimed, matched_stays, matched_left, at_trap_admitted, idle_admitted, dead_entry, Matched
 from Rattle.kernel.types use Alive, Zombie, Exited, Nothing, kernel-Task, process-Family, sched-Outcome, Exit, Yield, Resume
 from Rattle.kernel.specs.Isolation use home_lent, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, AllSaved, replaced, Replaced, joined, Joined, trap_write, live_set, untouched_trans, saved_copied, saved_unlive, fresh_untouched, fresh_unread, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
-from Rattle.kernel.specs.Paging use Same, octet, octet_first, octet_next, store_byte
+from Rattle.kernel.specs.Paging use Same, Exhausted, octet, octet_first, octet_next, store_byte
 from native.List use length, get_elem?, length-set, get_or, get_elem?-eq-get_or, get_elem?-eq-none, length-replicate, length-take, take
 from Rattle.kernel.specs.Elf use le_zero, le_step, segment_same, segment_fields, bytes_kept, stack_kept, image_kept, Stack, seg_perm
 from native.List use set, replicate
@@ -123,6 +125,49 @@ from RattleGenerated.Prelude use None, Some, false, true, inl, inr, ℕ, ◌%◌
 
 pub ruleset default_tactic = (auto, at_set_same, at_set_other, lengths, exited_unless, none_set)
 
+pub within : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
+within i n = omega
+
+-- The allocator: taking a frame leaves one free frame fewer, and giving one back leaves one more.
+pub frame-impl-Frames-alloc-returns-then-not-used-clause-fewer {𝓁} : frame-impl-Frames-alloc-returns-then-not-used-clause-fewer-goal {𝓁}
+frame-impl-Frames-alloc-returns-then-not-used-clause-fewer gen known g _ =
+  let v = known.take.ensures.value in
+  free_flip known.args.self.old known.args.self.new known.take.result v.3 v.4 v.5 v.7 v.8
+
+pub frame-impl-Frames-alloc-returns-then-not-used-2-clause-fewer {𝓁} : frame-impl-Frames-alloc-returns-then-not-used-2-clause-fewer-goal {𝓁}
+frame-impl-Frames-alloc-returns-then-not-used-2-clause-fewer gen known g _ =
+  let v = known.take-then-not-used.ensures.value in
+  free_flip known.args.self.old known.args.self.new known.take-then-not-used.result v.3 v.4 v.5 v.7 v.8
+
+pub frame-impl-Frames-alloc-returns-clause-empty {𝓁} : frame-impl-Frames-alloc-returns-clause-empty-goal {𝓁}
+frame-impl-Frames-alloc-returns-clause-empty gen known _ =
+  let s = known.args.self.old in
+  let inv = known.loop-j.invariant in
+  let full : Exhausted s = λ f lo hi.
+    let below : f - s.base < known.limit-limit.result = rw (known.limit-limit.ensures.value) (omega (lo, hi)) in
+    let used : get_elem? s.used (f - s.base) ≡ Some true = elim (within (f - s.base) s.hint) [
+      | inl early ↦ inv.4 (f - s.base) (elim known.not-then-j-hint.branch [
+          | inl way ↦ omega (early, way.if-j-hint.is)
+          | inr way ↦ omega (below, way.if-j-limit.is) ])
+      | inr late ↦ inv.3 (f - s.base) late below ] in
+    grind (used, lo, hi) in
+  rw (known.end-self) (free_full s full, free_full s full)
+
+pub frame-impl-Frames-free-returns-clause-more {𝓁} : frame-impl-Frames-free-returns-clause-more-goal {𝓁}
+frame-impl-Frames-free-returns-clause-more known =
+  let s = known.args.self.old in
+  let n = known.args.self.new in
+  let p = known.args.ppn in
+  let i = known.i.result in
+  let low : s.base ≤ p = grind (known.assert!owns.ensures.value, known.assert!if-owns.is) in
+  let was : taken s p ≡ true =
+    grind (known.assert!owns.ensures.value, known.assert!if-owns.is, known.element-self-used.is, known.assert!if-used.is, known.i.is) in
+  let now : taken n p ≡ false =
+    rw (known.end-self) (grind (at_set_same s.used i false (at_bound s.used i known.element-self-used.is), known.i.is)) in
+  let others : (f : ℕ) → f ≢ p → taken s f ≡ taken n f = λ f ne. elim (within f s.base) [
+    | inl under ↦ rw (known.end-self) (grind (under))
+    | inr over ↦ rw (known.end-self) (grind (at_set_other s.used i (f - s.base) false (λ q. ne (omega (q, known.i.is, over, low))))) ] in
+  free_flip n s p now was others (rw (known.end-self) refl) (rw (known.end-self) refl)
 
 pub sched-pick-returns-clause-none {𝓁} : sched-pick-returns-clause-none-goal {𝓁}
 -- Each task i is at step (i + 63 - from) % 64 + 1 after `from`, which the loop passed.
@@ -504,6 +549,19 @@ pub space-write_user-returns-clause-wrote {𝓁} : space-write_user-returns-clau
 space-write_user-returns-clause-wrote gen known _ j x e =
   let inv = known.loop-i.invariant in
   rw (known.end-h) (inv.3 j x (omega (at_bound known.args.bytes.now j e, inv.1, known.loop-i-test.is)) e)
+
+-- write_user: user_pa found the byte at va + i barred, in memory whose translations are those of the start.
+pub space-write_user-returns-else-user_pa-clause-reason {𝓁} : space-write_user-returns-else-user_pa-clause-reason-goal {𝓁}
+space-write_user-returns-else-user_pa-clause-reason gen known _ =
+  let inv = known.loop-i.invariant in
+  let va = known.args.va in
+  let i = known.loop-i.i in
+  let r = known.args.root in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let m = gen.H-Hal.mem known.loop-i.h in
+  let same = (local_of_low mo m known.requires.0 r known.requires.1 (low_of_user mo m r va i inv.2.0)).1 in
+  inr ( va + i, omega, omega (known.loop-i-test.is, known.len-2.ensures.value)
+      , λ pa at. known.user_pa-pa.ensures.none known.in-None.is pa (at.0, at.1, grind (same ((va + i) / 4096), at.2), at.3, at.4, at.5) )
 
 -- unmap_fresh and map_fresh: each step is a lemma of specs/Space.antt.
 
@@ -2010,9 +2068,6 @@ loader-same-loop-i-preserved known =
       | inl e ↦ grind (e, known.element-a.is, known.element-b.is, known.if-a-b)
       | inr ne ↦ inv.1 j (omega (lt, ne, known.i.is)) ] )
 
-pub within : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
-within i n = omega
-
 pub loader-same-returns-clause-yes {𝓁} : loader-same-returns-clause-yes-goal {𝓁}
 loader-same-returns-clause-yes known _ =
   let inv = known.loop-i.invariant in
@@ -2452,7 +2507,17 @@ syscall-get_time-returns-clause-answer gen known =
               let e : known.args.ts + (8 + k) ≡ known.args.ts + 8 + k = omega in
               rw (← us, ← known.usec.is, ← e)
                 (wrote (8 + k) (octet known.usec.result k) (inv.1 k (omega (lt, inv.0, known.loop-i-test.is))).1) ) )
-  | inr failed ↦ inr failed.1 ]
+  | inr failed ↦
+      let ts = known.args.ts in
+      let why = rw (tv.1, known.ranges-loop-i.bytes-length) at (known.write_user.ensures.reason failed.0) in
+      inr ( failed.1
+          , elim why [
+              | inr barred ↦ barred
+              | inl past ↦ elim past [
+                  | inl high ↦ (ts, omega, omega, λ pa at. absurd (omega (high, at.4)))
+                  | inr rest ↦ elim rest [
+                      | inl long ↦ absurd (omega (long))
+                      | inr over ↦ (ts + 15, omega, omega, λ pa at. absurd (omega (over, at.4))) ] ] ] ) ]
 
 -- elf: le reads the bytes from the last one down.
 pub elf-le-loop-i-init {𝓁} : elf-le-loop-i-init-goal {𝓁}
