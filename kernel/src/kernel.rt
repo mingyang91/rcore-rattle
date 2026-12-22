@@ -165,7 +165,6 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
 /// Loads the ELF image `data` into entry `i`, whose task then is ready and enters user mode with
 /// `sstatus`. If the image cannot be loaded, every task is as it was.
 fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: u64) -> bool
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     requires {
         i < 64 × Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × UserMode sstatus
@@ -195,6 +194,7 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: 
         (result ≡ true → (t : TaskState) × k.new.tasks ≡ set k.old.tasks i t) × (result ≡ false → k.new.tasks ≡ k.old.tasks)
     }
     ensures reason { result ≡ false → LoadFails data.now (free k.old.frames) }
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
     let Some(image) = loader::load(h, &mut k.frames, data, &k.machine) else {
         return false;
@@ -208,7 +208,6 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: 
 /// Fills the TrapContext page of a loaded image, so that the task starts at the image's entry point on
 /// its stack, and its traps enter the kernel. It writes nothing else.
 fn enter<H: Hal>(h: &mut H, image: &Image, sstatus: u64, kernel_root: u64, m: &Machine)
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     requires { H-Hal.lent h.old ≡ None }
     ensures lent { H-Hal.lent h.new ≡ None }
     ensures only { (a : ℕ) → a / 4096 ≢ image.now.trap_frame → H-Hal.mem h.new a ≡ H-Hal.mem h.old a }
@@ -216,6 +215,7 @@ fn enter<H: Hal>(h: &mut H, image: &Image, sstatus: u64, kernel_root: u64, m: &M
         Saved (Is sstatus) (H-Hal.mem h.new) kernel_root m.now.kernel_stack_top m.now.trap_handler image.now.trap_frame
     }
     ensures starts { Starts (H-Hal.mem h.new) image.now.trap_frame image.now.entry image.now.stack_top }
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
     let kernel_satp = page_table::token(kernel_root);
     let ctx = h.trap_context(image.trap_frame * PAGE_SIZE);
@@ -235,7 +235,6 @@ fn enter<H: Hal>(h: &mut H, image: &Image, sstatus: u64, kernel_root: u64, m: &M
 /// they were. No page is lent: the caller is `reap`, after the trap that asked has returned, since the
 /// old space holds the TrapContext page that the trap borrows. The page's sstatus carries over.
 fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> bool
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     requires {
         Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × Live k.old.sched.live i × H-Hal.lent h.old ≡ None
@@ -260,6 +259,7 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> boo
         (result ≡ true → (t : TaskState) × k.new.tasks ≡ set k.old.tasks i t) × (result ≡ false → k.new.tasks ≡ k.old.tasks)
     }
     ensures reason { result ≡ false → LoadFails data.now (free k.old.frames) }
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
     let old = k.tasks[i];
     let sstatus = h.read_u64(old.trap_frame * PAGE_SIZE + 256);
@@ -416,7 +416,6 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
 /// task asked for, which it then resumes with the answer in a0. `next` is what that trap returned. The
 /// glue gives these premises (TRUST.md A3).
 pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ghost next: { types.sched-Next }
     requires {
         Picked k.old.sched next × LiveUnlessExited k.old.sched × Reapable k.old.sched × Inv (H-Hal.mem h.old) k.old
@@ -444,6 +443,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing }
     ensures frames { NoLeak (H-Hal.mem h.new) k.new }
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
     bury(k, h);
     let request = k.request;
@@ -458,7 +458,6 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
 
 /// Frees the memory of the task that exited in the last trap, if one did.
 fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     requires { Reapable k.old.sched × Inv (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old }
     ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None }
@@ -474,6 +473,7 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
         specs.Reaped k.old.sched k.new.sched × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
         × k.new.kernel_root ≡ k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
     if let Some(task) = sched::reap(&mut k.sched) {
         page_table::destroy(h, &mut k.frames, k.tasks[task].root);
@@ -486,7 +486,6 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
 
 /// Carries out what the current process asked for, and returns its answer.
 fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done {
         request ≢ types.Nothing → Performed H-Hal.apps request (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result
@@ -497,6 +496,7 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
         × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
     match request {
         Request::Nothing => FAIL,
@@ -508,7 +508,6 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
 
 /// The image that the current process names by the user address in its a0.
 fn named<H: Hal>(k: &Kernel, h: &mut H) -> Option<&'static [u8]>
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     requires { Settled (H-Hal.mem h.old) k.now × H-Hal.lent h.old ≡ None }
     ensures { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None }
     ensures named {
@@ -517,6 +516,7 @@ fn named<H: Hal>(k: &Kernel, h: &mut H) -> Option<&'static [u8]>
               | Some d ↦ Named H-Hal.apps (H-Hal.mem h.old) t d.now
               | None ↦ Unnamed H-Hal.apps (H-Hal.mem h.old) t ]
     }
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
     let task = k.tasks[k.sched.current];
     let va = h.read_u64(task.trap_frame * PAGE_SIZE + 80);
@@ -528,7 +528,6 @@ fn named<H: Hal>(k: &Kernel, h: &mut H) -> Option<&'static [u8]>
 /// fork: adds a child whose space is a copy of the current process's, and returns its pid. The child
 /// resumes where its parent does, with 0 in a0.
 fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done { Performed H-Hal.apps types.Fork (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
@@ -537,6 +536,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
         × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
     let me = k.sched.current;
     let Some(i) = process::room(&k.family) else {
@@ -554,7 +554,6 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
 
 /// spawn: adds a child that starts the image that the current process names, and returns its pid.
 fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done { Performed H-Hal.apps types.Spawn (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
@@ -563,6 +562,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
         × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
     let me = k.sched.current;
     let Some(i) = process::room(&k.family) else {
@@ -581,7 +581,6 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
 /// exec: the current process starts the image that it names, in a space of its own. Returns 0, the a0
 /// that the image starts with.
 fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done { Performed H-Hal.apps types.Exec (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
@@ -590,6 +589,7 @@ fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
         × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
     let Some(data) = named(k, h) else {
         return FAIL;
