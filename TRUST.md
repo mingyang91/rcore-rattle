@@ -14,7 +14,7 @@ T4. 经审阅和修改过的汇编与胶水层正确，可以公理化。审阅�
 
 T5. 把规范转写成 AnTT 定义、常量和 HAL 合约这一步不在 T1、T2 之内，靠审阅保证。下面的转写清单列出每一处转写及其出处。
 
-T6. 社区构建的 `rattle`、`antt`、`antt-core`（`suryarajendhran/rattle-builds` 的 `rattle-3237c1496`，按 `scripts/fetch-toolchain.sh` 里固定的 SHA-256 校验），预验证标准库 `checked.tar.gz`（Bazel 以 `--define checked=take` 直接采信），以及 Rattle 与 AnTT 本身的可靠性。上游的威胁模型和已知漏洞见上游 `rattle/docs/THREAT_MODEL.md`。
+T6. 社区构建的 `rattle`、`antt`、`antt-core`（`suryarajendhran/rattle-builds` 的 `rattle-3237c1496`，按 `scripts/fetch-toolchain.sh` 里固定的 SHA-256 校验），预验证标准库 `checked.tar.gz`（Bazel 以 `--define checked=take` 直接采信），以及 Rattle 与 AnTT 本身的可靠性。CI 的 `proof` 和 `mutants` 工作流在 GitHub 的标准机器上用同一套工具链检查证明，每次重新下载并校验；驱动证明的 Bazel 也按 SHA-256 固定（`.github/actions/rattle/action.yml`），它取的模块按上游 `MODULE.bazel.lock` 里的哈希校验。上游的威胁模型和已知漏洞见上游 `rattle/docs/THREAT_MODEL.md`。
 
 ## 胶水登记表（T4）
 

@@ -29,7 +29,7 @@
 1. `scripts/fetch-toolchain.sh download DIR`、`source DIR`、`install DIR` 下载、校验并安装二进制和预验证标准库（`checked.tar.gz`）。
 2. `python3 -I scripts/prefetch-bazel.py DIR/upstream/rattle CACHE` 按上游锁定的哈希准备 Bazel 的下载缓存，网络慢的机器可以整体拷过去。
 3. 把 `third_party/rattle` 链到 `DIR/upstream/rattle`，在 `user.bazelrc` 里写本机的 `--repository_cache`、`--repo_env=CC=...` 和并行度（这两个路径都在 `.gitignore` 里）。
-4. `bazel build //kernel` 验证内核，构建通过即证明通过；`.bazelrc` 固定了 `--define checked=take`。`scripts/mutants.sh` 套用 `mutants/*.tsv` 里的每个反例，每个都必须验证失败，并且失败的目标里要有这一行写明的那个。
+4. `bazel build //kernel` 验证内核，构建通过即证明通过；`.bazelrc` 固定了 `--define checked=take`，它只采信 Rattle 自己的逻辑和标准库的证明，内核的证明每次都检查。CI 的 `proof` 工作流在每个 PR 和 main 上做同样的事。`scripts/mutants.sh` 套用 `mutants/*.tsv` 里的每个反例，每个都必须验证失败，并且失败的目标里要有这一行写明的那个；`--shard I/N` 只跑其中一份。CI 的 `mutants` 工作流在 main 的每次 push 和手动触发时分片跑全表，再核对每条反例恰好被拒绝一次；它不在 PR 上跑，所以改动合约、证明或反例的 PR 要自己先跑一遍。
 5. `scripts/rt2rs-check.sh` 擦除、做往返检查并把内核 crate 编到 `riscv64gc-unknown-none-elf`。
 6. `scripts/run-qemu.sh WORKDIR` 按固定提交号取参考测例和检查器、离线构建测例（需要 `nightly-2024-05-02` 和 riscv 目标）、构建内核映像，在系统的 `qemu-system-riscv64 -machine virt -bios default` 上启动，再用检查器的 ch2b、ch3b、ch4b、ch4 模式核对串口输出。CI 的 `qemu` 工作流做同样的事。
 
