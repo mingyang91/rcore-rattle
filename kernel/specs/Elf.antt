@@ -2,13 +2,14 @@
 -- and of the program headers that loading a static RISC-V executable reads.
 
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use List, Some, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use List, None, Some, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from std.Logic use inl, inr
 from native.List use get_or, length
-from std.Path use refl
+from std.Path use refl, subst
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from Rattle.kernel.types use elf-Segment, frame-Frames
 from Rattle.kernel.specs.Space use UserByte, Space, Kept, user_kept
-from Rattle.kernel.specs.Paging use translate
+from Rattle.kernel.specs.Paging use Same, translate
 
 -- The n bytes of d from at, as a little-endian number.
 pub le : List ℕ → ℕ → ℕ → ℕ
@@ -81,31 +82,110 @@ segment_same m r d i s t a b ld =
   let e = segment_fields d i s t a b in
   rw (e.0, e.1, e.2, e.3, e.4) ld
 
--- The user stack: the two pages below its top, which starts a page, readable and writable by the user.
+-- Among the first n program headers: page v belongs to a segment; the page after the highest segment is e,
+-- or 0 if there is none; and their segments have a pages in all.
+abbrev pub InSegment : List ℕ → ℕ → ℕ → Type 0
+InSegment d n v = (i : ℕ) × (s : elf-Segment) × (i < n) × SegmentAt d i s × (s.vaddr / 4096 ≤ v) × (v < seg_end s)
+
+abbrev pub Highest : List ℕ → ℕ → ℕ → Type 0
+Highest d n e =
+  ((i : ℕ) (s : elf-Segment) → i < n → SegmentAt d i s → seg_end s ≤ e)
+  × ((e ≡ 0) ⊎ ((i : ℕ) × (s : elf-Segment) × (i < n) × SegmentAt d i s × (e ≡ seg_end s)))
+
+abbrev pub Pages : List ℕ → ℕ → ℕ → Type 0
+Pages d zero a = a ≡ 0
+Pages d (suc n) a = (b : ℕ) × Pages d n b × ((s : elf-Segment) → SegmentAt d n s → a ≡ b + (seg_end s - s.vaddr / 4096))
+  × (((s : elf-Segment) → SegmentAt d n s → ⊥) → a ≡ b)
+
+pub in_segment_more : (d : List ℕ) (n v : ℕ) → InSegment d n v → InSegment d (n + 1) v
+in_segment_more d n v w = (w.0, w.1, omega (w.2), w.3, w.4, w.5)
+
+pub highest_add : (d : List ℕ) (n e e' : ℕ) (t : elf-Segment) → Highest d n e → SegmentAt d n t →
+    ((e' ≡ seg_end t) × (e < e')) ⊎ ((e' ≡ e) × (seg_end t ≤ e)) → Highest d (n + 1) e'
+highest_add d n e e' t old at new =
+  let up : (e ≤ e') × (seg_end t ≤ e') = elim new [ | inl a ↦ (omega (a.1), omega (a.0)) | inr b ↦ (omega (b.0), omega (b.0, b.1)) ] in
+  ( λ i s lt sa. elim (same_or_not i n) [
+      | inl e1 ↦ let f = segment_fields d n s t (subst (λ y. SegmentAt d y s) e1 sa) at in grind (f.0, f.3, up.1)
+      | inr ne ↦ omega (old.0 i s (omega (lt, ne)) sa, up.0) ]
+  , elim new [
+      | inl a ↦ inr (n, t, omega, at, a.0)
+      | inr b ↦ elim old.1 [
+          | inl z ↦ inl (omega (z, b.0))
+          | inr o ↦ inr (o.0, o.1, omega (o.2), o.3, omega (o.4, b.0)) ] ] )
+
+pub highest_skip : (d : List ℕ) (n e : ℕ) → Highest d n e → ((s : elf-Segment) → SegmentAt d n s → ⊥) → Highest d (n + 1) e
+highest_skip d n e old none =
+  ( λ i s lt sa. elim (same_or_not i n) [
+      | inl e1 ↦ absurd (none s (subst (λ y. SegmentAt d y s) e1 sa))
+      | inr ne ↦ old.0 i s (omega (lt, ne)) sa ]
+  , elim old.1 [ | inl z ↦ inl z | inr o ↦ inr (o.0, o.1, omega (o.2), o.3, o.4) ] )
+
+pub pages_add : (d : List ℕ) (n b : ℕ) (t : elf-Segment) → Pages d n b → SegmentAt d n t → Pages d (n + 1) (b + (seg_end t - t.vaddr / 4096))
+pages_add d n b t pg at =
+  (b, pg, λ s sa. let f = segment_fields d n s t sa at in grind (f.0, f.3), λ none. absurd (none t at))
+
+pub pages_skip : (d : List ℕ) (n b : ℕ) → Pages d n b → ((s : elf-Segment) → SegmentAt d n s → ⊥) → Pages d (n + 1) b
+pages_skip d n b pg none = (b, pg, λ s sa. absurd (none s sa), λ _. refl)
+
+-- The user stack: the two pages below its top, readable and writable by the user and zero.
 abbrev pub Stack : (ℕ → ℕ) → ℕ → ℕ → Type 0
-Stack m r top = (top % 4096 ≡ 0) × (8192 ≤ top)
-  × ((v : ℕ) → top / 4096 ≤ v + 2 → v < top / 4096 → (f : ℕ) × (translate m r v ≡ Some (f, 11)))
+Stack m r top =
+  ((v : ℕ) → top / 4096 ≤ v + 2 → v < top / 4096 → (f : ℕ) × (translate m r v ≡ Some (f, 11)))
+  × ((x : ℕ) → top ≤ x + 8192 → x < top → UserByte m r x 0)
 
 pub stack_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r top : ℕ) → Space m fr r → Kept m fr mn r → top ≤ 2 ^ 38 → Stack m r top → Stack mn r top
 stack_kept m mn fr r top sp kept small st =
-  ( st.0, st.1
-  , λ v lo hi.
-      let w = st.2 v lo hi in
+  ( λ v lo hi.
+      let w = st.0 v lo hi in
       let low : v % 2 ^ 27 < 2 ^ 26 = omega (small, hi) in
-      (w.0, (kept v w.0 11 low w.1 (sp.4 v w.0 11 w.1 low)).0) )
+      (w.0, (kept v w.0 11 low w.1 (sp.4 v w.0 11 w.1 low)).0)
+  , λ x lo hi. user_kept m mn fr r x 0 sp kept (omega (small, hi)) (st.1 x lo hi) )
 
--- A whole program in user memory: every loadable segment of the file d, each page below the guard page
--- that comes before the stack, and the stack, whose top is also where the heap starts.
+-- A whole program in user memory, and nothing else: every loadable segment of the file d; above the highest
+-- one a guard page, which is not mapped, since `only` leaves it out; and then the stack, whose top is also
+-- where the heap starts. A program header of type 1 that is no `SegmentAt`, because its file bytes do not
+-- lie in the file or outnumber its memory bytes, is passed over and not refused: the program then starts
+-- without that segment.
 abbrev pub Image : (ℕ → ℕ) → ℕ → List ℕ → ℕ → Type 0
 Image m r d top =
   Header d
-  × ((i : ℕ) (s : elf-Segment) → i < le d 56 2 → SegmentAt d i s → Loaded m r d s × ((seg_end s + 3) * 4096 ≤ top))
-  × (top ≤ 2 ^ 38) × Stack m r top
+  × ((i : ℕ) (s : elf-Segment) → i < le d 56 2 → SegmentAt d i s → Loaded m r d s)
+  × (e : ℕ) × Highest d (le d 56 2) e × (top ≡ (e + 3) * 4096) × (top ≤ 2 ^ 38) × Stack m r top
+  × ((v : ℕ) → v < 2 ^ 26 → translate m r v ≢ None → InSegment d (le d 56 2) v ⊎ ((top / 4096 ≤ v + 2) × (v < top / 4096)))
 
-pub image_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) (d : List ℕ) (top : ℕ) → Space m fr r → Kept m fr mn r → Image m r d top → Image mn r d top
+pub image_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) (d : List ℕ) (top : ℕ) → Space m fr r → Kept m fr mn r × Same m mn r →
+    Image m r d top → Image mn r d top
 image_kept m mn fr r d top sp kept im =
   ( im.0
-  , λ i s lt at.
-      let o = im.1 i s lt at in
-      (bytes_kept m mn fr r d s.vaddr s.offset s.filesz s.memsz (seg_perm s.flags) sp kept o.0, o.1)
-  , im.2, stack_kept m mn fr r top sp kept im.2 im.3 )
+  , λ i s lt at. bytes_kept m mn fr r d s.vaddr s.offset s.filesz s.memsz (seg_perm s.flags) sp kept.0 (im.1 i s lt at)
+  , im.2, im.3, im.4, im.5, stack_kept m mn fr r top sp kept.0 im.5 im.6
+  , λ v lt some. im.7 v lt (λ none. some (grind (kept.1 v, none))) )
+
+-- Why the file d cannot be loaded when x frames are free. It is no ELF file for this machine, or shorter
+-- than the 64 bytes of its header; a segment leaves no room below 2^38 for the guard page and the stack; a
+-- segment asks for none of R, W and X; two segments share a page; or there are too few frames. The last
+-- counts the pages of the first k segments and `extra` more, with three frames each (`Short` in
+-- Count.antt): for a whole program they are the stack's two pages, the TrapContext page and the
+-- trampoline's, whose third frame is the root.
+abbrev pub Unfit : List ℕ → ℕ → ℕ → Type 0
+Unfit d x extra =
+  (length d < 64)
+  ⊎ (((i : ℕ) × (s : elf-Segment) × (i < le d 56 2) × SegmentAt d i s × (2 ^ 38 < (seg_end s + 3) * 4096))
+  ⊎ (((i : ℕ) × (s : elf-Segment) × (i < le d 56 2) × SegmentAt d i s × (s.flags % 8 ≡ 0))
+  ⊎ (((i : ℕ) × (j : ℕ) × (v : ℕ) × (s : elf-Segment) × (t : elf-Segment) × (i < j) × (j < le d 56 2) × SegmentAt d i s × SegmentAt d j t
+        × (s.vaddr / 4096 ≤ v) × (v < seg_end s) × (t.vaddr / 4096 ≤ v) × (v < seg_end t))
+  ⊎ ((k : ℕ) × (n : ℕ) × (k ≤ le d 56 2) × Pages d k n × (x < 3 * (n + extra))))))
+
+abbrev pub LoadFails : List ℕ → ℕ → Type 0
+LoadFails d x = (Header d → ⊥) ⊎ Unfit d x 4
+
+pub unfit_more : (d : List ℕ) (x x' a b : ℕ) → x' + 3 * a ≤ x + 3 * b → Unfit d x a → Unfit d x' b
+unfit_more d x x' a b le u = elim u [
+  | inl short ↦ inl short
+  | inr r1 ↦ elim r1 [
+    | inl room ↦ inr (inl room)
+    | inr r2 ↦ elim r2 [
+      | inl perm ↦ inr (inr (inl perm))
+      | inr r3 ↦ elim r3 [
+        | inl both ↦ inr (inr (inr (inl both)))
+        | inr few ↦ inr (inr (inr (inr (few.0, few.1, few.2, few.3, omega (few.4, le))))) ] ] ] ]

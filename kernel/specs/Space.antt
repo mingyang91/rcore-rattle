@@ -1043,6 +1043,18 @@ took_lent m1 m2 f1 f2 r l g sp le took eb ec =
   let tk = local_took m1 m2 f1 f2 r g sp took eb ec in
   (tk.0.5, lent_kept m1 m2 f1 f2 r l sp le tk.0 (λ b _. tk.2 b))
 
+-- What a page that is mapped translates to: a 44-bit frame number and the permissions of a leaf.
+pub leaf_bits : (m : ℕ → ℕ) (r b f p : ℕ) → translate m r b ≡ Some (f, p) → (f < 2 ^ 44) × (p < 16) × (p % 8 ≢ 0)
+leaf_bits m r b f p e = elim (option_split (t0 m r (index 2 b) (index 1 b))) [
+  | inl none ↦ absurd (grind (none, e))
+  | inr g ↦
+      let pte = entry m g.0 (index 0 b) in
+      let here : as_leaf pte ≡ Some (f, p) = grind (g.1, e) in
+      let ef : f ≡ ppn pte = grind (here) in
+      let ep : p ≡ perm pte = grind (here) in
+      let some : pte / 2 % 8 ≢ 0 = λ z. absurd (grind (here, z)) in
+      (omega (ef), omega (ep), λ z. some (omega (z, ep))) ]
+
 -- The pages of [s, e) are mapped for user mode.
 abbrev pub UserMapped : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
 UserMapped m r s e = (v : ℕ) → s ≤ v → v < e → (f : ℕ) × (p : ℕ) × (translate m r v ≡ Some (f, p)) × (bit_and p 8 ≢ 0)
@@ -1278,13 +1290,15 @@ user_kept m mn fr r a x sp kept low ub =
   let k = kept (a / 4096) ub.0 ub.1 (omega (low)) ub.2 (sp.4 (a / 4096) ub.0 ub.1 ub.2 (omega (low))) in
   (ub.0, ub.1, k.0, grind (k.1 (a % 4096) omega, ub.3))
 
--- Writing only one frame, that of a page above user memory, keeps user memory.
+-- Writing only one frame, that of a page above user memory, keeps user memory and every translation.
 pub kept_page : (m mn : ℕ → ℕ) (fr : frame-Frames) (r v g q : ℕ) → Space m fr r → translate m r v ≡ Some (g, q) → InPool fr g →
-    2 ^ 26 ≤ v % 2 ^ 27 → ((a : ℕ) → a / 4096 ≢ g → mn a ≡ m a) → Kept m fr mn r
-kept_page m mn fr r v g q sp at pool high only = λ b f p low e poolf.
+    2 ^ 26 ≤ v % 2 ^ 27 → ((a : ℕ) → a / 4096 ≢ g → mn a ≡ m a) → Kept m fr mn r × Same m mn r
+kept_page m mn fr r v g q sp at pool high only =
   let same = (local_data m mn fr r sp (λ a nod. only a (λ x. nod (v, q, grind (at, x), subst (λ y. InPool fr y) (sym x) pool)))).1 in
-  let ne : f ≢ g = λ x. absurd (omega (sp.3 b v f p q e (grind (at, x)) poolf, low, high)) in
-  (grind (same b, e), λ k lt. byte_of_words m mn f k lt (λ a af. only a (λ x. ne (grind (af, x)))))
+  ( λ b f p low e poolf.
+      let ne : f ≢ g = λ x. absurd (omega (sp.3 b v f p q e (grind (at, x)) poolf, low, high)) in
+      (grind (same b, e), λ k lt. byte_of_words m mn f k lt (λ a af. only a (λ x. ne (grind (af, x)))))
+  , same )
 
 -- Mapping fresh pages [st, en) of user memory and copying into them leaves every page mapped
 -- before as it was: the copy reaches only bytes of the fresh pages.
