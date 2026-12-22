@@ -2,12 +2,13 @@
 -- and of the program headers that loading a static RISC-V executable reads.
 
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use List, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use List, Some, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from std.Logic use inl, inr
 from native.List use get_or, length
 from std.Path use refl
 from Rattle.kernel.types use elf-Segment, frame-Frames
 from Rattle.kernel.specs.Space use UserByte, Space, Kept, user_kept
+from Rattle.kernel.specs.Paging use translate
 
 -- The n bytes of d from at, as a little-endian number.
 pub le : List ℕ → ℕ → ℕ → ℕ
@@ -36,32 +37,75 @@ SegmentAt d i s =
   × (s.filesz ≡ le d (at + 32) 8) × (s.memsz ≡ le d (at + 40) 8)
   × (s.offset + s.filesz ≤ length d) × (s.filesz ≤ s.memsz)
 
--- A segment in user memory: below its end, the file bytes at its start, and every other byte of
--- its pages zero.
-abbrev pub Bytes : (ℕ → ℕ) → ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
-Bytes m r d va off fsz msz =
+-- The permissions that a segment's flags ask for (PF_X is 1, PF_W 2 and PF_R 4), with R, W, X and U as bits 0 to 3.
+abbrev pub seg_perm : ℕ → ℕ
+seg_perm fl = 8 + fl / 4 % 2 + fl / 2 % 2 * 2 + fl % 2 * 4
+
+-- The page after a segment.
+abbrev pub seg_end : elf-Segment → ℕ
+seg_end s = (s.vaddr + s.memsz + 4095) / 4096
+
+-- A segment in user memory: below its end, the file bytes at its start, every other byte of its pages
+-- zero, and each of its pages mapped with the permissions p.
+abbrev pub Bytes : (ℕ → ℕ) → ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Bytes m r d va off fsz msz p =
   (va + msz ≤ 2 ^ 38) × (fsz ≤ msz)
   × ((j : ℕ) → j < fsz → UserByte m r (va + j) (get_or d (off + j) 0))
   × ((x : ℕ) → va / 4096 ≤ x / 4096 → x / 4096 < (va + msz + 4095) / 4096 → (x < va) ⊎ (va + fsz ≤ x) → UserByte m r x 0)
+  × ((v : ℕ) → va / 4096 ≤ v → v < (va + msz + 4095) / 4096 → (f : ℕ) × (translate m r v ≡ Some (f, p)))
 
 abbrev pub Loaded : (ℕ → ℕ) → ℕ → List ℕ → elf-Segment → Type 0
-Loaded m r d s = Bytes m r d s.vaddr s.offset s.filesz s.memsz
+Loaded m r d s = Bytes m r d s.vaddr s.offset s.filesz s.memsz (seg_perm s.flags)
 
 -- The segments loaded before stay loaded while the pages mapped before keep their bytes.
-pub bytes_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) (d : List ℕ) (va off fsz msz : ℕ) → Space m fr r →
-    Kept m fr mn r → Bytes m r d va off fsz msz → Bytes mn r d va off fsz msz
-bytes_kept m mn fr r d va off fsz msz sp kept b =
+pub bytes_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) (d : List ℕ) (va off fsz msz p : ℕ) → Space m fr r →
+    Kept m fr mn r → Bytes m r d va off fsz msz p → Bytes mn r d va off fsz msz p
+bytes_kept m mn fr r d va off fsz msz p sp kept b =
   ( b.0, b.1
   , λ j lt. user_kept m mn fr r (va + j) _ sp kept (omega (b.0, b.1, lt)) (b.2 j lt)
-  , λ x lo hi out. user_kept m mn fr r x 0 sp kept (omega (b.0, hi)) (b.3 x lo hi out) )
+  , λ x lo hi out. user_kept m mn fr r x 0 sp kept (omega (b.0, hi)) (b.3 x lo hi out)
+  , λ v lo hi.
+      let w = b.4 v lo hi in
+      let low : v % 2 ^ 27 < 2 ^ 26 = omega (b.0, hi) in
+      (w.0, (kept v w.0 p low w.1 (sp.4 v w.0 p w.1 low)).0) )
 
--- Program header i names one segment: two segments that both stand there agree on every field that
--- loading reads.
+-- Program header i names one segment: two segments that both stand there agree on every field.
+pub segment_fields : (d : List ℕ) (i : ℕ) (s t : elf-Segment) → SegmentAt d i s → SegmentAt d i t →
+    (t.vaddr ≡ s.vaddr) × (t.offset ≡ s.offset) × (t.filesz ≡ s.filesz) × (t.memsz ≡ s.memsz) × (t.flags ≡ s.flags)
+segment_fields d i s t a b =
+  (grind (a.2, b.2, a.7, b.7), grind (a.2, b.2, a.6, b.6), grind (a.2, b.2, a.8, b.8), grind (a.2, b.2, a.9, b.9), grind (a.2, b.2, a.5, b.5))
+
 pub segment_same : (m : ℕ → ℕ) (r : ℕ) (d : List ℕ) (i : ℕ) (s t : elf-Segment) → SegmentAt d i s → SegmentAt d i t →
     Loaded m r d s → Loaded m r d t
 segment_same m r d i s t a b ld =
-  let ev : t.vaddr ≡ s.vaddr = grind (a.2, b.2, a.7, b.7) in
-  let eo : t.offset ≡ s.offset = grind (a.2, b.2, a.6, b.6) in
-  let ef : t.filesz ≡ s.filesz = grind (a.2, b.2, a.8, b.8) in
-  let em : t.memsz ≡ s.memsz = grind (a.2, b.2, a.9, b.9) in
-  rw (ev, eo, ef, em) ld
+  let e = segment_fields d i s t a b in
+  rw (e.0, e.1, e.2, e.3, e.4) ld
+
+-- The user stack: the two pages below its top, which starts a page, readable and writable by the user.
+abbrev pub Stack : (ℕ → ℕ) → ℕ → ℕ → Type 0
+Stack m r top = (top % 4096 ≡ 0) × (8192 ≤ top)
+  × ((v : ℕ) → top / 4096 ≤ v + 2 → v < top / 4096 → (f : ℕ) × (translate m r v ≡ Some (f, 11)))
+
+pub stack_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r top : ℕ) → Space m fr r → Kept m fr mn r → top ≤ 2 ^ 38 → Stack m r top → Stack mn r top
+stack_kept m mn fr r top sp kept small st =
+  ( st.0, st.1
+  , λ v lo hi.
+      let w = st.2 v lo hi in
+      let low : v % 2 ^ 27 < 2 ^ 26 = omega (small, hi) in
+      (w.0, (kept v w.0 11 low w.1 (sp.4 v w.0 11 w.1 low)).0) )
+
+-- A whole program in user memory: every loadable segment of the file d, each page below the guard page
+-- that comes before the stack, and the stack, whose top is also where the heap starts.
+abbrev pub Image : (ℕ → ℕ) → ℕ → List ℕ → ℕ → Type 0
+Image m r d top =
+  Header d
+  × ((i : ℕ) (s : elf-Segment) → i < le d 56 2 → SegmentAt d i s → Loaded m r d s × ((seg_end s + 3) * 4096 ≤ top))
+  × (top ≤ 2 ^ 38) × Stack m r top
+
+pub image_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) (d : List ℕ) (top : ℕ) → Space m fr r → Kept m fr mn r → Image m r d top → Image mn r d top
+image_kept m mn fr r d top sp kept im =
+  ( im.0
+  , λ i s lt at.
+      let o = im.1 i s lt at in
+      (bytes_kept m mn fr r d s.vaddr s.offset s.filesz s.memsz (seg_perm s.flags) sp kept o.0, o.1)
+  , im.2, stack_kept m mn fr r top sp kept im.2 im.3 )

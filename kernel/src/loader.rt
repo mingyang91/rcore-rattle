@@ -43,8 +43,8 @@ pub fn load<H: Hal>(h: &mut H, frames: &mut Frames, data: &[u8], m: &Machine) ->
             × translate (H-Hal.mem h.new) img.root 4503599627370494 ≡ Some (img.trap_frame, 3)
             × InPool frames.new img.trap_frame
             × HighKernel (H-Hal.mem h.new) img.root
-            × specs.elf.Header data.now × img.entry ≡ specs.elf.le data.now 24 8
-            × ((k : ℕ) (s : Loadable) → k < specs.elf.le data.now 56 2 → specs.elf.SegmentAt data.now k s → specs.elf.Loaded (H-Hal.mem h.new) img.root data.now s)
+            × img.entry ≡ specs.elf.le data.now 24 8
+            × specs.elf.Image (H-Hal.mem h.new) img.root data.now img.stack_top
             × translate (H-Hal.mem h.new) img.root 4503599627370495 ≡ Some (m.now.strampoline / 4096, 5)
             × ((f : ℕ) → taken frames.old f ≡ false → taken frames.new f ≡ true → Owned (H-Hal.mem h.new) frames.new img.root f)
     }
@@ -117,9 +117,8 @@ fn fill<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8], m: &Mach
     ensures nouser {
         HighKernel (H-Hal.mem h.old) root → (top tf : ℕ) → result ≡ Some (top, tf) → HighKernel (H-Hal.mem h.new) root
     }
-    ensures segments {
-        (top tf : ℕ) → result ≡ Some (top, tf) → (k : ℕ) (s : Loadable) → k < specs.elf.le data.now 56 2 → specs.elf.SegmentAt data.now k s →
-            specs.elf.Loaded (H-Hal.mem h.new) root data.now s
+    ensures image {
+        specs.elf.Header data.now → (top tf : ℕ) → result ≡ Some (top, tf) → specs.elf.Image (H-Hal.mem h.new) root data.now top
     }
     ensures trampoline {
         (top tf : ℕ) → result ≡ Some (top, tf) → translate (H-Hal.mem h.new) root 4503599627370495 ≡ Some (m.now.strampoline / 4096, 5)
@@ -148,18 +147,10 @@ fn fill<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8], m: &Mach
 }
 
 /// The permissions of a segment's pages: its R, W and X, and U.
-fn segment_perm(flags: u64) -> u64 {
-    let mut perm = U;
-    if flags & elf::PF_R != 0 {
-        perm += R;
-    }
-    if flags & elf::PF_W != 0 {
-        perm += W;
-    }
-    if flags & elf::PF_X != 0 {
-        perm += X;
-    }
-    perm
+fn segment_perm(flags: u64) -> u64
+    ensures { result ≡ specs.elf.seg_perm flags }
+{
+    U + flags / elf::PF_R % 2 * R + flags / elf::PF_W % 2 * W + flags / elf::PF_X % 2 * X
 }
 
 /// Maps the loadable segments, each page to a fresh frame, and copies their file bytes. Returns
@@ -172,7 +163,7 @@ fn map_segments<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8]) 
     ensures high { (e : ℕ) → result ≡ Some e → High (H-Hal.mem h.old) (H-Hal.mem h.new) root }
     ensures loaded {
         (e : ℕ) → result ≡ Some e → (k : ℕ) (s : Loadable) → k < specs.elf.le data.now 56 2 → specs.elf.SegmentAt data.now k s →
-            specs.elf.Loaded (H-Hal.mem h.new) root data.now s
+            specs.elf.Loaded (H-Hal.mem h.new) root data.now s × specs.elf.seg_end s ≤ e
     }
 {
     let count = elf::segment_count(data)?;
@@ -202,7 +193,7 @@ fn map_segment<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, data: &[u8], s
     ensures high { (e : ℕ) → result ≡ Some e → High (H-Hal.mem h.old) (H-Hal.mem h.new) root }
     ensures loaded {
         (e : ℕ) → result ≡ Some e →
-            specs.elf.Loaded (H-Hal.mem h.new) root data.now segment.now × Kept (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) root
+            e ≡ specs.elf.seg_end segment.now × specs.elf.Loaded (H-Hal.mem h.new) root data.now segment.now × Kept (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) root
     }
 {
     if segment.vaddr >= USER_END || segment.memsz >= USER_END {

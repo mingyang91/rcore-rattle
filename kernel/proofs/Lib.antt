@@ -25,7 +25,7 @@ from Rattle.kernel.crate.needs use
     loader-fill-returns-then-not-map_fresh-2-clause-local-goal, loader-fill-returns-in_err-frame-clause-local-goal,
     loader-fill-returns-then-perm-add-clause-local-goal, loader-fill-returns-then-not-map_fresh-clause-local-goal, loader-fill-returns-clause-local-goal,
     loader-load-returns-then-owns-clause-fresh-goal, loader-load-returns-then-owns-clause-loaded-goal,
-    loader-load-returns-clause-fresh-goal, loader-map_segment-returns-clause-loaded-goal, loader-map_segments-loop-i-preserved-goal, loader-fill-returns-clause-segments-goal, loader-copy_segment-loop-done-preserved-goal, syscall-get_time-returns-clause-step-goal,
+    loader-load-returns-clause-fresh-goal, loader-map_segment-returns-clause-loaded-goal, loader-map_segments-loop-i-preserved-goal, loader-fill-returns-clause-image-goal, loader-copy_segment-loop-done-preserved-goal, syscall-get_time-returns-clause-step-goal,
     loader-map_segment-returns-clause-high-goal, loader-fill-returns-clause-nouser-goal,
     space-write_user-user_pa-pa-requires-goal, space-write_user-returns-clause-wrote-goal,
     syscall-get_time-loop-i-preserved-goal, syscall-get_time-returns-clause-answer-goal, elf-le-loop-i-init-goal, elf-le-loop-i-preserved-goal, page_table-map-leaf_at-requires-goal, page_table-unmap-leaf_at-requires-goal,
@@ -104,7 +104,7 @@ from Rattle.kernel.types use Alive, Zombie, Exited, Nothing, kernel-Task, proces
 from Rattle.kernel.specs.Isolation use home_lent, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, AllSaved, replaced, Replaced, joined, Joined, trap_write, saved_copied, saved_unlive, fresh_untouched, fresh_unread, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
 from Rattle.kernel.specs.Paging use Same, octet, octet_first, octet_next, store_byte
 from native.List use length, get_elem?, length-set, get_or, get_elem?-eq-get_or, length-replicate
-from Rattle.kernel.specs.Elf use le_zero, le_step, segment_same, bytes_kept
+from Rattle.kernel.specs.Elf use le_zero, le_step, segment_same, segment_fields, bytes_kept, stack_kept, Stack, seg_perm
 from native.List use set, replicate
 from Rattle.kernel.specs.Paging use none_set
 from RattleGenerated.Prelude use None, Some, false, true, inl, inr, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
@@ -708,7 +708,7 @@ loader-fill-returns-clause-trampoline gen known top tf _ =
 -- map_segment: the file bytes are copied, the rest of the fresh pages is zero, and the pages
 -- mapped before keep their bytes.
 pub loader-map_segment-returns-clause-loaded {𝓁} : loader-map_segment-returns-clause-loaded-goal {𝓁}
-loader-map_segment-returns-clause-loaded gen known e _ =
+loader-map_segment-returns-clause-loaded gen known e is =
   let post = known.map_fresh.ensures.post in
   let ok = known.if-not-map_fresh.is in
   let fr = known.map_fresh.ensures.fresh ok in
@@ -726,11 +726,16 @@ loader-map_segment-returns-clause-loaded gen known e _ =
   let small : en ≤ 2 ^ 26 = grind (known.if-end-floor.is, known.floor.ensures.value) in
   let below : sg.vaddr + sg.memsz ≤ 2 ^ 38 = omega (een, small) in
   let fit : sg.filesz ≤ sg.memsz = known.requires.2 in
-  ( ( below, fit
+  let same = (local_of_low m1 m2 known.args.frames.new known.args.root post.0.5 cs.writes).1 in
+  ( grind (is, een)
+  , ( below, fit
     , cs.copied known.if-not-copy_segment.is
     , λ x lo hi out.
         zero_outside m0 m1 m2 known.args.frames.new known.args.root st en fl sg.vaddr (sg.vaddr + sg.filesz) x
-          fills fr.1 post.0.5 cs.writes cs.bytes (omega (est, lo)) (omega (een, hi)) small out )
+          fills fr.1 post.0.5 cs.writes cs.bytes (omega (est, lo)) (omega (een, hi)) small out
+    , λ v lo hi.
+        let w = (fills v (omega (est, lo)) (omega (een, hi))).1 in
+        (w.0, grind (same v, w.1, known.segment_perm.ensures.value)) )
   , kept_copy m0 m1 m2 known.args.frames.old known.args.frames.new known.args.root st en fl sg.vaddr (sg.vaddr + sg.filesz)
       post.0.3 post.0.4 fr.0 fills post.0.5 cs.writes cs.bytes
       (λ x lo hi. (omega (est, lo), omega (een, hi, fit))) )
@@ -762,10 +767,19 @@ loader-map_segments-loop-i-preserved gen known =
       , high_trans m0 m1 m2 r inv.3 (me.high way.in_ok-end.field-0 some)
       , inv.4
       , λ k s lt sa. elim (same_or_not k i) [
-          | inl ki ↦ segment_same m2 r d i s0 s sa0 (rw (ki) at sa) ld.0
+          | inl ki ↦
+              let here = rw (ki) at sa in
+              let fs = segment_fields d i s0 s sa0 here in
+              ( segment_same m2 r d i s0 s sa0 here ld.1
+              , elim way.if-end-end_vpn.branch [
+                  | inl w ↦ grind (w.end_vpn-is, ld.0, fs.0, fs.3)
+                  | inr w ↦ grind (w.end_vpn-is, w.if-end-end_vpn.is, ld.0, fs.0, fs.3) ] )
           | inr ne ↦
-              bytes_kept m1 m2 known.loop-i.frames r d s.vaddr s.offset s.filesz s.memsz inv.0.5 ld.1
-                (inv.5 k s (omega (lt, ne, known.i.is)) sa) ] )
+              let o = inv.5 k s (omega (lt, ne, known.i.is)) sa in
+              ( bytes_kept m1 m2 known.loop-i.frames r d s.vaddr s.offset s.filesz s.memsz (seg_perm s.flags) inv.0.5 ld.2 o.0
+              , elim way.if-end-end_vpn.branch [
+                  | inl w ↦ grind (w.end_vpn-is, w.if-end-end_vpn.is, o.1)
+                  | inr w ↦ grind (w.end_vpn-is, o.1) ] ) ] )
   | inr way ↦
       rw (way.h-is, way.frames-is, way.end_vpn-is, known.i.is)
       ( inv.0, inv.1, inv.2, inv.3, inv.4
@@ -773,22 +787,33 @@ loader-map_segments-loop-i-preserved gen known =
           | inl ki ↦ absurd (se.none (grind (way.in-None.is)) s (rw (ki) at sa))
           | inr ne ↦ inv.5 k s (omega (lt, ne, known.i.is)) sa ] ) ]
 
-pub loader-fill-returns-clause-segments {𝓁} : loader-fill-returns-clause-segments-goal {𝓁}
-loader-fill-returns-clause-segments gen known top tf _ k s lt sa =
+pub loader-fill-returns-clause-image {𝓁} : loader-fill-returns-clause-image-goal {𝓁}
+loader-fill-returns-clause-image gen known header top tf is =
   let r = known.args.root in
   let d = known.args.data.now in
   let m2 = gen.H-Hal.mem known.borrow-map_segments.new in
   let m3 = gen.H-Hal.mem known.borrow-map_fresh.new in
   let m4 = gen.H-Hal.mem known.borrow-map_fresh-3.new in
-  let ld = known.map_segments-end_vpn.ensures.loaded known.in_ok-end_vpn.field-0 (grind (known.in_ok-end_vpn.is)) k s lt sa in
+  let e = known.in_ok-end_vpn.field-0 in
+  let loaded = known.map_segments-end_vpn.ensures.loaded e (grind (known.in_ok-end_vpn.is)) in
   let p1 = known.map_fresh.ensures.post in
-  let p2 = known.map_fresh-2.ensures.post in
   let k1 = kept_of_grows m2 m3 known.borrow-map_segments-2.new r (known.map_fresh.ensures.fresh known.if-not-map_fresh.is).0 in
   let k2 = kept_of_grows m3 m4 known.borrow-map_fresh-2.new r (known.map_fresh-2.ensures.fresh known.if-not-map_fresh-2.is).0 in
-  let b3 = bytes_kept m2 m3 known.borrow-map_segments-2.new r d s.vaddr s.offset s.filesz s.memsz
-      known.map_segments-end_vpn.ensures.local.5 k1 ld in
+  let et : top ≡ (e + 1) * 4096 + 8192 = grind (is, known.stack_top.is, known.stack_bottom.is) in
+  let small : top ≤ 2 ^ 38 = grind (et, known.stack_top.is, known.stack_bottom.is, known.if-stack_top-gt274877906944.is) in
+  let first : known.floor.result ≡ e + 1 = omega (known.floor.ensures.value, known.stack_bottom.is) in
+  let last : known.floor-2.result ≡ e + 3 = omega (known.floor-2.ensures.value, known.stack_top.is, known.stack_bottom.is) in
+  let stack : Stack m3 r top =
+    ( omega (et), omega (et)
+    , λ v lo hi. (p1.3 known.if-not-map_fresh.is v (omega (et, first, lo)) (omega (et, last, hi))).1 ) in
   rw (known.translate-frame.ensures.memory)
-    (bytes_kept m3 m4 known.borrow-map_fresh-2.new r d s.vaddr s.offset s.filesz s.memsz p1.0.5 k2 b3)
+  ( header
+  , λ k s lt sa.
+      let o = loaded k s lt sa in
+      let b3 = bytes_kept m2 m3 known.borrow-map_segments-2.new r d s.vaddr s.offset s.filesz s.memsz (seg_perm s.flags)
+          known.map_segments-end_vpn.ensures.local.5 k1 o.0 in
+      (bytes_kept m3 m4 known.borrow-map_fresh-2.new r d s.vaddr s.offset s.filesz s.memsz (seg_perm s.flags) p1.0.5 k2 b3, omega (o.1, et))
+  , small, stack_kept m3 m4 known.borrow-map_fresh-2.new r top p1.0.5 k2 small stack )
 
 pub loader-map_segment-returns-clause-local {𝓁} : loader-map_segment-returns-clause-local-goal {𝓁}
 loader-map_segment-returns-clause-local gen known =
@@ -852,6 +877,7 @@ loader-load-returns-then-owns-clause-loaded gen known =
     let er : img.root ≡ known.in_ok-root.field-0 = grind (e) in
     let et : img.trap_frame ≡ known.in-Some.field-0.1 = grind (e) in
     let ee : img.entry ≡ known.in_ok-entry.field-0 = grind (e) in
+    let es : img.stack_top ≡ known.in-Some.field-0.0 = grind (e) in
     let hd = known.entry-entry.ensures.value known.in_ok-entry.field-0 known.in_ok-entry.is in
     rw (er, et, ee, known.end-h, known.end-frames)
     ( known.fill.ensures.local.5, fr.1
@@ -859,8 +885,8 @@ loader-load-returns-then-owns-clause-loaded gen known =
     , grind (known.owns.ensures.value, known.if-owns.is)
     , known.fill.ensures.nouser (high_kernel_none (gen.H-Hal.mem known.borrow-new_root-2.new) known.in_ok-root.field-0 got.1)
         known.in-Some.field-0.0 known.in-Some.field-0.1 (grind (known.in-Some.is))
-    , hd.0, hd.1
-    , known.fill.ensures.segments known.in-Some.field-0.0 known.in-Some.field-0.1 (grind (known.in-Some.is))
+    , hd.1
+    , rw (es) (known.fill.ensures.image hd.0 known.in-Some.field-0.0 known.in-Some.field-0.1 (grind (known.in-Some.is)))
     , known.fill.ensures.trampoline known.in-Some.field-0.0 known.in-Some.field-0.1 (grind (known.in-Some.is))
     , fr.2 )
 
@@ -961,7 +987,7 @@ joined_here gen known =
   joined (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) (gen.H-Hal.mem known.args.h.new)
     k.frames known.borrow-load.new k.kernel_root k.machine known.args.i k.sched.live k.tasks _
     (grind (known.ranges.k-sched-live-length, known.requires.0)) (grind (known.ranges.k-tasks-length, known.requires.0))
-    known.requires.1 known.requires.2 le.fresh (ld.0, ld.2, ld.3, ld.4, ld.8) ld.1 en.only
+    known.requires.1 known.requires.2 le.fresh (ld.0, ld.2, ld.3, ld.4, ld.7) ld.1 en.only
     (rw (en.saved.0) known.requires.4, en.saved.1, en.saved.2, en.saved.3)
 
 pub kernel-load_task-returns-clause-isolated {𝓁} : kernel-load_task-returns-clause-isolated-goal {𝓁}
@@ -985,7 +1011,7 @@ kernel-load_task-returns-clause-start gen known _ t ti =
   let t' : kernel-Task = record { root = img.root; trap_frame = img.trap_frame; heap_bottom = img.stack_top; brk = img.stack_top } in
   let same = at_set_same known.args.k.old.tasks known.args.i t' (grind (known.ranges.k-tasks-length, known.requires.0)) in
   let e : t ≡ t' = grind (rw (known.end-k) at ti, same) in
-  rw (known.end-k, e) (en.saved, rw (← ld.6) en.starts)
+  rw (known.end-k, e) (en.saved, rw (← ld.5) en.starts)
 
 -- load_task and replace_task: no frame leaks (specs/Account.antt).
 pub kernel-load_task-returns-else-load-clause-frames {𝓁} : kernel-load_task-returns-else-load-clause-frames-goal {𝓁}
@@ -1005,7 +1031,7 @@ kernel-load_task-returns-clause-frames gen known acc =
     (accounted_loaded (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) (gen.H-Hal.mem known.args.h.new) k.frames
       known.borrow-load.new k.kernel_root k.machine known.args.i k.sched.live k.tasks _
       (grind (known.ranges.k-sched-live-length, known.requires.0)) (grind (known.ranges.k-tasks-length, known.requires.0)) known.requires.5
-      known.requires.1 le.fresh (ld.0, ld.2, ld.3, ld.4, ld.8) ld.1 ld.9 known.enter.ensures.only acc)
+      known.requires.1 le.fresh (ld.0, ld.2, ld.3, ld.4, ld.7) ld.1 ld.8 known.enter.ensures.only acc)
 
 pub kernel-replace_task-returns-else-load-clause-frames {𝓁} : kernel-replace_task-returns-else-load-clause-frames-goal {𝓁}
 kernel-replace_task-returns-else-load-clause-frames gen known acc =
@@ -1028,7 +1054,7 @@ kernel-replace_task-returns-clause-frames gen known acc =
   rw (known.end-k)
     (accounted_replaced (gen.H-Hal.mem known.args.h.old) m1 (gen.H-Hal.mem known.args.h.new) k.frames known.borrow-load.new known.borrow-destroy.new
       k.kernel_root k.machine known.args.i k.sched.live k.tasks t _ known.requires.0 known.requires.2 known.element-k-tasks.is fr
-      (ld.0, ld.2, ld.3, ld.4, ld.8) ld.1 ld.9 de.freed (de.all root) de.pool.0 de.pool.1
+      (ld.0, ld.2, ld.3, ld.4, ld.7) ld.1 ld.8 de.freed (de.all root) de.pool.0 de.pool.1
       (λ a ne. grind (known.enter.ensures.only a ne, de.memory)) acc)
 
 -- enter: the page holds the fields written, and x2 is the stack's top.
@@ -1096,7 +1122,7 @@ replaced_here gen known =
   replaced (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-load-2.new) (gen.H-Hal.mem known.args.h.new)
     k.frames known.borrow-load.new known.borrow-destroy.new k.kernel_root k.machine known.args.i k.sched.live k.tasks t _
     known.requires.0 known.requires.1 known.requires.2 known.element-k-tasks.is (rw (rd.1) at le.fresh)
-    (ld.0, ld.2, ld.3, ld.4, ld.8) ld.1 de.freed de.pool.0 de.pool.1 (λ a ne. grind (en.only a ne, de.memory))
+    (ld.0, ld.2, ld.3, ld.4, ld.7) ld.1 de.freed de.pool.0 de.pool.1 (λ a ne. grind (en.only a ne, de.memory))
     (status, en.saved.1, en.saved.2, en.saved.3)
 
 pub kernel-replace_task-returns-clause-isolated {𝓁} : kernel-replace_task-returns-clause-isolated-goal {𝓁}
@@ -1119,7 +1145,7 @@ kernel-replace_task-returns-clause-start gen known _ t ti =
   let t' : kernel-Task = record { root = img.root; trap_frame = img.trap_frame; heap_bottom = img.stack_top; brk = img.stack_top } in
   let same = at_set_same known.args.k.old.tasks known.args.i t' (at_bound known.args.k.old.tasks known.args.i known.element-k-tasks.is) in
   let e : t ≡ t' = grind (rw (known.end-k) at ti, same) in
-  rw (e) (rw (← ld.6) known.enter.ensures.starts)
+  rw (e) (rw (← ld.5) known.enter.ensures.starts)
 
 -- The process table: each change keeps the tree (specs/Process.antt).
 pub process-plant-returns {𝓁} : process-plant-returns-goal {𝓁}

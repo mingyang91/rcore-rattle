@@ -1253,9 +1253,9 @@ fresh_step mo m1 m2 m3 fo f1 f2 f3 r s vpn p fl sp1 eb1 ec1 gr z filled took mp 
           ( sp3.1 v f q e3 (pool3 f (taken_pool f1 f old.0))
           , λ a e2. grind (kept_mem f a old.0 (sp1.2 v f q e1 (taken_pool f1 f old.0)) e2, old.1 a e2) ) ] )
 
--- The pages mapped before still map the same frames, and every byte of those frames is as it was.
+-- The pages of user memory mapped before still map the same frames, and every byte of those is as it was.
 abbrev pub Kept : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → Type 0
-Kept mo fo mn r = (b f p : ℕ) → translate mo r b ≡ Some (f, p) → InPool fo f →
+Kept mo fo mn r = (b f p : ℕ) → b % 2 ^ 27 < 2 ^ 26 → translate mo r b ≡ Some (f, p) → InPool fo f →
   (translate mn r b ≡ Some (f, p)) × ((k : ℕ) → k < 4096 → byte mn (f * 4096 + k) ≡ byte mo (f * 4096 + k))
 
 pub byte_of_words : (m mn : ℕ → ℕ) (f k : ℕ) → k < 4096 → ((a : ℕ) → a / 4096 ≡ f → mn a ≡ m a) →
@@ -1266,43 +1266,46 @@ pub byte_zero : (m : ℕ → ℕ) (f k : ℕ) → k < 4096 → ((a : ℕ) → a 
 byte_zero m f k lt zf = grind (zf (f * 4096 + k - (f * 4096 + k) % 8) (omega (lt)), octet_zero ((f * 4096 + k) % 8))
 
 pub kept_of_grows : (mo mn : ℕ → ℕ) (fo : frame-Frames) (r : ℕ) → Grows mo fo mn r → Kept mo fo mn r
-kept_of_grows mo mn fo r gr = λ b f p e pool.
+kept_of_grows mo mn fo r gr = λ b f p _ e pool.
   let g = gr b f p e pool in (g.0, λ k lt. byte_of_words mo mn f k lt g.1)
 
 -- A byte of user memory on a page that was mapped stays where it was.
 pub user_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r a x : ℕ) → Space m fr r → Kept m fr mn r → a / 4096 < 2 ^ 26 →
     UserByte m r a x → UserByte mn r a x
 user_kept m mn fr r a x sp kept low ub =
-  let k = kept (a / 4096) ub.0 ub.1 ub.2 (sp.4 (a / 4096) ub.0 ub.1 ub.2 (omega (low))) in
+  let k = kept (a / 4096) ub.0 ub.1 (omega (low)) ub.2 (sp.4 (a / 4096) ub.0 ub.1 ub.2 (omega (low))) in
   (ub.0, ub.1, k.0, grind (k.1 (a % 4096) omega, ub.3))
+
+-- Writing only one frame, that of a page above user memory, keeps user memory.
+pub kept_page : (m mn : ℕ → ℕ) (fr : frame-Frames) (r v g q : ℕ) → Space m fr r → translate m r v ≡ Some (g, q) → InPool fr g →
+    2 ^ 26 ≤ v % 2 ^ 27 → ((a : ℕ) → a / 4096 ≢ g → mn a ≡ m a) → Kept m fr mn r
+kept_page m mn fr r v g q sp at pool high only = λ b f p low e poolf.
+  let same = (local_data m mn fr r sp (λ a nod. only a (λ x. nod (v, q, grind (at, x), subst (λ y. InPool fr y) (sym x) pool)))).1 in
+  let ne : f ≢ g = λ x. absurd (omega (sp.3 b v f p q e (grind (at, x)) poolf, low, high)) in
+  (grind (same b, e), λ k lt. byte_of_words m mn f k lt (λ a af. only a (λ x. ne (grind (af, x)))))
 
 -- Mapping fresh pages [st, en) of user memory and copying into them leaves every page mapped
 -- before as it was: the copy reaches only bytes of the fresh pages.
 pub kept_copy : (m0 m1 m2 : ℕ → ℕ) (f0 f1 : frame-Frames) (r st en fl lo hi : ℕ) → f1.base ≡ f0.base → f1.count ≡ f0.count →
     Grows m0 f0 m1 r → Fills m0 m1 r st en fl → Space m1 f1 r → LowWrites m1 m2 r → Outwith m1 m2 r lo hi →
     ((x : ℕ) → lo ≤ x → x < hi → (st ≤ x / 4096) × (x / 4096 < en)) → Kept m0 f0 m2 r
-kept_copy m0 m1 m2 f0 f1 r st en fl lo hi eb ec gr fills sp1 low ow inside = λ b f p e pool.
+kept_copy m0 m1 m2 f0 f1 r st en fl lo hi eb ec gr fills sp1 low ow inside = λ b f p lowb e pool.
   let g = gr b f p e pool in
-  let pool1 : InPool f1 f = pool_back f0 f1 f eb ec pool in
   let same12 = (local_of_low m1 m2 f1 r sp1 low).1 in
-  let b1 : (k : ℕ) → k < 4096 → byte m2 (f * 4096 + k) ≡ byte m1 (f * 4096 + k) = λ k lt. elim (band_split b) [
-    | inl lowb ↦
-        let x : ℕ = b % 2 ^ 27 * 4096 + k in
-        let xb : x / 4096 ≡ b % 2 ^ 27 = omega (lt) in
-        let tx : translate m1 r (x / 4096) ≡ Some (f, p) = grind (xb, translate_mod m1 r b, g.0) in
-        let xk : x % 4096 ≡ k = omega (lt) in
-        let cases : (x < lo) ⊎ ((hi ≤ x) ⊎ ((lo ≤ x) × (x < hi))) = omega in
-        let out : (x < lo) ⊎ (hi ≤ x) = elim cases [
-          | inl a ↦ inl a
-          | inr rest ↦ elim rest [
-            | inl c ↦ inr c
-            | inr both ↦
-                let w = inside x both.0 both.1 in
-                absurd (grind ((fills (b % 2 ^ 27) (omega (w.0, xb)) (omega (w.1, xb))).0, translate_mod m0 r b, e)) ] ] in
-        grind (ow x f p tx (omega (xb, lowb)) out, xk)
-    | inr highb ↦ byte_of_words m1 m2 f k lt (λ a af. low a (λ w.
-        let same : w.0 % 2 ^ 27 ≡ b % 2 ^ 27 = sp1.3 w.0 b f w.1 p (grind (w.2, af)) g.0 pool1 in
-        omega (same, w.3, highb))) ] in
+  let b1 : (k : ℕ) → k < 4096 → byte m2 (f * 4096 + k) ≡ byte m1 (f * 4096 + k) = λ k lt.
+      let x : ℕ = b % 2 ^ 27 * 4096 + k in
+      let xb : x / 4096 ≡ b % 2 ^ 27 = omega (lt) in
+      let tx : translate m1 r (x / 4096) ≡ Some (f, p) = grind (xb, translate_mod m1 r b, g.0) in
+      let xk : x % 4096 ≡ k = omega (lt) in
+      let cases : (x < lo) ⊎ ((hi ≤ x) ⊎ ((lo ≤ x) × (x < hi))) = omega in
+      let out : (x < lo) ⊎ (hi ≤ x) = elim cases [
+        | inl a ↦ inl a
+        | inr rest ↦ elim rest [
+          | inl c ↦ inr c
+          | inr both ↦
+              let w = inside x both.0 both.1 in
+              absurd (grind ((fills (b % 2 ^ 27) (omega (w.0, xb)) (omega (w.1, xb))).0, translate_mod m0 r b, e)) ] ] in
+      grind (ow x f p tx (omega (xb, lowb)) out, xk) in
   (grind (same12 b, g.0), λ k lt. grind (b1 k lt, byte_of_words m0 m1 f k lt g.1))
 
 -- A fresh page's byte that the copy did not reach is zero.
