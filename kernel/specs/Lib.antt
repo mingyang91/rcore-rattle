@@ -6,7 +6,11 @@ from std.Logic use inl, inr
 from std.Path use refl, subst, sym
 from Rattle.kernel.types use
     sched-Sched, sched-Status, Ready, Running, Exited, sched-Next, Run, Shutdown,
-    sched-Outcome, Resume, Yield, Exit, kernel-Kernel, process-Family, process-Life, Alive, Free, Zombie
+    sched-Outcome, Resume, Weigh, Yield, Exit, kernel-Kernel, process-Family, process-Life, Alive, Free, Zombie
+
+-- Which task runs next.
+pub mod Stride
+pub use Rattle.kernel.specs.Stride as stride
 
 -- Paging: physical memory, the frame allocator and Sv39 page tables.
 pub mod Paging
@@ -56,7 +60,8 @@ pub use Rattle.kernel.specs.Mistakes as mistakes
 from Rattle.kernel.specs.Isolation use Inv, Entry, Live
 from Rattle.kernel.specs.Process use Tree, Reclaimed
 from Rattle.kernel.specs.Account use NoLeak, Breaks
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Rattle.kernel.specs.Stride use Paced, Turn, Lowest, ahead
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, same_or_not
 
 -- fmt: ASCII '0' to '9', then 'a' to 'f'.
 abbrev pub hex_char : ℕ → ℕ
@@ -82,6 +87,7 @@ Idle s =
   × LiveUnlessExited s
   × s.reaping ≡ None
   × Swept s
+  × Paced s
 
 -- sched: as the glue enters a trap of the current task, it alone runs, no memory waits, and the initial
 -- process, task 0, has not exited.
@@ -94,6 +100,7 @@ AtTrap s =
   × s.reaping ≡ None
   × Swept s
   × get_elem? s.status 0 ≢ Some Exited
+  × Paced s
 
 -- sched: the memory that waits to be freed, if any, is an exited task's and is still allocated.
 abbrev pub Reapable : sched-Sched → Type 0
@@ -114,11 +121,12 @@ SameExited old new = (i : ℕ) → i < 64 →
   (get_elem? old.status i ≡ Some Exited → get_elem? new.status i ≡ Some Exited)
   × (get_elem? new.status i ≡ Some Exited → get_elem? old.status i ≡ Some Exited)
 
--- sched: a new task in entry i is ready and has its memory.
+-- sched: a new task in entry i is ready and has its memory, the default priority and the least pass.
 abbrev pub Admitted : sched-Sched → sched-Sched → ℕ → Type 0
 Admitted old new i =
   (new.status ≡ set old.status i Ready) × (new.live ≡ set old.live i true) × (new.current ≡ old.current)
-  × (new.reaping ≡ old.reaping)
+  × (new.reaping ≡ old.reaping) × (new.floor ≡ old.floor) × (new.prio ≡ set old.prio i 16)
+  × (x : ℕ) × Lowest old.status old.pass old.floor x × (new.pass ≡ set old.pass i x)
 
 -- sched: the task to run next runs alone, and the initial process has not exited; or it has, and then
 -- the kernel shuts down.
@@ -130,24 +138,19 @@ Picked s (Run n) =
   × get_elem? s.status 0 ≢ Some Exited
 Picked s Shutdown = get_elem? s.status 0 ≡ Some Exited
 
--- sched: n is the first ready task after `from` in round-robin order, d steps on; `from` comes last,
--- after a full round, and then every other task was found not ready.
-abbrev pub FirstReady : List sched-Status → ℕ → ℕ → Type 0
-FirstReady st from n =
-  (d : ℕ) × (1 ≤ d) × (d ≤ 64) × (n ≡ (from + d) % 64) × (d < 64 → get_elem? st n ≡ Some Ready)
-  × ((s : ℕ) → 1 ≤ s → s < d → get_elem? st ((from + s) % 64) ≢ Some Ready)
-
--- sched: what the outcome does to the task that trapped. A task that yields or exits hands over to
--- the first task that was ready after it. If none was, a task that yields runs on. After the exit of the
--- initial process none runs (`Picked`), and after another's one does, since the initial one is ready.
+-- sched: what the outcome does to the task that trapped. A task that yields or exits hands over to the
+-- ready task with the least pass (`Turn`, Stride.antt), and a task that yields is itself among those. After
+-- the exit of the initial process none runs (`Picked`), and after another's one does, since the initial one
+-- is ready.
 abbrev pub Effect : sched-Sched → sched-Sched → sched-Outcome → Type 0
 Effect old new Resume = new ≡ old
+Effect old new (Weigh p) = new ≡ record old { prio = set old.prio old.current p }
 Effect old new Yield =
   (get_elem? new.status old.current ≢ Some Exited) × (new.reaping ≡ None)
-  × FirstReady old.status old.current new.current
+  × Turn (set old.status old.current Ready) old new
 Effect old new Exit =
   (get_elem? new.status old.current ≡ Some Exited) × (new.reaping ≡ Some old.current)
-  × (old.current ≢ 0 → FirstReady old.status old.current new.current)
+  × (old.current ≢ 0 → Turn (set old.status old.current Exited) old new)
 
 -- sched: after a trap, before its exited task's memory is freed.
 abbrev pub Handled : sched-Sched → sched-Sched → sched-Next → Type 0
@@ -159,6 +162,7 @@ Handled old new next =
   × Picked new next
   × Swept new
   × OthersStay old new
+  × Paced new
 
 abbrev pub Switched : sched-Sched → sched-Sched → sched-Outcome → sched-Next → Type 0
 Switched old new outcome next = Effect old new outcome × Handled old new next
@@ -172,6 +176,7 @@ Reaped old new =
   × elim old.reaping [
     | Some gone ↦ new.live ≡ set old.live gone false
     | None ↦ new.live ≡ old.live ]
+  × (new.prio ≡ old.prio) × (new.pass ≡ old.pass) × (new.floor ≡ old.floor)
 
 -- sched: the state in which the glue may run the task that `next` names, or shut down.
 abbrev pub Resumable : sched-Sched → sched-Next → Type 0
@@ -263,6 +268,19 @@ matched_left life life' old new match stays others gone bl el = λ i lt. elim (s
       ( λ a. others i lt ne ((match i lt).0 (grind (a, el, sl)))
       , λ n. grind ((match i lt).1 (λ x. n (stays i x)), el, sl) ) ]
 
+-- A new task's pass is no further ahead than the others'.
+pub paced_admitted : (s s' : sched-Sched) (i : ℕ) → Admitted s s' i → Paced s → Paced s'
+paced_admitted s s' i ad old =
+  let x = ad.6 in
+  let low = ad.7 in
+  let near : ahead s.floor x ≤ 2 ^ 61 = elim low [
+    | inl l ↦ old.1 l.1.0 x l.1.2 l.1.3
+    | inr none ↦ omega (none.0) ] in
+  ( λ j p e. elim (at_set s.prio i j 16 (grind (ad.5, e))) [ | inl mine ↦ omega (mine.1) | inr o ↦ old.0 j p o.1 ]
+  , λ j y alive e. elim (at_set s.pass i j x (grind (ad.8, e))) [
+      | inl mine ↦ rw (ad.4, mine.1) near
+      | inr o ↦ rw (ad.4) (old.1 j y (λ gone. alive (grind (ad.0, at_set_other s.status i j Ready o.0, gone))) o.1) ] )
+
 -- fork and spawn: a new task beside the current one, which goes on.
 pub at_trap_admitted : (s s' : sched-Sched) (i : ℕ) → AtTrap s → Admitted s s' i → i ≢ s.current → i < length s.status →
     i < length s.live → AtTrap s'
@@ -285,7 +303,8 @@ at_trap_admitted s s' i at ad ne bs bl =
       | inr o ↦ grind (ad.3, at.5 j lt (grind (x, st j o)) (grind (l, lv j o))) ]
   , elim (same_or_not 0 i) [
       | inl e ↦ λ x. absurd (grind (e, x, si))
-      | inr o ↦ λ x. at.6 (grind (x, st 0 o)) ] )
+      | inr o ↦ λ x. at.6 (grind (x, st 0 o)) ]
+  , paced_admitted s s' i ad at.7 )
 
 pub idle_admitted : (s s' : sched-Sched) (i : ℕ) → Idle s → Admitted s s' i → i < length s.status → i < length s.live →
     Idle s' × get_elem? s'.status i ≡ Some Ready
@@ -301,7 +320,8 @@ idle_admitted s s' i idle ad bs bl =
     , grind (ad.3, idle.2)
     , λ j lt x l. elim (same_or_not j i) [
         | inl e ↦ absurd (grind (e, x, si))
-        | inr o ↦ grind (ad.3, idle.3 j lt (grind (x, st j o)) (grind (l, lv j o))) ] )
+        | inr o ↦ grind (ad.3, idle.3 j lt (grind (x, st j o)) (grind (l, lv j o))) ]
+    , paced_admitted s s' i ad idle.4 )
   , si )
 
 -- Between two traps, an entry without a process has no memory.

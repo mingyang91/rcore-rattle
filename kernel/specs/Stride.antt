@@ -1,0 +1,145 @@
+-- Stride scheduling. Each task has a priority, at least 2, and a pass. The ready task whose pass is least
+-- runs next, and its pass goes up by its stride, which is the smaller the higher the priority: so tasks
+-- run in proportion to their priorities.
+--
+-- A pass is a u64 and wraps around, so two of them are compared by how far each is ahead of `floor`, the
+-- pass that the last task picked had when it was picked. This is an honest order because no pass of a task
+-- that has not exited is behind the floor or more than 2^61, the greatest stride, ahead of it (`Paced`).
+-- That is also the bound on how far apart two tasks' passes ever are.
+--
+-- That every task runs again and again, and how often, is not stated: each clause is about one trap.
+
+from RattleGenerated.Prelude use
+    List, None, Option, Some, cond, eqb, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, set
+from native.Nat use mul-div-le, mul-le-mul_right
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, same_or_not
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym
+from Rattle.kernel.types use sched-Sched, sched-Status, Ready, Exited
+
+-- How far a pass is ahead of the floor, modulo 2^64.
+abbrev pub ahead : ℕ → ℕ → ℕ
+ahead floor pass = (pass + 2 ^ 64 - floor) % 2 ^ 64
+
+-- The stride of a priority: 2^62 divided by it, but at least 1, so that every run counts.
+abbrev pub stride : ℕ → ℕ
+stride p = cond (eqb (2 ^ 62 / p) 0) 1 (2 ^ 62 / p)
+
+abbrev pub Paced : sched-Sched → Type 0
+Paced s =
+  ((i p : ℕ) → get_elem? s.prio i ≡ Some p → 2 ≤ p)
+  × ((i x : ℕ) → get_elem? s.status i ≢ Some Exited → get_elem? s.pass i ≡ Some x → ahead s.floor x ≤ 2 ^ 61)
+
+-- Among the tasks at steps 1 to k - 1 after `from`, n is ready, its pass is x, and no ready one's is less;
+-- of those with the same, it is the first. `from` itself comes last, at step 64.
+abbrev pub LeastTo : ℕ → List sched-Status → List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+LeastTo k st pass floor from n x =
+  (d : ℕ) × (1 ≤ d) × (d < k) × (n ≡ (from + d) % 64) × (get_elem? st n ≡ Some Ready) × (get_elem? pass n ≡ Some x)
+  × ((e y : ℕ) → 1 ≤ e → e < k → get_elem? st ((from + e) % 64) ≡ Some Ready → get_elem? pass ((from + e) % 64) ≡ Some y →
+       (ahead floor x < ahead floor y) ⊎ ((ahead floor x ≡ ahead floor y) × (d ≤ e)))
+
+-- pick: what it knows after k - 1 steps.
+abbrev pub Sought : ℕ → List sched-Status → List ℕ → ℕ → ℕ → Option ℕ → Type 0
+Sought k st pass floor from best = elim best [
+  | Some n ↦ (x : ℕ) × LeastTo k st pass floor from n x
+  | None ↦ (e : ℕ) → 1 ≤ e → e < k → get_elem? st ((from + e) % 64) ≢ Some Ready ]
+
+-- One step: the task at step k is not ready; or it is, and is the first, or closer to the floor than the
+-- best so far; or it is not closer.
+pub sought_skip : (k : ℕ) (st : List sched-Status) (pass : List ℕ) (floor from : ℕ) (best : Option ℕ) → Sought k st pass floor from best →
+    get_elem? st ((from + k) % 64) ≢ Some Ready → Sought (k + 1) st pass floor from best
+sought_skip k st pass floor from (Some n) w no =
+  ( w.0, w.1, w.2, omega (w.3), w.4, w.5, w.6
+  , λ e y lo hi r p. elim (same_or_not e k) [
+      | inl ek ↦ absurd (no (subst (λ z. get_elem? st ((from + z) % 64) ≡ Some Ready) ek r))
+      | inr ne ↦ w.7 e y lo (omega (hi, ne)) r p ] )
+sought_skip k st pass floor from None w no = λ e lo hi r. elim (same_or_not e k) [
+  | inl ek ↦ no (subst (λ z. get_elem? st ((from + z) % 64) ≡ Some Ready) ek r)
+  | inr ne ↦ w e lo (omega (hi, ne)) r ]
+
+pub sought_first : (k : ℕ) (st : List sched-Status) (pass : List ℕ) (floor from x : ℕ) → 1 ≤ k → Sought k st pass floor from None →
+    get_elem? st ((from + k) % 64) ≡ Some Ready → get_elem? pass ((from + k) % 64) ≡ Some x →
+    Sought (k + 1) st pass floor from (Some ((from + k) % 64))
+sought_first k st pass floor from x one w here at =
+  ( x, k, one, omega, refl, here, at
+  , λ e y lo hi r p. elim (same_or_not e k) [
+      | inl ek ↦ inr (grind (subst (λ z. get_elem? pass ((from + z) % 64) ≡ Some y) ek p, at), omega (ek))
+      | inr ne ↦ absurd (w e lo (omega (hi, ne)) r) ] )
+
+pub sought_closer : (k : ℕ) (st : List sched-Status) (pass : List ℕ) (floor from n x b : ℕ) → 1 ≤ k → Sought k st pass floor from (Some n) →
+    get_elem? pass n ≡ Some b → get_elem? st ((from + k) % 64) ≡ Some Ready → get_elem? pass ((from + k) % 64) ≡ Some x →
+    ahead floor x < ahead floor b → Sought (k + 1) st pass floor from (Some ((from + k) % 64))
+sought_closer k st pass floor from n x b one w was here at less =
+  let wb : w.0 ≡ b = grind (w.6, was) in
+  ( x, k, one, omega, refl, here, at
+  , λ e y lo hi r p. elim (same_or_not e k) [
+      | inl ek ↦ inr (grind (subst (λ z. get_elem? pass ((from + z) % 64) ≡ Some y) ek p, at), omega (ek))
+      | inr ne ↦
+          let o : (ahead floor b < ahead floor y) ⊎ ((ahead floor b ≡ ahead floor y) × (w.1 ≤ e)) = rw (wb) at (w.7 e y lo (omega (hi, ne)) r p) in
+          inl (elim o [ | inl a ↦ omega (a, less) | inr c ↦ omega (c.0, less) ]) ] )
+
+pub sought_keep : (k : ℕ) (st : List sched-Status) (pass : List ℕ) (floor from n x b : ℕ) → Sought k st pass floor from (Some n) →
+    get_elem? pass n ≡ Some b → get_elem? pass ((from + k) % 64) ≡ Some x → ahead floor b ≤ ahead floor x →
+    Sought (k + 1) st pass floor from (Some n)
+sought_keep k st pass floor from n x b w was at more =
+  let wb : w.0 ≡ b = grind (w.6, was) in
+  ( w.0, w.1, w.2, omega (w.3), w.4, w.5, w.6
+  , λ e y lo hi r p. elim (same_or_not e k) [
+      | inl ek ↦
+          let xy : y ≡ x = grind (subst (λ z. get_elem? pass ((from + z) % 64) ≡ Some y) ek p, at) in
+          let le : ahead floor w.0 ≤ ahead floor y = rw (wb, xy) more in
+          let cases : (ahead floor w.0 < ahead floor y) ⊎ (ahead floor w.0 ≡ ahead floor y) = omega (le) in
+          elim cases [ | inl a ↦ inl a | inr c ↦ inr (c, omega (ek, w.3)) ]
+      | inr ne ↦ w.7 e y lo (omega (hi, ne)) r p ] )
+
+-- A pick among the tasks of the states st: the new current task is the least one, its old pass is the floor
+-- now, and it is charged one stride.
+abbrev pub Turn : List sched-Status → sched-Sched → sched-Sched → Type 0
+Turn st old new =
+  (x : ℕ) × (p : ℕ) × LeastTo 65 st old.pass old.floor old.current new.current x × (get_elem? old.prio new.current ≡ Some p)
+  × (new.floor ≡ x) × (new.prio ≡ old.prio) × (new.pass ≡ set old.pass new.current ((x + stride p) % 2 ^ 64))
+
+pub stride_range : (p : ℕ) → 2 ≤ p → (1 ≤ stride p) × (stride p ≤ 2 ^ 61)
+stride_range p two =
+  let q : ℕ = 2 ^ 62 / p in
+  let a : p * (2 ^ 62 / p) ≤ 2 ^ 62 = mul-div-le (2 ^ 62) p in
+  let b : 2 * (2 ^ 62 / p) ≤ p * (2 ^ 62 / p) = mul-le-mul_right (2 ^ 62 / p) two in
+  let small : 2 ^ 62 / p ≤ 2 ^ 61 = omega (a, b) in
+  elim (same_or_not (2 ^ 62 / p) 0) [
+  | inl z ↦ (grind (z), grind (z))
+  | inr nz ↦ (let one : 1 ≤ 2 ^ 62 / p = omega (nz) in grind (nz, one), grind (nz, small)) ]
+
+-- A turn keeps the passes together, if every other task that has not exited was ready.
+pub paced_turn : (st : List sched-Status) (old new : sched-Sched) → Turn st old new →
+    ((i p : ℕ) → get_elem? old.prio i ≡ Some p → 2 ≤ p) → old.floor < 2 ^ 64 → ((i y : ℕ) → get_elem? old.pass i ≡ Some y → (y < 2 ^ 64) × (i < 64)) →
+    ((i x : ℕ) → get_elem? st i ≢ Some Exited → get_elem? old.pass i ≡ Some x → ahead old.floor x ≤ 2 ^ 61) →
+    ((i : ℕ) → i ≢ new.current → get_elem? new.status i ≢ Some Exited → i < 64 → get_elem? st i ≡ Some Ready) → old.current < 64 → Paced new
+paced_turn st old new t prios small words close ready here =
+  let l = t.2 in
+  let px = words new.current t.0 l.5 in
+  ( λ i p e. prios i p (grind (t.5, e))
+  , λ i y alive e. elim (at_set old.pass new.current i ((t.0 + stride t.1) % 2 ^ 64) (grind (t.6, e))) [
+      | inl mine ↦
+          let s = stride_range t.1 (prios new.current t.1 t.3) in
+          let ey : y ≡ (t.0 + stride t.1) % 2 ^ 64 = mine.1 in
+          rw (t.4, ey) (omega (s.1, px.0))
+      | inr other ↦
+          let py = words i y other.1 in
+          let r = ready i other.0 alive py.1 in
+          let e1 : ℕ = (i + 63 - old.current) % 64 + 1 in
+          let at : (old.current + ((i + 63 - old.current) % 64 + 1)) % 64 ≡ i = omega (py.1, here) in
+          let le = l.6 ((i + 63 - old.current) % 64 + 1) y omega omega (rw (at) r) (rw (at) other.1) in
+          let far = close i y (λ x. absurd (grind (x, r))) other.1 in
+          let near : ahead old.floor t.0 ≤ ahead old.floor y = elim le [ | inl a ↦ omega (a) | inr b ↦ omega (b.0) ] in
+          rw (t.4) (omega (near, far, px.0, py.0, small)) ] )
+
+-- A new task starts at the least pass of the tasks that have not exited, or at the floor if there is none.
+abbrev pub LowestTo : ℕ → List sched-Status → List ℕ → ℕ → ℕ → Type 0
+LowestTo k st pass floor x =
+  ((j y : ℕ) → j < k → get_elem? st j ≢ Some Exited → get_elem? pass j ≡ Some y → ahead floor x ≤ ahead floor y)
+  × ((j : ℕ) × (j < k) × (get_elem? st j ≢ Some Exited) × (get_elem? pass j ≡ Some x))
+
+abbrev pub Lowest : List sched-Status → List ℕ → ℕ → ℕ → Type 0
+Lowest st pass floor x =
+  LowestTo 64 st pass floor x ⊎ ((x ≡ floor) × ((j : ℕ) → j < 64 → get_elem? st j ≡ Some Exited))

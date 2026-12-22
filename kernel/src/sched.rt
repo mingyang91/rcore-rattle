@@ -1,8 +1,11 @@
 //! The task table's scheduling state: which task runs, which are ready, which entries have none (their
 //! task exited, or there never was one), and which exited task's memory waits to be freed. Freeing waits until the trap that
 //! ended the task has returned, since that trap borrows the task's TrapContext page.
+//!
+//! The ready task that runs next is chosen by stride scheduling (specs/Stride.antt).
 
 ghost { from native.List use get_elem?, set };
+ghost { from Rattle.kernel.specs.Stride use ahead, stride, Paced, LeastTo, Sought, Lowest, LowestTo };
 
 #[derive(Clone, Copy)]
 pub enum Status {
@@ -17,10 +20,12 @@ pub enum Next {
     Shutdown,
 }
 
-/// What a trap asks of the scheduler: resume the task, let others run first, or end it.
+/// What a trap asks of the scheduler: resume the task, give it a priority and resume it, let others run
+/// first, or end it.
 #[derive(Clone, Copy)]
 pub enum Outcome {
     Resume,
+    Weigh(u64),
     Yield,
     Exit,
 }
@@ -33,7 +38,18 @@ pub struct Sched {
     pub current: usize,
     /// The task that exited in this trap, whose memory is freed after the trap returns.
     pub reaping: Option<usize>,
+    /// Each task's priority, at least 2, and its pass.
+    pub prio: [u64; 64],
+    pub pass: [u64; 64],
+    /// The pass that the last task picked had then. The passes are compared from here on, as they wrap.
+    pub floor: u64,
 }
+
+/// The stride of a task with priority 1. Every stride is at most half of it.
+const BIG_STRIDE: u64 = 1 << 62;
+
+/// The priority of a new task.
+const DEFAULT_PRIORITY: u64 = 16;
 
 impl Sched {
     pub const EMPTY: Sched = Sched {
@@ -41,34 +57,89 @@ impl Sched {
         live: [false; 64],
         current: 0,
         reaping: None,
+        prio: [DEFAULT_PRIORITY; 64],
+        pass: [0; 64],
+        floor: 0,
     };
 }
 
-/// The first ready task after `from`, in round-robin order, if any task is ready; `from` comes last.
+/// How far `pass` is ahead of `floor`.
 #[total]
-pub fn pick(status: &[Status; 64], from: usize) -> Option<usize>
-    requires { from < 64 }
-    ensures some { (n : ℕ) → result ≡ Some n → n < 64 × get_elem? status.now n ≡ Some types.Ready }
-    ensures none { result ≡ None → (i : ℕ) → i < 64 → get_elem? status.now i ≢ Some types.Ready }
-    ensures first { (n : ℕ) → result ≡ Some n → specs.FirstReady status.now from n }
+fn lead(floor: u64, pass: u64) -> u64
+    ensures { result ≡ ahead floor pass }
 {
+    pass.wrapping_sub(floor)
+}
+
+#[total]
+fn stride_of(prio: u64) -> u64
+    requires { 2 ≤ prio }
+    ensures { result ≡ stride prio }
+{
+    let stride = BIG_STRIDE / prio;
+    if stride == 0 { 1 } else { stride }
+}
+
+/// The ready task whose pass is least, if any task is ready; of several, the first after `from`, which
+/// itself comes last.
+#[total]
+fn pick(s: &Sched, from: usize) -> Option<usize>
+    requires { from < 64 }
+    ensures { Sought 65 s.now.status s.now.pass s.now.floor from result }
+{
+    let mut best: Option<usize> = None;
     let mut step: usize = 1;
     while step <= 64 {
         let i = (from + step) % 64;
-        if let Status::Ready = status[i] {
-            return Some(i);
+        if let Status::Ready = s.status[i] {
+            let closer = match best {
+                Some(b) => lead(s.floor, s.pass[i]) < lead(s.floor, s.pass[b]),
+                None => true,
+            };
+            if closer {
+                best = Some(i);
+            }
         }
         step += 1;
     }
-    None
+    best
 }
 
-/// Marks the loaded task `i` ready to run.
+/// Where a new task starts: at the least pass of the tasks that have not exited, so that it neither waits
+/// for them to catch up nor runs until it has caught up with them.
+#[total]
+fn lowest(s: &Sched) -> u64
+    ensures { Lowest s.now.status s.now.pass s.now.floor result }
+{
+    let mut low: Option<u64> = None;
+    let mut j: usize = 0;
+    while j < 64 {
+        if let Status::Exited = s.status[j] {
+        } else {
+            let closer = match low {
+                Some(x) => lead(s.floor, s.pass[j]) < lead(s.floor, x),
+                None => true,
+            };
+            if closer {
+                low = Some(s.pass[j]);
+            }
+        }
+        j += 1;
+    }
+    match low {
+        Some(x) => x,
+        None => s.floor,
+    }
+}
+
+/// Marks the loaded task `i` ready to run, with the default priority.
 #[total]
 pub fn admit(s: &mut Sched, i: usize)
     requires { i < 64 }
     ensures { specs.Admitted s.old s.new i }
 {
+    s.pass[i] = lowest(s);
+    s.prio[i] = DEFAULT_PRIORITY;
     s.status[i] = Status::Ready;
     s.live[i] = true;
 }
@@ -87,12 +158,16 @@ pub fn start(s: &mut Sched) -> Next
 /// Carries out what the trap of the current task asks, and names the task to run next.
 #[total]
 pub fn switch(s: &mut Sched, outcome: Outcome) -> Next
-    requires { specs.AtTrap s.old }
+    requires { specs.AtTrap s.old × ((p : ℕ) → outcome ≡ types.Weigh p → 2 ≤ p) }
     ensures { specs.Switched s.old s.new outcome result }
 {
     let current = s.current;
     match outcome {
         Outcome::Resume => return Next::Run(current),
+        Outcome::Weigh(prio) => {
+            s.prio[current] = prio;
+            return Next::Run(current);
+        }
         Outcome::Yield => s.status[current] = Status::Ready,
         Outcome::Exit => {
             s.status[current] = Status::Exited;
@@ -103,10 +178,12 @@ pub fn switch(s: &mut Sched, outcome: Outcome) -> Next
             }
         }
     }
-    match pick(&s.status, current) {
+    match pick(s, current) {
         Some(next) => {
             s.status[next] = Status::Running;
             s.current = next;
+            s.floor = s.pass[next];
+            s.pass[next] = s.floor.wrapping_add(stride_of(s.prio[next]));
             Next::Run(next)
         }
         None => Next::Shutdown,
