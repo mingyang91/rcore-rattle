@@ -9,4 +9,6 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `kernel/`: the ch4 kernel as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
 - `mutants/`: changes that must fail verification (`scripts/mutants.sh`).
+- `.github/workflows/`: on every PR and on main, CI checks the proofs, erases and compiles the kernel,
+  boots it on QEMU and counts the budget; on main it also runs every mutant.
 - `docs/m0-report.md` to `docs/m4-report.md`: milestone reports; M4's ends with a summary of the whole experiment.

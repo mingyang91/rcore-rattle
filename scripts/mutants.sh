@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Each mutant must fail verification at the goal it names. Usage: scripts/mutants.sh [mutants/NAME.tsv ...]
+# Each mutant must fail verification at the goal it names.
+#
+# Usage: scripts/mutants.sh [--shard I/N] [mutants/NAME.tsv ...]
+#
+# With --shard, only every Nth mutant runs, from the Ith on (I from 1 to N), so the N shards run each
+# mutant once. The lines of the mutants that failed as they must go to target/mutants-killed.tsv.
 #
 # A line of a mutants file is: a file of the kernel crate (kernel/...), a sed expression (GNU sed),
 # the goal that must fail, and what the mutant breaks, separated by tabs. A goal is named as in
@@ -12,6 +17,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+shard=1 shards=1
+if [ "${1:-}" = --shard ]; then
+  [[ "${2:-}" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || { echo "--shard needs I/N" >&2; exit 2; }
+  shard=${BASH_REMATCH[1]} shards=${BASH_REMATCH[2]}
+  [ "$shard" -le "$shards" ] || { echo "there is no shard $shard of $shards" >&2; exit 2; }
+  shift 2
+fi
 files=("$@")
 [ ${#files[@]} -gt 0 ] || files=(mutants/*.tsv)
 
@@ -34,10 +46,16 @@ failing() {
   done
 }
 
+killed=target/mutants-killed.tsv
+mkdir -p target
+: > "$killed"
 survivors=0
+seen=0
 for list in "${files[@]}"; do
   while IFS=$'\t' read -r file expression goal breaks; do
     [ -n "$file" ] && [ "${file:0:1}" != "#" ] || continue
+    seen=$((seen + 1))
+    [ $((seen % shards)) -eq $((shard % shards)) ] || continue
     cp "$file" "$file.orig"
     saved=$file
     sed -i -e "$expression" "$file"
@@ -52,8 +70,10 @@ for list in "${files[@]}"; do
       survivors=$((survivors + 1))
     else
       echo "killed at $goal: $breaks"
+      printf '%s\t%s\t%s\t%s\n' "$file" "$expression" "$goal" "$breaks" >> "$killed"
     fi
     restore
   done < "$list"
 done
+echo "shard $shard/$shards: $(wc -l < "$killed") killed, $survivors not, of $seen mutants in all shards"
 exit $((survivors > 0))
