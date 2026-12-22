@@ -5,6 +5,7 @@ from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other, at_bound, at_take, has_some
 from native.List use lengths
 from Rattle.kernel.crate.needs use
+    sched-pick-loop-step-preserved-goal, sched-switch-returns-goal, kernel-boot-returns-clause-entry-goal,
     kernel-trap-returns-clause-fate-goal,
     page_table-link_top-returns-clause-step-goal,
     page_table-link_mid-returns-clause-step-goal, page_table-put_leaf-returns-clause-step-goal,
@@ -124,14 +125,16 @@ from Rattle.kernel.specs.Copy use NoUser, copy_apart, copy_mapped, copy_skipped,
 from Rattle.kernel.specs.Process use tree_planted, tree_added, tree_left, tree_collected, look_past, look_busy, Left, Wanted, Added, Planted, Tree, reclaimed_tree
 from Rattle.kernel.specs.Perform use
     Performed, UserString, Reads, NoApp, saved_reg, same_list, string_reaches, string_same, map_found
+from Rattle.kernel.specs.Stride use
+    Sought, LeastTo, Turn, Paced, ahead, stride, sought_skip, sought_first, sought_closer, sought_keep, paced_turn
 from Rattle.kernel.specs.Syscall use Goes, Later, barred_past, below_four, code_bytes, waits_for, WaitsFor
 from Rattle.kernel.specs.Count use free, free_flip, free_full, free_scarce, free_same, pages, pages_gap, pages_mono, pages_same, pages_step
 from Rattle.kernel.specs.Account use
     Accounted, accounted_step, accounted_page, accounted_failed, accounted_loaded, accounted_replaced, accounted_buried, breaks_set
 
 from Rattle.kernel.specs use
-    exited_unless, Effect, matched_added, matched_reclaimed, matched_stays, matched_left, at_trap_admitted, idle_admitted, dead_entry, Matched
-from Rattle.kernel.types use Alive, Zombie, Exited, Nothing, kernel-Task, process-Family, sched-Outcome, Exit, Yield, Resume, Weigh
+    exited_unless, handed_over, others_ready, Handled, Effect, matched_added, matched_reclaimed, matched_stays, matched_left, at_trap_admitted, idle_admitted, dead_entry, Matched
+from Rattle.kernel.types use Alive, Zombie, Ready, Running, Exited, sched-Status, Nothing, kernel-Task, process-Family, sched-Outcome, Exit, Yield, Resume, Weigh
 from Rattle.kernel.specs.Isolation use home_lent, set_here, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, AllSaved, replaced, Replaced, joined, Joined, trap_write, live_set, untouched_trans, saved_copied, saved_unlive, fresh_untouched, fresh_unread, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
 from Rattle.kernel.specs.Paging use Same, Exhausted, octet, octet_first, octet_next, store_byte
 from native.List use length, get_elem?, length-set, get_or, get_elem?-eq-get_or, get_elem?-eq-none, length-replicate, length-take, take
@@ -191,6 +194,107 @@ frame-impl-Frames-free-returns-clause-more known =
 
 -- Each step of the page table is one write, and its lemma in specs/Paging.antt says what that
 -- write does.
+
+-- pick: each step is a lemma of specs/Stride.antt.
+pub sched-pick-loop-step-preserved {𝓁} : sched-pick-loop-step-preserved-goal {𝓁}
+sched-pick-loop-step-preserved known =
+  let inv = known.loop-step.invariant in
+  let s = known.args.s.now in
+  let from = known.args.from in
+  let k = known.loop-step.step in
+  let here : get_elem? s.status ((from + k) % 64) ≡ Some known.element-s-status.value = rw (← known.i.is) known.element-s-status.is in
+  ( omega (inv.0, known.step.is), omega (known.step.is, known.loop-step-test.is)
+  , elim known.after-match-status.branch [
+    | inl way ↦
+        let ready : get_elem? s.status ((from + k) % 64) ≡ Some Ready = grind (here, way.in-Ready.is) in
+        elim way.if-closer.branch [
+        | inl c ↦
+            rw (known.step.is, way.best-is, c.best-is, known.i.is)
+              (elim way.match-best.branch [
+              | inl b ↦
+                  let less : ahead s.floor b.element-s-pass.value < ahead s.floor b.element-s-pass-2.value =
+                    grind (c.if-closer.is, b.closer-is, b.closer.is, b.lead.ensures.value, b.lead-in-Some.ensures.value) in
+                  sought_closer k s.status s.pass s.floor from b.in-Some.field-0 b.element-s-pass.value b.element-s-pass-2.value inv.0
+                    (rw (b.in-Some.is) at inv.2) b.element-s-pass-2.is ready (rw (← known.i.is) b.element-s-pass.is) less
+              | inr b ↦
+                  let x = has_some s.pass ((from + k) % 64) (omega (known.ranges.s-pass-length)) in
+                  sought_first k s.status s.pass s.floor from x.0 inv.0 (rw (b.in-None.is) at inv.2) ready x.1 ])
+        | inr c ↦ elim way.match-best.branch [
+            | inl b ↦
+                let more : ahead s.floor b.element-s-pass-2.value ≤ ahead s.floor b.element-s-pass.value =
+                  grind (c.if-closer.is, b.closer-is, b.closer.is, b.lead.ensures.value, b.lead-in-Some.ensures.value) in
+                rw (known.step.is, way.best-is, c.best-is, b.in-Some.is)
+                  (sought_keep k s.status s.pass s.floor from b.in-Some.field-0 b.element-s-pass.value b.element-s-pass-2.value
+                    (rw (b.in-Some.is) at inv.2) b.element-s-pass-2.is (rw (← known.i.is) b.element-s-pass.is) more)
+            | inr b ↦ absurd (grind (c.if-closer.is, b.closer-is)) ] ]
+    | inr way ↦
+        rw (known.step.is, way.best-is)
+          (sought_skip k s.status s.pass s.floor from known.loop-step.best inv.2
+            (λ r. absurd (elim way.in_default.is [ | inl x ↦ grind (here, r, x.is) | inr x ↦ grind (here, r, x.is) ]))) ] )
+
+-- switch: a task is always found, since the one that yields is ready, and the initial process has not
+-- exited unless it is the one that does.
+pub sched-switch-returns {𝓁} : sched-switch-returns-goal {𝓁}
+sched-switch-returns known =
+  let old = known.args.s.old in
+  let new = known.args.s.new in
+  let at = known.requires.0 in
+  let c = old.current in
+  let len = known.ranges.s-status-length in
+  let go : (x : sched-Status) → known.match-outcome.s-status ≡ set old.status c x →
+      ((x ≡ Ready) × (known.match-outcome.s-reaping ≡ None)) ⊎ ((x ≡ Exited) × (c ≢ 0) × (known.match-outcome.s-reaping ≡ Some c)) →
+      Turn (set old.status c x) old new × Handled old new known.match-pick.value × (new.reaping ≡ known.match-outcome.s-reaping)
+      × (x ≡ Exited → get_elem? new.status c ≡ Some Exited) × (x ≡ Ready → get_elem? new.status c ≢ Some Exited) = λ x sx way.
+    let kind : (x ≡ Ready) ⊎ (x ≡ Exited) = elim way [ | inl w ↦ inl w.0 | inr w ↦ inr w.0 ] in
+    let st = set old.status c x in
+    elim known.match-pick.branch [
+    | inl p ↦
+        let n = p.in-Some.field-0 in
+        let sk : (y : ℕ) × LeastTo 65 st old.pass old.floor c n y = rw (sx, p.in-Some.is) at known.pick.ensures.value in
+        let l = sk.1 in
+        let lt : n < 64 = omega (l.3) in
+        let ex : p.element-s-pass.value ≡ sk.0 = grind (l.5, p.element-s-pass.is) in
+        let sum : p.wrapping_add-pass.result ≡ (p.element-s-pass.value + p.stride_of.result) % 2 ^ 64 = p.wrapping_add-pass.ensures.value in
+        let turn : Turn st old new =
+          rw (known.end-s, p.s-current-is, p.s-pass-is, p.s-floor-is)
+            (sk.0, p.element-s-prio.value, l, p.element-s-prio.is, ex, refl, rw (sum, ex, p.stride_of.ensures.value) refl) in
+        let es : new.status ≡ set st n Running = rw (known.end-s, p.s-status-is, sx) refl in
+        let ec : new.current ≡ n = rw (known.end-s, p.s-current-is) refl in
+        let er : new.reaping ≡ known.match-outcome.s-reaping = rw (known.end-s) refl in
+        let paced : Paced new = paced_turn st old new turn at.7.0 (grind (known.ranges.s-floor))
+            (λ i y e. (grind (known.ranges.s-pass-items, e), grind (at_bound old.pass i e, known.ranges.s-pass-length)))
+            (λ i y alive e. at.7.1 i y (λ gone. elim (same_or_not i c) [
+              | inl ic ↦ absurd (grind (ic, gone, at.1))
+              | inr nc ↦ alive (grind (at_set_other old.status c i x nc, gone)) ]) e)
+            (λ i ne alive li. others_ready old x i at len kind li (λ gone. alive (grind (es, at_set_other st n i Running (λ q. ne (grind (q, ec))), gone)))) at.0 in
+        let done = handed_over old new n x at len (elim way [ | inl w ↦ inl (w.0, grind (er, w.1)) | inr w ↦ inr (w.0, w.1, grind (er, w.2)) ])
+            l.4 lt es (rw (known.end-s) refl) ec paced in
+        ( turn, rw (p.value-is) done, er
+        , λ xe.
+            let mine : get_elem? st c ≡ Some Exited = grind (at_set_same old.status c x (omega (at.0, len)), xe) in
+            grind (es, at_set_other st n c Running (λ q. absurd (grind (q, mine, l.4))), mine)
+        , λ xr gone. elim (same_or_not c n) [
+            | inl q ↦ absurd (grind (q, gone, es, at_set_same st n Running (at_bound st n l.4)))
+            | inr ne ↦ absurd (grind (gone, es, at_set_other st n c Running ne, at_set_same old.status c x (omega (at.0, len)), xr)) ] )
+    | inr p ↦
+        let none : (e : ℕ) → 1 ≤ e → e < 65 → get_elem? st ((c + e) % 64) ≢ Some Ready = rw (sx, p.in-None.is) at known.pick.ensures.value in
+        absurd (elim way [
+        | inl w ↦
+            let back : (c + 64) % 64 ≡ c = omega (at.0) in
+            none 64 omega omega (rw (back) (grind (at_set_same old.status c x (omega (at.0, len)), w.0)))
+        | inr w ↦
+            let zero_at : (c + ((63 - c) + 1)) % 64 ≡ 0 = omega (at.0) in
+            none ((63 - c) + 1) omega omega
+              (rw (zero_at) (others_ready old x 0 at len kind omega (λ gone. at.6 (grind (at_set_other old.status c 0 x (λ q. w.1 (sym q)), gone))))) ]) ] in
+  elim known.match-outcome.branch [
+  | inl y ↦
+      let g = go Ready y.s-status-is (inl (refl, grind (y.s-reaping-is, at.4))) in
+      rw (y.in-Yield.is)
+        ((g.4 refl, grind (g.2, y.s-reaping-is, at.4), g.0), g.1)
+  | inr e ↦
+      let g = go Exited e.s-status-is (inr (refl, e.if-current-eq0.is, e.s-reaping-is)) in
+      rw (e.in-Exit.is)
+        ((g.3 refl, grind (g.2, e.s-reaping-is), λ _. g.0), g.1) ]
 
 pub page_table-link_top-returns-clause-step {𝓁} : page_table-link_top-returns-clause-step-goal {𝓁}
 page_table-link_top-returns-clause-step gen known prem =
@@ -2205,7 +2309,9 @@ kernel-trap-returns-clause-procs gen known =
   | inr way ↦
       let here : get_elem? s2.status k.sched.current ≢ Some Exited = elim way.in_default.is [
         | inl r ↦ let e = eff Resume r.is in λ x. grind (x, e, at.1)
-        | inr y ↦ (eff Yield y.is).0 ] in
+        | inr q ↦ elim q [
+          | inl w ↦ let e = eff (Weigh w.field-0) w.is in λ x. grind (x, e, at.1)
+          | inr y ↦ (eff Yield y.is).0 ] ] in
       rw (known.end-k, way.k-family-is) (mid.0, matched_stays f1.life k.sched s2 mid.1 sw.1.0 sw.1.6 here) ]
 
 pub goes_on : (id a0 : ℕ) {o : sched-Outcome} → Goes id a0 o → o ≢ Exit
@@ -2228,7 +2334,9 @@ kernel-trap-returns-clause-family gen known =
   let leaves : (z : ℕ) → known.match-cause.outcome ≡ Exit → f1 ≡ k.family → code.result ≡ z → Left k.family known.args.k.new.family c z = λ z e same ez.
     rw (known.end-k) (elim known.after-match-outcome.branch [
     | inl way ↦ rw (way.k-family-is, ← ez, ← same) way.leave.ensures.left
-    | inr way ↦ absurd (elim way.in_default.is [ | inl x ↦ grind (e, x.is) | inr y ↦ grind (e, y.is) ]) ]) in
+    | inr way ↦ absurd (elim way.in_default.is [
+        | inl x ↦ grind (e, x.is)
+        | inr y ↦ elim y [ | inl z ↦ grind (e, z.is) | inr z ↦ grind (e, z.is) ] ]) ]) in
   let stays : known.match-cause.outcome ≢ Exit → f1 ≡ k.family → known.args.k.new.family ≡ k.family = λ ne same.
     rw (known.end-k) (elim known.after-match-outcome.branch [
     | inl way ↦ absurd (ne way.in-Exit.is)
@@ -2289,6 +2397,22 @@ kernel-trap-returns-clause-waits gen known ue t tc a0 a1 e17 e10 e11 =
   | inr r3 ↦ elim r3 [
   | inl way ↦ absurd (grind (ue, way.in-IllegalInstruction.is))
   | inr way ↦ absurd (grind (ue, way.in-Other.is)) ] ] ] ]
+
+-- boot: the initial process alone has memory, and its page holds what load_task wrote.
+pub kernel-boot-returns-clause-entry {𝓁} : kernel-boot-returns-clause-entry-goal {𝓁}
+kernel-boot-returns-clause-entry gen known =
+  let lo = known.load_task.ensures in
+  let ok = known.if-not-load_task.is in
+  let ad = lo.sched.0 ok in
+  let live = known.args.k.old.sched.live in
+  rw (known.end-k, known.start.ensures.value.1, known.arm_timer.ensures.value.0)
+    ( λ i t li ti.
+        let first : i ≡ 0 = elim (same_or_not i 0) [
+          | inl e ↦ e
+          | inr ne ↦ absurd (known.requires.1 i (grind (ad.1, at_set_other live 0 i true ne, li))) ] in
+        let saved = (lo.start ok t (rw (first) at ti)).0 in
+        rw (lo.isolated.4) (rw (lo.isolated.4) at saved)
+    , lo.entry )
 
 -- boot: one task, the initial process.
 pub kernel-boot-start-requires {𝓁} : kernel-boot-start-requires-goal {𝓁}

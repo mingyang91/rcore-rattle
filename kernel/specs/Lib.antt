@@ -212,6 +212,69 @@ exited_unless st i below not_ready not_running =
     | inl running ↦ absurd (not_running (grind (found, running)))
     | inr exited ↦ grind (found, exited) ] ]
 
+-- sched: the task that trapped is ready or has exited (x), and the ready task n runs now.
+pub handed_over : (old new : sched-Sched) (n : ℕ) (x : sched-Status) → AtTrap old → length old.status ≡ 64 →
+    ((x ≡ Ready) × (new.reaping ≡ None)) ⊎ ((x ≡ Exited) × (old.current ≢ 0) × (new.reaping ≡ Some old.current)) →
+    get_elem? (set old.status old.current x) n ≡ Some Ready → n < 64 → new.status ≡ set (set old.status old.current x) n Running →
+    new.live ≡ old.live → new.current ≡ n → Paced new →
+    Handled old new (Run n)
+handed_over old new n x at len way ready lt es el ec paced =
+  let c = old.current in
+  let st = set old.status c x in
+  let other : (i : ℕ) → i ≢ c → get_elem? st i ≡ get_elem? old.status i = λ i ne. at_set_other old.status c i x ne in
+  let mine : get_elem? st c ≡ Some x = at_set_same old.status c x (omega (at.0, len)) in
+  let nn : get_elem? new.status n ≡ Some Running = grind (es, at_set_same st n Running (at_bound st n ready)) in
+  let ni : (i : ℕ) → i ≢ n → get_elem? new.status i ≡ get_elem? st i = λ i ne. grind (es, at_set_other st n i Running ne) in
+  let stays : StaysExited old new = λ i e.
+    let ic : i ≢ c = λ q. absurd (grind (q, e, at.1)) in
+    let si : get_elem? st i ≡ Some Exited = grind (other i ic, e) in
+    grind (ni i (λ q. absurd (grind (q, si, ready))), si) in
+  -- A task of the new states that has exited is the one that trapped, or had exited before.
+  let gone : (i : ℕ) → get_elem? new.status i ≡ Some Exited → ((i ≡ c) × (x ≡ Exited)) ⊎ ((i ≢ c) × (get_elem? old.status i ≡ Some Exited)) = λ i e.
+    let ne : i ≢ n = λ q. absurd (grind (q, e, nn)) in
+    elim (same_or_not i c) [
+    | inl ic ↦ inl (ic, grind (ic, ni i ne, e, mine))
+    | inr nc ↦ inr (nc, grind (ni i ne, other i nc, e)) ] in
+  let first : get_elem? new.status 0 ≢ Some Exited = λ e. elim (gone 0 e) [
+    | inl a ↦ elim way [ | inl w ↦ absurd (grind (w.0, a.1)) | inr w ↦ w.1 (sym a.0) ]
+    | inr b ↦ at.6 b.1 ] in
+  ( stays, el
+  , λ i li alive. grind (el, at.3 i li (λ e. alive (stays i e)))
+  , elim way [
+      | inl w ↦ rw (w.1) tt
+      | inr w ↦
+          let nc : c ≢ n = λ q. absurd (grind (q, mine, ready, w.0)) in
+          rw (w.2) (at.0, grind (ni c nc, mine, w.0), grind (el, at.3 c at.0 (λ e. absurd (grind (e, at.1))))) ]
+  , ( lt, ec, nn
+    , λ i li ne e.
+        let si : get_elem? st i ≡ Some Running = grind (ni i ne, e) in
+        elim (same_or_not i c) [
+        | inl ic ↦ absurd (elim way [ | inl w ↦ grind (ic, si, mine, w.0) | inr w ↦ grind (ic, si, mine, w.0) ])
+        | inr nc ↦ at.2 i li nc (grind (other i nc, si)) ]
+    , first )
+  , λ i li e l. elim (gone i e) [
+      | inl a ↦ elim way [ | inl w ↦ absurd (grind (w.0, a.1)) | inr w ↦ grind (w.2, a.0) ]
+      | inr b ↦ absurd (grind (at.5 i li b.1 (grind (el, l)), at.4)) ]
+  , λ i li ne alive e. elim (gone i e) [ | inl a ↦ ne a.0 | inr b ↦ alive b.1 ]
+  , paced )
+
+-- sched: every other task that has not exited is then ready to be picked.
+pub others_ready : (old : sched-Sched) (x : sched-Status) (i : ℕ) → AtTrap old → length old.status ≡ 64 → (x ≡ Ready) ⊎ (x ≡ Exited) → i < 64 →
+    get_elem? (set old.status old.current x) i ≢ Some Exited → get_elem? (set old.status old.current x) i ≡ Some Ready
+others_ready old x i at len way li alive = elim (same_or_not i old.current) [
+  | inl ic ↦
+      let mine : get_elem? (set old.status old.current x) i ≡ Some x = grind (ic, at_set_same old.status old.current x (omega (at.0, len))) in
+      elim way [ | inl r ↦ grind (mine, r) | inr e ↦ absurd (alive (grind (mine, e))) ]
+  | inr nc ↦
+      let o = at_set_other old.status old.current i x nc in
+      elim (exited_or_not old.status i) [
+      | inl e ↦ absurd (alive (grind (o, e)))
+      | inr n ↦
+          let known : get_elem? old.status i ≡ Some (get_or old.status i Exited) = get_elem?-eq-get_or old.status Exited {n = i} (omega (li, len)) in
+          elim (status_cases (get_or old.status i Exited)) [
+          | inl r ↦ grind (o, known, r)
+          | inr q ↦ elim q [ | inl r ↦ absurd (at.2 i li nc (grind (known, r))) | inr e ↦ absurd (n (grind (known, e))) ] ] ] ]
+
 -- The process table and the scheduler agree: a process is alive exactly if its task has not exited.
 abbrev pub Matched : List process-Life → List sched-Status → Type 0
 Matched life status = (i : ℕ) → i < 64 →
