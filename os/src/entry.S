@@ -26,7 +26,7 @@ boot_stack_top:
 # Where traps enter the kernel's own code. The trampoline jumps to __trap_entry after a trap from user
 # mode, having set stvec to the address four bytes on, which must be __kernel_trap: the entry for
 # traps from kernel mode (kernel/src/trampoline.rt). stvec needs a multiple of four, and the C
-# extension would shorten the jumps, so it is off here. rust_main checks both addresses.
+# extension would shorten the jumps, so it is off here. linker.ld checks both addresses.
     .section .text
     .option push
     .option norvc

@@ -14,7 +14,9 @@
 # mutant to the file, builds the kernel with Bazel, and restores the file. It fails if a mutant does
 # not change the file, if the build of a mutant passes, if the named goal is not among those that
 # fail, or if a declaration that the mutant changed in specs/ or proofs/ is among them: then the
-# mutant itself does not check, which says nothing about the proofs.
+# mutant itself does not check, which says nothing about the proofs. A mutant of a .rt file needs no
+# such check: Rattle type checks the sources before it reads specs/ or proofs/ (`theorem` in upstream's
+# compiler/cli/rattle/src/proofs.rt), so a type error is never reported at a goal.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

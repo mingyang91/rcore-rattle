@@ -49,6 +49,10 @@ SECTIONS
     ebss = .;
     ekernel = .;
 
+    /* __alltraps points stvec four bytes after the trap entry, and stvec takes multiples of four. This
+       is checked here and not in Rust, where the compiler takes a function's address to be aligned. */
+    ASSERT(__trap_entry % 4 == 0 && __kernel_trap == __trap_entry + 4, "the trap entries are misplaced")
+
     /* The sections that are not loaded. The build links with --orphan-handling=error, so a
        section that no rule names stops the build instead of landing somewhere unplanned. */
     .comment 0 : { *(.comment) }

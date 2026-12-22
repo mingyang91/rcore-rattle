@@ -8,6 +8,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 elf_dir=$(cd "${1:?ELFDIR}" && pwd)
 
+# A build that fails must not leave an older image behind, which a check would take for the new one.
+rm -f target/riscv/os target/riscv/trampoline.S
 scripts/rt2rs-check.sh
 
 shopt -s nullglob

@@ -6,7 +6,9 @@ Usage: python3 -I scripts/check-trampoline.py KERNEL_ELF [TABLES]   (OBJDUMP nam
 The tables are read from the source text and the instructions from a disassembler, so neither the
 erased crate nor tools/trampoline-asm takes part. The image must hold exactly the instructions of
 __alltraps at the start of the trampoline's page and those of __restore right after, each four bytes
-long, and the trap entries must lie as __alltraps expects them.
+long. Beyond the tables it checks what the proof leaves to the image: the theorems are about these
+tables, the trap entries lie where __alltraps expects them and jump to the glue's handlers, and no
+other code uses gp or tp (x3 and x4), which hold the user's values after a trap.
 """
 
 import os
@@ -38,16 +40,32 @@ def table(source: str, name: str) -> list[str]:
     return listing
 
 
+def disassemble(objdump: str, elf: str) -> dict[int, tuple[str, int]]:
+    """The text and the size of each instruction of the image, by address."""
+    listing = subprocess.run([objdump, "-d", "-M", "no-aliases,numeric", elf], capture_output=True, text=True, check=True)
+    found = {}
+    for line in listing.stdout.splitlines():
+        if fields := re.match(r"\s*([0-9a-f]+):\s+((?:[0-9a-f]{2,8} )+)\s*(.*)", line):
+            text = re.sub(r",\s+", ",", re.sub(r"\s+", " ", re.sub(r"\s*[#<].*", "", fields[3]))).strip()
+            # The target of a jump is an address in hexadecimal, with 0x or without.
+            text = re.sub(r"^jal x0,(?:0x)?([0-9a-f]+)$", lambda jump: f"jal x0,{int(jump[1], 16)}", text)
+            text = re.sub(r"\b0x[0-9a-f]+", lambda number: str(int(number[0], 16)), text)
+            found[int(fields[1], 16)] = (text, len(fields[2].replace(" ", "")) // 2)
+    return found
+
+
 def main() -> None:
     elf = sys.argv[1]
     tables = sys.argv[2] if len(sys.argv) > 2 else "kernel/src/trampoline.rt"
     with open(tables, encoding="utf-8") as file:
         source = file.read()
     alltraps, restore = table(source, "ALLTRAPS"), table(source, "RESTORE")
-    objdump = [os.environ.get("OBJDUMP", "riscv64-linux-gnu-objdump")]
+    if not re.search(r"^pub fn code\(\) -> Code\n(?:    ensures .*\n)+\{\n    Code \{ alltraps: ALLTRAPS, restore: RESTORE \}\n\}", source, re.M):
+        sys.exit("code(), which the theorems are about, does not return ALLTRAPS and RESTORE as they are")
+    objdump = os.environ.get("OBJDUMP", "riscv64-linux-gnu-objdump")
 
     symbols = {}
-    for line in subprocess.run([*objdump, "-t", elf], capture_output=True, text=True, check=True).stdout.splitlines():
+    for line in subprocess.run([objdump, "-t", elf], capture_output=True, text=True, check=True).stdout.splitlines():
         if fields := re.match(r"([0-9a-f]{16}) .* (\S+)$", line):
             symbols[fields[2]] = int(fields[1], 16)
     start = symbols["strampoline"]
@@ -61,19 +79,17 @@ def main() -> None:
     }
     wrong = [f"{name} is at {symbols[name]:#x}, not {at:#x}" for name, at in places.items() if symbols[name] != at]
 
+    expected = {start + 4 * n: text for n, text in enumerate(alltraps + restore)}
+    for name, handler in ("__trap_entry", "trap_handler"), ("__kernel_trap", "trap_from_kernel"):
+        expected[symbols[name]] = f"jal x0,{symbols.get(handler)}"
+    found = disassemble(objdump, elf)
     end = max(places["__trampoline_end"], symbols["__trampoline_end"])
-    command = [*objdump, "-d", "-M", "no-aliases,numeric", f"--start-address={start:#x}", f"--stop-address={end:#x}", elf]
-    found = {}
-    for line in subprocess.run(command, capture_output=True, text=True, check=True).stdout.splitlines():
-        if fields := re.match(r"\s*([0-9a-f]+):\s+((?:[0-9a-f]{2,8} )+)\s*(.*)", line):
-            size = len(fields[2].replace(" ", "")) // 2
-            text = re.sub(r",\s+", ",", re.sub(r"\s+", " ", re.sub(r"\s*[#<].*", "", fields[3]))).strip()
-            text = re.sub(r"\b0x[0-9a-f]+", lambda number: str(int(number[0], 16)), text)
-            found[int(fields[1], 16)] = f"{text} ({size} bytes)"
-    expected = {start + 4 * n: f"{text} (4 bytes)" for n, text in enumerate(alltraps + restore)}
-    for at in sorted(found.keys() | expected.keys()):
-        if found.get(at) != expected.get(at):
-            wrong.append(f"{at:#x}: the image has {found.get(at)}, the table {expected.get(at)}")
+    for at in sorted(expected.keys() | {at for at in found if start <= at < end}):
+        if found.get(at) != (expected.get(at), 4):
+            wrong.append(f"{at:#x}: the image has {found.get(at)}, the table {expected.get(at)} in 4 bytes")
+    for at, (text, _) in found.items():
+        if at not in expected and re.search(r"\bx[34]\b", text):
+            wrong.append(f"{at:#x}: {text} uses gp or tp outside the trampoline")
     if wrong:
         sys.exit("\n".join(wrong))
     print(f"the image holds the {len(alltraps)} + {len(restore)} instructions of the tables")

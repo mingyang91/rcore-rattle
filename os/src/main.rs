@@ -34,7 +34,19 @@ const STACK_PAINT: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 /// Fields of sstatus and sie (RISC-V privileged specification, the sstatus and sie registers).
 const SSTATUS_SPIE: u64 = 1 << 5;
 const SSTATUS_UXL_64: u64 = 2 << 32;
+/// SIE, UBE, SPP, VS and FS.
+const SSTATUS_MUST_BE_0: u64 = 1 << 1 | 1 << 6 | 1 << 8 | 3 << 9 | 3 << 13;
 const SIE_STIE: u64 = 1 << 5;
+
+/// The sstatus that tasks run with, built from zero, so no bit comes from the firmware. UXL 2: user
+/// mode runs 64-bit. SPIE set, which sret copies into SIE (user mode takes S-mode interrupts either
+/// way). Every other writable bit clear: SPP, so sret enters user mode; SIE, so the rest of __restore
+/// runs with S-mode interrupts off; UBE, so user mode accesses data little-endian; FS and VS off,
+/// since the trap path saves no such registers, so a task that uses them gets an illegal instruction
+/// trap; SUM, MXR, SPELP and SDT.
+const USER_SSTATUS: u64 = SSTATUS_UXL_64 | SSTATUS_SPIE;
+// The premise of kernel::boot, specs.isolation.UserMode, which no proof checks here.
+const _: () = assert!(USER_SSTATUS & SSTATUS_MUST_BE_0 == 0 && USER_SSTATUS >> 32 & 3 == 2);
 
 unsafe extern "C" {
     safe static stext: u8;
@@ -54,7 +66,6 @@ unsafe extern "C" {
     fn __restore();
     fn __trampoline_end();
     fn __trap_entry();
-    fn __kernel_trap();
 }
 
 fn addr(symbol: &u8) -> u64 {
@@ -126,8 +137,6 @@ extern "C" fn rust_main() -> ! {
     // and trap_return computes __restore's address from __alltraps.
     assert!(code(__alltraps) == addr(&strampoline), "__alltraps is not at the trampoline's start");
     assert!(code(__trampoline_end) - addr(&strampoline) <= PAGE_SIZE, "the trampoline is longer than a page");
-    // __alltraps points stvec four bytes after the trap entry, and stvec takes multiples of four.
-    assert!(code(__trap_entry) % 4 == 0 && code(__kernel_trap) == code(__trap_entry) + 4, "the trap entries are misplaced");
     platform().frames_start = addr(&ekernel);
     let machine = Machine {
         stext: addr(&stext),
@@ -142,13 +151,7 @@ extern "C" fn rust_main() -> ! {
         strampoline: addr(&strampoline),
         kernel_stack_top: addr(&boot_stack_top),
         trap_handler: code(__trap_entry),
-        // Built from zero, so no bit comes from the firmware. UXL 2: user mode runs 64-bit. SPIE
-        // set, which sret copies into SIE (user mode takes S-mode interrupts either way). Every
-        // other writable bit clear: SPP, so sret enters user mode; SIE, so the rest of __restore
-        // runs with S-mode interrupts off; UBE, so user mode accesses data little-endian; FS and
-        // VS off, since the trap path saves no such registers, so a task that uses them gets an
-        // illegal instruction trap; SUM, MXR, SPELP and SDT.
-        user_sstatus: SSTATUS_UXL_64 | SSTATUS_SPIE,
+        user_sstatus: USER_SSTATUS,
     };
     let next = k::boot(kernel(), platform(), machine);
     let satp = k::kernel_satp(kernel());
@@ -223,8 +226,8 @@ fn trap_return(satp: u64) -> ! {
     let restore = code(__restore) - code(__alltraps) + TRAMPOLINE;
     // SAFETY: __restore is mapped at the same address in the kernel's and every live task's address
     // space, and the task that run resumes is live (Resumable; specs.isolation.Inv: KernelMap and
-    // Home, TRUST.md A2). a0 to a2 are what its theorem asks for (specs.trampoline.Enters). It
-    // points stvec at the trampoline itself. fence.i makes the loaded user code visible to
+    // Home, TRUST.md A2). a0 to a2 are what its theorem asks for (specs.trampoline.Enters).
+    // __restore points stvec at the trampoline itself. fence.i makes the loaded user code visible to
     // instruction fetch.
     unsafe {
         asm!(

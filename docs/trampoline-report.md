@@ -37,7 +37,7 @@ TrapContext 页另有四个字段，其中 `sstatus` 由 `__alltraps` 重写，�
 
 ## `stvec`
 
-写 `stvec` 的两条指令都在表里：`__restore` 的第一条把它指向跳板，`__alltraps` 的倒数第二条把它指向 `__kernel_trap`。后者的地址是陷入入口 `__trap_entry` 加 4，`entry.S` 把两个入口放在一起，`rust_main` 和核对脚本都检查这一点。这样不需要给 TrapContext 加字段，HAL 合约没有改。`trap_handler` 的序言不再落在 `stvec` 指向跳板的窗口里。
+写 `stvec` 的两条指令都在表里：`__restore` 的第一条把它指向跳板，`__alltraps` 的倒数第二条把它指向 `__kernel_trap`。后者的地址是陷入入口 `__trap_entry` 加 4，`entry.S` 把两个入口放在一起，`linker.ld` 的断言和核对脚本都检查这一点。这样不需要给 TrapContext 加字段，HAL 合约没有改。`trap_handler` 的序言不再落在 `stvec` 指向跳板的窗口里。
 
 ## 错误的表和状态
 
