@@ -16,7 +16,9 @@ use crate::syscall::{self, Request, FAIL};
 use crate::trap::{Cause, TrapContext};
 
 ghost { from Rattle.kernel.specs use AtTrap, Effect, Handled, Picked, Reapable, LiveUnlessExited, Swept, Resumable, Procs, Settled, Admitted };
-ghost { from Rattle.kernel.specs.Account use NoLeak, Accounted };
+ghost { from Rattle.kernel.specs.Account use NoLeak };
+ghost { from Rattle.kernel.specs.Perform use AppAt, Named, NoApp, UserString, saved_reg, Runs, Others, Performed, Answered };
+ghost { from Rattle.kernel.specs.Process use Planted };
 ghost { from Rattle.kernel.specs.Paging use Same };
 ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, Starts, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
@@ -122,8 +124,12 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures { Resumable k.new.sched result }
     ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None }
     ensures entry { Initial (H-Hal.mem h.new) k.new × Entry (H-Hal.mem h.new) k.new }
-    ensures procs { Procs k.new × k.new.request ≡ types.Nothing }
+    ensures procs { Procs k.new × k.new.request ≡ types.Nothing × Planted k.old.family k.new.family }
     ensures frames { NoLeak (H-Hal.mem h.new) k.new }
+    ensures program {
+        (t : TaskState) → get_elem? k.new.tasks 0 ≡ Some t →
+            (d : List ℕ) × AppAt H-Hal.apps types.kernel-INITPROC d × Runs (H-Hal.mem h.new) t d m.user_sstatus
+    }
 {
     Message::new().text(b"[kernel] Hello, world!").send(h);
     k.machine = m;
@@ -167,7 +173,10 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: 
     ensures start {
         result ≡ true → (t : TaskState) → get_elem? k.new.tasks i ≡ Some t →
             Saved (Is sstatus) (H-Hal.mem h.new) k.new.kernel_root k.new.machine.kernel_stack_top k.new.machine.trap_handler t.trap_frame
-            × Starts (H-Hal.mem h.new) t.trap_frame (specs.elf.le data.now 24 8) t.heap_bottom
+            × Runs (H-Hal.mem h.new) t data.now sstatus
+    }
+    ensures tasks {
+        (result ≡ true → (t : TaskState) × k.new.tasks ≡ set k.old.tasks i t) × (result ≡ false → k.new.tasks ≡ k.old.tasks)
     }
 {
     let Some(image) = loader::load(h, &mut k.frames, data, &k.machine) else {
@@ -223,8 +232,11 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> boo
             get_elem? k.new.tasks j ≡ Some u × Untouched (H-Hal.mem h.old) k.old.frames (H-Hal.mem h.new) u.root
     }
     ensures start {
-        result ≡ true → (t : TaskState) → get_elem? k.new.tasks i ≡ Some t →
-            Starts (H-Hal.mem h.new) t.trap_frame (specs.elf.le data.now 24 8) t.heap_bottom
+        result ≡ true → (t t' : TaskState) → get_elem? k.old.tasks i ≡ Some t → get_elem? k.new.tasks i ≡ Some t' →
+            Runs (H-Hal.mem h.new) t' data.now (H-Hal.mem h.old (t.trap_frame * 4096 + 256))
+    }
+    ensures tasks {
+        (result ≡ true → (t : TaskState) × k.new.tasks ≡ set k.old.tasks i t) × (result ≡ false → k.new.tasks ≡ k.old.tasks)
     }
 {
     let old = k.tasks[i];
@@ -352,7 +364,15 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
         × (k.old.request ≢ types.Nothing → AtTrap k.old.sched) × NoLeak (H-Hal.mem h.old) k.old
     }
     ensures { Resumable k.new.sched next }
-    ensures memory { k.old.request ≡ types.Nothing → H-Hal.mem h.new ≡ H-Hal.mem h.old }
+    ensures memory { k.old.request ≡ types.Nothing → H-Hal.mem h.new ≡ H-Hal.mem h.old × k.new.family ≡ k.old.family }
+    ensures done {
+        k.old.request ≢ types.Nothing → Answered H-Hal.apps k.old.request (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new
+    }
+    ensures others {
+        (j : ℕ) (u : TaskState) → (k.old.request ≡ types.Nothing ⊎ j ≢ k.old.sched.current) → k.old.sched.reaping ≢ Some j →
+        Live k.old.sched.live j → get_elem? k.old.tasks j ≡ Some u →
+            get_elem? k.new.tasks j ≡ Some u × Untouched (H-Hal.mem h.old) k.old.frames (H-Hal.mem h.new) u.root
+    }
     ensures entry { Entry (H-Hal.mem h.new) k.new }
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ H-Hal.lent h.old
@@ -380,6 +400,10 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures isolated { Inv (H-Hal.mem h.new) k.new }
     ensures entry { Entry (H-Hal.mem h.new) k.new }
     ensures frames { NoLeak (H-Hal.mem h.old) k.old → NoLeak (H-Hal.mem h.new) k.new }
+    ensures others {
+        (j : ℕ) → k.old.sched.reaping ≢ Some j → get_elem? k.new.tasks j ≡ get_elem? k.old.tasks j
+    }
+    ensures idle { k.old.sched.reaping ≡ None → k.new ≡ k.old }
     ensures rest {
         specs.Reaped k.old.sched k.new.sched × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
         × k.new.kernel_root ≡ k.old.kernel_root × k.new.machine ≡ k.old.machine
@@ -396,6 +420,9 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
 
 /// Carries out what the current process asked for, and returns its answer.
 fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
+    ensures done {
+        request ≢ types.Nothing → Performed H-Hal.apps request (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result
+    }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
@@ -415,6 +442,13 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
 fn named<H: Hal>(k: &Kernel, h: &mut H) -> Option<&'static [u8]>
     requires { Settled (H-Hal.mem h.old) k.now × H-Hal.lent h.old ≡ None }
     ensures { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None }
+    ensures named {
+        (t : TaskState) → get_elem? k.now.tasks k.now.sched.current ≡ Some t →
+            elim result [
+              | Some d ↦ Named H-Hal.apps (H-Hal.mem h.old) t d.now
+              | None ↦ (s : List ℕ) → length s < 64 → UserString (H-Hal.mem h.old) t.root (saved_reg (H-Hal.mem h.old) t.trap_frame 10) s →
+                  NoApp H-Hal.apps s ]
+    }
 {
     let task = k.tasks[k.sched.current];
     let va = h.read_u64(task.trap_frame * PAGE_SIZE + 80);
@@ -426,6 +460,7 @@ fn named<H: Hal>(k: &Kernel, h: &mut H) -> Option<&'static [u8]>
 /// fork: adds a child whose space is a copy of the current process's, and returns its pid. The child
 /// resumes where its parent does, with 0 in a0.
 fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
+    ensures done { Performed H-Hal.apps types.Fork (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
@@ -449,6 +484,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
 
 /// spawn: adds a child that starts the image that the current process names, and returns its pid.
 fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
+    ensures done { Performed H-Hal.apps types.Spawn (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
@@ -473,6 +509,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
 /// exec: the current process starts the image that it names, in a space of its own. Returns 0, the a0
 /// that the image starts with.
 fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
+    ensures done { Performed H-Hal.apps types.Exec (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {

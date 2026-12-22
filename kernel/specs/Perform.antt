@@ -1,0 +1,102 @@
+-- What fork, exec and spawn do. The trap only leaves the request (`Asked`, Syscall.antt); `reap` carries it
+-- out and `Performed` says what came of it, from the memory mo and the kernel object ko, as the trap left
+-- them, to mn and kn, with the answer r that `reap` then writes to the current process's a0. A call
+-- either does all of what it is for, or is `Refused` and changes nothing.
+--
+-- The arguments are the registers in the current process's TrapContext page, which the trap leaves as the
+-- process had them, with sepc past the ecall. So a child of fork, whose page is a copy but for a0,
+-- resumes where its parent does.
+
+from RattleGenerated.Prelude use List, None, Option, Some, length, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, set
+from Rattle.kernel.types use kernel-Kernel, kernel-Task, sched-Sched, syscall-Request, Fork, Exec, Spawn, Ready
+from Rattle.kernel.specs.Paging use entry, byte, store
+from Rattle.kernel.specs.Space use UserAt
+from Rattle.kernel.specs.Isolation use Live, Untouched, Starts
+from Rattle.kernel.specs.Copy use Twin
+from Rattle.kernel.specs.Elf use Image, le
+from Rattle.kernel.specs.Process use Added
+
+-- The applications that the glue links in (Hal.apps): for each its name, then its ELF image. d is the
+-- image of the first one that is called `name`; or there is none.
+abbrev pub AppAt : List (List ℕ) → List ℕ → List ℕ → Type 0
+AppAt apps name d = (i : ℕ) × (get_elem? apps (2 * i) ≡ Some name) × (get_elem? apps (2 * i + 1) ≡ Some d)
+  × ((j : ℕ) → j < i → get_elem? apps (2 * j) ≢ Some name)
+
+abbrev pub NoApp : List (List ℕ) → List ℕ → Type 0
+NoApp apps name = (j : ℕ) → 2 * j + 1 < length apps → get_elem? apps (2 * j) ≢ Some name
+
+-- User mode can read the byte x at address va.
+abbrev pub Reads : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+Reads m r va x = (pa : ℕ) × UserAt m r va 1 pa × (byte m pa ≡ x)
+
+-- The string s, without a 0 in it, stands at user address va, with a 0 after it.
+abbrev pub UserString : (ℕ → ℕ) → ℕ → ℕ → List ℕ → Type 0
+UserString m r va s =
+  ((j c : ℕ) → get_elem? s j ≡ Some c → (c ≢ 0) × Reads m r (va + j) c) × Reads m r (va + length s) 0
+
+-- Register j of the task whose TrapContext page is the frame f.
+abbrev pub saved_reg : (ℕ → ℕ) → ℕ → ℕ → ℕ
+saved_reg m f j = m (f * 4096 + 8 * j)
+
+-- The current task asked for the image d: its a0 is the address of its name.
+abbrev pub Named : List (List ℕ) → (ℕ → ℕ) → kernel-Task → List ℕ → Type 0
+Named apps m t d = (s : List ℕ) × UserString m t.root (saved_reg m t.trap_frame 10) s × (length s < 64) × AppAt apps s d
+
+-- The task t is about to start the program d, with the sstatus v: the image is in its memory, its
+-- registers are the program's (x2 the stack's top, the others 0), and its heap is empty.
+abbrev pub Runs : (ℕ → ℕ) → kernel-Task → List ℕ → ℕ → Type 0
+Runs m t d v =
+  Image m t.root d t.heap_bottom × Starts m t.trap_frame (le d 24 8) t.heap_bottom × (t.brk ≡ t.heap_bottom)
+  × (m (t.trap_frame * 4096 + 256) ≡ v)
+
+-- Every live task but the current one keeps its entry, its translations and its memory.
+abbrev pub Others : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → Type 0
+Others mo ko mn kn = (j : ℕ) (u : kernel-Task) → j ≢ ko.sched.current → Live ko.sched.live j → get_elem? ko.tasks j ≡ Some u →
+  (get_elem? kn.tasks j ≡ Some u) × Untouched mo ko.frames mn u.root
+
+-- The current process gets -1, and nothing else changes: not the process table, nor any task, nor any
+-- byte of a live task's memory. That no frame is lost is NoLeak's part (Account.antt).
+abbrev pub Refused : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
+Refused mo ko mn kn t r =
+  (r ≡ 18446744073709551615) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ ko.tasks)
+  × Untouched mo ko.frames mn t.root
+
+-- A new process in the free entry i, whose task is t'. The answer is its pid, and its parent is the
+-- current process, whose task t is untouched.
+abbrev pub Newborn : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → kernel-Task → ℕ → Type 0
+Newborn mo ko mn kn t i t' r =
+  Added ko.family kn.family ko.sched.current i × (r ≡ ko.family.next_pid)
+  × (kn.sched.status ≡ set ko.sched.status i Ready) × (kn.sched.current ≡ ko.sched.current)
+  × (kn.tasks ≡ set ko.tasks i t') × Untouched mo ko.frames mn t.root
+
+-- fork: the child has a copy of its parent's user memory, the same heap, and the same registers but a0,
+-- which is 0.
+abbrev pub Forks : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
+Forks mo ko mn kn t r = (i : ℕ) × (t' : kernel-Task) × Newborn mo ko mn kn t i t' r
+  × (t'.heap_bottom ≡ t.heap_bottom) × (t'.brk ≡ t.brk) × Twin mo t.root mn t'.root (2 ^ 26)
+  × ((j : ℕ) → j < 512 → j ≢ 10 → entry mn t'.trap_frame j ≡ entry mo t.trap_frame j) × (entry mn t'.trap_frame 10 ≡ 0)
+
+-- spawn: the child starts the program that its parent named, with its parent's sstatus.
+abbrev pub Spawns : List (List ℕ) → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
+Spawns apps mo ko mn kn t r = (i : ℕ) × (t' : kernel-Task) × (d : List ℕ) × Newborn mo ko mn kn t i t' r
+  × Named apps mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256))
+
+-- exec: the process stays the same one, and starts the program that it named, with the sstatus it had.
+abbrev pub Execs : List (List ℕ) → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
+Execs apps mo ko mn kn t r = (t' : kernel-Task) × (d : List ℕ)
+  × (r ≡ 0) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ set ko.tasks ko.sched.current t')
+  × Named apps mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256))
+
+abbrev pub Performed : List (List ℕ) → syscall-Request → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → ℕ → Type 0
+Performed apps q mo ko mn kn r =
+  Others mo ko mn kn
+  × ((t : kernel-Task) → get_elem? ko.tasks ko.sched.current ≡ Some t →
+       (q ≡ Fork → Forks mo ko mn kn t r ⊎ Refused mo ko mn kn t r)
+       × (q ≡ Exec → Execs apps mo ko mn kn t r ⊎ Refused mo ko mn kn t r)
+       × (q ≡ Spawn → Spawns apps mo ko mn kn t r ⊎ Refused mo ko mn kn t r))
+
+-- What reap makes of a request: it is performed once, and then the answer goes into a0 of the current task.
+abbrev pub Answered : List (List ℕ) → syscall-Request → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → Type 0
+Answered apps q mo ko mn kn = (m : ℕ → ℕ) × (r : ℕ) × (t : kernel-Task) × Performed apps q mo ko m kn r
+  × (get_elem? kn.tasks kn.sched.current ≡ Some t) × (mn ≡ store m (t.trap_frame * 4096 + 80) r)
