@@ -47,7 +47,7 @@ kernel/src/syscall.rt	s/    status(space::write_user(h, task.root, ts, \&bytes))
 kernel/src/loader.rt	s/space::floor(TRAMPOLINE), R + W)/space::floor(TRAMPOLINE), R + W + U)/;s/if perm != R + W {/if perm != R + W + U {/	loader-fill-returns-clause-trap	the TrapContext page is mapped for user mode
 kernel/src/kernel.rt	s/^            arm_timer(h);/            arm_timer(h);\n            h.write_u64(k.tasks[current].trap_frame * PAGE_SIZE, 0);/	kernel-trap-write_u64-requires	the trap writes the lent TrapContext page through the HAL
 kernel/src/kernel.rt	s/dispatch(h, &mut k.frames, &mut k.tasks\[current\], ctx)/dispatch(h, \&mut k.frames, \&mut k.tasks[(current + 1) % 32], ctx)/	kernel-trap-dispatch-outcome-requires	a system call works on another task's space
-kernel/src/kernel.rt	s/h.trap_context(image.trap_frame \* PAGE_SIZE)/h.trap_context(k.tasks[0].trap_frame * PAGE_SIZE)/	kernel-load_task-returns-clause-isolated	loading a task writes another task's TrapContext page
+kernel/src/kernel.rt	s/h.trap_context(image.trap_frame \* PAGE_SIZE)/h.trap_context((image.trap_frame + 1) * PAGE_SIZE)/	kernel-enter-returns-clause-only	a new task's context goes to another frame's page
 kernel/src/kernel.rt	s/load_task(k, h, i);/load_task(k, h, 0);/	kernel-boot-load_task-requires	every application is loaded into slot 0
 kernel/src/kernel.rt	s/destroy(h, &mut k.frames, k.tasks\[task\].root)/destroy(h, \&mut k.frames, k.tasks[k.sched.current].root)/	kernel-reap-returns-clause-isolated	reap frees the space of the task that runs next
 kernel/src/loader.rt	/if stack_top > USER_END {/,+2d	loader-fill-returns-clause-nouser	the user stack is not kept below the end of user memory
@@ -78,17 +78,17 @@ kernel/src/loader.rt	s/    while done < segment.filesz {/    while done + 1 < se
 kernel/src/loader.rt	s/let end = space::ceil(segment.vaddr + segment.memsz);/let end = space::ceil(segment.vaddr + segment.filesz);/	loader-map_segment-returns-clause-loaded	the zeroed tail of a segment is not mapped
 kernel/src/space.rt	s/let Some(pa) = user_pa(h, root, va + i as u64, W) else {/let Some(pa) = user_pa(h, root, va, W) else {/;s/h.write_u8(pa, bytes\[i\]);/h.write_u8(pa + i as u64, bytes[i]);/	space-write_user-loop-i-preserved	a user write runs on from the first page's frame into the next page
 kernel/src/space.rt	s/user_pa(h, root, va + i as u64, W)/user_pa(h, root, va + i as u64, if i == 0 { W } else { R })/	space-write_user-write_u8-requires	a user write checks W on its first page only
-kernel/src/kernel.rt	s/        sstatus: k.machine.user_sstatus,/        sstatus: k.machine.user_sstatus | 256,/	kernel-load_task-returns-clause-initial	load_task sets SPP, so the first sret stays in S-mode
-kernel/src/kernel.rt	s/        kernel_sp: k.machine.kernel_stack_top,/        kernel_sp: k.machine.kernel_stack_top - 16,/	kernel-load_task-returns-clause-initial	load_task gives a task the wrong kernel stack
-kernel/src/kernel.rt	s/        kernel_satp,$/        kernel_satp: 0,/	kernel-load_task-returns-clause-initial	load_task gives a task no kernel address space
+kernel/src/kernel.rt	s/enter(h, &image, k.machine.user_sstatus,/enter(h, \&image, k.machine.user_sstatus | 256,/	kernel-load_task-returns-clause-initial	load_task sets SPP, so the first sret stays in S-mode
+kernel/src/kernel.rt	s/        kernel_sp: m.kernel_stack_top,/        kernel_sp: m.kernel_stack_top - 16,/	kernel-enter-returns-clause-saved	a new task gets the wrong kernel stack
+kernel/src/kernel.rt	s/        kernel_satp,$/        kernel_satp: 0,/	kernel-enter-returns-clause-saved	a new task gets no kernel address space
 kernel/src/kernel.rt	s/        k.tasks\[task\] = NO_TASK;/        k.tasks[task] = NO_TASK;\n        h.write_u64(k.tasks[k.sched.current].trap_frame * PAGE_SIZE + 256, 256);/	kernel-reap-returns-clause-memory	reap writes the next task's TrapContext page
-kernel/src/kernel.rt	s/    let kernel_satp = page_table::token(k.kernel_root);/    if i > 0 { h.write_u64(k.tasks[0].trap_frame * PAGE_SIZE + 280, 0); }\n    let kernel_satp = page_table::token(k.kernel_root);/	kernel-load_task-returns-clause-initial	loading a task overwrites task 0's kernel stack field
+kernel/src/kernel.rt	s/^    enter(h, &image, k.machine.user_sstatus,/    if i > 0 { h.write_u64(k.tasks[0].trap_frame * PAGE_SIZE + 280, 0); }\n&/	kernel-load_task-returns-clause-initial	loading a task overwrites task 0's kernel stack field
 kernel/src/kernel.rt	s/    page_table::token(k.tasks\[task\].root)/    page_table::token(k.tasks[0].root)/	kernel-satp-returns	satp names task 0's space
 kernel/src/kernel.rt	s/    k.tasks\[k.sched.current\].trap_frame \* PAGE_SIZE/    k.tasks[0].trap_frame * PAGE_SIZE/	kernel-current_trap_frame-returns	current_trap_frame names task 0's page
 kernel/src/kernel.rt	s/    page_table::token(k.kernel_root)$/    page_table::token(k.kernel_root + 1)/	kernel-kernel_satp-returns	kernel_satp names the wrong root
 kernel/src/space.rt	s/    let frame = floor(m.strampoline);/    let frame = floor(m.strampoline) + 1;/	space-map_trampoline-returns-clause-trampoline	the trampoline page maps the wrong frame
 kernel/src/space.rt	s/crate::config::MEMORY_END, R + W)/crate::config::MEMORY_END, R)/	space-kernel_space-returns-clause-mapped	the frames are mapped read-only in the kernel's space
-kernel/src/kernel.rt	/    ctx.x\[2\] = image.stack_top;/d	kernel-load_task-returns-clause-start	a task starts with no stack pointer
+kernel/src/kernel.rt	/    ctx.x\[2\] = image.stack_top;/d	kernel-enter-returns-clause-starts	a task starts with no stack pointer
 kernel/src/kernel.rt	s/            arm_timer(h);$/            arm_timer(h);\n            ctx.sepc += 4;/	kernel-trap-returns-clause-resume	a timer interrupt skips an instruction
 kernel/src/kernel.rt	s/        k.tasks\[task\] = NO_TASK;/        k.tasks[task] = NO_TASK;\n        k.machine.ekernel = 0;/	kernel-reap-returns-clause-isolated	reap forgets where the kernel image ends
 kernel/src/space.rt	s/m.sbss_with_stack, m.ebss, R + W)/m.sbss_with_stack, m.ebss, R)/	space-kernel_space-returns-clause-mapped	the kernel stack is mapped read-only in the kernel's space
@@ -113,3 +113,16 @@ kernel/src/kernel.rt	s/^    let current = k.sched.current;$/    let current = k.
 kernel/src/sched.rt	s/^    match pick(\&s.status, current) {/    let choice = if let Outcome::Yield = outcome { Some(current) } else { pick(\&s.status, current) };\n    match choice {/	sched-switch-returns	yield picks the current task while others are ready
 kernel/src/sched.rt	s/^    match pick(\&s.status, current) {/    let first = pick(\&s.status, current);\n    let mut choice = first;\n    if let (Outcome::Yield, Some(n)) = (outcome, first) {\n        if let Some(m) = pick(\&s.status, n) {\n            if m != current {\n                choice = Some(m);\n            }\n        }\n    }\n    match choice {/	sched-switch-returns	yield passes over the first ready task for a later one
 kernel/src/sched.rt	s/^    match pick(\&s.status, current) {/    let from = if let Outcome::Exit = outcome { (current + 1) % 32 } else { current };\n    match pick(\&s.status, from) {/	sched-switch-returns	after an exit the scan starts one task too late
+kernel/src/space.rt	s/h.read_u64(src \* 4096 + i \* 8)/h.read_u64(src * 4096)/	space-copy_page-loop-i-preserved	a page copy repeats the first u64
+kernel/src/space.rt	s/^            copy_page(h, from, to);//	space-copy_user-loop-vpn-preserved	the copy of a space has empty pages
+kernel/src/space.rt	s/map_fresh(h, frames, dst, vpn, vpn + 1, perm)/map_fresh(h, frames, dst, vpn, vpn + 1, R + W + U)/	space-copy_user-loop-vpn-preserved	the copy of a space makes every page writable
+kernel/src/page_table.rt	s|(vpn / 262144 + 1) \* 262144|(vpn / 262144 + 2) * 262144|	page_table-skip-returns-else-down_of-clause-next	the copy of a space skips mapped pages
+kernel/src/process.rt	s/^    f.next_pid = pid + 1;/    f.next_pid = pid;/	process-add-returns-clause-added	two processes get the same pid
+kernel/src/process.rt	s/^    f.parent\[i\] = parent;/    f.parent[i] = 0;/	process-add-returns-clause-added	a child is given to the initial process
+kernel/src/process.rt	s/^    disown(f, me);//	process-leave-returns-clause-left	a process that exits keeps its children
+kernel/src/process.rt	s/let mut j: usize = 1;/let mut j: usize = 0;/	process-look-loop-j-init	the initial process waits for itself
+kernel/src/process.rt	s/Life::Zombie => return Waited::Done(j),/Life::Zombie => found = Waited::Busy,/	process-look-loop-j-preserved	a zombie is reported as running
+kernel/src/process.rt	s/^    f.life\[j\] = Life::Free;/    f.life[j] = Life::Alive;/	process-collect-returns-clause-collected	a process that was waited for lives again
+kernel/src/kernel.rt	s/destroy(h, &mut k.frames, old.root)/destroy(h, \&mut k.frames, image.root)/	kernel-replace_task-returns-clause-isolated	exec frees the new space
+kernel/src/kernel.rt	s/enter(h, &image, sstatus, k.kernel_root/enter(h, \&image, 0, k.kernel_root/	kernel-replace_task-returns-clause-entry	exec forgets the sstatus of user mode
+kernel/src/kernel.rt	/^pub fn replace_task/,/^}/s/^        return false;/        k.tasks[i] = NO_TASK;\n        return false;/	kernel-replace_task-returns-else-load-clause-others	an exec that fails loses the old space
