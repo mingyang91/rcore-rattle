@@ -15,7 +15,8 @@ use crate::space;
 use crate::syscall::{self, Request, FAIL};
 use crate::trap::{Cause, TrapContext};
 
-ghost { from Rattle.kernel.specs use AtTrap, Effect, Handled, Picked, Reapable, LiveUnlessExited, Swept, Resumable, Procs, Settled, Admitted };
+ghost { from Rattle.kernel.specs use AtTrap, Effect, Handled, Picked, Reapable, LiveUnlessExited, Swept, Resumable, Procs, Settled };
+ghost { from Rattle.kernel.specs.Stride use Admitted, Reaped };
 ghost { from Rattle.kernel.specs.Account use NoLeak, Breaks };
 ghost { from Rattle.kernel.specs.Perform use AppAt, Named, Unnamed, Runs, Performed, Answered };
 ghost { from Rattle.kernel.specs.Elf use LoadFails };
@@ -134,6 +135,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing × Planted k.old.family k.new.family }
     ensures frames { NoLeak (H-Hal.mem h.new) k.new }
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
+    ensures pace { get_elem? k.new.sched.prio 0 ≡ Some 16 × get_elem? k.new.sched.pass 0 ≡ Some k.new.sched.floor }
     ensures timer { (glue : H) × H-Hal.timer h.new ≡ H-Hal.clock glue + 100000 }
     ensures pool {
         2 ^ 31 ≤ m.ekernel → m.ekernel + 4096 ≤ 557056 * 4096 →
@@ -290,7 +292,8 @@ fn exit_code(cause: Cause, a0: u64) -> u32
 /// names the task to run next. An exited task's memory is freed by `reap`, after this returns, and
 /// `reap` carries out what fork, exec and spawn ask.
 /// A timer interrupt sets the timer one time slice, 100000 ticks or 10 ms, ahead of the clock, and no other
-/// trap touches it, so no process can put off the next one.
+/// trap touches it, so no process can put off the next one. A yield or an exit does not set it either: the
+/// task that runs next gets what is left of the slice, and is charged a whole stride all the same.
 /// The HAL's `lent` frame is that page, so no access through the HAL reaches it while `ctx` lives.
 /// The glue gives the invariant and the lent frame (TRUST.md A3), and relies on `ctx`'s kernel fields.
 pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cause, stval: u64) -> Next
@@ -425,7 +428,8 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     }
     ensures { Resumable k.new.sched next }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
-    ensures memory { k.old.request ≡ types.Nothing → H-Hal.mem h.new ≡ H-Hal.mem h.old × k.new.family ≡ k.old.family }
+    ensures memory { k.old.request ≡ types.Nothing → H-Hal.mem h.new ≡ H-Hal.mem h.old × k.new.family ≡ k.old.family
+        × Reaped k.old.sched k.new.sched }
     ensures done {
         k.old.request ≢ types.Nothing → Answered H-Hal.apps k.old.request (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new
     }
@@ -470,7 +474,7 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
     }
     ensures idle { k.old.sched.reaping ≡ None → k.new ≡ k.old }
     ensures rest {
-        specs.Reaped k.old.sched k.new.sched × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
+        Reaped k.old.sched k.new.sched × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
         × k.new.kernel_root ≡ k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
     ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
