@@ -48,7 +48,7 @@ pub use Rattle.kernel.specs.Trampoline as trampoline
 pub mod Mistakes
 pub use Rattle.kernel.specs.Mistakes as mistakes
 
-from Rattle.kernel.specs.Isolation use Inv, Entry
+from Rattle.kernel.specs.Isolation use Inv, Entry, Live
 from Rattle.kernel.specs.Process use Tree, Reclaimed
 from Rattle.kernel.specs.Account use NoLeak
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
@@ -182,6 +182,15 @@ status_cases Ready = inl refl
 status_cases Running = inr (inl refl)
 status_cases Exited = inr (inr refl)
 
+pub exited_or_not : (st : List sched-Status) (i : ℕ) → (get_elem? st i ≡ Some Exited) ⊎ (get_elem? st i ≢ Some Exited)
+exited_or_not st i = go (get_elem? st i) refl
+  where
+    go : (o : Option sched-Status) → get_elem? st i ≡ o → (get_elem? st i ≡ Some Exited) ⊎ (get_elem? st i ≢ Some Exited)
+    go None e = inr (λ x. absurd (grind (x, e)))
+    go (Some s) e = elim (status_cases s) [
+      | inl a ↦ inr (λ x. absurd (grind (x, e, a)))
+      | inr r ↦ elim r [ | inl b ↦ inr (λ x. absurd (grind (x, e, b))) | inr c ↦ inl (grind (e, c)) ] ]
+
 -- sched: a task that is neither ready nor running has exited.
 pub exited_unless : (st : List sched-Status) (i : ℕ) → i < length st →
     get_elem? st i ≢ Some Ready → get_elem? st i ≢ Some Running → get_elem? st i ≡ Some Exited
@@ -289,3 +298,11 @@ idle_admitted s s' i idle ad bs bl =
         | inl e ↦ absurd (grind (e, x, si))
         | inr o ↦ grind (ad.3, idle.3 j lt (grind (x, st j o)) (grind (l, lv j o))) ] )
   , si )
+
+-- Between two traps, an entry without a process has no memory.
+pub dead_entry : (k : kernel-Kernel) (i : ℕ) {m : ℕ → ℕ} → Settled m k → i < 64 → get_elem? k.family.life i ≡ Some Free → Live k.sched.live i → ⊥
+dead_entry k i st lt free live =
+  let gone : get_elem? k.sched.status i ≡ Some Exited = elim (exited_or_not k.sched.status i) [
+    | inl e ↦ e
+    | inr n ↦ absurd (grind ((st.3.1 i lt).1 n, free)) ] in
+  absurd (grind (st.0.5 i lt gone live, st.0.4))

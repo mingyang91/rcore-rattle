@@ -5,7 +5,7 @@
 -- It stands beside `Inv` and not in it: `Inv` is what the trampoline's theorems carry over a run in user
 -- mode (Trampoline.antt). Such a run writes only data frames of the task, which `accounted_data` covers.
 
-from RattleGenerated.Prelude use Bool, List, None, Some, false, length, true, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Some, false, length, true, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌
 from native.List use get_elem?, set
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, at_bound, at_set, at_set_other, at_set_same
 from std.Logic use inl, inr
@@ -14,7 +14,7 @@ from Rattle.kernel.types use frame-Frames, kernel-Task, kernel-Kernel, hal-Machi
 from Rattle.kernel.specs.Paging use taken, IsTable, Unread
 from Rattle.kernel.specs.Space use
     Owned, Step, Fresh, FreedOwned, DataWrites, bool_split, pool_back, kept_by, good_kept, local_data, lent_none
-from Rattle.kernel.specs.Isolation use Isolated, Live, Home, fresh_unread
+from Rattle.kernel.specs.Isolation use Isolated, Live, Home, fresh_unread, iso_admit, iso_swap, iso_fresh, fresh_newcomer
 
 abbrev pub Accounted : (ℕ → ℕ) → frame-Frames → ℕ → List Bool → List kernel-Task → Type 0
 Accounted m fr kr live tasks = (f : ℕ) → taken fr f ≡ true →
@@ -44,7 +44,7 @@ accounted_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er 
       | inl tab ↦ inl (((good_kept mo mn fo fn t.root kr iso.0 loc (iso.2 c t lc tc).1).1 f).1 tab)
       | inr w ↦ elim (same_or_not w.0 c) [
           | inl e ↦
-              let own : Owned mo fo t.root f = subst (λ y. Owned mo fo y.root f) (grind (w.3, tc, e)) w.4 in
+              let own : Owned mo fo t.root f = subst (λ (y : kernel-Task). Owned mo fo y.root f) (grind (w.3, tc, e)) w.4 in
               elim (loc.6.0 f own) [ | inl o ↦ inr (c, t', lc, tc', mine o) | inr lost ↦ absurd (grind (lost, held)) ]
           | inr ne ↦
               let un = kept_by mo mn fo fn t.root w.1.root (iso.2 w.0 w.1 w.2 w.3).0.0.0 loc
@@ -102,7 +102,7 @@ pub accounted_buried : (m : ℕ → ℕ) (fo fn : frame-Frames) (kr g : ℕ) (li
 accounted_buried m fo fn kr g live tasks t x tg freed all eb ec acc = λ f held. elim (acc f ((freed f).1 held)) [
   | inl tab ↦ inl tab
   | inr w ↦ elim (same_or_not w.0 g) [
-      | inl e ↦ absurd (grind (all f (subst (λ y. Owned m fo y.root f) (grind (w.3, tg, e)) w.4), held))
+      | inl e ↦ absurd (grind (all f (subst (λ (y : kernel-Task). Owned m fo y.root f) (grind (w.3, tg, e)) w.4), held))
       | inr ne ↦
           inr ( w.0, w.1, grind (at_set_other live g w.0 false ne, w.2), grind (at_set_other tasks g w.0 x ne, w.3)
               , elim w.4 [ | inl tab ↦ inl tab | inr d ↦ inr (d.0, d.1, d.2, pool_back fo fn f eb ec d.3) ] ) ] ]
@@ -122,5 +122,29 @@ accounted_swapped mo mn fo f1 fn kr mc i live tasks t t' iso li ti fr grown free
   | inl was ↦ elim (accounted_beside mo mn fo f1 kr mc live tasks f iso fr acc was) [
       | inl tab ↦ inl tab
       | inr w ↦ elim (same_or_not w.0 i) [
-          | inl e ↦ absurd (grind (all f (subst (λ y. Owned mn f1 y.root f) (grind (w.3, ti, e)) w.4), held))
+          | inl e ↦ absurd (grind (all f (subst (λ (y : kernel-Task). Owned mn f1 y.root f) (grind (w.3, ti, e)) w.4), held))
           | inr ne ↦ inr (w.0, w.1, w.2, grind (at_set_other tasks i w.0 t' ne, w.3), back w.1.root w.4) ] ] ]
+
+-- The same two, up to where the new task's TrapContext page is filled (Joined and Replaced, Isolation.antt).
+pub accounted_loaded : (m0 m1 m2 : ℕ → ℕ) (fo f1 : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool)
+    (tasks : List kernel-Task) (t' : kernel-Task) → i < length live → i < length tasks → (Live live i → ⊥) → Isolated m0 fo kr mc live tasks →
+    Fresh m0 fo m1 f1 → Home m1 f1 mc t' → ((f : ℕ) → Owned m1 f1 t'.root f → taken fo f ≡ false) →
+    ((f : ℕ) → taken fo f ≡ false → taken f1 f ≡ true → Owned m1 f1 t'.root f) → ((a : ℕ) → a / 4096 ≢ t'.trap_frame → m2 a ≡ m1 a) →
+    Accounted m0 fo kr live tasks → Accounted m2 f1 kr (set live i true) (set tasks i t')
+accounted_loaded m0 m1 m2 fo f1 kr mc i live tasks t' bl bt dead iso fr home only grown wrote acc =
+  accounted_page m1 m2 f1 kr mc i (set live i true) (set tasks i t') t' (iso_admit m0 m1 fo f1 kr mc i live tasks t' iso fr home only)
+    (at_set_same live i true bl) (at_set_same tasks i t' bt) wrote
+    (accounted_joined m0 m1 fo f1 kr mc i live tasks t' bl bt dead iso fr grown acc)
+
+pub accounted_replaced : (m0 m1 m2 : ℕ → ℕ) (fo f1 f2 : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool)
+    (tasks : List kernel-Task) (t t' : kernel-Task) → Isolated m0 fo kr mc live tasks → Live live i → get_elem? tasks i ≡ Some t →
+    Fresh m0 fo m1 f1 → Home m1 f1 mc t' → ((f : ℕ) → Owned m1 f1 t'.root f → taken fo f ≡ false) →
+    ((f : ℕ) → taken fo f ≡ false → taken f1 f ≡ true → Owned m1 f1 t'.root f) →
+    FreedOwned m1 f1 f2 t.root → ((f : ℕ) → Owned m1 f1 t.root f → taken f2 f ≡ false) → f2.base ≡ f1.base → f2.count ≡ f1.count →
+    ((a : ℕ) → a / 4096 ≢ t'.trap_frame → m2 a ≡ m1 a) → Accounted m0 fo kr live tasks → Accounted m2 f2 kr live (set tasks i t')
+accounted_replaced m0 m1 m2 fo f1 f2 kr mc i live tasks t t' iso li ti fr home only grown freed all eb ec wrote acc =
+  accounted_page m1 m2 f2 kr mc i live (set tasks i t') t'
+    (iso_swap m1 f1 f2 kr mc i live tasks t t' (iso_fresh m0 m1 fo f1 kr mc live tasks iso fr) li ti home
+      (fresh_newcomer m0 m1 fo f1 kr mc live tasks t'.root iso fr only) freed eb ec)
+    li (at_set_same tasks i t' (at_bound tasks i ti)) wrote
+    (accounted_swapped m0 m1 fo f1 f2 kr mc i live tasks t t' iso li ti fr grown freed all eb ec acc)
