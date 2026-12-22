@@ -32,7 +32,7 @@ from Rattle.kernel.crate.needs use
     loader-map_segment-returns-clause-high-goal, loader-fill-returns-clause-nouser-goal,
     space-write_user-user_pa-pa-requires-goal, space-write_user-returns-clause-wrote-goal,
     syscall-get_time-loop-i-preserved-goal, syscall-get_time-returns-clause-answer-goal, elf-le-loop-i-init-goal, elf-le-loop-i-preserved-goal, page_table-map-leaf_at-requires-goal, page_table-unmap-leaf_at-requires-goal,
-    kernel-trap-returns-clause-isolated-goal,
+    kernel-trap-returns-clause-isolated-goal, kernel-trap-returns-clause-still-goal,
     kernel-trap-returns-clause-entry-goal, space-identity-loop-vpn-preserved-goal,
     space-kernel_space-returns-clause-mapped-goal, loader-fill-returns-clause-trampoline-goal,
     kernel-trap-dispatch-outcome-requires-goal, kernel-trap-returns-clause-answer-goal, kernel-trap-returns-clause-others-goal,
@@ -115,7 +115,7 @@ from Rattle.kernel.specs.Account use
 from Rattle.kernel.specs use
     exited_unless, Effect, matched_added, matched_reclaimed, matched_stays, matched_left, at_trap_admitted, idle_admitted, dead_entry, Matched
 from Rattle.kernel.types use Alive, Zombie, Exited, Nothing, kernel-Task, process-Family, sched-Outcome, Exit, Yield, Resume
-from Rattle.kernel.specs.Isolation use home_lent, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, AllSaved, replaced, Replaced, joined, Joined, trap_write, live_set, untouched_trans, saved_copied, saved_unlive, fresh_untouched, fresh_unread, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
+from Rattle.kernel.specs.Isolation use home_lent, set_here, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, AllSaved, replaced, Replaced, joined, Joined, trap_write, live_set, untouched_trans, saved_copied, saved_unlive, fresh_untouched, fresh_unread, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
 from Rattle.kernel.specs.Paging use Same, Exhausted, octet, octet_first, octet_next, store_byte
 from native.List use length, get_elem?, length-set, get_or, get_elem?-eq-get_or, get_elem?-eq-none, length-replicate, length-take, take
 from Rattle.kernel.specs.Elf use le_zero, le_step, segment_same, segment_fields, bytes_kept, stack_kept, image_kept, Stack, seg_perm
@@ -788,7 +788,8 @@ loader-fill-returns-clause-nouser gen known hk top tf _ =
         (grind (known.floor-2.ensures.value, known.if-stack_top-gt274877906944.is))) in
   let p2 = known.map_fresh-2.ensures.post in
   rw (known.translate-frame.ensures.memory)
-    (high_kernel_fill m3 m4 r 4503599627370494 known.floor-3.result (1 + 2) known.map_fresh-2.result hk3 p2.2 p2.3 p2.4 omega)
+    (high_kernel_fill m3 m4 r 4503599627370494 known.floor-3.result (1 + 2) known.map_fresh-2.result hk3 p2.2 p2.3 p2.4 omega
+      (λ v lo hi. omega (lo, hi, known.floor-3.ensures.value)))
 
 -- fill: the pages mapped after the trampoline's lie below it, so its translation stays.
 pub loader-fill-returns-clause-trampoline {𝓁} : loader-fill-returns-clause-trampoline-goal {𝓁}
@@ -1532,6 +1533,29 @@ kernel-trap-returns-clause-entry gen known t tc m agree cur =
     | inr r3 ↦ elim r3 [
     | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (still way.send-in-IllegalInstruction.ensures.value.0)
     | inr way ↦ rw (way.k-tasks-is, way.k-frames-is) (still way.send-in-Other.ensures.value.0) ] ] ] ])
+
+-- trap: only a system call that is not quiet changes memory or the current task's entry, and no trap
+-- changes another entry.
+pub kernel-trap-returns-clause-still {𝓁} : kernel-trap-returns-clause-still-goal {𝓁}
+kernel-trap-returns-clause-still gen known =
+  let c = known.args.k.old.sched.current in
+  let tasks = known.args.k.old.tasks in
+  rw (known.end-k)
+  (elim known.match-cause.branch [
+    | inl way ↦
+        rw (way.k-tasks-is, way.k-frames-is)
+        ( λ i ne. at_set_other tasks c i way.borrow-dispatch-in-UserEcall.new ne
+        , λ ne. absurd (ne way.in-UserEcall.is)
+        , λ _ id e quiet.
+            let s = way.dispatch-outcome.ensures.still id e quiet in
+            (s.0, rw (s.1) (set_here tasks c way.element-k-tasks.value way.element-k-tasks.is), s.2) )
+    | inr r1 ↦ elim r1 [
+    | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (λ _ _. refl, λ _. (way.arm_timer.ensures.value.0, refl, refl), λ e. absurd (grind (e, way.in-Timer.is)))
+    | inr r2 ↦ elim r2 [
+    | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (λ _ _. refl, λ _. (way.send.ensures.value.0, refl, refl), λ e. absurd (grind (e, way.in-PageFault.is)))
+    | inr r3 ↦ elim r3 [
+    | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (λ _ _. refl, λ _. (way.send-in-IllegalInstruction.ensures.value.0, refl, refl), λ e. absurd (grind (e, way.in-IllegalInstruction.is)))
+    | inr way ↦ rw (way.k-tasks-is, way.k-frames-is) (λ _ _. refl, λ _. (way.send-in-Other.ensures.value.0, refl, refl), λ e. absurd (grind (e, way.in-Other.is))) ] ] ] ])
 
 pub kernel-trap-returns-clause-isolated {𝓁} : kernel-trap-returns-clause-isolated-goal {𝓁}
 kernel-trap-returns-clause-isolated gen known =

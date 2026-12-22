@@ -1,11 +1,12 @@
 -- The kernel-wide invariant. Each live task's page table is a space (Space.antt) that maps the
 -- task's TrapContext page; the spaces of two live tasks own no frame in common; no space owns a
 -- table of the kernel's tree; and every frame of the allocator lies after the kernel image and
--- below MEMORY_END. A space owns only frames that the allocator handed out (`owned_taken`), so a
+-- below MEMORY_END, and is not the trampoline's. A space owns only frames that the allocator handed out (`owned_taken`), so a
 -- free frame belongs to no task. `boot` makes the invariant hold, and `trap` and `reap` keep it.
 
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, false, length, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], false, length, true, ℕ, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
 from native.List use get_elem?, set
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, at_bound, at_set, at_set_other, at_set_same
 from std.Logic use inl, inr
@@ -26,9 +27,9 @@ pub trampoline_high : 2 ^ 26 ≤ 4503599627370495 % 2 ^ 27
 trampoline_high = omega
 
 -- A task's space maps its TrapContext page, readable and writable by the kernel only, to a frame
--- of the allocator's, and opens no page at or above 2^26 to user mode. So user mode reaches only
--- pages below 2^26, which map frames of the allocator's that the space owns. It maps the
--- trampoline's page to the trampoline's frame, for the kernel to read and run.
+-- of the allocator's, and the trampoline's page to the trampoline's frame, for the kernel to read and run.
+-- It maps no other page at or above 2^26 and opens neither to user mode (`HighKernel`). So user mode
+-- reaches only pages below 2^26, which map frames of the allocator's that the space owns.
 abbrev pub Home : (ℕ → ℕ) → frame-Frames → hal-Machine → kernel-Task → Type 0
 Home mem fr mc t =
   Space mem fr t.root
@@ -41,13 +42,18 @@ Home mem fr mc t =
 abbrev pub Live : List Bool → ℕ → Type 0
 Live live i = get_elem? live i ≡ Some true
 
+pub set_here : (tasks : List kernel-Task) (i : ℕ) (t : kernel-Task) → get_elem? tasks i ≡ Some t → set tasks i t ≡ tasks
+set_here [] i t e = refl
+set_here (x ∷ xs) zero t e = grind (e)
+set_here (x ∷ xs) (suc i) t e = grind (set_here xs i t e)
+
 abbrev pub Apart : (ℕ → ℕ) → frame-Frames → ℕ → ℕ → Type 0
 Apart mem fr r q = (f : ℕ) → Owned mem fr r f → Owned mem fr q f → ⊥
 
 abbrev pub Isolated : (ℕ → ℕ) → frame-Frames → ℕ → hal-Machine → List Bool → List kernel-Task → Type 0
 Isolated mem fr kr mc live tasks =
   Good mem fr kr
-  × ((f : ℕ) → InPool fr f → (mc.ekernel ≤ f * 4096) × (f < 557056))
+  × ((f : ℕ) → InPool fr f → (mc.ekernel ≤ f * 4096) × (f < 557056) × (f ≢ mc.strampoline / 4096))
   × ((i : ℕ) (t : kernel-Task) → Live live i → get_elem? tasks i ≡ Some t →
        Home mem fr mc t × ((f : ℕ) → IsTable mem kr f → Owned mem fr t.root f → ⊥))
   × ((i j : ℕ) (t u : kernel-Task) → i ≢ j → Live live i → Live live j →

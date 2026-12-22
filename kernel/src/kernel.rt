@@ -23,7 +23,7 @@ ghost { from Rattle.kernel.specs.Paging use Same };
 ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, Starts, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set };
-ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later };
+ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later, Quiet };
 ghost { from Rattle.kernel.specs.Process use Unused };
 
 /// A task's memory.
@@ -115,7 +115,8 @@ fn arm_timer<H: Hal>(h: &mut H)
 
 /// Builds the kernel's address space and starts the initial process. Runs with paging off; the glue then
 /// switches to the kernel's address space. The glue calls it on `Kernel::EMPTY`, whose tasks are not
-/// live, with no TrapContext page lent (TRUST.md A3).
+/// live, with no TrapContext page lent (TRUST.md A3). The allocator then has every frame between the end of
+/// the image and the end of memory, if the image ends in the 128 MiB from 2^31 on.
 pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     requires {
         specs.Idle k.old.sched × ((i : ℕ) → Live k.old.sched.live i → ⊥) × H-Hal.lent h.old ≡ None × UserMode m.user_sstatus
@@ -126,6 +127,10 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures entry { Initial (H-Hal.mem h.new) k.new × Entry (H-Hal.mem h.new) k.new }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing × Planted k.old.family k.new.family }
     ensures frames { NoLeak (H-Hal.mem h.new) k.new }
+    ensures pool {
+        2 ^ 31 ≤ m.ekernel → m.ekernel + 4096 ≤ 557056 * 4096 →
+            k.new.frames.base ≡ (m.ekernel + 4095) / 4096 × k.new.frames.count ≡ 557056 - (m.ekernel + 4095) / 4096
+    }
     ensures program {
         (t : TaskState) → get_elem? k.new.tasks 0 ≡ Some t →
             (d : List ℕ) × AppAt H-Hal.apps types.kernel-INITPROC d × Runs (H-Hal.mem h.new) t d m.user_sstatus
@@ -272,6 +277,13 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × Procs k.old × k.old.request ≡ types.Nothing × NoLeak (H-Hal.mem h.old) k.old
     }
     ensures { Handled k.old.sched k.new.sched result }
+    ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
+    ensures still {
+        ((i : ℕ) → i ≢ k.old.sched.current → get_elem? k.new.tasks i ≡ get_elem? k.old.tasks i)
+        × (cause ≢ types.UserEcall → H-Hal.mem h.new ≡ H-Hal.mem h.old × k.new.tasks ≡ k.old.tasks × k.new.frames ≡ k.old.frames)
+        × (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Quiet id →
+             H-Hal.mem h.new ≡ H-Hal.mem h.old × k.new.tasks ≡ k.old.tasks × k.new.frames ≡ k.old.frames)
+    }
     ensures procs { Procs k.new }
     ensures request {
         (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Asked id types.Nothing k.new.request)
@@ -366,6 +378,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
         × (k.old.request ≢ types.Nothing → AtTrap k.old.sched) × NoLeak (H-Hal.mem h.old) k.old
     }
     ensures { Resumable k.new.sched next }
+    ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures memory { k.old.request ≡ types.Nothing → H-Hal.mem h.new ≡ H-Hal.mem h.old × k.new.family ≡ k.old.family }
     ensures done {
         k.old.request ≢ types.Nothing → Answered H-Hal.apps k.old.request (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new
