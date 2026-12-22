@@ -1,8 +1,9 @@
 //! Sv39 page tables in physical memory, read and written through the HAL. The contracts are stated
 //! with `specs.paging.translate`, the Sv39 translation of the memory that the HAL's ghost member
 //! `mem` describes. They hold for a good tree (`Good`): each table reached by one route, the levels
-//! apart, no superpage, no empty table below the root, and every table a frame that the allocator
-//! handed out. A table that `unmap` leaves empty is freed at once.
+//! apart, no superpage, every valid PTE legally encoded (`PointerCode`, `LeafCode`), no empty
+//! table below the root, and every table a frame that the allocator handed out. A table that
+//! `unmap` leaves empty is freed at once.
 
 use crate::frame::Frames;
 use crate::hal::Hal;
@@ -11,8 +12,8 @@ ghost { from Rattle.kernel.types use frame-Frames as Allocator };
 ghost { from Rattle.kernel.specs.Space use Owned };
 ghost {
     from Rattle.kernel.specs.Paging use
-        valid, leaf, ppn, perm, index, slot, entry, store, translate, leaf_pte, pointer, t1, t0, walk,
-        as_leaf, down, taken, Shape, Empty, Loose, NoEmpty, NoEmptyBut, Good, Mapped, Unmapped,
+        valid, leaf, ppn, perm, index, slot, entry, store, translate, leaf_pte, pointer, PointerCode, LeafCode, t1, t0,
+        walk, as_leaf, down, taken, Shape, Empty, Loose, NoEmpty, NoEmptyBut, Good, Mapped, Unmapped,
         LinkedTop, LinkedMid, PutLeaf, UnlinkedMid, UnlinkedTop, Covered, Pruned, LentTaken, LentTab, LentOff, Took,
         SameTaken, Writes
 };
@@ -145,6 +146,7 @@ pub fn translate<H: Hal>(h: &mut H, root: u64, vpn: u64) -> Option<(u64, u64)>
 fn link_top<H: Hal>(h: &mut H, root: u64, i: u64, f: u64)
     requires { i < 512 × root < 2 ^ 44 × f < 2 ^ 44 × H-Hal.lent h.old ≢ Some root }
     ensures memory { H-Hal.mem h.new ≡ store (H-Hal.mem h.old) (slot root i) (f * 1024 + 1) }
+    ensures coded { PointerCode (entry (H-Hal.mem h.new) root i) }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step {
         Shape (H-Hal.mem h.old) root × NoEmpty (H-Hal.mem h.old) root × valid (entry (H-Hal.mem h.old) root i) ≡ false × Loose (H-Hal.mem h.old) root f →
@@ -162,6 +164,7 @@ fn link_mid<H: Hal>(h: &mut H, p: u64, j: u64, g: u64)
     ghost i: { ℕ }
     requires { i < 512 × j < 512 × p < 2 ^ 44 × g < 2 ^ 44 × H-Hal.lent h.old ≢ Some p }
     ensures memory { H-Hal.mem h.new ≡ store (H-Hal.mem h.old) (slot p j) (g * 1024 + 1) }
+    ensures coded { PointerCode (entry (H-Hal.mem h.new) p j) }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step {
         Shape (H-Hal.mem h.old) root × NoEmptyBut (H-Hal.mem h.old) root p × t1 (H-Hal.mem h.old) root i ≡ Some p
@@ -172,14 +175,16 @@ fn link_mid<H: Hal>(h: &mut H, p: u64, j: u64, g: u64)
     write_entry(h, p, j, g * 1024 + 1)
 }
 
-/// Writes `value` into slot `k` of the level-0 table `g`, the one under slots `i` and `j`. Only
-/// the walk through that slot changes.
+/// Writes `value`, a leaf or an invalid PTE, into slot `k` of the level-0 table `g`, the one under
+/// slots `i` and `j`. Only the walk through that slot changes.
 #[total]
 fn put_leaf<H: Hal>(h: &mut H, g: u64, k: u64, value: u64)
     ghost root: { ℕ }
     ghost i: { ℕ }
     ghost j: { ℕ }
-    requires { i < 512 × j < 512 × k < 512 × g < 2 ^ 44 × H-Hal.lent h.old ≢ Some g }
+    requires {
+        i < 512 × j < 512 × k < 512 × g < 2 ^ 44 × H-Hal.lent h.old ≢ Some g × (valid value ≡ true → LeafCode value)
+    }
     ensures memory { H-Hal.mem h.new ≡ store (H-Hal.mem h.old) (slot g k) value }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step {
