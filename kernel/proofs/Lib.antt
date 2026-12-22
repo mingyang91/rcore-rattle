@@ -49,7 +49,10 @@ from Rattle.kernel.crate.needs use
     kernel-load_task-returns-clause-isolated-goal, kernel-load_task-returns-clause-entry-goal, kernel-load_task-returns-clause-others-goal,
     kernel-load_task-returns-clause-start-goal, syscall-dispatch-returns-clause-step-goal,
     kernel-trap-returns-clause-procs-goal, kernel-trap-returns-clause-request-goal, kernel-trap-leave-requires-goal,
-    kernel-boot-start-requires-goal, kernel-boot-returns-clause-procs-goal, kernel-bury-returns-clause-isolated-goal,
+    kernel-boot-start-requires-goal, kernel-boot-returns-clause-procs-goal, kernel-bury-returns-clause-isolated-goal, kernel-bury-returns-clause-entry-goal, kernel-perform-returns-clause-settled-goal,
+    kernel-reap-returns-clause-isolated-goal, kernel-fork-returns-else-fork-clause-settled-goal, kernel-fork-returns-else-fork-clause-kept-goal,
+    kernel-fork-at-returns-clause-settled, kernel-fork-returns-clause-settled-goal, kernel-fork-returns-clause-kept-goal,
+    kernel-spawn-load_task-requires-goal, kernel-spawn-returns-clause-settled-goal,
     
     
     
@@ -89,8 +92,8 @@ from Rattle.kernel.specs.Syscall use Later
 
 from Rattle.kernel.specs use
     exited_unless, Effect, matched_added, matched_reclaimed, matched_stays, matched_left, at_trap_admitted, idle_admitted, AtTrap, Reaped, Matched
-from Rattle.kernel.types use Alive, Free, Zombie, Nothing, kernel-Task, process-Family, sched-Outcome, Exit, Yield, Resume
-from Rattle.kernel.specs.Isolation use home_lent, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, AllSaved, replaced, Replaced, joined, Joined, trap_write, saved_answer, saved_copied, fresh_untouched, fresh_unread, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
+from Rattle.kernel.types use Alive, Zombie, Exited, Nothing, kernel-Task, process-Family, sched-Outcome, Exit, Yield, Resume
+from Rattle.kernel.specs.Isolation use home_lent, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, AllSaved, replaced, Replaced, joined, Joined, trap_write, saved_copied, saved_unlive, fresh_untouched, fresh_unread, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
 from Rattle.kernel.specs.Paging use Same, octet, octet_first, octet_next, store_byte
 from native.List use length, get_elem?, length-set, get_or, get_elem?-eq-get_or, length-replicate
 from Rattle.kernel.specs.Elf use le_zero, le_step, segment_same, bytes_kept
@@ -844,13 +847,7 @@ syscall-dispatch-returns-clause-step gen known =
   | inl way ↦ rw (way.end-h, way.end-frames) (step_refl _ fr _ _ sp le)
   | inr r7 ↦ elim r7 [
   | inl way ↦ rw (way.end-h, way.end-frames) (step_refl _ fr _ _ sp le)
-  | inr r8 ↦ elim r8 [
-  | inl way ↦ rw (way.end-h, way.end-frames) (step_refl _ fr _ _ sp le)
-  | inr r9 ↦ elim r9 [
-  | inl way ↦ rw (way.end-h, way.end-frames) (step_refl _ fr _ _ sp le)
-  | inr r10 ↦ elim r10 [
-  | inl way ↦ rw (way.end-h, way.end-frames) (step_refl _ fr _ _ sp le)
-  | inr way ↦ rw (way.end-h, way.end-frames) (step_refl _ fr _ _ sp le) ] ] ] ] ] ] ] ] ] ] ]
+  | inr way ↦ rw (way.end-h, way.end-frames) (step_refl _ fr _ _ sp le) ] ] ] ] ] ] ]
 
 -- load_task: the load failed, which leaves every live task alone.
 pub kernel-load_task-returns-else-load-clause-isolated {𝓁} : kernel-load_task-returns-else-load-clause-isolated-goal {𝓁}
@@ -1218,7 +1215,8 @@ kernel-trap-dispatch-outcome-requires gen known =
   let t = known.element-k-tasks.value in
   let lc : Live known.args.k.old.sched.live c = at.3 c at.0 (λ e. grind (e, at.1)) in
   let home = (known.requires.1.2 c t lc known.element-k-tasks.is).0 in
-  (home.0, rw (known.requires.2 t known.element-k-tasks.is) (home_lent (gen.H-Hal.mem known.args.h.old) known.args.k.old.frames known.args.k.old.machine t home))
+  ( home.0, rw (known.requires.2 t known.element-k-tasks.is) (home_lent (gen.H-Hal.mem known.args.h.old) known.args.k.old.frames known.args.k.old.machine t home)
+  , known.requires.4.0 )
 
 -- trap: whatever the current task's page then holds, if it saves the kernel's fields, the memory
 -- is isolated and every live task's page is saved.
@@ -1514,7 +1512,9 @@ kernel-bury-returns-clause-isolated gen known =
       let rq = known.requires.0 in
       let ready : (g < 64) × _ × Live live g = rw (rg) at rq in
       let de = way.destroy.ensures in
-      let same : gen.H-Hal.mem known.args.h.new ≡ gen.H-Hal.mem known.args.h.old = grind (known.returned-mem, de.memory) in
+      let same : gen.H-Hal.mem known.args.h.new ≡ gen.H-Hal.mem known.args.h.old = elim way.if-task-eq0.branch [
+        | inl w ↦ grind (w.send.ensures.value.0, de.memory)
+        | inr w ↦ grind (w.end-h, de.memory) ] in
       rw (known.end-k, lives, way.k-tasks-is, way.k-frames-is, same)
         (iso_reap (gen.H-Hal.mem known.args.h.old) known.args.k.old.frames way.borrow-destroy.new known.args.k.old.kernel_root
           known.args.k.old.machine g live known.args.k.old.tasks way.element-k-tasks.value
@@ -1524,6 +1524,172 @@ kernel-bury-returns-clause-isolated gen known =
       let r3 = re.0.3 in
       let lives : known.borrow-reap.new.live ≡ live = rw (rn) at r3 in
       rw (known.end-k, lives, way.k-tasks-is, way.k-frames-is, way.end-h) iso ]
+
+pub kernel-bury-returns-clause-entry {𝓁} : kernel-bury-returns-clause-entry-goal {𝓁}
+kernel-bury-returns-clause-entry gen known =
+  let k = known.args.k.old in
+  let re = known.reap.ensures.value in
+  let m = gen.H-Hal.mem known.args.h.old in
+  elim known.after-match-reap.branch [
+  | inl way ↦
+      let g = way.in-Some.field-0 in
+      let rg : k.sched.reaping ≡ Some g = grind (re.1, way.in-Some.is) in
+      let r3 = re.0.3 in
+      let lives : known.borrow-reap.new.live ≡ set k.sched.live g false = rw (rg) at r3 in
+      let same : gen.H-Hal.mem known.args.h.new ≡ m = elim way.if-task-eq0.branch [
+        | inl w ↦ grind (w.send.ensures.value.0, way.destroy.ensures.memory)
+        | inr w ↦ grind (w.end-h, way.destroy.ensures.memory) ] in
+      rw (known.end-k, lives, way.k-tasks-is, same)
+        (saved_unlive UserMode m k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler g k.sched.live k.tasks _ known.requires.3)
+  | inr way ↦
+      let rn : k.sched.reaping ≡ None = grind (re.1, way.in-None.is) in
+      let r3 = re.0.3 in
+      let lives : known.borrow-reap.new.live ≡ k.sched.live = rw (rn) at r3 in
+      rw (known.end-k, lives, way.k-tasks-is, way.end-h) known.requires.3 ]
+
+pub kernel-perform-returns-clause-settled {𝓁} : kernel-perform-returns-clause-settled-goal {𝓁}
+kernel-perform-returns-clause-settled gen known = elim known.match-request.branch [
+  | inl way ↦ rw (way.end-h, way.end-k) known.requires
+  | inr r1 ↦ elim r1 [
+    | inl way ↦ way.fork.ensures.settled
+    | inr r2 ↦ elim r2 [
+      | inl way ↦ way.exec.ensures.settled
+      | inr way ↦ way.spawn.ensures.settled ] ] ]
+
+-- reap: the answer goes into the page of the task that runs on.
+pub kernel-reap-returns-clause-isolated {𝓁} : kernel-reap-returns-clause-isolated-goal {𝓁}
+kernel-reap-returns-clause-isolated gen _ known =
+  let bu = known.bury.ensures in
+  let pf = known.perform-result.ensures in
+  let k2 = known.borrow-perform-2.new in
+  let t = known.element-k-tasks.value in
+  let at = pf.settled.0.0 in
+  let wr = known.write_u64.ensures.value in
+  let mp = gen.H-Hal.mem known.borrow-perform.new in
+  let mn = gen.H-Hal.mem known.args.h.new in
+  let lc : Live k2.sched.live k2.sched.current = at.3 k2.sched.current at.0 (λ e. grind (e, at.1)) in
+  let w = trap_write mp mn k2.frames k2.kernel_root k2.machine k2.sched.current k2.sched.live k2.tasks t pf.settled.0.1 lc known.element-k-tasks.is
+      (λ a ne. let ap : a ≢ t.trap_frame * 4096 + 80 = λ e. ne (omega (e)) in grind (wr.0, ap)) in
+  let s1 = rw (bu.memory.0, bu.rest.3) at pf.kept.2 in
+  let s2 = rw (pf.kept.1, bu.rest.3) at w.1 in
+  rw (known.end-k)
+    ( w.0, grind (wr.1, pf.settled.1, known.requires.4), grind (pf.kept.1, bu.rest.3), λ b. grind (s2 b, s1 b), grind (pf.kept.3, bu.rest.4) )
+
+-- fork: the copy failed, which leaves every task alone.
+pub kernel-fork-returns-else-fork-clause-settled {𝓁} : kernel-fork-returns-else-fork-clause-settled-goal {𝓁}
+kernel-fork-returns-else-fork-clause-settled gen known =
+  let k = known.args.k.old in
+  let st = known.requires.0 in
+  let fk = known.fork-root.ensures in
+  let m0 = gen.H-Hal.mem known.args.h.old in
+  let m1 = gen.H-Hal.mem known.borrow-fork-2.new in
+  rw (known.end-k, known.end-h)
+    ( ( st.0, iso_fresh m0 m1 k.frames known.borrow-fork.new k.kernel_root k.machine k.sched.live k.tasks st.1 fk.fresh
+      , saved_fresh UserMode m0 m1 k.frames known.borrow-fork.new k.kernel_root k.machine k.machine.kernel_stack_top k.machine.trap_handler
+          k.sched.live k.tasks st.1 st.2 fk.fresh
+      , st.3 )
+    , fk.lent, known.requires.2 )
+
+pub kernel-fork-returns-else-fork-clause-kept {𝓁} : kernel-fork-returns-else-fork-clause-kept-goal {𝓁}
+kernel-fork-returns-else-fork-clause-kept gen known =
+  let k = known.args.k.old in
+  rw (known.end-k, known.end-h)
+    ( refl, refl
+    , (fresh_unread (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-fork-2.new) k.frames known.borrow-fork.new k.kernel_root
+        known.requires.0.1.0 known.fork-root.ensures.fresh).2
+    , refl )
+
+-- fork: the copy joined the others, with 0 in its a0.
+pub fork_joined {𝓁} : (gen : _) (known : kernel-fork-at-returns-clause-settled {𝓁} gen) →
+    Joined (gen.H-Hal.mem known.args.h.old) known.args.k.old.frames (gen.H-Hal.mem known.args.h.new) known.borrow-fork.new
+      known.args.k.old.kernel_root known.args.k.old.machine known.in-Some.field-0 known.args.k.old.sched.live known.args.k.old.tasks
+      (record { root = known.in-Some-fork.field-0.0; trap_frame = known.in-Some-fork.field-0.1; heap_bottom = known.element-k-tasks.value.heap_bottom
+              ; brk = known.element-k-tasks.value.brk })
+fork_joined gen known =
+  let k = known.args.k.old in
+  let st = known.requires.0 in
+  let at = st.0 in
+  let t = known.element-k-tasks.value in
+  let i = known.in-Some.field-0 in
+  let c = known.in-Some-fork.field-0 in
+  let fk = known.fork-root.ensures in
+  let m0 = gen.H-Hal.mem known.args.h.old in
+  let m1 = gen.H-Hal.mem known.borrow-fork-2.new in
+  let fd = fk.copied c.0 c.1 (grind (known.in-Some-fork.is)) in
+  let free = known.room-i.ensures.some i (grind (known.in-Some.is)) in
+  let lt : i < 64 = grind (at_bound k.family.life i free.0, known.ranges.k-family-life-length) in
+  let wr = known.write_u64.ensures.value.0 in
+  let lc : Live k.sched.live k.sched.current = at.3 k.sched.current at.0 (λ e. grind (e, at.1)) in
+  let saved = saved_copied m0 m1 k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler t.trap_frame c.1 0 fd.7
+      (st.2 k.sched.current t lc known.element-k-tasks.is) in
+  joined m0 m1 (gen.H-Hal.mem known.args.h.new) k.frames known.borrow-fork.new k.kernel_root k.machine i k.sched.live k.tasks _
+    (grind (lt, known.ranges.k-sched-live-length)) (grind (lt, known.ranges.k-tasks-length)) st.1 st.2 fk.fresh
+    (fd.0, fd.2, fd.3, fd.4, fd.5) fd.1
+    (λ a ne. let ap : a ≢ c.1 * 4096 + 80 = λ e. ne (omega (e)) in grind (wr, ap)) (rw (wr) saved)
+
+pub kernel-fork-returns-clause-settled {𝓁} : kernel-fork-returns-clause-settled-goal {𝓁}
+kernel-fork-returns-clause-settled gen known =
+  let k = known.args.k.old in
+  let st = known.requires.0 in
+  let at = st.0 in
+  let i = known.in-Some.field-0 in
+  let jn = fork_joined gen known in
+  let ad = known.admit.ensures.value in
+  let new = known.add-2.ensures in
+  let lt : i < 64 = grind (at_bound k.family.life i new.added.0.0, known.ranges.k-family-life-length) in
+  let bs : i < length k.sched.status = grind (lt, known.ranges.k-sched-status-length) in
+  let bl : i < length k.sched.live = grind (lt, known.ranges.k-sched-live-length) in
+  let mine : get_elem? k.family.life k.sched.current ≡ Some Alive = (st.3.1 k.sched.current at.0).1 (λ e. grind (e, at.1)) in
+  let other : i ≢ k.sched.current = λ e. absurd (grind (e, mine, new.added.0.0)) in
+  rw (known.end-k)
+    ( ( at_trap_admitted k.sched known.borrow-admit.new i at ad other bs bl
+      , rw (ad.1) jn.0, rw (ad.1) jn.2
+      , ( new.tree
+        , matched_added k.family.life known.borrow-add.new.life k.sched.status known.borrow-admit.new.status i st.3.1
+            (at_bound k.family.life i new.added.0.0) bs new.added.0.1 ad.0 ) )
+    , grind (known.write_u64.ensures.value.1, known.fork-root.ensures.lent), known.requires.2 )
+
+pub kernel-fork-returns-clause-kept {𝓁} : kernel-fork-returns-clause-kept-goal {𝓁}
+kernel-fork-returns-clause-kept gen known =
+  rw (known.end-k) (known.admit.ensures.value.2, refl, (fork_joined gen known).1, refl)
+
+-- spawn: load_task, on behalf of the current process, whose sstatus the child gets.
+pub kernel-spawn-load_task-requires {𝓁} : kernel-spawn-load_task-requires-goal {𝓁}
+kernel-spawn-load_task-requires gen known =
+  let k = known.args.k.old in
+  let st = known.requires.0 in
+  let at = st.0 in
+  let rd = known.read_u64-sstatus.ensures.value in
+  let nd = known.named-data.ensures.value in
+  let free = known.room-i.ensures.some known.in-Some.field-0 (grind (known.in-Some.is)) in
+  let same : gen.H-Hal.mem known.borrow-read_u64.new ≡ gen.H-Hal.mem known.args.h.old = grind (rd.1, nd.0) in
+  let lc : Live k.sched.live k.sched.current = at.3 k.sched.current at.0 (λ e. grind (e, at.1)) in
+  ( grind (at_bound k.family.life known.in-Some.field-0 free.0, known.ranges.k-family-life-length)
+  , rw (same) st.1, rw (same) st.2, grind (rd.2, nd.1)
+  , rw (rd.0, nd.0) (st.2 k.sched.current known.element-k-tasks.value lc known.element-k-tasks.is).0 )
+
+pub kernel-spawn-returns-clause-settled {𝓁} : kernel-spawn-returns-clause-settled-goal {𝓁}
+kernel-spawn-returns-clause-settled gen known =
+  let k = known.args.k.old in
+  let st = known.requires.0 in
+  let at = st.0 in
+  let i = known.in-Some.field-0 in
+  let lo = known.load_task.ensures in
+  let ad = lo.sched.0 known.if-not-load_task.is in
+  let new = known.add-2.ensures in
+  let free = (known.room-i.ensures.some i (grind (known.in-Some.is))).0 in
+  let lt : i < 64 = grind (at_bound k.family.life i free, known.ranges.k-family-life-length) in
+  let bs : i < length k.sched.status = grind (lt, known.ranges.k-sched-status-length) in
+  let bl : i < length k.sched.live = grind (lt, known.ranges.k-sched-live-length) in
+  let mine : get_elem? k.family.life k.sched.current ≡ Some Alive = (st.3.1 k.sched.current at.0).1 (λ e. grind (e, at.1)) in
+  let other : i ≢ k.sched.current = λ e. absurd (grind (e, mine, free)) in
+  let life : known.borrow-add.new.life ≡ set k.family.life i Alive = grind (new.added.0.1, lo.sched.2) in
+  rw (known.end-k)
+    ( ( at_trap_admitted k.sched known.borrow-load_task.new.sched i at ad other bs bl, lo.isolated.0, lo.entry
+      , ( new.tree
+        , matched_added k.family.life known.borrow-add.new.life k.sched.status known.borrow-load_task.new.sched.status i st.3.1
+            (at_bound k.family.life i free) bs life ad.0 ) )
+    , lo.isolated.1, grind (lo.sched.3, known.requires.2) )
 
 -- fork's space (specs/Copy.antt).
 pub loader-fork-copy_user-requires {𝓁} : loader-fork-copy_user-requires-goal {𝓁}
@@ -1535,8 +1701,8 @@ loader-fork-copy_user-requires gen known =
   let sp1 = got.0 in
   let ready = fork_ready (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-new_root-2.new) (gen.H-Hal.mem known.borrow-map_trampoline-2.new)
       known.args.frames.old known.borrow-new_root.new known.borrow-map_trampoline.new known.args.parent r known.requires.0 got.2 nr.range.0 nr.range.1
-      got.1 (mt.space (empty_space _ _ r got.0 got.1)) (mt.below got.0) in
-  (ready.0, (mt.space (empty_space _ _ r got.0 got.1)).5, ready.1, ready.2, grind (mt.lent, nr.lent, known.requires.1))
+      got.1 (mt.space (empty_space (gen.H-Hal.mem known.borrow-new_root-2.new) known.borrow-new_root.new r got.0 got.1)) (mt.below got.0) in
+  (ready.0, (mt.space (empty_space (gen.H-Hal.mem known.borrow-new_root-2.new) known.borrow-new_root.new r got.0 got.1)).5, ready.1, ready.2, grind (mt.lent, nr.lent, known.requires.1))
 
 pub forked_here {𝓁} : (gen : _) (known : loader-fork-at-returns-in-Some-clause-fresh {𝓁} gen) →
     Forked (gen.H-Hal.mem known.args.h.old) known.args.frames.old known.args.parent known.args.context (gen.H-Hal.mem known.args.h.new)
@@ -1547,7 +1713,7 @@ forked_here gen known =
   let r = known.in_ok-root.field-0 in
   let got = nr.got r known.in_ok-root.is in
   let mt = known.map_trampoline.ensures in
-  let loc = mt.space (empty_space _ _ r got.0 got.1) in
+  let loc = mt.space (empty_space (gen.H-Hal.mem known.borrow-new_root-2.new) known.borrow-new_root.new r got.0 got.1) in
   let cu = known.copy_user.ensures in
   let mf = known.map_fresh.ensures in
   let ok = known.if-map_fresh.is in
@@ -1580,7 +1746,7 @@ loader-fork-copy_page-requires gen known =
   let r = known.in_ok-root.field-0 in
   let got = nr.got r known.in_ok-root.is in
   let mt = known.map_trampoline.ensures in
-  let loc = mt.space (empty_space _ _ r got.0 got.1) in
+  let loc = mt.space (empty_space (gen.H-Hal.mem known.borrow-new_root-2.new) known.borrow-new_root.new r got.0 got.1) in
   let mf = known.map_fresh.ensures in
   let ok = known.if-map_fresh.is in
   let tr = known.translate.ensures in
@@ -1614,7 +1780,7 @@ loader-fork-returns-clause-fresh gen known =
   let m2 = gen.H-Hal.mem known.borrow-map_trampoline-2.new in
   let f1 = known.borrow-new_root.new in
   let f2 = known.borrow-map_trampoline.new in
-  let loc : Local m1 f1 m2 f2 r = mt.space (empty_space _ _ r got.0 got.1) in
+  let loc : Local m1 f1 m2 f2 r = mt.space (empty_space (gen.H-Hal.mem known.borrow-new_root-2.new) known.borrow-new_root.new r got.0 got.1) in
   let mid : Local m1 f1 (gen.H-Hal.mem known.after-if-map_trampoline.h) known.after-if-map_trampoline.frames r =
     elim known.after-if-map_trampoline.branch [
     | inl way ↦
