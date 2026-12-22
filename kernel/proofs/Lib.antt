@@ -21,7 +21,10 @@ from Rattle.kernel.crate.needs use
     space-map_fresh-returns-then-not-map-clause-post-goal, space-map_fresh-loop-vpn-preserved-goal,
     frame-impl-Frames-alloc-returns-then-not-used-clause-fewer-goal, frame-impl-Frames-alloc-returns-then-not-used-2-clause-fewer-goal,
     frame-impl-Frames-alloc-returns-clause-empty-goal, frame-impl-Frames-free-returns-clause-more-goal,
-    space-write_user-returns-else-user_pa-clause-reason-goal, space-map_fresh-returns-else-alloc-clause-reason-goal, space-map_fresh-returns-then-not-map-clause-reason-goal,
+    space-write_user-returns-else-user_pa-clause-reason-goal, space-map_fresh-returns-else-alloc-clause-reason-goal,
+    space-map_fresh-returns-else-alloc-clause-grows-goal, space-map_fresh-returns-then-not-map-clause-grows-goal,
+    space-mmap-returns-clause-intact-goal, space-mmap-returns-clause-wiped-goal, space-munmap-returns-clause-intact-goal,
+    space-move_break-returns-clause-intact-goal, space-move_break-returns-clause-wiped-goal, space-map_fresh-returns-then-not-map-clause-reason-goal,
     space-munmap-loop-vpn-preserved-goal, space-map_trampoline-returns-clause-space-goal,
     loader-map_segment-returns-clause-local-goal,
     loader-map_segment-returns-then-not-copy_segment-clause-local-goal,
@@ -109,7 +112,7 @@ from std.Path use refl, subst, sym
 from Rattle.kernel.specs.Space use
     freed_step, leaf_data, top_free, mid_free, leaves_free, LeavesGone, destroyed_back, all_tables_step, Owned, UserAt, LentHigh, read_step, write_step, user_not_lent, local_of_low, low_of_user,
     unmap_fresh_some, unmap_fresh_none, map_fresh_undo, map_fresh_step, map_fresh_fail_iter, local_same,
-    took_lent, local_took, lent_tab, lent_kept, range_mono, Lent, InPool, bool_split, local_map_foreign, local_map_fail,
+    took_lent, local_took, lent_tab, still_unmap, grows_fail, grows_undo, intact_still, intact_grows, wiped_fresh, Grows, lent_kept, range_mono, Lent, InPool, bool_split, local_map_foreign, local_map_fail,
     copy_step, map_then_copy, local_chain4, fresh_of, fresh_destroy, step_refl, step_user,
     high_trans, high_of, high_kernel_kept, high_kernel_fill, high_kernel_none, wrote_step, only_step, touch, local_trans, idmap_step, keeps_trans, keeps_map, idmap_keep, kernel_map_keep, Keeps, copy_byte_step, fresh_step, zero_outside, kept_copy, kept_of_grows, kept_page, byte_zero, leaf_bits, range_split, LowWrites, store_byte_away, empty_space, taken_pool, pool_move, Local, Fresh, lent_user, lent_off, lent_high
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, at_set
@@ -585,6 +588,8 @@ space-unmap_fresh-loop-vpn-preserved gen known =
   let inv = known.loop-vpn.invariant in
   let ue = known.unmap.ensures in
   let um = ue.unmapped inv.1.0.5.0 in
+  let still = still_unmap (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.loop-vpn.h) (gen.H-Hal.mem known.borrow-unmap-2.new) known.args.frames.old
+      known.loop-vpn.frames known.borrow-unmap.new known.args.root known.loop-vpn.vpn known.unmap.result inv.2 inv.1.0.5 inv.1.0.3 inv.1.0.4 um in
   elim known.after-match-unmap.branch [
   | inl way ↦
       rw (way.frames-is, known.vpn.is)
@@ -593,14 +598,16 @@ space-unmap_fresh-loop-vpn-preserved gen known =
           known.args.frames.old known.loop-vpn.frames known.borrow-unmap.new way.borrow-free.new known.args.root
           (gen.H-Hal.lent known.args.h.old) known.args.start known.args.end known.loop-vpn.vpn way.in-Some.field-0.0
           way.in-Some.field-0.1 known.unmap.result inv.1 known.loop-vpn-test.is known.requires.2 um ue.pool.0 ue.pool.1
-          (grind (way.in-Some.is)) way.free.ensures.value )
+          (grind (way.in-Some.is)) way.free.ensures.value
+      , still )
   | inr way ↦
       rw (way.frames-is, known.vpn.is)
       ( grind (ue.lent, inv.0)
       , unmap_fresh_none (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.loop-vpn.h) (gen.H-Hal.mem known.borrow-unmap-2.new)
           known.args.frames.old known.loop-vpn.frames known.borrow-unmap.new known.args.root (gen.H-Hal.lent known.args.h.old)
           known.args.start known.args.end known.loop-vpn.vpn known.unmap.result inv.1 known.loop-vpn-test.is
-          known.requires.2 um ue.pool.0 ue.pool.1 (grind (way.in-None.is)) ) ]
+          known.requires.2 um ue.pool.0 ue.pool.1 (grind (way.in-None.is))
+      , still ) ]
 
 pub space-map_fresh-returns-else-alloc-clause-post {𝓁} : space-map_fresh-returns-else-alloc-clause-post-goal {𝓁}
 space-map_fresh-returns-else-alloc-clause-post gen known =
@@ -684,6 +691,75 @@ space-map_fresh-returns-then-not-map-clause-post gen known =
     known.args.frames.old known.loop-vpn.frames known.borrow-free.new known.args.frames.new known.args.root
     (gen.H-Hal.lent known.args.h.old) known.args.start known.args.end known.args.flags known.loop-vpn.vpn inv.1 fi.0 fi.1
     post.0 post.1 post.2 post.3
+
+-- map_fresh: when it fails, every page that was mapped holds what it held.
+pub space-map_fresh-returns-else-alloc-clause-grows {𝓁} : space-map_fresh-returns-else-alloc-clause-grows-goal {𝓁}
+space-map_fresh-returns-else-alloc-clause-grows gen known =
+  let inv = known.loop-vpn.invariant in
+  let none = known.alloc-ppn.ensures.none known.in-None.is in
+  let range = known.alloc-ppn.ensures.range in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let gr = subst (λ y. Grows mo known.args.frames.old y known.args.root) (sym none.2) inv.2 in
+  let post = space-map_fresh-returns-else-alloc-clause-post gen known in
+  grows_undo mo (gen.H-Hal.mem known.borrow-alloc.new) (gen.H-Hal.mem known.args.h.new) known.args.frames.old known.borrow-alloc-2.new known.args.root
+    gr (grind (range.0, inv.1.0.3)) (grind (range.1, inv.1.0.4)) known.unmap_fresh.ensures.still (post.4 refl)
+
+pub space-map_fresh-returns-then-not-map-clause-grows {𝓁} : space-map_fresh-returns-then-not-map-clause-grows-goal {𝓁}
+space-map_fresh-returns-then-not-map-clause-grows gen known =
+  let inv = known.loop-vpn.invariant in
+  let ae = known.alloc-ppn.ensures in
+  let took = ae.got known.in-Some.field-0 known.in-Some.is in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let m1 = gen.H-Hal.mem known.loop-vpn.h in
+  let m2 = gen.H-Hal.mem known.borrow-alloc.new in
+  let m3 = gen.H-Hal.mem known.borrow-map-2.new in
+  let r = known.args.root in
+  let tk = local_took m1 m2 known.loop-vpn.frames known.borrow-alloc-2.new r known.in-Some.field-0 inv.1.0.5 took ae.range.0 ae.range.1 in
+  let me = known.map.ensures in
+  let fr = known.free.ensures.value in
+  let gr = grows_fail mo m1 m2 m3 known.args.frames.old known.loop-vpn.frames known.borrow-alloc-2.new known.borrow-map.new r known.loop-vpn.vpn
+      known.in-Some.field-0 known.args.flags inv.2 inv.1.0.5 inv.1.0.3 inv.1.0.4 took (rw (known.if-not-map.is) at (me.mapped tk.0.5.0)) in
+  let post = space-map_fresh-returns-then-not-map-clause-post gen known in
+  grows_undo mo m3 (gen.H-Hal.mem known.args.h.new) known.args.frames.old known.borrow-free.new r gr
+    (grind (fr.3, me.pool.0, ae.range.0, inv.1.0.3)) (grind (fr.4, me.pool.1, ae.range.1, inv.1.0.4))
+    known.unmap_fresh-then-not-map.ensures.still (post.4 refl)
+
+-- mmap, munmap and move_break: what the caller finds in its memory.
+pub space-mmap-returns-clause-intact {𝓁} : space-mmap-returns-clause-intact-goal {𝓁}
+space-mmap-returns-clause-intact gen known =
+  intact_grows (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) known.args.frames.old known.args.root known.requires.0 known.map_fresh.ensures.grows
+
+pub space-mmap-returns-clause-wiped {𝓁} : space-mmap-returns-clause-wiped-goal {𝓁}
+space-mmap-returns-clause-wiped gen known ok =
+  let mf = known.map_fresh.ensures in
+  let ends : known.ceil.result ≡ (known.args.start + known.args.len + 4095) / 4096 = grind (known.ceil.ensures.value, known.end.is) in
+  rw (← known.floor.ensures.value, ← ends)
+    (wiped_fresh (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) known.args.frames.new known.args.root known.floor.result known.ceil.result _
+      (mf.post.3 ok) (mf.fresh ok).1)
+
+pub space-munmap-returns-clause-intact {𝓁} : space-munmap-returns-clause-intact-goal {𝓁}
+space-munmap-returns-clause-intact gen known =
+  let inv = known.loop-vpn.invariant in
+  intact_still (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) known.args.frames.old known.args.root known.requires.0
+    (rw (inv.0, inv.2) at known.unmap_fresh.ensures.still)
+
+pub space-move_break-returns-clause-intact {𝓁} : space-move_break-returns-clause-intact-goal {𝓁}
+space-move_break-returns-clause-intact gen known =
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let mn = gen.H-Hal.mem known.args.h.new in
+  elim known.if-new-old.branch [
+  | inl way ↦ intact_grows mo mn known.args.frames.old known.args.root known.requires.0 way.map_fresh.ensures.grows
+  | inr way ↦ intact_still mo mn known.args.frames.old known.args.root known.requires.0 way.unmap_fresh.ensures.still ]
+
+pub space-move_break-returns-clause-wiped {𝓁} : space-move_break-returns-clause-wiped-goal {𝓁}
+space-move_break-returns-clause-wiped gen known ok up = elim known.if-new-old.branch [
+  | inl way ↦
+      let mf = way.map_fresh.ensures in
+      let done : way.map_fresh.result ≡ true = grind (ok) in
+      rw (← way.ceil.ensures.value, ← way.ceil-then-new-old.ensures.value)
+        (wiped_fresh (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) known.args.frames.new known.args.root way.ceil.result
+          way.ceil-then-new-old.result _ (mf.post.3 done) (mf.fresh done).1)
+  | inr way ↦ absurd (omega (up, way.if-new-old.is)) ]
 
 -- map_fresh: why it failed. The frames that the pages before vpn took are counted in the invariant.
 pub space-map_fresh-returns-else-alloc-clause-reason {𝓁} : space-map_fresh-returns-else-alloc-clause-reason-goal {𝓁}

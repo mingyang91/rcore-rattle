@@ -1268,6 +1268,70 @@ user_kept m mn fr r a x sp kept low ub =
   let k = kept (a / 4096) ub.0 ub.1 (omega (low)) ub.2 (sp.4 (a / 4096) ub.0 ub.1 ub.2 (omega (low))) in
   (ub.0, ub.1, k.0, grind (k.1 (a % 4096) omega, ub.3))
 
+-- A page mapped before is mapped to nothing now, or to the same frame, whose bytes are as they were.
+abbrev pub Still : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → Type 0
+Still mo fo mn r = (b f p : ℕ) → translate mo r b ≡ Some (f, p) → InPool fo f →
+  (translate mn r b ≡ None) ⊎ ((translate mn r b ≡ Some (f, p)) × ((a : ℕ) → a / 4096 ≡ f → mn a ≡ mo a))
+
+-- Unmapping page v writes tables only, and a page's frame is none.
+pub still_unmap : (mo m1 m2 : ℕ → ℕ) (fo f1 f2 : frame-Frames) (r v : ℕ) (res : Option (ℕ × ℕ)) → Still mo fo m1 r → Space m1 f1 r →
+    f1.base ≡ fo.base → f1.count ≡ fo.count → Unmapped m1 f1 m2 f2 r v res → Still mo fo m2 r
+still_unmap mo m1 m2 fo f1 f2 r v res old sp eb ec um = λ b f p e pool. elim (page_split b v) [
+  | inl same ↦ inl (grind (translate_same m2 r b v same, um.0.4))
+  | inr other ↦ elim (old b f p e pool) [
+    | inl none ↦ inl (grind (um.0.2 b other, none))
+    | inr w ↦
+        let pool1 = pool_back fo f1 f eb ec pool in
+        inr ( grind (um.0.2 b other, w.0)
+            , λ a af. grind ( um.1 a (λ t. sp.2 b f p w.0 pool1 (subst (λ y. IsTable m1 r y) af t)) (rw (af) (sp.1 b f p w.0 pool1))
+                            , w.1 a af ) ) ] ]
+
+-- map_fresh, when it fails at one page: a frame that was free is zeroed, and tables come and go.
+pub grows_fail : (mo m1 m2 m3 : ℕ → ℕ) (fo f1 f2 f3 : frame-Frames) (r v p fl : ℕ) → Grows mo fo m1 r → Space m1 f1 r →
+    f1.base ≡ fo.base → f1.count ≡ fo.count → Took f1 f2 m1 m2 p → Mapped m2 f2 m3 f3 r v p fl false → Grows mo fo m3 r
+grows_fail mo m1 m2 m3 fo f1 f2 f3 r v p fl gr sp eb ec took mp = λ b f q e pool.
+  let g = gr b f q e pool in
+  let pool1 = pool_back fo f1 f eb ec pool in
+  let held = sp.1 b f q g.0 pool1 in
+  let un : Unread m1 m2 r = (fresh_ok m1 m2 f1 f2 r p sp.0 took).2 in
+  ( grind (mp.0.4 refl, un.2 b, g.0)
+  , λ a af.
+      let ne : a / 4096 ≢ p = λ q2. grind (q2, af, held, took.1) in
+      let away : IsTable m2 r (a / 4096) → ⊥ = λ t. sp.2 b f q g.0 pool1 (subst (λ y. IsTable m1 r y) af ((un.3 (a / 4096)).0 t)) in
+      grind (mp.1 a away (rw (af) (took_keeps f1 f2 m1 m2 p f took held)), took.4, clear_away m1 p a ne, g.1 a af) )
+
+-- and then unmaps what it had mapped, which leaves every page as it was at the start.
+pub grows_undo : (mo m1 m2 : ℕ → ℕ) (fo f1 : frame-Frames) (r : ℕ) → Grows mo fo m1 r → f1.base ≡ fo.base → f1.count ≡ fo.count →
+    Still m1 f1 m2 r → Same mo m2 r → Grows mo fo m2 r
+grows_undo mo m1 m2 fo f1 r gr eb ec still same = λ b f p e pool.
+  let g = gr b f p e pool in
+  let e2 : translate m2 r b ≡ Some (f, p) = grind (same b, e) in
+  elim (still b f p g.0 (pool_back fo f1 f eb ec pool)) [
+  | inl none ↦ absurd (grind (none, e2))
+  | inr w ↦ (e2, λ a af. grind (w.1 a af, g.1 a af)) ]
+
+-- User memory as the caller sees it: a byte that could be read before is on a page that is not mapped any
+-- more, or is what it was; and the pages of [s, e) hold zeros.
+abbrev pub Intact : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
+Intact mo mn r = (x w : ℕ) → x / 4096 < 2 ^ 26 → UserByte mo r x w → (translate mn r (x / 4096) ≡ None) ⊎ UserByte mn r x w
+
+abbrev pub Wiped : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+Wiped m r s e = (x : ℕ) → s ≤ x / 4096 → x / 4096 < e → UserByte m r x 0
+
+pub intact_still : (mo mn : ℕ → ℕ) (fo : frame-Frames) (r : ℕ) → Space mo fo r → Still mo fo mn r → Intact mo mn r
+intact_still mo mn fo r sp still = λ x w low ub.
+  elim (still (x / 4096) ub.0 ub.1 ub.2 (sp.4 (x / 4096) ub.0 ub.1 ub.2 (omega (low)))) [
+  | inl none ↦ inl none
+  | inr k ↦ inr (ub.0, ub.1, k.0, grind (byte_of_words mo mn ub.0 (x % 4096) omega k.1, ub.3)) ]
+
+pub intact_grows : (mo mn : ℕ → ℕ) (fo : frame-Frames) (r : ℕ) → Space mo fo r → Grows mo fo mn r → Intact mo mn r
+intact_grows mo mn fo r sp gr = intact_still mo mn fo r sp (λ b f p e pool. inr (gr b f p e pool))
+
+pub wiped_fresh : (mo mn : ℕ → ℕ) (fn : frame-Frames) (r s e fl : ℕ) → Fills mo mn r s e fl → Zeroed mn fn r s e → Wiped mn r s e
+wiped_fresh mo mn fn r s e fl fills z = λ x lo hi.
+  let w = (fills (x / 4096) lo hi).1 in
+  (w.0, fl, w.1, byte_zero mn w.0 (x % 4096) omega (z (x / 4096) w.0 fl lo hi w.1).1)
+
 -- Writing only one frame, that of a page above user memory, keeps user memory and every translation.
 pub kept_page : (m mn : ℕ → ℕ) (fr : frame-Frames) (r v g q : ℕ) → Space m fr r → translate m r v ≡ Some (g, q) → InPool fr g →
     2 ^ 26 ≤ v % 2 ^ 27 → ((a : ℕ) → a / 4096 ≢ g → mn a ≡ m a) → Kept m fr mn r × Same m mn r

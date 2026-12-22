@@ -6,7 +6,7 @@ from RattleGenerated.Prelude use
 from Rattle.kernel.types use frame-Frames, kernel-Task, syscall-Request, Fork, Exec, Spawn
 from Rattle.kernel.specs.Paging use Same, translate, byte, octet
 from Rattle.kernel.specs.Space use
-    UserAt, UserChecked, TimeVal, Fills, Clears, Outside, UserMapped, OnlyBytes
+    UserAt, UserChecked, TimeVal, Fills, Clears, Outside, UserMapped, OnlyBytes, Intact, Wiped
 from Rattle.kernel.specs.Count use Short
 
 abbrev pub Failed : ℕ → Type 0
@@ -65,13 +65,14 @@ Shifted old a0 new =
   ((a0 % 2 ^ 32 < 2 ^ 31) × (new ≡ old + a0 % 2 ^ 32))
   ⊎ ((2 ^ 31 ≤ a0 % 2 ^ 32) × (new + (2 ^ 32 - a0 % 2 ^ 32) ≡ old))
 
--- The heap's pages between the old and the new break are mapped readable and writable, or
--- unmapped, and no other page's translation changed.
+-- The heap's pages between the old and the new break are mapped readable and writable and hold zeros, or
+-- are unmapped, and no other page's translation changed.
 abbrev pub Moved : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
 Moved mo mn r old new =
   (old ≤ new →
      Fills mo mn r ((old + 4095) / 4096) ((new + 4095) / 4096) 11
-     × Outside mo mn r ((old + 4095) / 4096) ((new + 4095) / 4096))
+     × Outside mo mn r ((old + 4095) / 4096) ((new + 4095) / 4096)
+     × Wiped mn r ((old + 4095) / 4096) ((new + 4095) / 4096))
   × (new < old →
      Clears mn r ((new + 4095) / 4096) ((old + 4095) / 4096)
      × Outside mo mn r ((new + 4095) / 4096) ((old + 4095) / 4096))
@@ -109,7 +110,7 @@ Answer mo fo mn clock pid t t' id a0 a1 a2 r =
   × (id ≡ 222 →
        ((r ≡ 0) × Fills mo mn t.root (a0 / 4096) ((a0 + a1 + 4095) / 4096) (a2 + 8)
           × Outside mo mn t.root (a0 / 4096) ((a0 + a1 + 4095) / 4096)
-          × (a0 % 4096 ≡ 0) × (1 ≤ a2) × (a2 < 8))
+          × (a0 % 4096 ≡ 0) × (1 ≤ a2) × (a2 < 8) × Wiped mn t.root (a0 / 4096) ((a0 + a1 + 4095) / 4096))
        ⊎ (Failed r × Same mo mn t.root × MmapFails mo fo t.root a0 a1 a2))
   × (id ≡ 215 →
        ((r ≡ 0) × Clears mn t.root (a0 / 4096) ((a0 + a1) / 4096)
@@ -117,6 +118,8 @@ Answer mo fo mn clock pid t t' id a0 a1 a2 r =
           × (a0 % 4096 ≡ 0) × (a1 % 4096 ≡ 0))
        ⊎ (Failed r × Same mo mn t.root × MunmapFails mo t.root a0 a1))
   × (id ≡ 214 → Sbrk mo fo mn t t' a0 r)
+  -- The three that change the caller's address space change no byte that stays mapped, even if they fail.
+  × ((id ≡ 222) ⊎ ((id ≡ 215) ⊎ (id ≡ 214)) → Intact mo mn t.root)
   × (id ≡ 172 → r ≡ pid)
   × (id ≡ 140 → ((2 ≤ a0) × (a0 < 2 ^ 63) × (r ≡ a0)) ⊎ (((a0 < 2) ⊎ (2 ^ 63 ≤ a0)) × Failed r))
   × (id ≢ 64 → id ≢ 169 → id ≢ 222 → id ≢ 215 → id ≢ 214 → id ≢ 172 → id ≢ 140 → id ≢ 260 → Failed r)
