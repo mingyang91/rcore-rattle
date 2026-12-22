@@ -4,8 +4,10 @@
 #
 # Usage: scripts/run-qemu.sh WORKDIR   (WORKDIR as for scripts/build-user.sh)
 # As the checker does, it boots once with ch5b_usertest and once with ch5_usertest as the initial
-# process, and leaves the serial output in WORKDIR/qemu-ch5b.log and qemu-ch5.log. Fails unless every
-# pattern of the checker's ch5b and ch5 files matches.
+# process, and fails unless every pattern of the checker's ch5b and ch5 files matches. Those run neither
+# every test of the earlier chapters nor every pattern of their files, so it then boots with each test
+# left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
+# system call trace, which ch5 has no more. The serial output is left in WORKDIR/qemu-NAME.log.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # As scripts/build-kernel.sh does, but before scripts/build-user.sh may fail.
@@ -15,12 +17,32 @@ work=$(cd "${1:?WORKDIR}" && pwd)
 scripts/build-user.sh "$work"
 qemu-system-riscv64 --version | head -1
 
-for chapter in ch5b ch5; do
-  cp "$work/elf/${chapter}_usertest.elf" "$work/elf/ch5b_initproc.elf"
+boot() { # <name of the image to run as the initial process>
+  cp "$work/elf/$1.elf" "$work/elf/ch5b_initproc.elf"
   scripts/build-kernel.sh "$work/elf"
   # -bios default is the firmware of the system's opensbi package. The kernel shuts the machine down
   # through SBI SRST when the initial process exits; the timeout stops a kernel that hangs.
   timeout 180 qemu-system-riscv64 -machine virt -nographic -m 128M -bios default \
-    -kernel target/riscv/os | tee "$work/qemu-$chapter.log"
-  (cd "$work/check" && python3 "$chapter.py" < "$work/qemu-$chapter.log" | tail -1)
+    -kernel target/riscv/os | tee "$work/qemu-$1.log"
+  grep -q "the initial process exited" "$work/qemu-$1.log"
+}
+absent() { # <name> <pattern>
+  if grep -q -- "$2" "$work/qemu-$1.log"; then echo "$1: found <$2>" >&2; exit 1; fi
+}
+
+for chapter in ch5b ch5; do
+  boot ${chapter}_usertest
+  (cd "$work/check" && python3 "$chapter.py" < "$work/qemu-${chapter}_usertest.log" | tail -1)
 done
+# From the checker's ch4.py: ch4_mmap1 and ch4_mmap2 go past what they may reach.
+absent ch5_usertest "Should cause error"
+for name in ch2b_bad_address ch2b_bad_instructions ch2b_bad_register; do
+  boot $name
+  absent $name "FAIL: T.T"
+done
+boot ch5b_forktest2
+grep -q "forktest2 test passed" "$work/qemu-ch5b_forktest2.log"
+# Each of the 31 nodes of a binary tree of depth 4 prints its path once.
+boot ch5b_forktree
+[ "$(grep -oE 'pid[0-9]+: [01]*' "$work/qemu-ch5b_forktree.log" | sed 's/.*: //' | sort -u | wc -l)" -eq 31 ]
+echo "every boot passed"

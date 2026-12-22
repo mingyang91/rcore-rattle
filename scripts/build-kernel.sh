@@ -16,6 +16,10 @@ scripts/rt2rs-check.sh
 shopt -s nullglob
 apps=("$elf_dir"/*.elf)
 [ ${#apps[@]} -gt 0 ] || { echo "no applications in $elf_dir" >&2; exit 1; }
+for app in "${apps[@]}"; do
+  # The kernel reads a name of at most 63 bytes from user memory, and the assembler reads escapes in it.
+  [[ "$(basename "$app" .elf)" =~ ^[A-Za-z0-9_]{1,63}$ ]] || { echo "not an application name: $app" >&2; exit 1; }
+done
 # _num_app, then the start and the end of each blob, as u64 values. Each application is two blobs, its
 # name and its ELF image (kernel/src/loader.rt, find).
 link_app=$PWD/target/riscv/link_app.S

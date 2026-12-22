@@ -24,9 +24,9 @@ T6. 社区构建的 `rattle`、`antt`、`antt-core`（`suryarajendhran/rattle-bu
 | 生成的 `target/riscv/trampoline.S`，出自 `tools/trampoline-asm/main.rs` | 43 | 跳板 `__alltraps`、`__restore`。没有手写副本：宿主程序读取擦除后的 `kernel/src/trampoline.rt` 里的两张指令表并打印汇编，`.option norvc` 与 `norelax` 使每条指令占四字节且链接器不改写。`scripts/check-trampoline.py`（103 行）在 CI 里反汇编最终映像，逐条与 `.rt` 源码里的表比较，见 A12 |
 | `os/src/linker.ld` | 68 | 断言 `__trap_entry` 是 4 的倍数、`__kernel_trap` 紧接在它后面 4 字节，不成立时链接失败；内核映像布局：加载到 `0x80200000`，跳板独占一页，内核栈在 BSS 开头；不装载的段逐个列出，构建用 `--orphan-handling=error` 链接，未列出的段让构建失败 |
 | `os/src/main.rs` | 267 | 唯一的 `Kernel` 全局对象与 `Platform`；`rust_main` 清 BSS、探测 SBI 扩展、断言跳板的位置和长度、给出进入用户态用的 `sstatus`（从零构造：UXL 为 2、SPIE 为 1，其余可写位为 0；紧接着调用 `boot` 之前断言传给它的值满足 `UserMode`，不满足就报告后关机）、调用 `kernel::boot`、打开分页并读回 `satp` 检查、把 `sie` 写成只开 STIE；`trap_handler` 读 `scause` 和 `stval`、借出当前任务的 TrapContext 页、依次调用 `kernel::trap` 和 `kernel::reap`；`trap_return` 执行 `fence.i`，把 TrapContext 页的地址、任务的 `satp` 和 `TRAMPOLINE` 放进 a0 到 a2，跳到 `__restore`；panic 和内核态陷入经 DBCN 打印完整消息后关机。写 `stvec` 的指令都不在这里 |
-| `os/src/platform.rs` | 114 | `hal::Hal` 的实现：经裸指针读写物理内存（每次访问检查落在内核映像之后的帧区内），DBCN 写控制台，读 `time`，TIME 设定时器，读 `link_app.S` 放进映像的应用 |
+| `os/src/platform.rs` | 115 | `hal::Hal` 的实现：经裸指针读写物理内存（每次访问检查落在内核映像之后的帧区内），DBCN 写控制台，读 `time`，TIME 设定时器，读 `link_app.S` 放进映像的应用 |
 | `os/src/sbi.rs` | 65 | SBI 调用：BASE 探测扩展、DBCN 写控制台、TIME 设定时器、SRST 关机；不用 legacy 扩展 |
-| `scripts/build-kernel.sh` 中生成 `link_app.S` 的部分 | 14 | 按名字排序把用户测例放进映像。每个应用是两段数据：名字（`.ascii`）和 ELF 映像（`.incbin`）；`_num_app` 表写出段数，再是每段的起点和终点。`kernel::loader::find` 按这个次序找应用。没有应用时构建失败 |
+| `scripts/build-kernel.sh` 中生成 `link_app.S` 的部分 | 18 | 按名字排序把用户测例放进映像，名字只许含字母、数字和下划线，至多 63 字节。每个应用是两段数据：名字（`.ascii`）和 ELF 映像（`.incbin`）；`_num_app` 表写出段数，再是每段的起点和终点。`kernel::loader::find` 按这个次序找应用。没有应用时构建失败 |
 
 栈的上界：启动栈和内核栈是同一块，64 KiB（`entry.S` 的 `.space 4096 * 16`）。`rust_main` 在它上面运行，之后每次陷入都从栈顶重新开始（run-to-completion，单内核栈）。内核和胶水层都没有递归函数。胶水层在启动时把栈涂上固定花纹，关机时报告用过的最大深度；在 ch4 全部测例的运行中，M1 的内核实测最大深度是 616 字节（FEVM 上按审阅意见修改前后各一次，以及 CI 上一次），M2 的内核是 624 字节，M3 的内核是 640 字节，M4 的内核是 776 字节，ch5 的内核在 ch5b 和 ch5 测例的运行中是 856 字节，都不到上界的 2%。这个数字是实测值，不是静态分析得出的上界。OpenSBI 使用自己的栈，不占内核栈。
 
