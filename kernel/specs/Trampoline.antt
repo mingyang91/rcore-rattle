@@ -24,7 +24,7 @@ from Rattle.kernel.specs.Isolation use
     Inv, Entry, Live, Saved, UserMode, home_lent, iso_step, iso_trap_write, saved_same, trap_entry
 from Rattle.kernel.specs.Space use bool_split, band_split, local_data, lent_none, Data, Owned
 from Rattle.kernel.specs.Cpu use
-    Cpu, run, step, exec, reach, place, canonical, put, reg, read_csr, write_csr, sret, trap, trap_status, Ran, Writes, WritesFor
+    Cpu, run, step, exec, reach, place, canonical, put, reg, read_csr, write_csr, sret, returned, trapped, trap, trap_undoes, Ran, Writes, WritesFor
 
 -- TRAMPOLINE and TRAP_CONTEXT_BASE of src/config.rt.
 abbrev pub trampoline_at : ℕ
@@ -47,6 +47,7 @@ Placed code k table off =
   × ((n : ℕ) (c : trampoline-Instr) → get_elem? table n ≡ Some c → code (k.machine.strampoline / 4096 * 4096 + (off + 4 * n)) ≡ Some c)
 
 -- The state in which the glue's trap_return jumps to offset `off` of the trampoline's page, to run t.
+-- `wrote` is left open: the kernel may have written the task's page table since the last sfence.vma.
 abbrev pub Enters : kernel-Kernel → kernel-Task → ℕ → Cpu → Type 0
 Enters k t off s =
   (s.pc ≡ trampoline_at + off) × (s.satp ≡ satp k.kernel_root) × (s.old ≡ None) × (s.user ≡ false)
@@ -66,6 +67,7 @@ Restored s f r s' =
   × (s'.pc ≡ s.mem (f * 4096 + 264) - s.mem (f * 4096 + 264) % 2)
   × (s'.satp ≡ satp r) × (s'.old ≡ None) × (s'.user ≡ true)
   × (s'.sscratch ≡ context_at) × (s'.stvec ≡ trampoline_at) × (s'.mem ≡ s.mem)
+  × (s'.sstatus ≡ returned (s.mem (f * 4096 + 256)))
 
 -- From s to s', the hart stored x1 to x31, sstatus and sepc in the page and nothing outside it, left
 -- the kernel's fields as they are, and went to the kernel's address space, stack and trap entry, with
@@ -103,7 +105,8 @@ Saves table =
   × Current s'.mem k i t × NoTable s.mem k t.trap_frame
 
 -- Both, with user mode and the hardware's trap between them: task i is restored, runs in user mode
--- to any state u that `Ran` allows, and traps; then the page holds the registers and pc of u.
+-- to any state u that `Ran` allows, and traps; then the page holds the registers and pc of u, and
+-- the sstatus that it held before.
 abbrev pub Round : List trampoline-Instr → List trampoline-Instr → Type 0
 Round alltraps restore =
   (code : ℕ → Option trampoline-Instr) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) (s : Cpu) →
@@ -114,6 +117,7 @@ Round alltraps restore =
        (v : Cpu) × (w : Cpu) × (trap u ≡ Some v) × (run code (length alltraps) v ≡ Some w)
        × ((j : ℕ) → 0 < j → j < 32 → w.mem (t.trap_frame * 4096 + 8 * j) ≡ u.x j)
        × (w.mem (t.trap_frame * 4096 + 264) ≡ u.pc - u.pc % 2)
+       × (w.mem (t.trap_frame * 4096 + 256) ≡ s.mem (t.trap_frame * 4096 + 256))
        × Filed v t.trap_frame k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler w
        × Current w.mem k i t)
 
@@ -246,7 +250,7 @@ same_is (Even a) (Even b) h = ap (λ v. Even v) (same_is a b h)
 same_is _ _ h = absurd (grind (h))
 
 -- The symbolic state. The phase counts the change of address space: 0 before the write of satp, 1
--- between it and the sfence.vma, 2 after.
+-- between it and the sfence.vma, 2 after. `wrote` is None while it is what it was at the start.
 pub record State : Type 0 where
   pub x : ℕ → Val
   pub page : ℕ → Val
@@ -255,11 +259,12 @@ pub record State : Type 0 where
   pub sepc : Val
   pub stvec : Val
   pub phase : ℕ
+  pub wrote : Option Bool
 
 abbrev pub begin : State
 begin = record {
   x = λ r. Reg r; page = λ o. Slot o; sscratch = Was Sscratch; sstatus = Was Sstatus; sepc = Was Sepc;
-  stvec = Was Stvec; phase = 0 }
+  stvec = Was Stvec; phase = 0; wrote = None }
 
 -- What a table is run with: the value of the TrapContext page's address, the satp value to write, the
 -- phase in which that page is mapped, and the values of sstatus whose SIE is known to be clear.
@@ -291,8 +296,17 @@ see Sscratch y = Some y.sscratch
 see Sstatus y = Some y.sstatus
 see Sepc y = Some y.sepc
 
+abbrev pub ordered : Option Bool → Bool
+ordered (Some false) = true
+ordered _ = false
+
+-- The phase after an sfence.vma.
+abbrev pub fenced : ℕ → ℕ
+fenced zero = 0
+fenced (suc _) = 2
+
 abbrev pub assign : Plan → trampoline-Csr → Val → State → Option State
-assign g Satp v y = check (eqb y.phase 0 && same v g.target) (Some (record y { phase = 1 }))
+assign g Satp v y = check (eqb y.phase 0 && (ordered y.wrote && same v g.target)) (Some (record y { phase = 1 }))
 assign g Stvec v y = Some (record y { stvec = v })
 assign g Sscratch v y = Some (record y { sscratch = v })
 assign g Sstatus v y = Some (record y { sstatus = v })
@@ -308,11 +322,11 @@ trace g (Csrrw zero c r) y = check (ltb 0 r) (assign g c (y.x r) y)
 trace g (Csrrw (suc d) c r) y =
   check (ltb 0 r) (bind (see c y) (λ v. bind (assign g c (y.x r) y) (λ y'. Some (set_reg (suc d) v y'))))
 trace g (Csrr d c) y = bind (see c y) (λ v. Some (set_reg d v y))
-trace g SfenceVma y = check (eqb y.phase 1) (Some (record y { phase = 2 }))
+trace g SfenceVma y = Some (record y { phase = fenced y.phase; wrote = Some false })
 trace g (Addi d r i) y = check (ltb 0 r) (Some (set_reg d (Plus (y.x r) i) y))
 trace g (Ld d o r) y = check (usable g o r y) (Some (set_reg d (y.page o) y))
 trace g (Sd v o r) y =
-  check (ltb 0 v && usable g o r y) (Some (record y { page = λ p. cond (eqb p o) (y.x v) (y.page p) }))
+  check (ltb 0 v && usable g o r y) (Some (record y { page = λ p. cond (eqb p o) (y.x v) (y.page p); wrote = Some true }))
 trace g (Jr r) y = None
 trace g Sret y = None
 
@@ -332,6 +346,15 @@ abbrev pub InPhase : ℕ → ℕ → ℕ → ℕ → Option ℕ → Type 0
 InPhase v0 q zero v old = (v ≡ v0) × (old ≡ None)
 InPhase v0 q (suc zero) v old = (v ≡ satp q) × (old ≡ Some v0)
 InPhase v0 q (suc (suc _)) v old = (v ≡ satp q) × (old ≡ None)
+
+pub fenced_is : (v0 q ph v : ℕ) (old : Option ℕ) → InPhase v0 q ph v old → InPhase v0 q (fenced ph) v None
+fenced_is v0 q zero v old i = (i.0, refl)
+fenced_is v0 q (suc zero) v old i = (i.0, refl)
+fenced_is v0 q (suc (suc _)) v old i = (i.0, refl)
+
+pub ordered_is : (w : Option Bool) → ordered w ≡ true → w ≡ Some false
+ordered_is (Some false) h = refl
+ordered_is _ h = absurd (grind (h))
 
 -- What a run needs of the hart: the table lies in frame tp at `off`; the page tables p, in force at
 -- the start, and q, written to satp, both map the trampoline's page to tp; h, the one of them in
@@ -368,6 +391,10 @@ single (Some s) = refl
 
 mod _ (e : Setting) where
 
+  abbrev pub written : Option Bool → Bool
+  written None = e.start.wrote
+  written (Some b) = b
+
   abbrev pub val : Val → ℕ
   val v = den e.start e.f v
 
@@ -379,9 +406,10 @@ mod _ (e : Setting) where
     × ((o : ℕ) → o < 4096 → s.mem (e.f * 4096 + o) ≡ val (y.page o))
     × ((a : ℕ) → a / 4096 ≢ e.f → s.mem a ≡ e.start.mem a)
     × (s.sscratch ≡ val y.sscratch) × (s.sstatus ≡ val y.sstatus) × (s.sepc ≡ val y.sepc) × (s.stvec ≡ val y.stvec)
+    × (s.wrote ≡ written y.wrote)
 
   pub begins : Holds begin e.start
-  begins = (e.enters.3, (refl, e.enters.2), λ j _. refl, λ o _. refl, λ a _. refl, refl, refl, refl, refl)
+  begins = (e.enters.3, (refl, e.enters.2), λ j _. refl, λ o _. refl, λ a _. refl, refl, refl, refl, refl, refl)
 
   -- Before instruction n, which is c, the hart fetches c, in whichever phase.
   pub step_at : (ph n : ℕ) (c : trampoline-Instr) (s : Cpu) → InPhase e.start.satp e.q ph s.satp s.old →
@@ -412,13 +440,13 @@ mod _ (e : Setting) where
   holds_put d v w y s hold ev =
     ( hold.0, hold.1
     , λ j pos. elim (bool_split (eqb j d)) [ | inl b ↦ rw (b) ev | inr b ↦ rw (b) (hold.2 j pos) ]
-    , hold.3, hold.4, hold.5, hold.6, hold.7, hold.8 )
+    , hold.3, hold.4, hold.5, hold.6, hold.7, hold.8, hold.9 )
 
   -- Writing x0 does nothing.
   pub holds_zero : (w : ℕ) (y : State) (s : Cpu) → Holds y s → Holds y (put 0 w s)
   holds_zero w y s hold =
     ( hold.0, hold.1, λ j pos. let ne : eqb j 0 ≡ false = grind (pos) in rw (ne) (hold.2 j pos)
-    , hold.3, hold.4, hold.5, hold.6, hold.7, hold.8 )
+    , hold.3, hold.4, hold.5, hold.6, hold.7, hold.8, hold.9 )
 
   -- A usable slot is one that a load and a store reach.
   pub reached : (o r : ℕ) (y : State) (s : Cpu) → usable e.plan o r y ≡ true → Holds y s →
@@ -440,7 +468,8 @@ mod _ (e : Setting) where
     (rw (hm.1, va, hm.0, rc.0, aligned) refl, rw (hm.1, va, hm.0, rc.1, aligned) refl, lt)
 
   pub holds_store : (o : ℕ) (v : Val) (w : ℕ) (y : State) (s : Cpu) → Holds y s → o < 4096 → w ≡ val v →
-      Holds (record y { page = λ p. cond (eqb p o) v (y.page p) }) (record s { mem = store s.mem (e.f * 4096 + o) w })
+      Holds (record y { page = λ p. cond (eqb p o) v (y.page p); wrote = Some true })
+        (record s { mem = store s.mem (e.f * 4096 + o) w; wrote = true })
   holds_store o v w y s hold lt ev =
     ( hold.0, hold.1, hold.2
     , λ p small.
@@ -451,7 +480,7 @@ mod _ (e : Setting) where
     , λ a away.
         let ne : eqb a (e.f * 4096 + o) ≡ false = let n : a ≢ e.f * 4096 + o = λ i. away (omega (i, lt)) in grind (n) in
         rw (ne) (hold.4 a away)
-    , hold.5, hold.6, hold.7, hold.8 )
+    , hold.5, hold.6, hold.7, hold.8, refl )
 
   pub see_sound : (c : trampoline-Csr) (y : State) (v : Val) (s : Cpu) → see c y ≡ Some v → Holds y s → read_csr c s ≡ val v
   see_sound Satp y v s h hold = absurd (grind (h))
@@ -464,39 +493,41 @@ mod _ (e : Setting) where
       Holds y s → w ≡ val v → (s' : Cpu) × (write_csr c w s ≡ Some s') × Holds y' s' × (s'.pc ≡ s.pc)
   assign_sound Satp v y y' w s h hold ew =
     let c = checked _ _ y' h in
-    let b = both (eqb y.phase 0) (same v e.plan.target) c.0 in
+    let b = both (eqb y.phase 0) (ordered y.wrote && same v e.plan.target) c.0 in
+    let o = both (ordered y.wrote) (same v e.plan.target) b.1 in
     let ph : y.phase ≡ 0 = grind (b.0) in
+    let clean : s.wrote ≡ false = hold.9 ∙ ap written (ordered_is y.wrote o.0) in
     let i : InPhase e.start.satp e.q 0 s.satp s.old = subst (λ z. InPhase e.start.satp e.q z s.satp s.old) ph hold.1 in
-    let new : w ≡ satp e.q = ew ∙ ap val (same_is v e.plan.target b.1) ∙ e.target_is in
+    let new : w ≡ satp e.q = ew ∙ ap val (same_is v e.plan.target o.1) ∙ e.target_is in
     let mode : w / 2 ^ 60 ≡ 8 = rw (new) (satp_mode e.q e.small.1) in
     let s' : Cpu = record s { satp = w; old = Some s.satp } in
-    ( s', rw (i.1, mode) refl
+    ( s', rw (i.1, clean, mode) refl
     , subst (λ z. Holds z s') (got (record y { phase = 1 }) y' c.1)
-        (hold.0, (new, ap (λ z. Some z) i.0), hold.2, hold.3, hold.4, hold.5, hold.6, hold.7, hold.8)
+        (hold.0, (new, ap (λ z. Some z) i.0), hold.2, hold.3, hold.4, hold.5, hold.6, hold.7, hold.8, hold.9)
     , refl )
   assign_sound Stvec v y y' w s h hold ew =
     let s' : Cpu = record s { stvec = w } in
     ( s', refl
     , subst (λ z. Holds z s') (got (record y { stvec = v }) y' h)
-        (hold.0, hold.1, hold.2, hold.3, hold.4, hold.5, hold.6, hold.7, ew)
+        (hold.0, hold.1, hold.2, hold.3, hold.4, hold.5, hold.6, hold.7, ew, hold.9)
     , refl )
   assign_sound Sscratch v y y' w s h hold ew =
     let s' : Cpu = record s { sscratch = w } in
     ( s', refl
     , subst (λ z. Holds z s') (got (record y { sscratch = v }) y' h)
-        (hold.0, hold.1, hold.2, hold.3, hold.4, ew, hold.6, hold.7, hold.8)
+        (hold.0, hold.1, hold.2, hold.3, hold.4, ew, hold.6, hold.7, hold.8, hold.9)
     , refl )
   assign_sound Sstatus v y y' w s h hold ew =
     let s' : Cpu = record s { sstatus = w } in
     ( s', refl
     , subst (λ z. Holds z s') (got (record y { sstatus = v }) y' h)
-        (hold.0, hold.1, hold.2, hold.3, hold.4, hold.5, ew, hold.7, hold.8)
+        (hold.0, hold.1, hold.2, hold.3, hold.4, hold.5, ew, hold.7, hold.8, hold.9)
     , refl )
   assign_sound Sepc v y y' w s h hold ew =
     let s' : Cpu = record s { sepc = w - w % 2 } in
     ( s', refl
     , subst (λ z. Holds z s') (got (record y { sepc = Even v }) y' h)
-        (hold.0, hold.1, hold.2, hold.3, hold.4, hold.5, hold.6, ap (λ n. n - n % 2) ew, hold.8)
+        (hold.0, hold.1, hold.2, hold.3, hold.4, hold.5, hold.6, ap (λ n. n - n % 2) ew, hold.8, hold.9)
     , refl )
 
   -- Each symbolic step is a step of the model.
@@ -524,13 +555,10 @@ mod _ (e : Setting) where
         (holds_put d v.0 (read_csr c s) y s hold (see_sound c y v.0 s v.1 hold))
     , refl )
   sound SfenceVma y y' s h hold =
-    let k = checked _ _ y' h in
-    let ph : y.phase ≡ 1 = grind (k.0) in
-    let i : InPhase e.start.satp e.q 1 s.satp s.old = subst (λ z. InPhase e.start.satp e.q z s.satp s.old) ph hold.1 in
-    let s' : Cpu = record s { old = None } in
+    let s' : Cpu = record s { old = None; wrote = false } in
     ( s', refl
-    , subst (λ z. Holds z s') (got (record y { phase = 2 }) y' k.1)
-        (hold.0, (i.0, refl), hold.2, hold.3, hold.4, hold.5, hold.6, hold.7, hold.8)
+    , subst (λ z. Holds z s') (got (record y { phase = fenced y.phase; wrote = Some false }) y' h)
+        (hold.0, fenced_is e.start.satp e.q y.phase s.satp s.old hold.1, hold.2, hold.3, hold.4, hold.5, hold.6, hold.7, hold.8, refl)
     , refl )
   sound (Addi d r i) y y' s h hold =
     let k = checked _ _ y' h in
@@ -552,9 +580,9 @@ mod _ (e : Setting) where
     let k = checked _ _ y' h in
     let b = both (ltb 0 v) (usable e.plan o r y) k.0 in
     let u = reached o r y s b.1 hold in
-    let s' : Cpu = record s { mem = store s.mem (e.f * 4096 + o) (reg s v) } in
+    let s' : Cpu = record s { mem = store s.mem (e.f * 4096 + o) (reg s v); wrote = true } in
     ( s', rw (u.1) refl
-    , subst (λ z. Holds z s') (got (record y { page = λ p. cond (eqb p o) (y.x v) (y.page p) }) y' k.1)
+    , subst (λ z. Holds z s') (got (record y { page = λ p. cond (eqb p o) (y.x v) (y.page p); wrote = Some true }) y' k.1)
         (holds_store o (y.x v) (reg s v) y s hold u.2 (holds_reg v y s b.0 hold))
     , refl )
   sound (Jr r) y y' s h hold = absurd (grind (h))
@@ -656,7 +684,7 @@ restored_by e h pos a0 a2 spp =
     , pc, i.0, i.1, rw (status, spp) refl
     , hold.5 ∙ ap (val e) (same_is y.sscratch (Reg 10) (ok 5 _ refl)) ∙ a0
     , hold.8 ∙ ap (val e) (same_is y.stvec (Reg 12) (ok 6 _ refl)) ∙ a2
-    , fun_ext kept ) )
+    , fun_ext kept, ap returned status ) )
 
 abbrev pub filed_ok : State → trampoline-Instr → Bool
 filed_ok y c = every
@@ -807,12 +835,11 @@ round alltraps restore saves restores = λ code k i t s cur pa pr en.
       let cur2 = user_runs ran.0.0 r.0.mem u.mem k i t cur1 (subst (λ z. WritesFor ran.0.0 r.0.mem z u.mem) root ran.0.1) in
       let vec : u.stvec ≡ trampoline_at = ran.5 ∙ r.2.6 in
       let v : Cpu = record u {
-        pc = u.stvec; sepc = u.pc - u.pc % 2;
-        sstatus = u.sstatus - u.sstatus / 256 % 2 * 256 - u.sstatus / 32 % 2 * 32 - u.sstatus / 2 % 2 * 2
-          + u.sstatus / 2 % 2 * 32;
-        user = false } in
+        pc = u.stvec; sepc = u.pc - u.pc % 2; sstatus = trapped u.sstatus; user = false } in
       let tv : trap u ≡ Some v = rw (ran.2, vec) refl in
-      let status = trap_status u v tv in
+      let page = cur.1 i t cur.2 cur.3 in
+      let status : trapped u.sstatus ≡ s.mem (t.trap_frame * 4096 + 256) =
+        ap trapped (ran.8 ∙ r.2.8) ∙ trap_undoes (s.mem (t.trap_frame * 4096 + 256)) page.0.0 page.0.1 in
       let f = saves code k i t v cur2 pa
-        (vec, ran.3 ∙ r.2.2, ran.4 ∙ r.2.3, refl, ran.6 ∙ r.2.5, (status.0, status.1)) in
-      (v, f.0, tv, f.1, f.2.0, f.2.2, f.2, f.3) )
+        (vec, ran.3 ∙ r.2.2, ran.4 ∙ r.2.3, refl, ran.6 ∙ r.2.5, subst (λ z. UserMode z) (sym status) page.0) in
+      (v, f.0, tv, f.1, f.2.0, f.2.2, f.2.1 ∙ status, f.2, f.3) )

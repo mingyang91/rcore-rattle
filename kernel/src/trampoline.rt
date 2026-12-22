@@ -4,7 +4,9 @@
 //!
 //! The trampoline fills the start of its page: `__alltraps`, then `__restore`. The page is mapped at
 //! the same address, TRAMPOLINE, in the kernel's and in every task's address space, so the code keeps
-//! running when it switches satp. stvec points at the page from the first instruction of `__restore`
+//! running when it switches satp. An sfence.vma before each write of satp orders the writes to page
+//! tables before the hart reads them in the new address space, and one after it ends the use of the old
+//! address space's translations. stvec points at the page from the first instruction of `__restore`
 //! to the last but one of `__alltraps`, and nowhere else.
 
 /// The CSRs that the trampoline uses.
@@ -43,7 +45,7 @@ pub enum Instr {
 /// TrapContext page. Saves x1 to x31, sstatus and sepc there, then goes to the kernel's address space,
 /// its stack and the glue's trap entry, whose addresses the page holds (`TrapContext`). The entry for
 /// traps from kernel mode lies four bytes after the trap entry (os/src/entry.S).
-pub const ALLTRAPS: [Instr; 45] = [
+pub const ALLTRAPS: [Instr; 46] = [
     Instr::Csrrw(2, Csr::Sscratch, 2),
     Instr::Sd(1, 8, 2),
     Instr::Sd(3, 24, 2),
@@ -84,6 +86,7 @@ pub const ALLTRAPS: [Instr; 45] = [
     Instr::Ld(5, 272, 2),
     Instr::Ld(6, 288, 2),
     Instr::Ld(2, 280, 2),
+    Instr::SfenceVma,
     Instr::Csrrw(0, Csr::Satp, 5),
     Instr::SfenceVma,
     Instr::Addi(7, 6, 4),
@@ -94,8 +97,9 @@ pub const ALLTRAPS: [Instr; 45] = [
 /// Entered in the kernel's address space with a0 (x10) the address of the TrapContext page, a1 (x11)
 /// the `satp` value of the task to run, and a2 (x12) TRAMPOLINE. Points stvec at `__alltraps`, goes to
 /// the task's address space, restores the task's registers and enters user mode.
-pub const RESTORE: [Instr; 41] = [
+pub const RESTORE: [Instr; 42] = [
     Instr::Csrrw(0, Csr::Stvec, 12),
+    Instr::SfenceVma,
     Instr::Csrrw(0, Csr::Satp, 11),
     Instr::SfenceVma,
     Instr::Csrrw(0, Csr::Sscratch, 10),
@@ -140,8 +144,8 @@ pub const RESTORE: [Instr; 41] = [
 
 /// The two tables, in the order in which they lie in the trampoline's page.
 pub struct Code {
-    pub alltraps: [Instr; 45],
-    pub restore: [Instr; 41],
+    pub alltraps: [Instr; 46],
+    pub restore: [Instr; 42],
 }
 
 /// The tables that the host program assembles.
