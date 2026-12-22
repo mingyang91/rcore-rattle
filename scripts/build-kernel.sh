@@ -23,7 +23,11 @@ link_app=$PWD/target/riscv/link_app.S
   done
 } > "$link_app"
 
-RCORE_LINK_APP=$link_app rustc --edition 2024 --crate-type bin --crate-name os \
+# __restore's assembly, printed from the table in the erased kernel crate.
+rustc --edition 2024 -D warnings -o target/trampoline-asm tools/trampoline-asm/main.rs
+target/trampoline-asm > target/riscv/restore.S
+
+RCORE_RESTORE=$PWD/target/riscv/restore.S RCORE_LINK_APP=$link_app rustc --edition 2024 --crate-type bin --crate-name os \
   --target riscv64gc-unknown-none-elf -O -C overflow-checks=on -C panic=abort -D warnings \
   -C link-arg=-Tos/src/linker.ld -C link-arg=--orphan-handling=error --extern kernel=target/riscv/libkernel.rlib -L target/riscv \
   -o target/riscv/os os/src/main.rs

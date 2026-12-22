@@ -6,12 +6,8 @@
 .macro SAVE_GP n
     sd x\n, \n*8(sp)
 .endm
-.macro LOAD_GP n
-    ld x\n, \n*8(sp)
-.endm
     .section .text.trampoline
     .globl __alltraps
-    .globl __restore
     .align 2
 # stvec points here while a task runs. sscratch holds TRAP_CONTEXT_BASE.
 __alltraps:
@@ -41,27 +37,5 @@ __alltraps:
     sfence.vma
     jr t1
 
-# a0: TRAP_CONTEXT_BASE; a1: the satp value of the task to run.
-__restore:
-    csrw satp, a1
-    sfence.vma
-    csrw sscratch, a0
-    mv sp, a0
-    ld t0, 32*8(sp)
-    ld t1, 33*8(sp)
-    csrw sstatus, t0
-    csrw sepc, t1
-    ld x1, 1*8(sp)
-    ld x3, 3*8(sp)
-    ld x4, 4*8(sp)
-    .set n, 5
-    .rept 27
-        LOAD_GP %n
-        .set n, n+1
-    .endr
-    # back to the user stack, and to user mode
-    ld sp, 2*8(sp)
-    sret
-    .globl __trampoline_end
-__trampoline_end:
+# __restore, generated from kernel/src/trampoline.rt by tools/trampoline-asm, follows this file.
 .noaltmacro

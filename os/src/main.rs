@@ -18,7 +18,8 @@ use kernel::trap::{Cause, TrapContext};
 use platform::Platform;
 
 global_asm!(include_str!("entry.S"));
-global_asm!(include_str!("trap.S"));
+// One block, so that __restore follows __alltraps in the trampoline's section.
+global_asm!(include_str!("trap.S"), include_str!(env!("RCORE_RESTORE")));
 global_asm!(include_str!(env!("RCORE_LINK_APP")));
 
 /// The kernel object and the platform: one instance each, reached only from rust_main and
