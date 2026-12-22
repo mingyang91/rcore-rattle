@@ -1,0 +1,36 @@
+name: Set up Rattle
+description: Install the pinned community build of Rattle and fetch what Bazel needs, so that `bazel build //kernel` only proves.
+
+runs:
+  using: composite
+  steps:
+    - name: Check the processor
+      shell: bash
+      run: |
+        lscpu | grep 'Model name'
+        grep -qw avx2 /proc/cpuinfo || { echo "Rattle needs AVX2, and this runner has none" >&2; exit 1; }
+
+    # Only downloads are cached, never a proof or an unpacked tree. A restored archive is checked like
+    # a new one: fetch-toolchain.sh and Bazel compare each file with its pinned hash.
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ${{ runner.temp }}/rattle/dl
+          ${{ runner.temp }}/rattle/bazel/content_addressable
+        key: rattle-${{ hashFiles('scripts/fetch-toolchain.sh', 'MODULE.bazel', '.bazelversion') }}
+
+    - name: Install the toolchain, pinned by SHA-256
+      shell: bash
+      run: |
+        dir=$RUNNER_TEMP/rattle
+        mkdir -p "$dir" third_party
+        for step in download source install; do scripts/fetch-toolchain.sh $step "$dir"; done
+        ln -s "$dir/upstream/rattle" third_party/rattle
+        echo "common --repository_cache=$dir/bazel" > user.bazelrc
+
+    - name: Fetch Bazel and its modules
+      shell: bash
+      env:
+        # Of the Bazel release that .bazelversion names.
+        BAZELISK_VERIFY_SHA256: 7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c
+      run: bazel build --nobuild //kernel
