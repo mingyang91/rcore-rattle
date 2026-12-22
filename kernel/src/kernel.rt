@@ -108,8 +108,10 @@ pub fn current_trap_frame(k: &Kernel) -> u64
     k.tasks[k.sched.current].trap_frame * PAGE_SIZE
 }
 
+/// Asks for the next timer interrupt one time slice from now.
 fn arm_timer<H: Hal>(h: &mut H)
     ensures { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.clock h.old + 100000 }
 {
     let now = h.time();
     h.set_timer(now + CLOCK_FREQ / TICKS_PER_SEC);
@@ -118,7 +120,9 @@ fn arm_timer<H: Hal>(h: &mut H)
 /// Builds the kernel's address space and starts the initial process. Runs with paging off; the glue then
 /// switches to the kernel's address space. The glue calls it on `Kernel::EMPTY`, whose tasks are not
 /// live, with no TrapContext page lent (TRUST.md A3). The allocator then has every frame between the end of
-/// the image and the end of memory, if the image ends in the 128 MiB from 2^31 on.
+/// the image and the end of memory, if the image ends in the 128 MiB from 2^31 on. The timer is set one time
+/// slice ahead of the clock, read just before; the contract can only name that reading as the clock of some
+/// state of the platform.
 pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     requires {
         specs.Idle k.old.sched × ((i : ℕ) → Live k.old.sched.live i → ⊥) × H-Hal.lent h.old ≡ None × UserMode m.user_sstatus
@@ -130,6 +134,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing × Planted k.old.family k.new.family }
     ensures frames { NoLeak (H-Hal.mem h.new) k.new }
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
+    ensures timer { (glue : H) × H-Hal.timer h.new ≡ H-Hal.clock glue + 100000 }
     ensures pool {
         2 ^ 31 ≤ m.ekernel → m.ekernel + 4096 ≤ 557056 * 4096 →
             k.new.frames.base ≡ (m.ekernel + 4095) / 4096 × k.new.frames.count ≡ 557056 - (m.ekernel + 4095) / 4096
@@ -160,6 +165,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
 /// Loads the ELF image `data` into entry `i`, whose task then is ready and enters user mode with
 /// `sstatus`. If the image cannot be loaded, every task is as it was.
 fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: u64) -> bool
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     requires {
         i < 64 × Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × UserMode sstatus
@@ -202,6 +208,7 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: 
 /// Fills the TrapContext page of a loaded image, so that the task starts at the image's entry point on
 /// its stack, and its traps enter the kernel. It writes nothing else.
 fn enter<H: Hal>(h: &mut H, image: &Image, sstatus: u64, kernel_root: u64, m: &Machine)
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     requires { H-Hal.lent h.old ≡ None }
     ensures lent { H-Hal.lent h.new ≡ None }
     ensures only { (a : ℕ) → a / 4096 ≢ image.now.trap_frame → H-Hal.mem h.new a ≡ H-Hal.mem h.old a }
@@ -228,6 +235,7 @@ fn enter<H: Hal>(h: &mut H, image: &Image, sstatus: u64, kernel_root: u64, m: &M
 /// they were. No page is lent: the caller is `reap`, after the trap that asked has returned, since the
 /// old space holds the TrapContext page that the trap borrows. The page's sstatus carries over.
 fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> bool
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     requires {
         Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × Live k.old.sched.live i × H-Hal.lent h.old ≡ None
@@ -281,6 +289,8 @@ fn exit_code(cause: Cause, a0: u64) -> u32
 /// Handles a trap of the current task, whose TrapContext page `ctx` the glue lends in place, and
 /// names the task to run next. An exited task's memory is freed by `reap`, after this returns, and
 /// `reap` carries out what fork, exec and spawn ask.
+/// A timer interrupt sets the timer one time slice, 100000 ticks or 10 ms, ahead of the clock, and no other
+/// trap touches it, so no process can put off the next one.
 /// The HAL's `lent` frame is that page, so no access through the HAL reaches it while `ctx` lives.
 /// The glue gives the invariant and the lent frame (TRUST.md A3), and relies on `ctx`'s kernel fields.
 pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cause, stval: u64) -> Next
@@ -290,6 +300,9 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × Breaks k.old.sched.live k.old.tasks
     }
     ensures { Handled k.old.sched k.new.sched result }
+    ensures timer {
+        (cause ≡ types.Timer → H-Hal.timer h.new ≡ H-Hal.clock h.old + 100000) × (cause ≢ types.Timer → H-Hal.timer h.new ≡ H-Hal.timer h.old)
+    }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures still {
         ((i : ℕ) → i ≢ k.old.sched.current → get_elem? k.new.tasks i ≡ get_elem? k.old.tasks i)
@@ -403,6 +416,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
 /// task asked for, which it then resumes with the answer in a0. `next` is what that trap returned. The
 /// glue gives these premises (TRUST.md A3).
 pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ghost next: { types.sched-Next }
     requires {
         Picked k.old.sched next × LiveUnlessExited k.old.sched × Reapable k.old.sched × Inv (H-Hal.mem h.old) k.old
@@ -444,6 +458,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
 
 /// Frees the memory of the task that exited in the last trap, if one did.
 fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     requires { Reapable k.old.sched × Inv (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old }
     ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None }
@@ -471,6 +486,7 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
 
 /// Carries out what the current process asked for, and returns its answer.
 fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done {
         request ≢ types.Nothing → Performed H-Hal.apps request (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result
@@ -492,6 +508,7 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
 
 /// The image that the current process names by the user address in its a0.
 fn named<H: Hal>(k: &Kernel, h: &mut H) -> Option<&'static [u8]>
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     requires { Settled (H-Hal.mem h.old) k.now × H-Hal.lent h.old ≡ None }
     ensures { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None }
     ensures named {
@@ -511,6 +528,7 @@ fn named<H: Hal>(k: &Kernel, h: &mut H) -> Option<&'static [u8]>
 /// fork: adds a child whose space is a copy of the current process's, and returns its pid. The child
 /// resumes where its parent does, with 0 in a0.
 fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done { Performed H-Hal.apps types.Fork (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
@@ -536,6 +554,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
 
 /// spawn: adds a child that starts the image that the current process names, and returns its pid.
 fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done { Performed H-Hal.apps types.Spawn (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
@@ -562,6 +581,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
 /// exec: the current process starts the image that it names, in a space of its own. Returns 0, the a0
 /// that the image starts with.
 fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
+    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done { Performed H-Hal.apps types.Exec (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
