@@ -22,7 +22,8 @@ from Rattle.kernel.types use
 from Rattle.kernel.specs.Paging use translate, satp, store, IsTable
 from Rattle.kernel.specs.Isolation use
     Inv, Entry, Live, Saved, UserMode, home_lent, iso_step, iso_trap_write, saved_same, trap_entry
-from Rattle.kernel.specs.Space use bool_split, band_split, local_data, lent_none, Data, Owned
+from Rattle.kernel.specs.Space use bool_split, band_split, local_data, lent_none, Data, DataWrites, Owned
+from Rattle.kernel.specs.Account use NoLeak, accounted_data
 from Rattle.kernel.specs.Cpu use
     Cpu, run, step, exec, reach, place, canonical, put, reg, read_csr, write_csr, sret, returned, trapped, trap, trap_undoes, Ran, Writes, WritesFor
 
@@ -792,16 +793,24 @@ saves_by table h pos = λ code k i t s cur placed tr.
 
 -- User mode's writes keep the kernel's invariants: they reach only pages below 2^26, which map data
 -- frames of the task's own space, and the TrapContext page lies above.
+pub user_low : (m : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current m k i t →
+    (b g p : ℕ) → translate m t.root b ≡ Some (g, p) → p / 8 % 2 ≡ 1 → b % 2 ^ 27 < 2 ^ 26
+user_low m k i t cur b g p tr u =
+  elim (band_split b) [ | inl l ↦ l | inr up ↦ absurd (omega ((cur.0.2 i t cur.2 cur.3).0.3 b g p tr up, u)) ]
+
+pub user_data : (m mn : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current m k i t → Writes m t.root mn →
+    DataWrites m k.frames mn t.root
+user_data m mn k i t cur w = λ a nod. elim (w a) [
+  | inl same ↦ same
+  | inr u ↦
+      let home = (cur.0.2 i t cur.2 cur.3).0 in
+      absurd (nod (u.0, u.1, u.2, home.0.4 u.0 (a / 4096) u.1 u.2 (user_low m k i t cur u.0 (a / 4096) u.1 u.2 u.4))) ]
+
 pub user_keeps : (m mn : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current m k i t → Writes m t.root mn →
     Current mn k i t
 user_keeps m mn k i t cur w =
   let home = (cur.0.2 i t cur.2 cur.3).0 in
-  let low : (b g p : ℕ) → translate m t.root b ≡ Some (g, p) → p / 8 % 2 ≡ 1 → b % 2 ^ 27 < 2 ^ 26 =
-    λ b g p tr u. elim (band_split b) [ | inl l ↦ l | inr up ↦ absurd (omega (home.3 b g p tr up, u)) ] in
-  let only : (a : ℕ) → (Data m k.frames t.root (a / 4096) → ⊥) → mn a ≡ m a = λ a nod. elim (w a) [
-    | inl same ↦ same
-    | inr u ↦ absurd (nod (u.0, u.1, u.2, home.0.4 u.0 (a / 4096) u.1 u.2 (low u.0 (a / 4096) u.1 u.2 u.4))) ] in
-  let loc = local_data m mn k.frames t.root home.0 only in
+  let loc = local_data m mn k.frames t.root home.0 (user_data m mn k i t cur w) in
   let st = iso_step m mn k.frames k.frames k.kernel_root k.machine i k.sched.live k.tasks k.tasks t t None cur.0 cur.2 cur.3
     (loc.0, lent_none mn k.frames t.root, λ b _. loc.1 b) cur.3 refl refl (λ j _. refl) in
   let page : (o : ℕ) → o < 4096 → mn (t.trap_frame * 4096 + o) ≡ m (t.trap_frame * 4096 + o) =
@@ -811,7 +820,7 @@ user_keeps m mn k i t cur w =
           let fr : (t.trap_frame * 4096 + o) / 4096 ≡ t.trap_frame = omega (lt) in
           let tr : translate m t.root u.0 ≡ Some (t.trap_frame, u.1) = rw (fr) at u.2 in
           let up = (home_lent m k.frames k.machine t home t.trap_frame refl).2 u.0 u.1 tr in
-          absurd (omega (up, low u.0 t.trap_frame u.1 tr u.4)) ] in
+          absurd (omega (up, user_low m k i t cur u.0 t.trap_frame u.1 tr u.4)) ] in
   let now = saved_same UserMode m mn k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler t.trap_frame page
     (cur.1 i t cur.2 cur.3) in
   let kept = trap_entry UserMode m mn mn k.frames k.frames k.kernel_root k.machine k.machine.kernel_stack_top
@@ -823,6 +832,14 @@ pub user_runs : (n : ℕ) (m mn : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t 
     WritesFor n m t.root mn → Current mn k i t
 user_runs zero m mn k i t cur w = subst (λ z. Current z k i t) (sym w) cur
 user_runs (suc n) m mn k i t cur w = user_runs n w.0 mn k i t (user_keeps m w.0 k i t cur w.1) w.2
+
+-- And no frame leaks meanwhile (Account.antt), which `Round` does not say: `trap` requires it.
+pub user_accounted : (n : ℕ) (m mn : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current m k i t →
+    WritesFor n m t.root mn → NoLeak m k → NoLeak mn k
+user_accounted zero m mn k i t cur w held = subst (λ z. NoLeak z k) (sym w) held
+user_accounted (suc n) m mn k i t cur w held =
+  user_accounted n w.0 mn k i t (user_keeps m w.0 k i t cur w.1) w.2
+    (accounted_data m w.0 k.frames k.kernel_root k.machine i k.sched.live k.tasks t cur.0 cur.2 cur.3 (user_data m w.0 k i t cur w.1) held)
 
 pub round : (alltraps restore : List trampoline-Instr) → Saves alltraps → Restores restore → Round alltraps restore
 round alltraps restore saves restores = λ code k i t s cur pa pr en.
