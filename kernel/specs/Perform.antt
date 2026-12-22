@@ -7,8 +7,12 @@
 -- process had them, with sepc past the ecall. So a child of fork, whose page is a copy but for a0,
 -- resumes where its parent does.
 
-from RattleGenerated.Prelude use List, None, Option, Some, length, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.List use get_elem?, set
+from RattleGenerated.Prelude use [], List, None, Option, Some, length, ℕ, ◌∷◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, set, take, get_elem?-eq-none, length-take
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from std.Logic use inl, inr
+from std.Path use refl, subst
 from Rattle.kernel.types use kernel-Kernel, kernel-Task, sched-Sched, syscall-Request, Fork, Exec, Spawn, Ready
 from Rattle.kernel.specs.Paging use entry, byte, store
 from Rattle.kernel.specs.Space use UserAt
@@ -50,10 +54,10 @@ Runs m t d v =
   Image m t.root d t.heap_bottom × Starts m t.trap_frame (le d 24 8) t.heap_bottom × (t.brk ≡ t.heap_bottom)
   × (m (t.trap_frame * 4096 + 256) ≡ v)
 
--- Every live task but the current one keeps its entry, its translations and its memory.
+-- Every live task but the current one stays alive and keeps its entry, its translations and its memory.
 abbrev pub Others : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → Type 0
 Others mo ko mn kn = (j : ℕ) (u : kernel-Task) → j ≢ ko.sched.current → Live ko.sched.live j → get_elem? ko.tasks j ≡ Some u →
-  (get_elem? kn.tasks j ≡ Some u) × Untouched mo ko.frames mn u.root
+  (get_elem? kn.tasks j ≡ Some u) × Live kn.sched.live j × Untouched mo ko.frames mn u.root
 
 -- The current process gets -1, and nothing else changes: not the process table, nor any task, nor any
 -- byte of a live task's memory. That no frame is lost is NoLeak's part (Account.antt).
@@ -100,3 +104,63 @@ Performed apps q mo ko mn kn r =
 abbrev pub Answered : List (List ℕ) → syscall-Request → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → Type 0
 Answered apps q mo ko mn kn = (m : ℕ → ℕ) × (r : ℕ) × (t : kernel-Task) × Performed apps q mo ko m kn r
   × (get_elem? kn.tasks kn.sched.current ≡ Some t) × (mn ≡ store m (t.trap_frame * 4096 + 80) r)
+
+-- Lists with the same elements are equal.
+pub same_list : (xs ys : List ℕ) → ((i : ℕ) → get_elem? xs i ≡ get_elem? ys i) → xs ≡ ys
+same_list [] [] _ = refl
+same_list [] (y ∷ ys) h = absurd (grind (h 0))
+same_list (x ∷ xs) [] h = absurd (grind (h 0))
+same_list (x ∷ xs) (y ∷ ys) h = grind (h 0, same_list xs ys (λ i. h (suc i)))
+
+-- What stands at a user address is one byte, so a string is determined by its address.
+pub reads_same : (m : ℕ → ℕ) (r va x y : ℕ) → Reads m r va x → Reads m r va y → x ≡ y
+reads_same m r va x y a b = grind (a.1.2, a.1.5, a.2, b.1.2, b.1.5, b.2)
+
+-- The first n bytes from va are read, and none is 0.
+abbrev pub Text : (ℕ → ℕ) → ℕ → ℕ → List ℕ → ℕ → Type 0
+Text m r va xs n = (j c : ℕ) → j < n → get_elem? xs j ≡ Some c → (c ≢ 0) × Reads m r (va + j) c
+
+pub no_end_before : (m : ℕ → ℕ) (r va : ℕ) (xs : List ℕ) (n l : ℕ) → Text m r va xs n → l < n → n ≤ length xs → Reads m r (va + l) 0 → ⊥
+no_end_before m r va xs n l text lt le zero_there =
+  let c = has_some xs l (omega (lt, le)) in
+  let t = text l c.0 lt c.1 in
+  t.0 (reads_same m r (va + l) c.0 0 t.1 zero_there)
+
+-- So a string that stands at va is no shorter than what was read, and it has a byte there or its end.
+pub string_reaches : (m : ℕ → ℕ) (r va : ℕ) (xs s : List ℕ) (n : ℕ) → Text m r va xs n → n ≤ length xs → UserString m r va s →
+    (n ≤ length s) × ((x : ℕ) × Reads m r (va + n) x)
+string_reaches m r va xs s n text le str =
+  let long : n ≤ length s = elim (order (length s) n) [
+    | inl short ↦ absurd (no_end_before m r va xs n (length s) text short le str.1)
+    | inr ge ↦ ge ] in
+  ( long
+  , elim (order n (length s)) [
+      | inl inside ↦ let c = has_some s n inside in (c.0, (str.0 n c.0 c.1).1)
+      | inr end ↦ (0, let e : length s ≡ n = omega (long, end) in subst (λ y. Reads m r (va + y) 0) e str.1) ] )
+  where
+    order : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    order a b = omega
+
+pub string_text : (m : ℕ → ℕ) (r va : ℕ) (s : List ℕ) → UserString m r va s → Text m r va s (length s)
+string_text m r va s str = λ j c _ e. str.0 j c e
+
+pub string_same : (m : ℕ → ℕ) (r va : ℕ) (s t : List ℕ) → UserString m r va s → UserString m r va t → s ≡ t
+string_same m r va s t a b =
+  let lt = (string_reaches m r va s t (length s) (string_text m r va s a) (omega) b).0 in
+  let ls = (string_reaches m r va t s (length t) (string_text m r va t b) (omega) a).0 in
+  let len : length s ≡ length t = omega (lt, ls) in
+  same_list s t (λ i. elim (inside i (length s)) [
+    | inl lti ↦
+        let x = has_some s i lti in
+        let y = has_some t i (omega (lti, len)) in
+        grind (x.1, y.1, reads_same m r (va + i) x.0 y.0 (a.0 i x.0 x.1).1 (b.0 i y.0 y.1).1)
+    | inr ge ↦ grind (get_elem?-eq-none s ge, get_elem?-eq-none t (omega (ge, len))) ])
+  where
+    inside : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
+    inside i n = omega
+
+-- Follows one answer of a search into another.
+pub map_found : {D : Type 0} {P Q : D → Type 0} {P0 Q0 : Type 0} (o : Option D) → ((d : D) → P d → Q d) → (P0 → Q0) →
+    elim o [ | Some d ↦ P d | None ↦ P0 ] → elim o [ | Some d ↦ Q d | None ↦ Q0 ]
+map_found (Some d) f _ x = f d x
+map_found None _ g x = g x
