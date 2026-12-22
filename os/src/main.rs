@@ -30,13 +30,10 @@ static mut PLATFORM: Platform = Platform { frames_start: 0 };
 /// The pattern the unused part of the kernel stack holds, to measure how deep the stack grew.
 const STACK_PAINT: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 
-/// Bits of sstatus (RISC-V privileged specification, the sstatus register).
-const SSTATUS_SIE: u64 = 1 << 1;
+/// Fields of sstatus and sie (RISC-V privileged specification, the sstatus and sie registers).
 const SSTATUS_SPIE: u64 = 1 << 5;
-const SSTATUS_UBE: u64 = 1 << 6;
-const SSTATUS_SPP: u64 = 1 << 8;
-const SSTATUS_VS: u64 = 3 << 9;
-const SSTATUS_FS: u64 = 3 << 13;
+const SSTATUS_UXL_64: u64 = 2 << 32;
+const SIE_STIE: u64 = 1 << 5;
 
 unsafe extern "C" {
     safe static stext: u8;
@@ -128,9 +125,6 @@ extern "C" fn rust_main() -> ! {
     assert!(code(__alltraps) == addr(&strampoline), "__alltraps is not at the trampoline's start");
     assert!(code(__trampoline_end) - addr(&strampoline) <= PAGE_SIZE, "the trampoline is longer than a page");
     platform().frames_start = addr(&ekernel);
-    let sstatus: u64;
-    // SAFETY: reads sstatus.
-    unsafe { asm!("csrr {}, sstatus", out(reg) sstatus, options(nomem, nostack)) };
     let machine = Machine {
         stext: addr(&stext),
         etext: addr(&etext),
@@ -144,22 +138,23 @@ extern "C" fn rust_main() -> ! {
         strampoline: addr(&strampoline),
         kernel_stack_top: addr(&boot_stack_top),
         trap_handler: trap_handler as *const () as u64,
-        // SPP clear, so sret enters user mode; SIE clear, so the rest of __restore runs with S-mode
-        // interrupts off; SPIE set, which sret copies into SIE (user mode takes S-mode interrupts
-        // either way); UBE clear, so user mode accesses data little-endian; FS and VS off, since
-        // the trap path saves no such registers: a task that uses them gets an illegal instruction
-        // trap. The other bits keep the firmware's values.
-        user_sstatus: (sstatus & !(SSTATUS_SPP | SSTATUS_SIE | SSTATUS_UBE | SSTATUS_FS | SSTATUS_VS)) | SSTATUS_SPIE,
+        // Built from zero, so no bit comes from the firmware. UXL 2: user mode runs 64-bit. SPIE
+        // set, which sret copies into SIE (user mode takes S-mode interrupts either way). Every
+        // other writable bit clear: SPP, so sret enters user mode; SIE, so the rest of __restore
+        // runs with S-mode interrupts off; UBE, so user mode accesses data little-endian; FS and
+        // VS off, since the trap path saves no such registers, so a task that uses them gets an
+        // illegal instruction trap; SUM, MXR, SPELP and SDT.
+        user_sstatus: SSTATUS_UXL_64 | SSTATUS_SPIE,
     };
     let next = k::boot(kernel(), platform(), machine);
     let satp = k::kernel_satp(kernel());
     // SAFETY: satp is the kernel's address space (kernel_satp's contract), which maps the kernel
     // image and all frames to themselves (KernelMap, TRUST.md A2), so the code keeps running after
-    // the switch; the timer interrupt is enabled only for user mode,
-    // since sstatus.SIE stays clear in S-mode.
+    // the switch. sie enables the timer interrupt alone, whatever the firmware left there; it takes
+    // effect only in user mode, since sstatus.SIE stays clear in S-mode.
     unsafe {
         asm!("csrw satp, {}", "sfence.vma", in(reg) satp);
-        asm!("csrs sie, {}", in(reg) 1usize << 5);
+        asm!("csrw sie, {}", in(reg) SIE_STIE);
     }
     run(next)
 }
@@ -191,11 +186,13 @@ extern "C" fn trap_handler() -> ! {
     }
     let cause = decode(scause);
     let frame = k::current_trap_frame(kernel());
-    // SAFETY: the current task's TrapContext page: a page-aligned frame after the kernel image
-    // (specs.isolation.Inv) that load_task initialized, and no Rust reference points into it. While
-    // kernel::trap runs it is the HAL's lent frame (TRUST.md A3), every HAL method that takes a
-    // physical address requires another frame (A4), traps do not nest (A1, A2) and only the boot hart
-    // runs (A9). ctx is not used after kernel::trap.
+    // SAFETY: the current task's TrapContext page (current_trap_frame's contract): a page-aligned
+    // frame after the kernel image and below MEMORY_END (specs.isolation.Inv), which the kernel's
+    // address space maps to itself, writable (KernelMap), that load_task initialized, and no Rust
+    // reference points into it. While kernel::trap runs it is the HAL's lent frame (TRUST.md A3),
+    // every HAL method that reaches memory by physical address or frame number requires another
+    // frame (A4), traps do not nest (A1, A2) and only the boot hart runs (A9). ctx is not used
+    // after kernel::trap.
     let ctx = unsafe { &mut *(frame as *mut TrapContext) };
     let next = k::trap(kernel(), platform(), ctx, cause, stval);
     k::reap(kernel(), platform());
@@ -219,8 +216,9 @@ fn decode(scause: u64) -> Cause {
 fn trap_return(satp: u64) -> ! {
     let restore = code(__restore) - code(__alltraps) + TRAMPOLINE;
     // SAFETY: one block, so that no code runs between pointing stvec at the trampoline and leaving
-    // for it; __restore is mapped at the same address in the kernel's and every task's address
-    // space (specs.isolation.Inv: KernelMap and Home, TRUST.md A2); fence.i makes the
+    // for it; __restore is mapped at the same address in the kernel's and every live task's
+    // address space, and the task that run resumes is live (Resumable; specs.isolation.Inv:
+    // KernelMap and Home, TRUST.md A2); fence.i makes the
     // loaded user code visible to instruction fetch.
     unsafe {
         asm!(
