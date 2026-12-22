@@ -1,0 +1,126 @@
+-- No frame leaks: every frame that the allocator has handed out is a table of the kernel's tree or
+-- belongs to a live task's space. `boot` makes this hold, and `trap` and `reap` keep it, so a fork, exec
+-- or spawn that fails gives back all that it took, and an exit or exec all that the old space had.
+--
+-- It stands beside `Inv` and not in it: `Inv` is what the trampoline's theorems carry over a run in user
+-- mode (Trampoline.antt). Such a run writes only data frames of the task, which `accounted_data` covers.
+
+from RattleGenerated.Prelude use Bool, List, None, Some, false, length, true, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, at_bound, at_set, at_set_other, at_set_same
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym
+from Rattle.kernel.types use frame-Frames, kernel-Task, kernel-Kernel, hal-Machine
+from Rattle.kernel.specs.Paging use taken, IsTable, Unread
+from Rattle.kernel.specs.Space use
+    Owned, Step, Fresh, FreedOwned, DataWrites, bool_split, pool_back, kept_by, good_kept, local_data, lent_none
+from Rattle.kernel.specs.Isolation use Isolated, Live, Home, fresh_unread
+
+abbrev pub Accounted : (ℕ → ℕ) → frame-Frames → ℕ → List Bool → List kernel-Task → Type 0
+Accounted m fr kr live tasks = (f : ℕ) → taken fr f ≡ true →
+  IsTable m kr f ⊎ ((i : ℕ) × (t : kernel-Task) × Live live i × (get_elem? tasks i ≡ Some t) × Owned m fr t.root f)
+
+abbrev pub NoLeak : (ℕ → ℕ) → kernel-Kernel → Type 0
+NoLeak m k = Accounted m k.frames k.kernel_root k.sched.live k.tasks
+
+-- A space whose tables were not written owns what it owned.
+pub owned_unread : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (q f : ℕ) → Unread mo mn q → fn.base ≡ fo.base → fn.count ≡ fo.count →
+    Owned mo fo q f → Owned mn fn q f
+owned_unread mo mn fo fn q f un eb ec own = elim own [
+  | inl tab ↦ inl ((un.3 f).1 tab)
+  | inr d ↦ inr (d.0, d.1, grind (un.2 d.0, d.2), pool_back fo fn f eb ec d.3) ]
+
+-- One step of task c's space.
+pub accounted_step : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr : ℕ) (mc : hal-Machine) (c : ℕ) (live : List Bool)
+    (tasks tasks' : List kernel-Task) (t t' : kernel-Task) (l : _) → Isolated mo fo kr mc live tasks → Live live c → get_elem? tasks c ≡ Some t →
+    Step mo fo mn fn t.root l → get_elem? tasks' c ≡ Some t' → t'.root ≡ t.root →
+    ((i : ℕ) → i ≢ c → get_elem? tasks' i ≡ get_elem? tasks i) → Accounted mo fo kr live tasks → Accounted mn fn kr live tasks'
+accounted_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er others acc = λ f held.
+  let loc = st.0 in
+  let mine : Owned mn fn t.root f → Owned mn fn t'.root f = λ own. subst (λ y. Owned mn fn y f) (sym er) own in
+  elim (bool_split (taken fo f)) [
+  | inr free ↦ inr (c, t', lc, tc', mine (loc.6.1 f free held))
+  | inl was ↦ elim (acc f was) [
+      | inl tab ↦ inl (((good_kept mo mn fo fn t.root kr iso.0 loc (iso.2 c t lc tc).1).1 f).1 tab)
+      | inr w ↦ elim (same_or_not w.0 c) [
+          | inl e ↦
+              let own : Owned mo fo t.root f = subst (λ y. Owned mo fo y.root f) (grind (w.3, tc, e)) w.4 in
+              elim (loc.6.0 f own) [ | inl o ↦ inr (c, t', lc, tc', mine o) | inr lost ↦ absurd (grind (lost, held)) ]
+          | inr ne ↦
+              let un = kept_by mo mn fo fn t.root w.1.root (iso.2 w.0 w.1 w.2 w.3).0.0.0 loc
+                  (λ g tab own. iso.3 w.0 c w.1 t ne w.2 lc w.3 tc g (inl tab) own) in
+              inr (w.0, w.1, w.2, grind (others w.0 ne, w.3), owned_unread mo mn fo fn w.1.root f un loc.3 loc.4 w.4) ] ] ]
+
+-- Writing only data frames of the live task i: its TrapContext page, or user memory as it runs.
+pub accounted_data : (m mn : ℕ → ℕ) (fr : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool) (tasks : List kernel-Task)
+    (t : kernel-Task) → Isolated m fr kr mc live tasks → Live live i → get_elem? tasks i ≡ Some t → DataWrites m fr mn t.root →
+    Accounted m fr kr live tasks → Accounted mn fr kr live tasks
+accounted_data m mn fr kr mc i live tasks t iso li ti only acc =
+  let ld = local_data m mn fr t.root (iso.2 i t li ti).0.0 only in
+  accounted_step m mn fr fr kr mc i live tasks tasks t t None iso li ti (ld.0, lent_none mn fr t.root, λ b _. ld.1 b) ti refl (λ _ _. refl) acc
+
+pub accounted_page : (m mn : ℕ → ℕ) (fr : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool) (tasks : List kernel-Task)
+    (t : kernel-Task) → Isolated m fr kr mc live tasks → Live live i → get_elem? tasks i ≡ Some t →
+    ((a : ℕ) → a / 4096 ≢ t.trap_frame → mn a ≡ m a) → Accounted m fr kr live tasks → Accounted mn fr kr live tasks
+accounted_page m mn fr kr mc i live tasks t iso li ti only acc =
+  let home = (iso.2 i t li ti).0 in
+  accounted_data m mn fr kr mc i live tasks t iso li ti (λ a nod. only a (λ e. nod (rw (e) (4503599627370494, 3, home.1, home.2)))) acc
+
+-- Building a space beside the others: what was accounted for still is.
+pub accounted_beside : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr : ℕ) (mc : hal-Machine) (live : List Bool) (tasks : List kernel-Task) (f : ℕ) →
+    Isolated mo fo kr mc live tasks → Fresh mo fo mn fn → Accounted mo fo kr live tasks → taken fo f ≡ true →
+    IsTable mn kr f ⊎ ((i : ℕ) × (t : kernel-Task) × Live live i × (get_elem? tasks i ≡ Some t) × Owned mn fn t.root f)
+accounted_beside mo mn fo fn kr mc live tasks f iso fr acc was = elim (acc f was) [
+  | inl tab ↦ inl (((fresh_unread mo mn fo fn kr iso.0 fr).3 f).1 tab)
+  | inr w ↦
+      inr (w.0, w.1, w.2, w.3, owned_unread mo mn fo fn w.1.root f (fresh_unread mo mn fo fn w.1.root (iso.2 w.0 w.1 w.2 w.3).0.0.0 fr) fr.2 fr.3 w.4) ]
+
+-- The build failed and gave back all that it took.
+pub accounted_failed : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr : ℕ) (mc : hal-Machine) (live : List Bool) (tasks : List kernel-Task) →
+    Isolated mo fo kr mc live tasks → Fresh mo fo mn fn → ((f : ℕ) → taken fn f ≡ true → taken fo f ≡ true) →
+    Accounted mo fo kr live tasks → Accounted mn fn kr live tasks
+accounted_failed mo mn fo fn kr mc live tasks iso fr back acc = λ f held.
+  accounted_beside mo mn fo fn kr mc live tasks f iso fr acc (back f held)
+
+-- The space built becomes the task t' of entry i, which had none; it owns every frame that was taken for it.
+pub accounted_joined : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool) (tasks : List kernel-Task)
+    (t' : kernel-Task) → i < length live → i < length tasks → (Live live i → ⊥) → Isolated mo fo kr mc live tasks → Fresh mo fo mn fn →
+    ((f : ℕ) → taken fo f ≡ false → taken fn f ≡ true → Owned mn fn t'.root f) → Accounted mo fo kr live tasks →
+    Accounted mn fn kr (set live i true) (set tasks i t')
+accounted_joined mo mn fo fn kr mc i live tasks t' bl bt dead iso fr grown acc = λ f held. elim (bool_split (taken fo f)) [
+  | inr free ↦ inr (i, t', at_set_same live i true bl, at_set_same tasks i t' bt, grown f free held)
+  | inl was ↦ elim (accounted_beside mo mn fo fn kr mc live tasks f iso fr acc was) [
+      | inl tab ↦ inl tab
+      | inr w ↦
+          let ne : w.0 ≢ i = λ e. dead (subst (λ y. Live live y) e w.2) in
+          inr (w.0, w.1, grind (at_set_other live i w.0 true ne, w.2), grind (at_set_other tasks i w.0 t' ne, w.3), w.4) ] ]
+
+-- Task g's space is destroyed: what is still handed out was not its own.
+pub accounted_buried : (m : ℕ → ℕ) (fo fn : frame-Frames) (kr g : ℕ) (live : List Bool) (tasks : List kernel-Task) (t x : kernel-Task) →
+    get_elem? tasks g ≡ Some t → FreedOwned m fo fn t.root → ((f : ℕ) → Owned m fo t.root f → taken fn f ≡ false) →
+    fn.base ≡ fo.base → fn.count ≡ fo.count → Accounted m fo kr live tasks → Accounted m fn kr (set live g false) (set tasks g x)
+accounted_buried m fo fn kr g live tasks t x tg freed all eb ec acc = λ f held. elim (acc f ((freed f).1 held)) [
+  | inl tab ↦ inl tab
+  | inr w ↦ elim (same_or_not w.0 g) [
+      | inl e ↦ absurd (grind (all f (subst (λ y. Owned m fo y.root f) (grind (w.3, tg, e)) w.4), held))
+      | inr ne ↦
+          inr ( w.0, w.1, grind (at_set_other live g w.0 false ne, w.2), grind (at_set_other tasks g w.0 x ne, w.3)
+              , elim w.4 [ | inl tab ↦ inl tab | inr d ↦ inr (d.0, d.1, d.2, pool_back fo fn f eb ec d.3) ] ) ] ]
+
+-- exec: the space built takes the place of the live task i's, whose old space is destroyed.
+pub accounted_swapped : (mo mn : ℕ → ℕ) (fo f1 fn : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool)
+    (tasks : List kernel-Task) (t t' : kernel-Task) → Isolated mo fo kr mc live tasks → Live live i → get_elem? tasks i ≡ Some t →
+    Fresh mo fo mn f1 → ((f : ℕ) → taken fo f ≡ false → taken f1 f ≡ true → Owned mn f1 t'.root f) →
+    FreedOwned mn f1 fn t.root → ((f : ℕ) → Owned mn f1 t.root f → taken fn f ≡ false) → fn.base ≡ f1.base → fn.count ≡ f1.count →
+    Accounted mo fo kr live tasks → Accounted mn fn kr live (set tasks i t')
+accounted_swapped mo mn fo f1 fn kr mc i live tasks t t' iso li ti fr grown freed all eb ec acc = λ f held.
+  let back : (r : ℕ) → Owned mn f1 r f → Owned mn fn r f = λ r own.
+    elim own [ | inl tab ↦ inl tab | inr d ↦ inr (d.0, d.1, d.2, pool_back f1 fn f eb ec d.3) ] in
+  let held1 = (freed f).1 held in
+  elim (bool_split (taken fo f)) [
+  | inr free ↦ inr (i, t', li, at_set_same tasks i t' (at_bound tasks i ti), back t'.root (grown f free held1))
+  | inl was ↦ elim (accounted_beside mo mn fo f1 kr mc live tasks f iso fr acc was) [
+      | inl tab ↦ inl tab
+      | inr w ↦ elim (same_or_not w.0 i) [
+          | inl e ↦ absurd (grind (all f (subst (λ y. Owned mn f1 y.root f) (grind (w.3, ti, e)) w.4), held))
+          | inr ne ↦ inr (w.0, w.1, w.2, grind (at_set_other tasks i w.0 t' ne, w.3), back w.1.root w.4) ] ] ]

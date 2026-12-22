@@ -886,6 +886,11 @@ map_fresh_fail_iter m1 m2 m3 f1 f2 f3 f4 r v p fl sp took eb2 ec2 mp eb3 ec3 fr 
           | inr ne ↦ grind (fr.2 f ne, held4, mp.0.4 refl, took.3 f ne, free1) ]) )
   , λ b. grind (fail.1 b, tk.2 b) )
 
+-- Every frame given back between fo and fn was a frame of the space, and none was handed out.
+abbrev pub FreedOwned : (ℕ → ℕ) → frame-Frames → frame-Frames → ℕ → Type 0
+FreedOwned m fo fn r = (f : ℕ) →
+  (taken fo f ≡ true → taken fn f ≡ false → Owned m fo r f) × (taken fn f ≡ true → taken fo f ≡ true)
+
 -- Building a new space: a root taken from the allocator, then local changes of that space. Only
 -- frames that were free at the start are written, none that was taken is given back, and the
 -- space owns only frames that were free at the start.
@@ -910,6 +915,7 @@ fresh_root mo m1 fo f1 r f took own = elim own [
 pub fresh_of : (mo m1 mn : ℕ → ℕ) (fo f1 fn : frame-Frames) (r : ℕ) → Took fo f1 mo m1 r →
     f1.base ≡ fo.base → f1.count ≡ fo.count → Local m1 f1 mn fn r →
     Fresh mo fo mn fn × ((f : ℕ) → Owned mn fn r f → taken fo f ≡ false)
+    × ((f : ℕ) → taken fo f ≡ false → taken fn f ≡ true → Owned mn fn r f)
 fresh_of mo m1 mn fo f1 fn r took eb ec loc =
   let notr : (f : ℕ) → taken fo f ≡ true → f ≢ r = λ f held e. grind (e, held, took.1) in
   ( ( λ a held.
@@ -924,7 +930,10 @@ fresh_of mo m1 mn fo f1 fn r took eb ec loc =
       | inl o1 ↦ grind (fresh_root mo m1 fo f1 r f took o1, took.1)
       | inr free ↦ elim (same_or_not f r) [
         | inl e ↦ absurd (grind (e, free, took.2))
-        | inr ne ↦ grind (took.3 f ne, free) ] ] )
+        | inr ne ↦ grind (took.3 f ne, free) ] ]
+  , λ f free held. elim (same_or_not f r) [
+      | inl e ↦ inl (inl e)
+      | inr ne ↦ loc.6.1 f (grind (took.3 f ne, free)) held ] )
 
 -- A new root maps nothing, so it is a space.
 pub empty_space : (m : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Good m fr r → ((b : ℕ) → translate m r b ≡ None) → Space m fr r
@@ -935,14 +944,21 @@ empty_space m fr r good none =
 -- Destroying a space that only frames free at the start went into leaves Fresh as it was.
 pub fresh_destroy : (mo m1 : ℕ → ℕ) (fo f1 f2 : frame-Frames) (r : ℕ) → Fresh mo fo m1 f1 →
     ((f : ℕ) → Owned m1 f1 r f → taken fo f ≡ false) →
-    ((f : ℕ) → taken f1 f ≡ true → taken f2 f ≡ false → Owned m1 f1 r f) →
+    FreedOwned m1 f1 f2 r →
     f2.base ≡ f1.base → f2.count ≡ f1.count → Fresh mo fo m1 f2
 fresh_destroy mo m1 fo f1 f2 r fresh owns freed eb ec =
   ( fresh.0
   , λ f held. elim (bool_split (taken f2 f)) [
       | inl kept ↦ kept
-      | inr lost ↦ absurd (grind (owns f (freed f (fresh.1 f held) lost), held)) ]
+      | inr lost ↦ absurd (grind (owns f ((freed f).0 (fresh.1 f held) lost), held)) ]
   , grind (eb, fresh.2), grind (ec, fresh.3) )
+
+-- and gives back every frame that was taken for it.
+pub destroyed_back : (fo f1 f2 : frame-Frames) (m1 : ℕ → ℕ) (r : ℕ) → ((f : ℕ) → taken fo f ≡ false → taken f1 f ≡ true → Owned m1 f1 r f) →
+    FreedOwned m1 f1 f2 r → ((f : ℕ) → Owned m1 f1 r f → taken f2 f ≡ false) → (f : ℕ) → taken f2 f ≡ true → taken fo f ≡ true
+destroyed_back fo f1 f2 m1 r grown freed all f held = elim (bool_split (taken fo f)) [
+  | inl was ↦ was
+  | inr free ↦ absurd (grind (all f (grown f free ((freed f).1 held)), held)) ]
 
 -- The page whose indices are i, j and k.
 pub walk_page : (m : ℕ → ℕ) (r i j k : ℕ) → i < 512 → j < 512 → k < 512 →
@@ -953,16 +969,12 @@ walk_page m r i j k hi hj hk =
   let i0 : index 0 (i * 262144 + j * 512 + k) ≡ k = omega in
   grind (i2, i1, i0)
 
--- Every frame given back between fo and fn was a frame of the space.
-abbrev pub FreedOwned : (ℕ → ℕ) → frame-Frames → frame-Frames → ℕ → Type 0
-FreedOwned m fo fn r = (f : ℕ) → taken fo f ≡ true → taken fn f ≡ false → Owned m fo r f
-
 -- Giving back a frame of the space keeps FreedOwned.
 pub freed_step : (m : ℕ → ℕ) (fo f1 f2 : frame-Frames) (r p : ℕ) → FreedOwned m fo f1 r → Freed f1 f2 p →
     Owned m fo r p → FreedOwned m fo f2 r
-freed_step m fo f1 f2 r p fown fr own = λ f held lost. elim (same_or_not f p) [
-  | inl e ↦ subst (λ y. Owned m fo r y) (sym e) own
-  | inr ne ↦ fown f held (grind (fr.2 f ne, lost)) ]
+freed_step m fo f1 f2 r p fown fr own = λ f. elim (same_or_not f p) [
+  | inl e ↦ (λ _ _. subst (λ y. Owned m fo r y) (sym e) own, λ held. absurd (grind (held, e, fr.1)))
+  | inr ne ↦ (λ held lost. (fown f).0 held (grind (fr.2 f ne, lost)), λ held. (fown f).1 (grind (fr.2 f ne, held))) ]
 
 -- destroy: what is given back so far, in the order in which it walks the tree. LeavesGone: the frames of
 -- the allocator's that the entries of the level-0 table g before k map. MidGone: the tables under the
@@ -1348,6 +1360,15 @@ pub idmap_step : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r s vpn p : ℕ) 
 idmap_step mo mn fo fn r s vpn p idm mc = λ v sv lt. elim (same_or_not v vpn) [
   | inl e ↦ grind (e, (mc.3 refl).0)
   | inr ne ↦ keeps_map mo mn fo fn r vpn vpn p mc v v p (idm v sv (omega (lt, ne))) ]
+
+-- Every frame that is handed out is a table of the tree r: so it is at boot, once the kernel's space is built.
+abbrev pub AllTables : (ℕ → ℕ) → frame-Frames → ℕ → Type 0
+AllTables m fr r = (f : ℕ) → taken fr f ≡ true → IsTable m r f
+
+pub all_tables_step : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r : ℕ) → Tracked mo fo mn fn r → AllTables mo fo r → AllTables mn fn r
+all_tables_step mo mn fo fn r tr all = λ f held. elim (bool_split (taken fo f)) [
+  | inr free ↦ tr.0 f free held
+  | inl was ↦ elim (tr.3 f (all f was)) [ | inl tab ↦ tab | inr lost ↦ absurd (grind (lost, held)) ] ]
 
 -- The kernel's space: the trampoline's page (TRAMPOLINE / 4096) maps the trampoline's frame for the
 -- kernel to read and run (R + X, 5); text maps itself R + X, read-only data R, data and BSS (the

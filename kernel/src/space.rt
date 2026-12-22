@@ -9,11 +9,11 @@ use crate::hal::{Hal, Machine};
 use crate::page_table::{self, PERM_R as R, PERM_U as U, PERM_W as W, PERM_X as X};
 
 ghost { from Rattle.kernel.types use frame-Frames as Allocator };
-ghost { from Rattle.kernel.specs.Paging use translate, Good, Same, LentTab, LentTaken, LentOff };
+ghost { from Rattle.kernel.specs.Paging use translate, taken, Good, Same, LentTab, LentTaken, LentOff };
 ghost {
     from Rattle.kernel.specs.Space use
         Space, Local, Lent, LentHigh, High, LentRange, MapFreshPost, UnmapFreshPost, Outside, Fills, Clears,
-        UserAt, UserChecked, UserWrites, UserMapped, HighKernel, UserBytes, Grows, Zeroed, OnlyBytes, IdMap, Keeps, KernelMap
+        UserAt, UserChecked, UserWrites, UserMapped, HighKernel, UserBytes, Grows, Zeroed, OnlyBytes, IdMap, Keeps, KernelMap, AllTables
 };
 ghost { from Rattle.kernel.specs.Isolation use Apart, Untouched };
 ghost { from Rattle.kernel.specs.Copy use PageCopy, NoUser, Twin };
@@ -38,6 +38,7 @@ fn identity<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, start: u64, end: 
     requires { Good (H-Hal.mem h.old) frames.old root × H-Hal.lent h.old ≡ None }
     ensures { Good (H-Hal.mem h.new) frames.new root × H-Hal.lent h.new ≡ None }
     ensures pool { frames.new.base ≡ frames.old.base × frames.new.count ≡ frames.old.count }
+    ensures tables { AllTables (H-Hal.mem h.old) frames.old root → AllTables (H-Hal.mem h.new) frames.new root }
     ensures mapped {
         result ≡ true →
             IdMap (H-Hal.mem h.new) root (start / 4096) ((end + 4095) / 4096) perm × Keeps (H-Hal.mem h.old) (H-Hal.mem h.new) root
@@ -66,6 +67,9 @@ pub fn map_trampoline<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, m: &Mac
     ensures nouser {
         Good (H-Hal.mem h.old) frames.old root → HighKernel (H-Hal.mem h.old) root → HighKernel (H-Hal.mem h.new) root
     }
+    ensures tables {
+        Good (H-Hal.mem h.old) frames.old root → AllTables (H-Hal.mem h.old) frames.old root → AllTables (H-Hal.mem h.new) frames.new root
+    }
     ensures below {
         Good (H-Hal.mem h.old) frames.old root → (b : ℕ) → b < 2 ^ 26 →
             translate (H-Hal.mem h.new) root b ≡ translate (H-Hal.mem h.old) root b
@@ -91,6 +95,9 @@ pub fn kernel_space<H: Hal>(h: &mut H, frames: &mut Frames, m: &Machine) -> Opti
     ensures pool { frames.new.base ≡ frames.old.base × frames.new.count ≡ frames.old.count }
     ensures lent { H-Hal.lent h.new ≡ None }
     ensures mapped { (r : ℕ) → result ≡ Some r → KernelMap (H-Hal.mem h.new) r m.now }
+    ensures tables {
+        ((f : ℕ) → taken frames.old f ≡ false) → (r : ℕ) → result ≡ Some r → AllTables (H-Hal.mem h.new) frames.new r
+    }
 {
     let root = page_table::new_root(h, frames)?;
     let ok = map_trampoline(h, frames, root, m)
