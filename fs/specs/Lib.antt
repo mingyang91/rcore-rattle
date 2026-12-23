@@ -1,7 +1,7 @@
 -- What the block cache and the bitmaps promise. `v b w` is word w of block b as the file system sees it: the cache's
 -- where an entry holds the block, else the disk's.
 from RattleGenerated.Prelude use
-    Bool, List, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌⊎◌, length
+    Bool, List, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, length
 from Prim.Native.Nat use suc, zero
 from native.List use get_elem?, set
 from native.Nat use div-div-eq-div-mul, pow-succ', suc-add, zero-add, zero-div
@@ -11,8 +11,11 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other
 from Rattle.fs.types use cache-Cache
 
 -- Where the blocks of a file are, what the files and names of an image are, and how an image is checked.
+pub mod Count
 pub mod Volume
+pub mod Tree
 pub mod Store
+pub mod Write
 pub mod Check
 
 abbrev pub At : cache-Cache → ℕ → ℕ → Type 0
@@ -50,6 +53,9 @@ put_word v b w x b' w' = cond (eqb b' b && eqb w' w) x (v b' w')
 -- Bit i of the bitmap that starts at block s, and the disk with that bit set or cleared.
 abbrev pub bit : (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
 bit v s i = v (s + i / 4096) (i / 64 % 64) / 2 ^ (i % 64) % 2
+
+abbrev pub is_clear : (ℕ → ℕ → ℕ) → ℕ → ℕ → Bool
+is_clear v s i = eqb (bit v s i) 0
 
 abbrev pub flip : (ℕ → ℕ → ℕ) → ℕ → ℕ → Bool → ℕ → ℕ → ℕ
 flip v s i on = let old = v (s + i / 4096) (i / 64 % 64) in
@@ -230,6 +236,32 @@ bit_room n (suc k) w lt clear =
   let ih = bit_room n k (w / 2) half (rw (← shift w k) clear) in
   rw (suc-add k n, double (suc (k + n)), double k) (omega (ih, double (k + n)))
 
+pub bit_set : (k j w : ℕ) → w / 2 ^ k % 2 ≡ 0 → (w + 2 ^ k) / 2 ^ j % 2 ≡ cond (eqb j k) 1 (w / 2 ^ j % 2)
+bit_set zero zero w clear = omega (clear)
+bit_set zero (suc j) w clear =
+  let same : (w + 1) / 2 ≡ w / 2 = omega (clear) in rw (shift (w + 1) j, same, ← shift w j) grind
+bit_set (suc k) zero w clear =
+  let even : (w + 2 * 2 ^ k) / 2 ^ 0 % 2 ≡ w / 2 ^ 0 % 2 = omega in rw (double k, even) grind
+bit_set (suc k) (suc j) w clear =
+  let same : (w + 2 * 2 ^ k) / 2 ≡ w / 2 + 2 ^ k = omega in
+  let e : eqb (suc j) (suc k) ≡ eqb j k = grind in
+  rw (double k, shift (w + 2 * 2 ^ k) j, same, shift w j, e) (bit_set k j (w / 2) (rw (← shift w k) clear))
+
+pub bit_low : (k w : ℕ) → w / 2 ^ k % 2 ≡ 1 → 2 ^ k ≤ w
+bit_low zero w on = omega (on)
+bit_low (suc k) w on = rw (double k) (omega (bit_low k (w / 2) (rw (← shift w k) on)))
+
+pub bit_clear : (k j w : ℕ) → w / 2 ^ k % 2 ≡ 1 → (w - 2 ^ k) / 2 ^ j % 2 ≡ cond (eqb j k) 0 (w / 2 ^ j % 2)
+bit_clear zero zero w on = omega (on)
+bit_clear zero (suc j) w on =
+  let same : (w - 1) / 2 ≡ w / 2 = omega (on) in rw (shift (w - 1) j, same, ← shift w j) grind
+bit_clear (suc k) zero w on =
+  let even : (w - 2 * 2 ^ k) / 2 ^ 0 % 2 ≡ w / 2 ^ 0 % 2 = omega (bit_low k (w / 2) (rw (← shift w k) on)) in rw (double k, even) grind
+bit_clear (suc k) (suc j) w on =
+  let same : (w - 2 * 2 ^ k) / 2 ≡ w / 2 - 2 ^ k = omega in
+  let e : eqb (suc j) (suc k) ≡ eqb j k = grind in
+  rw (double k, shift (w - 2 * 2 ^ k) j, same, shift w j, e) (bit_clear k j (w / 2) (rw (← shift w k) on))
+
 -- 1 << k does not wrap, nor does adding it to a word whose bit k is clear.
 pub one_bit : (k : ℕ) → k < 64 → 1 * 2 ^ k % 2 ^ 64 ≡ 2 ^ k
 one_bit k lt =
@@ -241,6 +273,53 @@ pub no_carry : (k w : ℕ) → k < 64 → w < 2 ^ 64 → w / 2 ^ k % 2 ≡ 0 →
 no_carry k w lt small clear =
   let e : suc (k + (63 - k)) ≡ 64 = omega (lt) in
   rw (e) at (bit_room (63 - k) k w (rw (e) small) clear)
+
+-- Every bit of a word that is all ones is set.
+pub ones : (n k : ℕ) → k < n → (2 ^ n - 1) / 2 ^ k % 2 ≡ 1
+ones zero k lt = absurd (omega (lt))
+ones (suc n) zero lt = rw (double n) (omega (one_or_more n))
+  where
+    one_or_more : (n : ℕ) → 1 ≤ 2 ^ n
+    one_or_more zero = omega
+    one_or_more (suc n) = rw (double n) (omega (one_or_more n))
+ones (suc n) (suc k) lt =
+  let less : (2 * 2 ^ n - 1) / 2 ≡ 2 ^ n - 1 = omega in
+  rw (shift (2 ^ suc n - 1) k, double n, less) (ones n k (omega (lt)))
+
+-- Bit j of the bitmap after bit i is set, or cleared.
+pub flip_away : (v : ℕ → ℕ → ℕ) (s i j : ℕ) (on : Bool) → j / 64 ≢ i / 64 → bit (flip v s i on) s j ≡ bit v s j
+flip_away v s i j on other = elim (same_or_not (j / 4096) (i / 4096)) [
+  | inl same ↦ let w : j / 64 % 64 ≢ i / 64 % 64 = λ e. other (omega (same, e)) in grind (w)
+  | inr differs ↦ let b : s + j / 4096 ≢ s + i / 4096 = λ e. differs (omega (e)) in grind (b) ]
+
+pub flip_set : (v : ℕ → ℕ → ℕ) (s i j : ℕ) → bit v s i ≡ 0 → bit (flip v s i true) s j ≡ cond (eqb j i) 1 (bit v s j)
+flip_set v s i j clear = elim (same_or_not (j / 64) (i / 64)) [
+  | inl same ↦
+      let b : j / 4096 ≡ i / 4096 = omega (same) in
+      let e : eqb (j % 64) (i % 64) ≡ eqb j i = grind (same) in
+      rw (b, same, ← e) (grind (bit_set (i % 64) (j % 64) (v (s + i / 4096) (i / 64 % 64)) clear))
+  | inr other ↦ let ne : j ≢ i = λ e. other (grind (e)) in rw (flip_away v s i j true other) (grind (ne)) ]
+
+pub flip_clear : (v : ℕ → ℕ → ℕ) (s i j : ℕ) → bit v s i ≡ 1 → bit (flip v s i false) s j ≡ cond (eqb j i) 0 (bit v s j)
+flip_clear v s i j on = elim (same_or_not (j / 64) (i / 64)) [
+  | inl same ↦
+      let b : j / 4096 ≡ i / 4096 = omega (same) in
+      let e : eqb (j % 64) (i % 64) ≡ eqb j i = grind (same) in
+      rw (b, same, ← e) (grind (bit_clear (i % 64) (j % 64) (v (s + i / 4096) (i / 64 % 64)) on))
+  | inr other ↦ let ne : j ≢ i = λ e. other (grind (e)) in rw (flip_away v s i j false other) (grind (ne)) ]
+
+pub half_put : (v : ℕ → ℕ → ℕ) (b i x b' i' : ℕ) → x < 2 ^ 32 → half (put_half v b i x) b' i' ≡ cond (eqb b' b && eqb i' i) x (half v b' i')
+half_put v b i x b' i' lt = elim (same_or_not b' b) [
+  | inr ne ↦ grind (ne)
+  | inl eb ↦ elim (same_or_not (i' / 2) (i / 2)) [
+    | inr ne ↦ let d : i' ≢ i = λ e. ne (grind (e)) in grind (eb, ne, d)
+    | inl ew ↦ elim (same_or_not (i % 2) 0) [
+      | inl even ↦ elim (same_or_not (i' % 2) 0) [
+        | inl even' ↦ let e : i' ≡ i = omega (ew, even, even') in rw (eb, e) (grind (even, lt))
+        | inr odd' ↦ let d : i' ≢ i = λ e. odd' (grind (e, even)) in grind (eb, ew, even, odd', d, lt) ]
+      | inr odd ↦ elim (same_or_not (i' % 2) 0) [
+        | inl even' ↦ let d : i' ≢ i = λ e. odd (grind (e, even')) in grind (eb, ew, odd, even', d, lt)
+        | inr odd' ↦ let e : i' ≡ i = omega (ew, odd, odd') in rw (eb, e) (grind (odd, lt)) ] ] ] ]
 
 -- The bytes of a word.
 
@@ -285,6 +364,11 @@ octet_first w = grind
 pub octet_next : (w k : ℕ) → octet (w / 2 ^ 8) k ≡ octet w (k + 1)
 unfolding octet
 octet_next w k = grind
+
+-- One byte more below the others.
+pub octet_push : (w b : ℕ) → b < 256 → (octet (w * 256 + b) 0 ≡ b) × ((j : ℕ) → octet (w * 256 + b) (suc j) ≡ octet w j)
+unfolding octet
+octet_push w b small = (omega (small), λ j. let e : (w * 256 + b) / 256 ≡ w = omega (small) in rw (e) refl)
 
 -- What the code computes for byte j.
 pub octet_shift : (j w : ℕ) → w / 2 ^ (8 * j) % 2 ^ 8 ≡ octet w j

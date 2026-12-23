@@ -3,23 +3,9 @@
 use crate::cache::{self, Cache};
 use crate::device::{BlockDevice, Got};
 
-ghost { from Rattle.fs.specs use Clean, Good, Holds, bit, flip };
+ghost { from Rattle.fs.specs use Clean, Good, Holds, bit, flip, is_clear };
+ghost { from Rattle.fs.specs.Count use Found, count };
 ghost { from Rattle.fs.specs.Store use Reports };
-
-/// The lowest clear bit of `word`, if it has one.
-#[total]
-fn lowest(word: u64) -> Option<u32>
-    ensures { elim result [ | Some k ↦ (k < 64) × (word / 2 ^ k % 2 ≡ 0) | None ↦ (k : ℕ) → k < 64 → word / 2 ^ k % 2 ≡ 1 ] }
-{
-    let mut k: u32 = 0;
-    while k < 64 {
-        if (word >> k) % 2 == 0 {
-            return Some(k);
-        }
-        k += 1;
-    }
-    None
-}
 
 /// Whether bit `i` is set, in a bitmap that starts at block `start`.
 pub fn test<D: BlockDevice>(d: &mut D, c: &mut Cache, start: u32, i: u32) -> Got<bool>
@@ -40,42 +26,46 @@ pub fn test<D: BlockDevice>(d: &mut D, c: &mut Cache, start: u32, i: u32) -> Got
     }
 }
 
-/// Takes a clear bit of the bitmap in the `blocks` blocks from `start` on, and sets it.
-pub fn alloc<D: BlockDevice>(d: &mut D, c: &mut Cache, start: u32, blocks: u32) -> Option<u32>
+/// Finds the first `need` clear bits of the first `bits` in the bitmap that starts at block `start`: their numbers are the first
+/// `need` elements of the result. The bitmap may be longer than that. It returns None if fewer are clear.
+pub fn reserve<D: BlockDevice>(d: &mut D, c: &mut Cache, start: u32, bits: u32, need: usize) -> Option<[u32; 3]>
     requires {
         Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
-        × start + blocks ≤ D-BlockDevice.capacity d.old × start + blocks < 2 ^ 32 × blocks < 2 ^ 19
+        × start + (bits + 4095) / 4096 ≤ D-BlockDevice.capacity d.old × start + (bits + 4095) / 4096 < 2 ^ 32 × 1 ≤ need × need ≤ 3
     }
     ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
     ensures ready {
         D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
         × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
     }
-    ensures range { (i : ℕ) → result ≡ Some i → i < blocks * 4096 }
     ensures holds {
-        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → elim result [
-          | Some i ↦ (i < blocks * 4096) × (bit v start i ≡ 0) × Holds c.new (D-BlockDevice.disk d.new) (flip v start i true)
-          | None ↦ ((i : ℕ) → i < blocks * 4096 → bit v start i ≡ 1) × Holds c.new (D-BlockDevice.disk d.new) v ]
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → Holds c.new (D-BlockDevice.disk d.new) v
+            × elim result [ | Some found ↦ Found (is_clear v start) need bits found | None ↦ count (is_clear v start) bits < need ]
     }
 {
-    let mut n: u32 = 0;
-    while n < blocks * 64 {
-        let (block, w) = (start + n / 64, (n % 64) as usize);
-        let word = cache::get(d, c, block, w);
-        if let Some(k) = lowest(word) {
-            cache::write(d, c, block, w, word + (1 << k));
-            return Some(n * 64 + k);
+    let mut found = [0u32; 3];
+    let mut n: usize = 0;
+    let mut i: u32 = 0;
+    while i < bits {
+        let word = cache::get(d, c, start + i / 4096, (i / 64 % 64) as usize);
+        if (word >> (i % 64)) % 2 == 0 {
+            found[n] = i;
+            n += 1;
+            if n == need {
+                return Some(found);
+            }
         }
-        n += 1;
+        i += if i % 64 == 0 && word == u64::MAX && bits - i >= 64 { 64 } else { 1 };
     }
     None
 }
 
-/// Clears bit `i`, which is set. It panics if the bit is clear already.
-pub fn free<D: BlockDevice>(d: &mut D, c: &mut Cache, start: u32, i: u32)
+/// Sets bit `i`, which is clear.
+pub fn set<D: BlockDevice>(d: &mut D, c: &mut Cache, start: u32, i: u32)
     requires {
         Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
         × start + i / 4096 < D-BlockDevice.capacity d.old × start + i / 4096 < 2 ^ 32
+        × ((v : ℕ → ℕ → ℕ) × Holds c.old (D-BlockDevice.disk d.old) v × (bit v start i ≡ 0))
     }
     ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
     ensures ready {
@@ -83,12 +73,31 @@ pub fn free<D: BlockDevice>(d: &mut D, c: &mut Cache, start: u32, i: u32)
         × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
     }
     ensures holds {
-        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v →
-            (bit v start i ≡ 1) × Holds c.new (D-BlockDevice.disk d.new) (flip v start i false)
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → Holds c.new (D-BlockDevice.disk d.new) (flip v start i true)
     }
 {
-    let (block, w, k) = (start + i / 4096, (i / 64 % 64) as usize, i % 64);
+    let (block, w) = (start + i / 4096, (i / 64 % 64) as usize);
     let word = cache::get(d, c, block, w);
-    assert!((word >> k) % 2 == 1);
-    cache::write(d, c, block, w, word - (1 << k));
+    cache::write(d, c, block, w, word + (1 << (i % 64)));
+}
+
+/// Clears bit `i`, which is set.
+pub fn clear<D: BlockDevice>(d: &mut D, c: &mut Cache, start: u32, i: u32)
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × start + i / 4096 < D-BlockDevice.capacity d.old × start + i / 4096 < 2 ^ 32
+        × ((v : ℕ → ℕ → ℕ) × Holds c.old (D-BlockDevice.disk d.old) v × (bit v start i ≡ 1))
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → Holds c.new (D-BlockDevice.disk d.new) (flip v start i false)
+    }
+{
+    let (block, w) = (start + i / 4096, (i / 64 % 64) as usize);
+    let word = cache::get(d, c, block, w);
+    cache::write(d, c, block, w, word - (1 << (i % 64)));
 }

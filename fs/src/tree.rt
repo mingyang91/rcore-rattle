@@ -1,0 +1,198 @@
+//! The blocks of a file as a tree (specs/Tree.antt), for the calls that change the disk: taking one more block, giving the last
+//! one back, and writing into one. The changes stay in the cache. The contracts speak of what the file system sees, `v`, which
+//! is the cache and the disk behind it. If the disk refuses a block, the kernel stops.
+
+use crate::bitmap;
+use crate::cache::{self, Cache};
+use crate::device::BlockDevice;
+use crate::half;
+use crate::volume::{self, Volume};
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.fs.specs use Good, Holds, bit, octet };
+ghost { from Rattle.fs.specs.Tree use Carried, drop as dropped, hang as hung, having, holder, needs, place };
+ghost { from Rattle.fs.specs.Volume use Laid, Owned, Reached, block as block_of };
+ghost { from Rattle.fs.specs.Write use Spliced, free_blocks };
+
+/// Where the cell of slot `s` of file `k` is: the block, and which u32 of it.
+fn cell<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, s: u32) -> (u32, u32)
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × Laid l.now × l.now.count ≤ (l.now.inodes - 1) * 4096 × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × k < l.now.count
+        × ((v : ℕ → ℕ → ℕ) × Holds c.old (D-BlockDevice.disk d.old) v × Reached l.now v k s (D-BlockDevice.capacity d.old))
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → Reached l.now v k s (D-BlockDevice.capacity d.old) →
+            Holds c.new (D-BlockDevice.disk d.new) v × result.0 ≡ holder l.now v k s × result.1 ≡ place k s
+    }
+{
+    if volume::on_inode(s) {
+        return (l.inodes + k / 4, k % 4 * 32 + volume::cell(s));
+    }
+    let (block, i) = cell(d, c, l, k, volume::parent(s));
+    (half::get(d, c, block, i as usize), volume::cell(s))
+}
+
+/// The block in slot `s` of file `k`.
+pub fn block<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, s: u32) -> u32
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × Laid l.now × l.now.count ≤ (l.now.inodes - 1) * 4096 × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × k < l.now.count
+        × ((v : ℕ → ℕ → ℕ) × Holds c.old (D-BlockDevice.disk d.old) v × Reached l.now v k s (D-BlockDevice.capacity d.old))
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → Reached l.now v k s (D-BlockDevice.capacity d.old) → Holds c.new (D-BlockDevice.disk d.new) v × result ≡ block_of l.now v k s
+    }
+{
+    let (list, i) = cell(d, c, l, k, s);
+    half::get(d, c, list, i as usize)
+}
+
+/// Puts data block `i`, which is free, into slot `s` of file `k`.
+fn hang<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, s: u32, i: u32)
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × Laid l.now × l.now.count ≤ (l.now.inodes - 1) * 4096 × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × k < l.now.count
+        × i < l.now.blocks × ((v : ℕ → ℕ → ℕ) × Holds c.old (D-BlockDevice.disk d.old) v × Reached l.now v k s (D-BlockDevice.capacity d.old) × (bit v l.now.bits i ≡ 0))
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → Reached l.now v k s (D-BlockDevice.capacity d.old) → Holds c.new (D-BlockDevice.disk d.new) (hung l.now v k s i)
+    }
+{
+    let (list, n) = cell(d, c, l, k, s);
+    bitmap::set(d, c, l.bits, i);
+    half::write(d, c, list, n as usize, l.data + i);
+}
+
+/// Gives back the block in slot `s` of file `k`.
+fn drop<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, s: u32)
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × Laid l.now × l.now.count ≤ (l.now.inodes - 1) * 4096 × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × k < l.now.count
+        × ((v : ℕ → ℕ → ℕ) × Holds c.old (D-BlockDevice.disk d.old) v × Reached l.now v k s (D-BlockDevice.capacity d.old)
+           × (l.now.data ≤ block_of l.now v k s) × (block_of l.now v k s < l.now.data + l.now.blocks)
+           × (bit v l.now.bits (block_of l.now v k s - l.now.data) ≡ 1))
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → Reached l.now v k s (D-BlockDevice.capacity d.old) → Holds c.new (D-BlockDevice.disk d.new) (dropped l.now v k s)
+    }
+{
+    let b = block(d, c, l, k, s);
+    bitmap::clear(d, c, l.bits, b - l.data);
+}
+
+/// Gives file `k`, of `n` blocks, one more, with the lists that it needs for that; or changes nothing, if the disk has too few.
+/// Its size is the caller's to set. What is in the new blocks is left over from before.
+pub fn grow<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, n: u32) -> bool
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × Laid l.now × l.now.count ≤ (l.now.inodes - 1) * 4096 × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × k < l.now.count
+        × n < 16540 × ((v : ℕ → ℕ → ℕ) × (u : ℕ → ℕ → Bool) × Holds c.old (D-BlockDevice.disk d.old) v × Owned l.now v (having u k n 0))
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) → Holds c.old (D-BlockDevice.disk d.old) v → Owned l.now v (having u k n 0) → elim result [
+          | true ↦ (w : ℕ → ℕ → ℕ) × Holds c.new (D-BlockDevice.disk d.new) w × Owned l.now w (having u k (n + 1) 0) × Carried l.now v w (having u k n 0)
+          | false ↦ Holds c.new (D-BlockDevice.disk d.new) v × (free_blocks l.now v < needs n) ]
+    }
+{
+    let need = volume::needs(n);
+    let Some(free) = bitmap::reserve(d, c, l.bits, l.blocks, need) else {
+        return false;
+    };
+    let mut i: usize = 0;
+    while i < need {
+        hang(d, c, l, k, volume::slot(n, i), free[i]);
+        i += 1;
+    }
+    true
+}
+
+/// Takes the last block from file `k`, of `n + 1` blocks, and the lists that no other block of it needs.
+pub fn shrink<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, n: u32)
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × Laid l.now × l.now.count ≤ (l.now.inodes - 1) * 4096 × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × k < l.now.count
+        × n < 16540 × ((v : ℕ → ℕ → ℕ) × (u : ℕ → ℕ → Bool) × Holds c.old (D-BlockDevice.disk d.old) v × Owned l.now v (having u k (n + 1) 0))
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) → Holds c.old (D-BlockDevice.disk d.old) v → Owned l.now v (having u k (n + 1) 0) →
+            (w : ℕ → ℕ → ℕ) × Holds c.new (D-BlockDevice.disk d.new) w × Owned l.now w (having u k n 0) × Carried l.now v w (having u k n 0)
+    }
+{
+    let mut i = volume::needs(n);
+    while i > 0 {
+        i -= 1;
+        drop(d, c, l, k, volume::slot(n, i));
+    }
+}
+
+/// The word that starts at byte `at` of a block, once `data` is in the block from byte `start` on.
+#[total]
+fn merged(word: u64, at: usize, start: usize, data: &[u8]) -> u64
+    requires { at ≤ 504 × start + length data.now ≤ 512 }
+    ensures inside { (i x : ℕ) → get_elem? data.now i ≡ Some x → at ≤ start + i → start + i < at + 8 → octet result (start + i - at) ≡ x }
+    ensures outside { (j : ℕ) → j < 8 → (at + j < start) ⊎ (start + length data.now ≤ at + j) → octet result j ≡ octet word j }
+{
+    let mut new: u64 = 0;
+    let mut j: usize = 8;
+    while j > 0 {
+        j -= 1;
+        let i = at + j;
+        let byte = if i >= start && i - start < data.len() { data[i - start] } else { ((word >> (8 * j)) % 256) as u8 };
+        new = new * 256 + byte as u64;
+    }
+    new
+}
+
+/// Writes `data` into a block, from byte `start` on.
+pub fn splice<D: BlockDevice>(d: &mut D, c: &mut Cache, block: u32, start: usize, data: &[u8])
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × block < D-BlockDevice.capacity d.old × start + length data.now ≤ 512
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → (w : ℕ → ℕ → ℕ) × Holds c.new (D-BlockDevice.disk d.new) w × Spliced v w block start data.now
+    }
+{
+    let mut y = start / 8;
+    while y * 8 < start + data.len() {
+        let word = cache::get(d, c, block, y);
+        cache::write(d, c, block, y, merged(word, y * 8, start, data));
+        y += 1;
+    }
+}
