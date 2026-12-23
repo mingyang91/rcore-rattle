@@ -1,32 +1,39 @@
-//! The task table's scheduling state: which task runs, which are ready, which entries have none (their
+//! The task table's scheduling state: which task runs, which are ready, which wait, which entries have none (their
 //! task exited, or there never was one), and which exited task's memory waits to be freed. Freeing waits until the trap that
 //! ended the task has returned, since that trap borrows the task's TrapContext page.
 //!
 //! The ready task that runs next is chosen by stride scheduling (specs/Stride.antt).
 
+use crate::sync::Wait;
+
 ghost { from native.List use get_elem?, set };
-ghost { from Rattle.kernel.specs.Stride use ahead, stride, Sought, Lowest };
+ghost { from Rattle.kernel.specs.Stride use ahead, stride, Sought, Lowest, RousedTo };
 
 #[derive(Clone, Copy)]
 pub enum Status {
     Ready,
     Running,
+    /// Waits for something, which `sync` names.
+    Blocked,
     Exited,
 }
 
 #[derive(Clone, Copy)]
 pub enum Next {
     Run(usize),
+    /// Every task that has not exited waits.
+    Wait,
     Shutdown,
 }
 
 /// What a trap asks of the scheduler: resume the task, give it a priority and resume it, let others run
-/// first, or end it.
+/// first, let others run until it is woken, or end it.
 #[derive(Clone, Copy)]
 pub enum Outcome {
     Resume,
     Weigh(u64),
     Yield,
+    Block,
     Exit,
 }
 
@@ -38,7 +45,8 @@ pub struct Sched {
     pub current: usize,
     /// The task that exited in this trap, whose memory is freed after the trap returns.
     pub reaping: Option<usize>,
-    /// Each task's priority, at least 2, and its pass.
+    /// Each task's priority, at least 2, and its pass. That of a blocked task is how far ahead of the floor it was, so
+    /// that it does not fall behind while the floor moves on.
     pub prio: [u64; 64],
     pub pass: [u64; 64],
     /// The pass that the last task picked had then. The passes are compared from here on, as they wrap.
@@ -105,7 +113,7 @@ fn pick(s: &Sched, from: usize) -> Option<usize>
     best
 }
 
-/// Where a new task starts: at the least pass of the tasks that have not exited, so that it neither waits
+/// Where a new task starts: at the least pass of the tasks that neither wait nor have exited, so that it neither waits
 /// for them to catch up nor runs until it has caught up with them.
 #[total]
 fn lowest(s: &Sched) -> u64
@@ -114,8 +122,7 @@ fn lowest(s: &Sched) -> u64
     let mut low: Option<u64> = None;
     let mut j: usize = 0;
     while j < 64 {
-        if let Status::Exited = s.status[j] {
-        } else {
+        if let Status::Ready | Status::Running = s.status[j] {
             let closer = match low {
                 Some(x) => lead(s.floor, s.pass[j]) < lead(s.floor, x),
                 None => true,
@@ -149,6 +156,7 @@ pub fn admit(s: &mut Sched, i: usize)
 pub fn start(s: &mut Sched) -> Next
     requires { specs.Idle s.old × get_elem? s.old.status 0 ≡ Some types.Ready }
     ensures { specs.Resumable s.new result × s.new.live ≡ s.old.live × specs.SameExited s.old s.new }
+    ensures status { s.new.status ≡ set s.old.status 0 types.Running }
     ensures pace { s.new.prio ≡ s.old.prio × s.new.pass ≡ s.old.pass × s.new.floor ≡ s.old.floor }
 {
     s.status[0] = Status::Running;
@@ -170,6 +178,10 @@ pub fn switch(s: &mut Sched, outcome: Outcome) -> Next
             return Next::Run(current);
         }
         Outcome::Yield => s.status[current] = Status::Ready,
+        Outcome::Block => {
+            s.status[current] = Status::Blocked;
+            s.pass[current] = lead(s.floor, s.pass[current]);
+        }
         Outcome::Exit => {
             s.status[current] = Status::Exited;
             s.reaping = Some(current);
@@ -179,7 +191,16 @@ pub fn switch(s: &mut Sched, outcome: Outcome) -> Next
             }
         }
     }
-    match pick(s, current) {
+    turn(s)
+}
+
+/// Hands over to the ready task whose pass is least, if one is ready.
+#[total]
+fn turn(s: &mut Sched) -> Next
+    requires { s.old.current < 64 × ((i p : ℕ) → get_elem? s.old.prio i ≡ Some p → 2 ≤ p) }
+    ensures { specs.stride.Passed s.old.status s.old s.new result }
+{
+    match pick(s, s.current) {
         Some(next) => {
             s.status[next] = Status::Running;
             s.current = next;
@@ -187,8 +208,32 @@ pub fn switch(s: &mut Sched, outcome: Outcome) -> Next
             s.pass[next] = s.floor.wrapping_add(stride_of(s.prio[next]));
             Next::Run(next)
         }
-        None => Next::Shutdown,
+        None => Next::Wait,
     }
+}
+
+/// Makes the blocked tasks that no longer wait for anything ready, as far ahead of the floor as they were.
+#[total]
+pub fn rouse(s: &mut Sched, wait: &[Wait; 64])
+    ensures { RousedTo 64 s.old s.new wait.now }
+{
+    let mut i: usize = 0;
+    while i < 64 {
+        if let (Status::Blocked, Wait::No) = (s.status[i], wait[i]) {
+            s.status[i] = Status::Ready;
+            s.pass[i] = s.floor.wrapping_add(s.pass[i]);
+        }
+        i += 1;
+    }
+}
+
+/// When no task runs: the one that runs next, if one is ready by now.
+#[total]
+pub fn choose(s: &mut Sched) -> Next
+    requires { specs.AtRest s.old }
+    ensures { specs.stride.Passed s.old.status s.old s.new result × specs.Resumable s.new result }
+{
+    turn(s)
 }
 
 /// Marks the memory of the task that exited in the last trap as freed, and names that task, so

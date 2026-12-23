@@ -8,6 +8,7 @@
 # crates and Cargo.lock that the checker ships, and leaves:
 #   WORKDIR/elf/NAME.elf   the ch2 to ch5 tests (what the checker's `make test CHAPTER=5` builds)
 #   WORKDIR/check/         the checker's patterns, with ch5b.py and ch5.py the ones for this chapter
+# It builds this repository's own tests, tests/*.rs, beside them.
 # As the checker does, every "OK" and "passed" in the tests and patterns gets a random suffix, so
 # that a kernel cannot print them itself.
 set -euo pipefail
@@ -20,6 +21,7 @@ TOOLCHAIN=nightly-2024-05-02
 TARGET=riscv64gc-unknown-none-elf
 
 work=$(cd "${1:?WORKDIR}" && pwd)
+cd "$(dirname "$0")/.."
 
 checkout() { # <repository> <commit> <dir>
   [ -d "$3/.git" ] || git clone -q "$1" "$3"
@@ -35,6 +37,7 @@ rm -rf "$build" "$work/elf" "$work/check"
 mkdir -p "$build" "$work/elf"
 cp -r "$work/user/." "$build/"
 rm -rf "$build/.git"
+cp tests/*.rs "$build/src/bin/"
 cp -r "$work/checker/vendor/user-vendor" "$build/vendor"
 cp "$work/checker/overwrite/user-Cargo.lock" "$build/Cargo.lock"
 cat "$work/checker/overwrite/user-config.toml" >> "$build/.cargo/config.toml"
@@ -46,7 +49,7 @@ find "$build/src/bin" "$work/check" -type f \( -name '*.rs' -o -name '*.py' \) \
 
 (cd "$build" && cargo "+$TOOLCHAIN" build --quiet --release --offline)
 
-for source in "$build"/src/bin/ch[2345]*.rs; do
+for source in "$build"/src/bin/ch[2345]*.rs tests/*.rs; do
   name=$(basename "$source" .rs)
   cp "$build/target/$TARGET/release/$name" "$work/elf/$name.elf"
 done

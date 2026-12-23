@@ -4,19 +4,19 @@
 --
 -- A pass is a u64 and wraps around, so two of them are compared by how far each is ahead of `floor`, the
 -- pass that the last task picked had when it was picked. This is an honest order because no pass of a task
--- that has not exited is behind the floor or more than 2^61, the greatest stride, ahead of it (`Paced`).
+-- that runs or is ready is behind the floor or more than 2^61, the greatest stride, ahead of it (`Paced`).
 -- That is also the bound on how far apart two tasks' passes ever are.
 --
 -- That every task runs again and again, and how often, is not stated: each clause is about one trap.
 
 from RattleGenerated.Prelude use
-    List, None, Option, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    length, List, None, Option, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, set
 from native.Nat use mul-div-le, mul-le-mul_right
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set, same_or_not
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set, at_set_other, same_or_not
 from std.Logic use inl, inr
 from std.Path use refl, subst
-from Rattle.kernel.types use sched-Sched, sched-Status, Ready, Exited
+from Rattle.kernel.types use sched-Sched, sched-Status, Ready, Running, Blocked, sync-Wait, No, sched-Next, Run, Wait, Shutdown
 
 -- How far a pass is ahead of the floor, modulo 2^64.
 abbrev pub ahead : ℕ → ℕ → ℕ
@@ -26,10 +26,17 @@ ahead floor pass = (pass + 2 ^ 64 - floor) % 2 ^ 64
 abbrev pub stride : ℕ → ℕ
 stride p = cond (eqb (2 ^ 62 / p) 0) 1 (2 ^ 62 / p)
 
+-- Task i runs or is ready to: it neither waits for anything nor has exited.
+abbrev pub Up : List sched-Status → ℕ → Type 0
+Up st i = (get_elem? st i ≡ Some Ready) ⊎ (get_elem? st i ≡ Some Running)
+
+-- The pass of a blocked task is no pass but how far ahead of the floor it was. While it waits, the floor may move on by any
+-- distance, so its pass would fall behind, and after a few turns nobody could tell behind from ahead.
 abbrev pub Paced : sched-Sched → Type 0
 Paced s =
   ((i p : ℕ) → get_elem? s.prio i ≡ Some p → 2 ≤ p)
-  × ((i x : ℕ) → get_elem? s.status i ≢ Some Exited → get_elem? s.pass i ≡ Some x → ahead s.floor x ≤ 2 ^ 61)
+  × ((i x : ℕ) → Up s.status i → get_elem? s.pass i ≡ Some x → ahead s.floor x ≤ 2 ^ 61)
+  × ((i x : ℕ) → get_elem? s.status i ≡ Some Blocked → get_elem? s.pass i ≡ Some x → x ≤ 2 ^ 61)
 
 -- Among the tasks at steps 1 to k - 1 after `from`, n is ready, its pass is x, and no ready one's is less;
 -- of those with the same, it is the first. `from` itself comes last, at step 64.
@@ -106,6 +113,54 @@ abbrev pub Turn : List sched-Status → sched-Sched → sched-Sched → Type 0
 Turn st old new =
   (x : ℕ) × (p : ℕ) × LeastTo 65 st old.pass old.floor old.current new.current x × (get_elem? old.prio new.current ≡ Some p)
   × (new.floor ≡ x) × (new.prio ≡ old.prio) × (new.pass ≡ set old.pass new.current ((x + stride p) % 2 ^ 64))
+  × (new.status ≡ set st new.current Running)
+
+-- None of the tasks of the states st is ready, so none runs.
+abbrev pub Rest : List sched-Status → sched-Sched → sched-Sched → Type 0
+Rest st old new =
+  ((i : ℕ) → get_elem? st i ≢ Some Ready) × (new.status ≡ st) × (new.current ≡ old.current) × (new.floor ≡ old.floor)
+  × (new.prio ≡ old.prio) × (new.pass ≡ old.pass)
+
+abbrev pub Passed : List sched-Status → sched-Sched → sched-Sched → sched-Next → Type 0
+Passed st old new (Run n) = Turn st old new × (new.current ≡ n) × (new.live ≡ old.live) × (new.reaping ≡ old.reaping)
+Passed st old new Wait = (new ≡ old) × ((i : ℕ) → get_elem? st i ≢ Some Ready)
+Passed st old new Shutdown = ⊥
+
+pub turn_or_rest : (old new : sched-Sched) (n : sched-Next) → Passed old.status old new n → Turn old.status old new ⊎ Rest old.status old new
+turn_or_rest old new (Run n) p = inl p.0
+turn_or_rest old new Wait p = inr (rw (p.0) (p.1, refl, refl, refl, refl, refl))
+turn_or_rest old new Shutdown p = absurd p
+
+pub passed_keeps : (old new : sched-Sched) (n : sched-Next) → Passed old.status old new n → (new.reaping ≡ old.reaping)
+    × ((i : ℕ) (x : sched-Status) → get_elem? old.status i ≡ Some x → x ≢ Ready → get_elem? new.status i ≡ Some x)
+passed_keeps old new (Run n) p =
+  let t = p.0 in
+  (p.3, λ i x e nr. grind (t.7, at_set_other old.status new.current i Running (λ q. nr (grind (q, e, t.2.4))), e))
+passed_keeps old new Wait p = rw (p.0) (refl, λ i x e nr. e)
+passed_keeps old new Shutdown p = absurd p
+
+-- A turn changes only the state of the task that it picks, from ready to running.
+pub stays_put : (old new : sched-Sched) (n : sched-Next) → Passed old.status old new n → (i : ℕ) (x : sched-Status) → x ≢ Ready → x ≢ Running →
+    (get_elem? old.status i ≡ Some x → get_elem? new.status i ≡ Some x) × (get_elem? new.status i ≡ Some x → get_elem? old.status i ≡ Some x)
+stays_put old new n p i x nr nn = (λ e. (passed_keeps old new n p).1 i x e nr, back n p)
+  where
+    back : (n : sched-Next) → Passed old.status old new n → get_elem? new.status i ≡ Some x → get_elem? old.status i ≡ Some x
+    back (Run n) p e =
+      let t = p.0 in
+      elim (at_set old.status new.current i Running (grind (t.7, e))) [ | inl a ↦ absurd (nn a.1) | inr a ↦ a.1 ]
+    back Wait p e = rw (p.0) at e
+    back Shutdown p e = absurd p
+
+-- rouse: of the tasks below k, those that wait for nothing any more are ready, as far ahead of the floor as they were.
+abbrev pub Freed : List sync-Wait → ℕ → sched-Status → Type 0
+Freed wait i st = (st ≡ Blocked) × (get_elem? wait i ≡ Some No)
+
+abbrev pub RousedTo : ℕ → sched-Sched → sched-Sched → List sync-Wait → Type 0
+RousedTo k old new wait =
+  (new ≡ record old { status = new.status; pass = new.pass }) × (length new.status ≡ length old.status) × (length new.pass ≡ length old.pass)
+  × ((i x : ℕ) (st : sched-Status) → get_elem? old.status i ≡ Some st → get_elem? old.pass i ≡ Some x →
+       ((i < k) × Freed wait i st × (get_elem? new.status i ≡ Some Ready) × (get_elem? new.pass i ≡ Some ((old.floor + x) % 2 ^ 64)))
+       ⊎ (((k ≤ i) ⊎ (Freed wait i st → ⊥)) × (get_elem? new.status i ≡ Some st) × (get_elem? new.pass i ≡ Some x)))
 
 pub stride_range : (p : ℕ) → 2 ≤ p → (1 ≤ stride p) × (stride p ≤ 2 ^ 61)
 stride_range p two =
@@ -117,12 +172,13 @@ stride_range p two =
   | inl z ↦ (grind (z), grind (z))
   | inr nz ↦ (let one : 1 ≤ 2 ^ 62 / p = omega (nz) in grind (nz, one), grind (nz, small)) ]
 
--- A turn keeps the passes together, if every other task that has not exited was ready.
+-- A turn keeps the passes together, if every other task that can run was ready.
 pub paced_turn : (st : List sched-Status) (old new : sched-Sched) → Turn st old new →
     ((i p : ℕ) → get_elem? old.prio i ≡ Some p → 2 ≤ p) → old.floor < 2 ^ 64 → ((i y : ℕ) → get_elem? old.pass i ≡ Some y → (y < 2 ^ 64) × (i < 64)) →
-    ((i x : ℕ) → get_elem? st i ≢ Some Exited → get_elem? old.pass i ≡ Some x → ahead old.floor x ≤ 2 ^ 61) →
-    ((i : ℕ) → i ≢ new.current → get_elem? new.status i ≢ Some Exited → i < 64 → get_elem? st i ≡ Some Ready) → old.current < 64 → Paced new
-paced_turn st old new t prios small words close ready here =
+    ((i x : ℕ) → Up st i → get_elem? old.pass i ≡ Some x → ahead old.floor x ≤ 2 ^ 61) →
+    ((i : ℕ) → i ≢ new.current → Up new.status i → i < 64 → get_elem? st i ≡ Some Ready) →
+    ((i x : ℕ) → get_elem? new.status i ≡ Some Blocked → get_elem? new.pass i ≡ Some x → x ≤ 2 ^ 61) → old.current < 64 → Paced new
+paced_turn st old new t prios small words close ready blocked here =
   let l = t.2 in
   let px = words new.current t.0 l.5 in
   ( λ i p e. prios i p (grind (t.5, e))
@@ -137,19 +193,20 @@ paced_turn st old new t prios small words close ready here =
           let e1 : ℕ = (i + 63 - old.current) % 64 + 1 in
           let at : (old.current + ((i + 63 - old.current) % 64 + 1)) % 64 ≡ i = omega (py.1, here) in
           let le = l.6 ((i + 63 - old.current) % 64 + 1) y omega omega (rw (at) r) (rw (at) other.1) in
-          let far = close i y (λ x. absurd (grind (x, r))) other.1 in
+          let far = close i y (inl r) other.1 in
           let near : ahead old.floor t.0 ≤ ahead old.floor y = elim le [ | inl a ↦ omega (a) | inr b ↦ omega (b.0) ] in
-          rw (t.4) (omega (near, far, px.0, py.0, small)) ] )
+          rw (t.4) (omega (near, far, px.0, py.0, small)) ]
+  , blocked )
 
--- A new task starts at the least pass of the tasks that have not exited, or at the floor if there is none.
+-- A new task starts at the least pass of the tasks that can run, or at the floor if there is none.
 abbrev pub LowestTo : ℕ → List sched-Status → List ℕ → ℕ → ℕ → Type 0
 LowestTo k st pass floor x =
-  ((j y : ℕ) → j < k → get_elem? st j ≢ Some Exited → get_elem? pass j ≡ Some y → ahead floor x ≤ ahead floor y)
-  × ((j : ℕ) × (j < k) × (get_elem? st j ≢ Some Exited) × (get_elem? pass j ≡ Some x))
+  ((j y : ℕ) → j < k → Up st j → get_elem? pass j ≡ Some y → ahead floor x ≤ ahead floor y)
+  × ((j : ℕ) × (j < k) × Up st j × (get_elem? pass j ≡ Some x))
 
 abbrev pub Lowest : List sched-Status → List ℕ → ℕ → ℕ → Type 0
 Lowest st pass floor x =
-  LowestTo 64 st pass floor x ⊎ ((x ≡ floor) × ((j : ℕ) → j < 64 → get_elem? st j ≡ Some Exited))
+  LowestTo 64 st pass floor x ⊎ ((x ≡ floor) × ((j : ℕ) → j < 64 → Up st j → ⊥))
 
 -- A new task in entry i is ready and has its memory, the default priority and the least pass.
 abbrev pub Admitted : sched-Sched → sched-Sched → ℕ → Type 0
