@@ -3,11 +3,11 @@
 
 Usage: python3 -I scripts/mutants.py [--cold] [--jobs N] [--memory-mb N] [mutants/NAME.tsv ...]
 
-A line of a mutants file is: a file of the kernel crate (kernel/...), a sed expression (GNU sed), the goal
-that must fail, and what the mutant breaks, separated by tabs. A goal is named as in proofs/: a function and
-its goal, such as `space-mmap-returns-clause-mapped`, which Rattle reports as not proved; or an answer in
-proofs/Lib.antt, a loop invariant in proofs/Invariants.antt or a lemma in specs/, which Rattle reports as no
-longer checking. Without a file, every mutant of mutants/ runs.
+A line of a mutants file is: a file of the kernel crate (kernel/...), a sed expression (GNU sed), the goal that
+must fail, and what the mutant breaks, separated by tabs, none of them empty. A goal is named as in proofs/: a
+function and its goal, such as `space-mmap-returns-clause-mapped`, which Rattle reports as not proved; or an
+answer in proofs/Lib.antt, a loop invariant in proofs/Invariants.antt or a lemma in specs/, which Rattle reports
+as no longer checking. Without a file, every mutant of mutants/ runs.
 
 The kernel's own proof is `bazel build //kernel`, which starts from an empty cache of AnTT and never reads the
 one below; Bazel skips it if nothing that it reads has changed since it last passed. Beside it, the script fills
@@ -26,7 +26,8 @@ A mutant of a .rt file needs no such check: Rattle type checks the sources befor
 (`theorem` in upstream's compiler/cli/rattle/src/proofs.rt), so a type error is never reported at a goal.
 
 target/mutants.tsv gets a line for each mutant, in the order of the tables: the verdict, the file, the goal,
-what it breaks, and every goal that failed. It has no times, so `diff` compares two runs.
+what it breaks, and every goal that failed. It has no times, so `diff` compares two runs. Every run deletes the
+file of the run before, with or without --cold, so save a copy of it before the run to compare it with.
 """
 
 import argparse
@@ -157,7 +158,13 @@ class Checker:
             verdict = "BROKEN MUTANT"
         else:
             verdict = "killed"
-        others = "" if verdict == "killed" else f"; failed: {' '.join(sorted(failed))}"
+        if verdict == "killed":
+            others = ""
+        elif any(failed):
+            others = f"; failed: {' '.join(sorted(failed))}"
+        else:
+            end = "\n".join(log.rstrip().split("\n")[-10:])
+            others = f"; no goal failed; exit code {code}; the end of the log:\n{end or '(it is empty)'}"
         print(f"{verdict} at {goal}: {breaks} ({time.monotonic() - began:.1f} s){others}", flush=True)
         return verdict, failed
 
@@ -175,7 +182,8 @@ def changed_declarations(old: pathlib.Path, new: pathlib.Path) -> set[str] | Non
     if new.suffix != ".antt":
         return set()
     lines = new.read_text().split("\n")
-    return {declaration(lines, int(at)) for at in re.findall(r"^[0-9,]*[acd]([0-9]+)", difference.stdout, re.M)}
+    ranges = re.findall(r"^[0-9,]*[acd]([0-9]+),?([0-9]*)", difference.stdout, re.M)
+    return {declaration(lines, at) for first, last in ranges for at in range(int(first), int(last or first) + 1)}
 
 
 def failing(log: str, folder: pathlib.Path) -> set[str]:
@@ -207,19 +215,19 @@ def main() -> None:
     parser.add_argument("tables", nargs="*", type=pathlib.Path)
     options = parser.parse_args()
 
+    report = ROOT / "target/mutants.tsv"
+    report.unlink(missing_ok=True)
     mutants = []
     for table in options.tables or sorted((ROOT / "mutants").glob("*.tsv")):
         lines = [line for line in table.read_text().split("\n") if line and line[0] != "#"]
         mutants += [line.split("\t") for line in lines]
-    if not mutants or any(len(mutant) != 4 for mutant in mutants):
-        raise SystemExit("a table has no mutants, or a line without four fields")
+    if not mutants or any(len(mutant) != 4 or not all(mutant) for mutant in mutants):
+        raise SystemExit("a table has no mutants, or a line without four fields that all have text")
 
     cap = options.memory_mb << 20 if options.memory_mb else available() * 3 // 4
     jobs = max(1, min(options.jobs, CORES, cap // MUTANT_BYTES))
     subprocess.run(["bazel", "build", "//kernel:kernel.dev"], cwd=ROOT, check=True)
     (ROOT / "target").mkdir(exist_ok=True)
-    report = ROOT / "target/mutants.tsv"
-    report.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="mutants-") as work:
         began = time.monotonic()
         checker = Checker(pathlib.Path(work), cap)
