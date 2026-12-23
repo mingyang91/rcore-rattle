@@ -175,6 +175,30 @@ fn large() {
     check!(close(two) == 0);
 }
 
+/// A descriptor of the file `short`, which has 4 bytes, with its place at 1500.
+fn past_the_end() -> usize {
+    let far = opened("short\0", NEW);
+    check!(put(far, 1, 0, 1500) == 1500);
+    let fd = opened("short\0", NEW);
+    check!(write(fd, b"kept") == 4);
+    check!(close(fd) == 0);
+    far
+}
+
+/// What a write through it does once the disk is full: the block that `short` has fills up with zeros, and nothing goes in. If the
+/// buffer is not the program's, not even that happens.
+fn fails_past_the_end(far: usize) {
+    let mut bytes = [0u8; 600];
+    // SAFETY: as in `small`.
+    check!(write(far, unsafe { core::slice::from_raw_parts(0x7000_0000 as *const u8, 6) }) == -1);
+    let fd = opened("short\0", OpenFlags::RDONLY);
+    check!(read(fd, &mut bytes) == 4 && &bytes[..4] == b"kept");
+    check!(write(far, b"end") == -1);
+    check!(read(fd, &mut bytes) == 508 && bytes[..508].iter().all(|b| *b == 0));
+    check!(close(fd) == 0);
+    check!(close(far) == 0);
+}
+
 /// Writes until there is no block left, and returns how long the file got.
 fn fill() -> usize {
     let fd = opened("full\0", NEW);
@@ -215,7 +239,9 @@ pub fn main() -> i32 {
     // This block is taken before the disk is full.
     let fd = opened("size\0", NEW);
     check!(write(fd, &size) == 8);
+    let far = past_the_end();
     let first = fill();
+    fails_past_the_end(far);
     stays_full(first);
     // Emptying a file gives all its blocks back, and the next one that grows gets them, with the lists.
     check!(close(opened("one\0", OpenFlags::TRUNC | OpenFlags::WRONLY)) == 0);

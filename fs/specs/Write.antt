@@ -27,8 +27,13 @@ names_it l v k n = cond (eqb (byte l v 0 (32 * n)) 0) false (eqb (number l v n) 
 abbrev pub links : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ
 links l v k = count (names_it l v k) (size l v 0 / 32)
 
+abbrev pub SameLinks : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → Type 0
+SameLinks l v w = ((s : List ℕ) (k : ℕ) → (Finds l v s k → Finds l w s k) × (Finds l w s k → Finds l v s k)) × ((k : ℕ) → links l w k ≡ links l v k)
+
+-- The names are what they were, and the directory is as long as it was. With the sizes of the files this says how many blocks are
+-- in use (`Owned`, Volume.antt), so no block can go to the directory unseen.
 abbrev pub SameNames : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → Type 0
-SameNames l v w = ((s : List ℕ) (k : ℕ) → (Finds l v s k → Finds l w s k) × (Finds l w s k → Finds l v s k)) × ((k : ℕ) → links l w k ≡ links l v k)
+SameNames l v w = SameLinks l v w × (size l w 0 ≡ size l v 0)
 
 -- Every file and every name is what it was. Where things are on the disk may differ.
 abbrev pub SameStore : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → Type 0
@@ -62,7 +67,8 @@ Put l v w k at xs =
 abbrev pub SameMarks : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → Type 0
 SameMarks l v w = (i : ℕ) → i < l.blocks → bit w l.bits i ≡ bit v l.bits i
 
--- clear: file k is empty, and so every block that it had is free again (`Owned`, Volume.antt).
+-- clear: file k is empty, and no other file and not the directory has more bytes than before. Every block in use has one of them for
+-- its owner (`Owned`, Volume.antt), so as many blocks are free again as file k had.
 abbrev pub Cleared : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → Type 0
 Cleared l v w k = (size l w k ≡ 0) × (bit w 1 k ≡ bit v 1 k) × (kind l w k ≡ kind l v k) × OtherFiles l v w k × SameNames l v w
 
@@ -73,9 +79,16 @@ NameAdded l v w s k =
   × ((t : List ℕ) (j : ℕ) → t ≢ s → (Finds l v t j → Finds l w t j) × (Finds l w t j → Finds l v t j))
   × ((j : ℕ) → links l w j ≡ links l v j + cond (eqb j k) 1 0)
 
+abbrev pub NoneFree : volume-Volume → (ℕ → ℕ → ℕ) → Type 0
+NoneFree l v = (n : ℕ) → 32 * n + 32 ≤ size l v 0 → byte l v 0 (32 * n) ≢ 0
+
+-- The directory is as long as it was, or it had no free entry and is one entry longer.
+abbrev pub Grown : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → Type 0
+Grown l v w = (size l w 0 ≡ size l v 0) ⊎ (NoneFree l v × (size l w 0 ≡ size l v 0 + 32))
+
 -- create: a new, empty file k with the name s. It has an inode that was free.
 abbrev pub Created : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → List ℕ → ℕ → Type 0
-Created l v w s k = (k < l.count) × (k ≢ 0) × (bit v 1 k ≢ 1) × (bit w 1 k ≡ 1) × (size l w k ≡ 0) × NameAdded l v w s k × OtherFiles l v w k
+Created l v w s k = (k < l.count) × (k ≢ 0) × (bit v 1 k ≢ 1) × (bit w 1 k ≡ 1) × (size l w k ≡ 0) × NameAdded l v w s k × OtherFiles l v w k × Grown l v w
 
 -- Why there is none: no file can have the name; or every inode is in use; or the directory has no free entry, and cannot get a
 -- block for more.
@@ -86,7 +99,7 @@ abbrev pub NoInode : volume-Volume → (ℕ → ℕ → ℕ) → Type 0
 NoInode l v = (k : ℕ) → k < l.count → bit v 1 k ≡ 1
 
 abbrev pub NoEntry : volume-Volume → (ℕ → ℕ → ℕ) → Type 0
-NoEntry l v = ((n : ℕ) → 32 * n + 32 ≤ size l v 0 → byte l v 0 (32 * n) ≢ 0) × (size l v 0 % 512 ≡ 0) × Full l v 0
+NoEntry l v = NoneFree l v × (size l v 0 % 512 ≡ 0) × Full l v 0
 
 -- What `create` finds, and w is the disk after it. If it makes no file, nothing changed.
 abbrev pub Makes : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → List ℕ → write-Named → Type 0
@@ -323,9 +336,10 @@ mod _ (l : volume-Volume) (v w : ℕ → ℕ → ℕ) (same : SameFile l v w 0) 
 
   pub names_same : SameNames l v w
   names_same =
-    ( λ s k. (λ f. (f.0, (entry_same f.0 s k).0 f.1), λ f. (f.0, (entry_same f.0 s k).1 f.1))
-    , λ k. rw (same.2) (count_same (names_it l w k) (names_it l v k) (size l v 0 / 32) (λ n lt.
-        names_kept l v w n (λ i li. same.3 (32 * n + i) (omega (li, lt))) k)) )
+    ( ( λ s k. (λ f. (f.0, (entry_same f.0 s k).0 f.1), λ f. (f.0, (entry_same f.0 s k).1 f.1))
+      , λ k. rw (same.2) (count_same (names_it l w k) (names_it l v k) (size l v 0 / 32) (λ n lt.
+          names_kept l v w n (λ i li. same.3 (32 * n + i) (omega (li, lt))) k)) )
+    , same.2 )
 
   -- The invariant holds of the new disk if it does what it asks of each inode but the directory, which is as before.
   pub sound_from : Sound l v → Owned l w (in_use l w) →
@@ -347,7 +361,7 @@ mod _ (l : volume-Volume) (v w : ℕ → ℕ → ℕ) (same : SameFile l v w 0) 
         let y = s.named n lt' (λ z. used (same.3 (32 * n) (omega (lt')) ∙ z)) in (y.0, y.1, (entry_same n y.0 y.1).0 y.2);
       once = λ n m x k j a b. s.once n m x k j ((entry_same n x k).1 a) ((entry_same m x j).1 b);
       file = λ n x k a. let y = s.file n x k ((entry_same n x k).1 a) in (back k y.0, y.1);
-      kept = λ j a ne. let y = s.kept j (live j a) ne in (y.0, (names_same.0 y.0 j).0 y.1) }
+      kept = λ j a ne. let y = s.kept j (live j a) ne in (y.0, (names_same.0.0 y.0 j).0 y.1) }
 
 -- A change of a file, not the directory, that leaves its size within what an inode can list.
 pub sound_changed : (l : volume-Volume) (v w : ℕ → ℕ → ℕ) (k : ℕ) → Sound l v → Changed l v w k → k ≢ 0 → Live l v k → size l w k ≤ 16540 * 512 → Sound l w
@@ -399,7 +413,7 @@ starts l v n s c =
 
 -- The directory got one more entry, which is free.
 pub longer : (l : volume-Volume) (v w : ℕ → ℕ → ℕ) → Sound l v → Changed l v w 0 → size l w 0 ≡ size l v 0 + 32 → size l w 0 ≤ 16540 * 512 →
-    ((i : ℕ) → i < size l v 0 → byte l w 0 i ≡ byte l v 0 i) → byte l w 0 (size l v 0) ≡ 0 → Sound l w × SameNames l v w
+    ((i : ℕ) → i < size l v 0 → byte l w 0 i ≡ byte l v 0 i) → byte l w 0 (size l v 0) ≡ 0 → Sound l w × SameLinks l v w
 longer l v w s c long small old new =
   let z = size l v 0 in
   let even = s.root.2 in
@@ -492,7 +506,7 @@ created l v w m k s so none own at free mine kc fresh dir old others new =
     , ( none, (m, mine)
       , λ t j ne. (λ f. (f.0, up f.0 t j f.1), λ f. elim (same_or_not f.0 m) [ | inl e ↦ absurd (ne (here f.0 t j e f.1).0) | inr o ↦ (f.0, down f.0 t j o f.1) ])
       , count_is )
-    , others) )
+    , others, inl sz) )
   where
     sides : (n : ℕ) → (n < m) ⊎ ((m < n) ⊎ (n ≡ m))
     sides n = omega
@@ -643,24 +657,26 @@ entered l v w k m s xs so none good kc small clear at free is new =
   (done.0, done.1, λ x. new.0 0 x (λ e. omega (e, low, so.laid.0, so.laid.2, so.laid.3)) ∙ super x)
 
 pub same_names_trans : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) → SameNames l v w → SameNames l w z → SameNames l v z
-same_names_trans l v w z a b = (λ s k. (λ f. (b.0 s k).0 ((a.0 s k).0 f), λ f. (a.0 s k).1 ((b.0 s k).1 f)), λ k. b.1 k ∙ a.1 k)
+same_names_trans l v w z a b = ((λ s k. (λ f. (b.0.0 s k).0 ((a.0.0 s k).0 f), λ f. (a.0.0 s k).1 ((b.0.0 s k).1 f)), λ k. b.0.1 k ∙ a.0.1 k), b.1 ∙ a.1)
 
--- The directory may have got longer before, and the cache is written back afterwards.
-pub created_after : (l : volume-Volume) (u v w : ℕ → ℕ → ℕ) (s : List ℕ) (k : ℕ) → SameNames l u v → ((j : ℕ) → j < l.count → j ≢ 0 → SameFile l u v j) → Created l v w s k → Created l u w s k
-created_after l u v w s k names files c =
+-- The directory may have got longer before, for entry n, which is free, and the cache is written back afterwards.
+pub created_after : (l : volume-Volume) (u v w : ℕ → ℕ → ℕ) (s : List ℕ) (k n : ℕ) → SameLinks l u v → Grown l u v → 32 * n + 32 ≤ size l v 0 → byte l v 0 (32 * n) ≡ 0 →
+    ((j : ℕ) → j < l.count → j ≢ 0 → SameFile l u v j) → Created l v w s k → Created l u w s k
+created_after l u v w s k free names grown at clear files c =
   let n = c.5 in
   ( c.0, c.1, λ on. c.2 ((files k c.0 c.1).0 ∙ on), c.3, c.4
   , (λ j f. n.0 j ((names.0 s j).0 f), n.1, λ t j ne. (λ f. (n.2 t j ne).0 ((names.0 t j).0 f), λ f. (names.0 t j).1 ((n.2 t j ne).1 f)), λ j. n.3 j ∙ (rw (names.1 j) refl))
-  , λ j jc ne nz. same_file_trans l u v w j (files j jc nz) (c.6 j jc ne nz) )
+  , λ j jc ne nz. same_file_trans l u v w j (files j jc nz) (c.6 j jc ne nz)
+  , elim c.7 [ | inl same ↦ rw (same) grown | inr more ↦ absurd (more.0 free at clear) ] )
 
 pub created_before : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (s : List ℕ) (k : ℕ) → 1 ≤ l.count → Created l v w s k → ((j : ℕ) → j < l.count → SameFile l w z j) → Created l v z s k
 created_before l v w z s k some c same =
   let n = c.5 in
-  let names = names_same l w z (same 0 some) in
+  let names = (names_same l w z (same 0 some)).0 in
   let mine = same k c.0 in
   ( c.0, c.1, c.2, mine.0 ∙ c.3, mine.2 ∙ c.4
   , (n.0, (names.0 s k).0 n.1, λ t j ne. (λ f. (names.0 t j).0 ((n.2 t j ne).0 f), λ f. (n.2 t j ne).1 ((names.0 t j).1 f)), λ j. names.1 j ∙ n.3 j)
-  , λ j jc ne nz. same_file_trans l v w z j (c.6 j jc ne nz) (same j jc) )
+  , λ j jc ne nz. same_file_trans l v w z j (c.6 j jc ne nz) (same j jc), rw ((same 0 some).2) c.7 )
 
 pub store_settled : (l : volume-Volume) (w z : ℕ → ℕ → ℕ) → 1 ≤ l.count → ((j : ℕ) → j < l.count → SameFile l w z j) → SameStore l w z
 store_settled l w z some same = (λ j jc _. same j jc, names_same l w z (same 0 some))

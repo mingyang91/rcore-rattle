@@ -81,7 +81,7 @@ WritesFile l m root t t' old new j e k va len got =
         × OtherFiles l v w k × SameNames l v w × Moved t t' j e (e.offset + n))
      ⊎ ((got ≡ None) × (t' ≡ t)
         × (((Past va len ⊎ Barred m root va len 1) × (w ≡ v))
-           ⊎ ((1 ≤ len) × Crammed l w k e.offset × (size l v k ≤ size l w k) × ((i : ℕ) → i < size l v k → file_byte l w k i ≡ file_byte l v k i)
+           ⊎ ((1 ≤ len) × UserChecked m root va len 1 × Crammed l w k e.offset × (size l v k ≤ size l w k) × ((i : ℕ) → i < size l v k → file_byte l w k i ≡ file_byte l v k i)
               × ((i : ℕ) → size l v k ≤ i → i < size l w k → file_byte l w k i ≡ 0) × OtherFiles l v w k × SameNames l v w))))
 
 -- The flags of openat: 1 to write only, 2 to read and write, neither to read only; 2^9 makes the file if there is none, and both
@@ -329,19 +329,45 @@ Spares l v w touched =
 pub spares_same : (l : volume-Volume) (v w : ℕ → ℕ → ℕ) (touched : ℕ → Type 0) → w ≡ v → Spares l v w touched
 spares_same l v w touched e = rw (e) (λ _ _ a. a, λ f _ _ _. same_file_refl l v f)
 
--- That is so of every system call, whatever it is.
+file_or_not : (x : files-Object) → ((k : ℕ) × (x ≡ File k)) ⊎ ((k : ℕ) → x ≡ File k → ⊥)
+file_or_not Stdin = inr (λ k e. absurd (grind (e)))
+file_or_not Stdout = inr (λ k e. absurd (grind (e)))
+file_or_not (File k) = inl (k, refl)
+
+-- What a call asks of the disk: a write to a file, or an openat that makes or empties one.
+abbrev pub Alters : files-Table → ℕ → ℕ → ℕ → ℕ → Type 0
+Alters t p id a0 a2 = ((id ≡ 64) × ToFile t p a0) ⊎ ((id ≡ 56) × (empties (a2 % 2 ^ 32) ≡ true))
+
+-- Every other call leaves every sector alone.
+pub filing_still : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' : files-Table) (old new : Io) (p id a0 a1 a2 r : ℕ) →
+    Filing l mo mn root t t' old new p id a0 a1 a2 r → (Alters t p id a0 a2 → ⊥) → new.disk.sectors ≡ old.disk.sectors
+filing_still l mo mn root t t' old new p id a0 a1 a2 r filing calm =
+  elim (same_or_not id 56) [
+  | inl e ↦ elim (bool_split (empties (a2 % 2 ^ 32))) [ | inl clears ↦ absurd (calm (inr (e, clears))) | inr quiet ↦ (filing.2 e).4 quiet ]
+  | inr a ↦
+      let still : (id ≡ 63 → FromFile t p a0 → ⊥) → new.disk.sectors ≡ old.disk.sectors = λ no. rw (filing.6 a no (λ e f. calm (inl (e, f)))) refl in
+      elim (same_or_not id 63) [
+      | inr b ↦ still (λ q. absurd (b q))
+      | inl e ↦ elim (named_or_not t p a0) [
+        | inr none ↦ still (λ _ f. none f.1.0 f.1.1 f.1.2)
+        | inl y ↦ elim (file_or_not y.1.object) [
+          | inr other ↦ still (λ _ f. other f.0 (rw ((names_one t p a0 y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1) f.1.3))
+          | inl file ↦ elim (bool_split y.1.read) [
+            | inr shut ↦ still (λ _ f. absurd (grind only (shut, f.1.4, (names_one t p a0 y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1)))
+            | inl may ↦ (filing.3 e y.0 y.1 file.0 y.2 file.1 may).2.0.1 ] ] ] ] ]
+
+-- No system call loses a name or changes a file that it does not touch, whatever it is.
 pub filing_spares : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' : files-Table) (old new : Io) (p id a0 a1 a2 r : ℕ) →
     Filing l mo mn root t t' old new p id a0 a1 a2 r → Spares l old.disk.sectors new.disk.sectors (Touches l old.disk.sectors mo root t p id a0 a1 a2)
 filing_spares l mo mn root t t' old new p id a0 a1 a2 r filing =
   let v = old.disk.sectors in let w = new.disk.sectors in
   let T = Touches l v mo root t p id a0 a1 a2 in
-  let still : id ≢ 56 → (id ≡ 63 → FromFile t p a0 → ⊥) → (id ≡ 64 → ToFile t p a0 → ⊥) → Spares l v w T = λ a b c.
-    spares_same l v w T (rw (filing.6 a b c) refl) in
+  let still : (Alters t p id a0 a2 → ⊥) → Spares l v w T = λ calm. spares_same l v w T (filing_still l mo mn root t t' old new p id a0 a1 a2 r filing calm) in
   elim (same_or_not id 56) [
   | inl e ↦
       let o = filing.2 e in
       elim o.2 [
-      | inr failed ↦ (λ s f. (failed.2.1.0 s f).0, λ f live nz _. failed.2.0 f live.0 nz)
+      | inr failed ↦ (λ s f. (failed.2.1.0.0 s f).0, λ f live nz _. failed.2.0 f live.0 nz)
       | inl done ↦ elim done.9 [
         | inr made ↦
             let c = made.1 in let n = c.5 in
@@ -351,34 +377,23 @@ filing_spares l mo mn root t t' old new p id a0 a1 a2 r filing =
           | inr quiet ↦ spares_same l v w T (o.4 quiet)
           | inl clears ↦
               let c = was.1 clears in
-              ( λ s f. (c.4.0 s f).0
+              ( λ s f. (c.4.0.0 s f).0
               , λ f live nz spared. c.3 f live.0 (λ q. spared (inr (e, clears, (done.0, done.6, rw (q) was.0)))) nz ) ] ] ]
-  | inr a ↦ elim (same_or_not id 63) [
-    | inl e ↦ elim (named_or_not t p a0) [
-      | inr none ↦ still a (λ _ f. none f.1.0 f.1.1 f.1.2) (λ q. absurd (omega (e, q)))
-      | inl y ↦ elim (file_or_not y.1.object) [
-        | inr other ↦ still a (λ _ f. other f.0 (rw ((names_one t p a0 y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1) f.1.3)) (λ q. absurd (omega (e, q)))
-        | inl file ↦ elim (bool_split y.1.read) [
-          | inr shut ↦ still a (λ _ f. absurd (grind only (shut, f.1.4, (names_one t p a0 y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1))) (λ q. absurd (omega (e, q)))
-          | inl may ↦ spares_same l v w T (filing.3 e y.0 y.1 file.0 y.2 file.1 may).2.0.1 ] ] ]
-    | inr b ↦ elim (same_or_not id 64) [
-      | inr c ↦ still a (λ q. absurd (b q)) (λ q. absurd (c q))
-      | inl e ↦ elim (named_or_not t p a0) [
-        | inr none ↦ still a (λ q. absurd (b q)) (λ _ f. none f.1.0 f.1.1 f.1.2)
+  | inr a ↦ elim (same_or_not id 64) [
+    | inr c ↦ still (λ q. elim q [ | inl x ↦ c x.0 | inr x ↦ a x.0 ])
+    | inl e ↦
+        let none : (ToFile t p a0 → ⊥) → Spares l v w T = λ no. still (λ q. elim q [ | inl x ↦ no x.1 | inr x ↦ a x.0 ]) in
+        elim (named_or_not t p a0) [
+        | inr free ↦ none (λ f. free f.1.0 f.1.1 f.1.2)
         | inl y ↦ elim (file_or_not y.1.object) [
-          | inr other ↦ still a (λ q. absurd (b q)) (λ _ f. other f.0 (rw ((names_one t p a0 y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1) f.1.3))
+          | inr other ↦ none (λ f. other f.0 (rw ((names_one t p a0 y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1) f.1.3))
           | inl file ↦ elim (bool_split y.1.write) [
-            | inr shut ↦ still a (λ q. absurd (b q)) (λ _ f. absurd (grind only (shut, f.1.4, (names_one t p a0 y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1)))
+            | inr shut ↦ none (λ f. absurd (grind only (shut, f.1.4, (names_one t p a0 y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1)))
             | inl may ↦
                 let k = file.0 in
                 let mine : Writes t p a0 (File k) = (y.0, y.1, y.2, file.1, may) in
                 let rest : OtherFiles l v w k × SameNames l v w → Spares l v w T = λ x.
-                  (λ s f. (x.1.0 s f).0, λ f live nz spared. x.0 f live.0 (λ q. spared (inl (e, rw (q) mine))) nz) in
+                  (λ s f. (x.1.0.0 s f).0, λ f live nz spared. x.0 f live.0 (λ q. spared (inl (e, rw (q) mine))) nz) in
                 elim (filing.4 e y.0 y.1 k y.2 file.1 may).2.1 [
                 | inl n ↦ rest (n.9, n.10)
-                | inr failed ↦ elim failed.2 [ | inl nothing ↦ spares_same l v w T nothing.1 | inr full ↦ rest (full.5, full.6) ] ] ] ] ] ] ] ]
-  where
-    file_or_not : (x : files-Object) → ((k : ℕ) × (x ≡ File k)) ⊎ ((k : ℕ) → x ≡ File k → ⊥)
-    file_or_not Stdin = inr (λ k e. absurd (grind (e)))
-    file_or_not Stdout = inr (λ k e. absurd (grind (e)))
-    file_or_not (File k) = inl (k, refl)
+                | inr failed ↦ elim failed.2 [ | inl nothing ↦ spares_same l v w T nothing.1 | inr full ↦ rest (full.6, full.7) ] ] ] ] ] ] ]

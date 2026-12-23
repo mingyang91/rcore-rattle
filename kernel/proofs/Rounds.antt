@@ -51,7 +51,7 @@ from Rattle.kernel.specs.Trampoline use
     Current, Enters, Placed, Restored, context_at, satp_root, trampoline_at, user_accounted, user_data, user_keeps, user_runs
 from Rattle.fs.specs.Store use Finds, Live as LiveFile
 from Rattle.fs.specs.Write use SameFile, same_file_refl, same_file_trans
-from Rattle.kernel.specs.Store use Filing, Spares, Stored, ToFile, Touches, filing_spares, spares_same, stored_on
+from Rattle.kernel.specs.Store use Alters, Filing, Spares, Stored, ToFile, Touches, filing_spares, filing_still, spares_same, stored_on
 from Rattle.kernel.specs.Stride use RousedTo
 from Rattle.kernel.specs.Syscall use Later, OnFiles
 from Rattle.kernel.specs.Virtio use Untried
@@ -467,21 +467,32 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let r = poll_rests k k' h h' next so.0 y in
     (r.1, ages_trans k0.family k.family k'.family so.1 (ages_same k.family k'.family (y.polls r.0).still.3))
 
-  -- No system call of these steps asks to change file f.
-  pub Untouching : ℕ → {k0 : kernel-Kernel} {h0 : H} {next0 : sched-Next} {n : ℕ} {k : kernel-Kernel} {h : H} {next : sched-Next} →
+  -- No system call of these steps, made in the state (k, h) from the space with the root r, does `asks k h r id a0 a1 a2`.
+  pub Never : (asks : kernel-Kernel → H → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0) {k0 : kernel-Kernel} {h0 : H} {next0 : sched-Next} {n : ℕ} {k : kernel-Kernel} {h : H} {next : sched-Next} →
       After k0 h0 next0 n k h next → Type 0
-  Untouching f Here = ⊤
-  Untouching f (Then n i k k' h h' next run y) = Untouching f run × (y.cause ≡ UserEcall → (id a0 a1 a2 : ℕ) →
+  Never asks Here = ⊤
+  Never asks (Then n i k k' h h' next run y) = Never asks run × (y.cause ≡ UserEcall → (id a0 a1 a2 : ℕ) →
     get_elem? y.ctx.x 17 ≡ Some id → get_elem? y.ctx.x 10 ≡ Some a0 → get_elem? y.ctx.x 11 ≡ Some a1 → get_elem? y.ctx.x 12 ≡ Some a2 →
-    Touches k.store.volume (I.dev y.h1).disk.sectors (I.mem y.h1) y.t.root k.store.table k.sched.current id a0 a1 a2 f → ⊥)
-  Untouching f (Else n k k' h h' next run y) = Untouching f run
+    asks k y.h1 y.t.root id a0 a1 a2 → ⊥)
+  Never asks (Else n k k' h h' next run y) = Never asks run
 
-  -- One step loses no name, and changes no file that it does not touch.
+  -- To change file f, and to change the disk at all.
+  abbrev pub ToTouch : ℕ → kernel-Kernel → H → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+  ToTouch f k h r id a0 a1 a2 = Touches k.store.volume (I.dev h).disk.sectors (I.mem h) r k.store.table k.sched.current id a0 a1 a2 f
+
+  abbrev pub ToAlter : kernel-Kernel → H → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+  ToAlter k h r id a0 a1 a2 = Alters k.store.table k.sched.current id a0 a2
+
+  -- The trap of a step is a system call that does.
+  abbrev pub Asked : (ℕ → ℕ → ℕ → ℕ → Type 0) → trap-Cause → trap-TrapContext → Type 0
+  Asked asks cause ctx = (cause ≡ UserEcall) × ((id : ℕ) × (a0 : ℕ) × (a1 : ℕ) × (a2 : ℕ)
+    × (get_elem? ctx.x 17 ≡ Some id) × (get_elem? ctx.x 10 ≡ Some a0) × (get_elem? ctx.x 11 ≡ Some a1) × (get_elem? ctx.x 12 ≡ Some a2) × asks id a0 a1 a2)
+
+  -- One step loses no name, changes no file that it does not touch, and no sector if it asks for no change.
   pub step_files : (k k' : kernel-Kernel) (h h' : H) (i : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
       (k'.store.volume ≡ k.store.volume)
-      × Spares k.store.volume (I.dev h).disk.sectors (I.dev h').disk.sectors (λ f. (y.cause ≡ UserEcall) × ((id : ℕ) × (a0 : ℕ) × (a1 : ℕ) × (a2 : ℕ)
-          × (get_elem? y.ctx.x 17 ≡ Some id) × (get_elem? y.ctx.x 10 ≡ Some a0) × (get_elem? y.ctx.x 11 ≡ Some a1) × (get_elem? y.ctx.x 12 ≡ Some a2)
-          × Touches k.store.volume (I.dev y.h1).disk.sectors (I.mem y.h1) y.t.root k.store.table k.sched.current id a0 a1 a2 f))
+      × Spares k.store.volume (I.dev h).disk.sectors (I.dev h').disk.sectors (λ f. Asked (ToTouch f k y.h1 y.t.root) y.cause y.ctx)
+      × ((Asked (ToAlter k y.h1 y.t.root) y.cause y.ctx → ⊥) → (I.dev h').disk.sectors ≡ (I.dev h).disk.sectors)
   step_files k k' h h' i next rests y =
     let r = step_rests k k' h h' i next rests y in
     let gives = y.traps r.0 in
@@ -490,13 +501,17 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let before : (I.dev y.h1).disk.sectors ≡ (I.dev h).disk.sectors = ap (λ z. z.disk.sectors) y.quiet.0 in
     let after : (I.dev h').disk.sectors ≡ (I.dev y.h2).disk.sectors = done.disk ∙ ap (λ z. z.disk.sectors) y.quiet.1 in
     let x = y.lends.1.5 in
-    ( done.store.1 ∙ gives.store.1
-    , elim (called y.cause) [
-      | inr other ↦ spares_same l _ _ _ (after ∙ (ap (λ z. z.sectors) (gives.disk other) ∙ before))
+    let both : Spares l (I.dev h).disk.sectors (I.dev h').disk.sectors (λ f. Asked (ToTouch f k y.h1 y.t.root) y.cause y.ctx)
+        × ((Asked (ToAlter k y.h1 y.t.root) y.cause y.ctx → ⊥) → (I.dev h').disk.sectors ≡ (I.dev h).disk.sectors) = elim (called y.cause) [
+      | inr other ↦ let same = after ∙ (ap (λ z. z.sectors) (gives.disk other) ∙ before) in (spares_same l _ _ _ same, λ _. same)
       | inl call ↦
-          let s = filing_spares l (I.mem y.h1) (I.mem y.h2) y.t.root k.store.table y.k1.store.table (I.dev y.h1) (I.dev y.h2) k.sched.current _ _ _ _ _
-            ((gives.files.2 call y.t y.at _ _ _ _ _ (x 17 omega) (x 10 omega) (x 11 omega) (x 12 omega) (y.returns.1.5 10 omega)).1) in
-          rw (after, ← before) (s.0, λ f live nz spared. s.1 f live nz (λ t. spared (call, (_, _, _, _, x 17 omega, x 10 omega, x 11 omega, x 12 omega, t)))) ] )
+          let filing = (gives.files.2 call y.t y.at _ _ _ _ _ (x 17 omega) (x 10 omega) (x 11 omega) (x 12 omega) (y.returns.1.5 10 omega)).1 in
+          let s = filing_spares l (I.mem y.h1) (I.mem y.h2) y.t.root k.store.table y.k1.store.table (I.dev y.h1) (I.dev y.h2) k.sched.current _ _ _ _ _ filing in
+          let still = filing_still l (I.mem y.h1) (I.mem y.h2) y.t.root k.store.table y.k1.store.table (I.dev y.h1) (I.dev y.h2) k.sched.current _ _ _ _ _ filing in
+          rw (after, ← before)
+            ( (s.0, λ f live nz spared. s.1 f live nz (λ t. spared (call, (_, _, _, _, x 17 omega, x 10 omega, x 11 omega, x 12 omega, t))))
+            , λ calm. still (λ t. calm (call, (_, _, _, _, x 17 omega, x 10 omega, x 11 omega, x 12 omega, t))) ) ] in
+    (done.store.1 ∙ gives.store.1, both.0, both.1)
     where
       called : (c : trap-Cause) → (c ≡ UserEcall) ⊎ (c ≢ UserEcall)
       called UserEcall = inl refl
@@ -506,13 +521,15 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       called Other = inr (λ e. absurd (grind (e)))
 
   -- After any number of steps the parts of the image are where they were, every name that boot found leads to the same file, and
-  -- a file that no system call asked to change has the same bytes.
+  -- a file that no system call asked to change has the same bytes. If no system call made or emptied a file or wrote to one, every
+  -- sector is what it was.
   pub after_files : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) →
       Rests h0 k0 next0 → (run : After k0 h0 next0 n k h next) → let l = k0.store.volume in
       (k.store.volume ≡ l) × ((s : List ℕ) (f : ℕ) → Finds l (I.dev h0).disk.sectors s f → Finds l (I.dev h).disk.sectors s f)
-      × ((f : ℕ) → LiveFile l (I.dev h0).disk.sectors f → f ≢ 0 → Untouching f run → SameFile l (I.dev h0).disk.sectors (I.dev h).disk.sectors f)
-  unfolding Untouching
-  after_files k0 h0 next0 _ _ _ _ rests Here = (refl, λ _ _ a. a, λ f _ _ _. same_file_refl k0.store.volume (I.dev h0).disk.sectors f)
+      × ((f : ℕ) → LiveFile l (I.dev h0).disk.sectors f → f ≢ 0 → Never (ToTouch f) run → SameFile l (I.dev h0).disk.sectors (I.dev h).disk.sectors f)
+      × (Never ToAlter run → (I.dev h).disk.sectors ≡ (I.dev h0).disk.sectors)
+  unfolding Never
+  after_files k0 h0 next0 _ _ _ _ rests Here = (refl, λ _ _ a. a, λ f _ _ _. same_file_refl k0.store.volume (I.dev h0).disk.sectors f, λ _. refl)
   after_files k0 h0 next0 _ _ _ _ rests (Then n i k k' h h' next run y) =
     let so = after_files k0 h0 next0 n k h (Run i) rests run in
     let s = step_files k k' h h' i next (after_rests k0 h0 next0 n k h (Run i) rests run).0 y in
@@ -521,12 +538,13 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     , λ f live nz spared.
         let was = so.2 f live nz spared.0 in
         same_file_trans k0.store.volume (I.dev h0).disk.sectors (I.dev h).disk.sectors (I.dev h').disk.sectors f was (more.1 f (live.0, was.0 ∙ live.1) nz (λ t.
-          spared.1 t.0 t.1.0 t.1.1 t.1.2 t.1.3 t.1.4 t.1.5 t.1.6 t.1.7 (rw (so.0) t.1.8))) )
+          spared.1 t.0 t.1.0 t.1.1 t.1.2 t.1.3 t.1.4 t.1.5 t.1.6 t.1.7 (rw (so.0) t.1.8)))
+    , λ calm. s.2 (λ t. calm.1 t.0 t.1.0 t.1.1 t.1.2 t.1.3 t.1.4 t.1.5 t.1.6 t.1.7 t.1.8) ∙ so.3 calm.0 )
   after_files k0 h0 next0 _ _ _ _ rests (Else n k k' h h' next run y) =
     let so = after_files k0 h0 next0 n k h Wait rests run in
     let polled = y.polls (poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y).0 in
     let same : (I.dev h').disk.sectors ≡ (I.dev h).disk.sectors = ap (λ z. z.sectors) polled.disk ∙ ap (λ z. z.disk.sectors) y.quiet in
-    rw (same) (ap (λ z. z.volume) polled.store ∙ so.0, so.1, so.2)
+    rw (same) (ap (λ z. z.volume) polled.store ∙ so.0, so.1, so.2, so.3)
 
   -- A process that has exited never runs again. p is a pid that k0 had given out, and no process that is alive in k0 has
   -- it, whether its parent has waited for it or not. Then the process that is about to run after n steps is not p, whoever
