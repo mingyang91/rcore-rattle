@@ -1,0 +1,47 @@
+name: sail
+
+# Prove on Sail's RISC-V model what sail/ says of the kernel's CPU model and trampoline. Every pull request builds the
+# target, whatever it changes: Bazel compares the hashes of all inputs, and proves again what depends on a change. A
+# translation that is missing or has another hash fails the build.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sail:
+    name: Prove the trampoline on Sail's model
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rattle
+      # Bazel's results of earlier runs. They only save time, and only main leaves any: GitHub keeps those of a pull
+      # request to itself. The weekly run and one by hand take none, so they prove everything from the start.
+      - name: Take the results of main
+        id: results
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/sail-results
+          key: sail-${{ hashFiles('MODULE.bazel', 'scripts/fetch-toolchain.sh') }}-${{ hashFiles('kernel/**', 'sail/**') }}-
+          restore-keys: sail-${{ hashFiles('MODULE.bazel', 'scripts/fetch-toolchain.sh') }}-
+      - name: Check the proofs
+        run: bazel build --disk_cache="$HOME/sail-results" //sail/whole:sail_whole
+      - name: Leave the results
+        if: >-
+          github.ref == 'refs/heads/main' && !startsWith(steps.results.outputs.cache-matched-key,
+          format('sail-{0}-{1}-', hashFiles('MODULE.bazel', 'scripts/fetch-toolchain.sh'), hashFiles('kernel/**', 'sail/**')))
+        uses: actions/cache/save@v4
+        with:
+          path: ~/sail-results
+          key: sail-${{ hashFiles('MODULE.bazel', 'scripts/fetch-toolchain.sh') }}-${{ hashFiles('kernel/**', 'sail/**') }}-${{ github.run_id }}
+      - name: Check that the mistakes only Sail can see fail
+        if: github.event_name != 'pull_request'
+        run: python3 -I scripts/mutants.py --target //sail/whole:sail_whole sail/mutants.tsv

@@ -6,19 +6,25 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the kernel, ch5 and `sleep`, as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the kernel, ch5, `sleep`, `dup` and `close`, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `fs/`: the block cache, bitmaps and fields that the file system is built from, a crate of its own. The kernel uses only its
   device interface so far.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
+- `sail/`: the trampoline on Sail's RISC-V model. `sail/step` proves that a step of the kernel's CPU model is a step of
+  Sail's, as far as the two tables use that model, and `sail/whole` that the two tables run on Sail's model from end
+  to end. The model and the theorems about it are a translation from Lean, which the build fetches by its hash from
+  `rcore-rattle-sail`.
 - `tests/`: user programs of our own, for what the reference tests leave out (`scripts/run-qemu.sh`).
 - `mutants/`: changes that must fail verification (`scripts/mutants.py`).
 - `.github/workflows/`: on every PR and on main, CI checks the proofs, erases and compiles the kernel,
-  boots it on QEMU, compares its trampoline with the proved tables and counts the budget; on main it also runs every mutant.
+  boots it on QEMU, compares its trampoline with the proved tables, proves the trampoline on Sail's model and counts the budget; on main it also runs every mutant.
 - `tools/trampoline-asm`, `scripts/check-trampoline.py`: print the trampoline's assembly from the proved tables, and
   compare the kernel image with them.
 - `docs/trampoline-report.md`: the proof of the trampoline on a CPU model.
+- `docs/sail-report.md`: the same on Sail's RISC-V model.
 - `docs/m0-report.md` to `docs/m4-report.md`: milestone reports; M4's ends with a summary of ch4 and the known gaps.
 - `docs/ch5-report.md`: processes, waitpid and stride scheduling.
 - `docs/rounds-report.md`: what follows from the contracts for any number of traps in a row.
 - `docs/disk-report.md`: the virtio block driver and the `fs` crate.
 - `docs/io-report.md`: what `write` prints and `read` takes, and the shell.
+- `docs/descriptors-report.md`: the descriptor table, dup and close.

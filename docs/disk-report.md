@@ -8,7 +8,7 @@
 | --- | --- |
 | `kernel/src/disk.rt` | virtio 块设备的驱动，legacy MMIO 接口，轮询。启动设备，发出请求（`submit`），收回请求（`finish`），或者发出一个并等到它完成（`transfer`） |
 | `kernel/src/blocks.rt` | 把驱动和 HAL 包成 `fs` 的 `BlockDevice`；启动时读第一个扇区 |
-| `kernel/src/files.rt` | `Kernel` 的新字段 `store`，现在只有驱动 |
+| `kernel/src/files.rt` | `Kernel` 的字段 `store` 里装描述符表和驱动 |
 | `fs` | 单独的包：设备接口、块缓存、位图、u32 字段。内核现在只用它的设备接口，其余部分是下一步挂载镜像要用的 |
 
 `boot` 先启动磁盘，读第一个扇区，再在第一行消息里打印扇区数。没有能用的磁盘，或者第一个扇区读不出来时，内核报告后关机。现在除此之外没有代码使用磁盘。
@@ -27,7 +27,7 @@
 | 读成功时缓冲区等于扇区，写成功时扇区等于缓冲区，别的扇区不变 | `read_block`、`write_block` |
 | 返回失败时设备确实拒绝了这一次，成功时没有拒绝 | `refused` 子句 |
 | 空闲时一定接受请求 | `submit` 的 `takes` |
-| `boot` 不改变任何扇区，之后驱动空闲、设备就绪；`trap`、`reap` 和 `poll` 不改变驱动和磁盘 | 四者的 `store` 子句 |
+| `boot` 不改变任何扇区，之后驱动空闲、设备就绪；`trap`、`reap` 和 `poll` 不改变驱动和磁盘 | 四者的 `disk` 子句 |
 | 任意多次陷入和等待之后仍然如此 | `Rounds.antt` 的 `after_driven` |
 
 缓存的 `read` 遇到设备拒绝时返回被拒绝的块号（`Got::Refused`），缓存的内容仍然正确。`sync` 之后磁盘就是文件系统看到的内容，缓存也仍与它一致，可以接着用。改磁盘的调用用 `get` 和 `write`，遇到拒绝就停机，因为只改了一半的磁盘说不清楚。
