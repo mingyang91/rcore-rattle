@@ -1,6 +1,6 @@
 # rcore-rattle
 
-Personal experiment: formal verification of rCore ch4, ch5 and parts of ch9 and now the disk of ch9, with Rattle (`anthropics/rattle@3237c1496`,
+Personal experiment: formal verification of rCore ch4, ch5 and parts of ch9, now its disk, with Rattle (`anthropics/rattle@3237c1496`,
 community build). `.rt` files are the only source; `tools/rt2rs` erases contracts and ghost code to
 produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 -machine virt`.
 

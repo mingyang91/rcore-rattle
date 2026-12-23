@@ -36,7 +36,7 @@
 
 ## 信任
 
-新增 A15 到 A24，见 `TRUST.md`。特性协商、复位后读回状态、重复读容量都按 virtio 1.2。与规范对驱动的要求仍然不同的有三处，理由在 A20：放弃设备时不设 FAILED（SHOULD）；槽里没有设备时报告后关机（MUST NOT 报告错误）；不看 used 环的 `flags`，总是通知设备（`flags` 为 1 时 SHOULD NOT）。
+新增 A15 到 A24，见 `TRUST.md`。特性协商、复位后读回状态、重复读容量都按 virtio 1.2。驱动符合规范各节 Legacy Interface 对驱动的要求，以下五处除外，理由在 A20：只支持 legacy 设备（过渡驱动应当两种都支持）；放弃设备时不设 FAILED（SHOULD）；槽里没有设备时报告后关机（MUST NOT 报告错误）；启动之后不看 DEVICE_NEEDS_RESET（SHOULD NOT 指望请求会完成）；不看 used 环的 `flags`，总是通知设备（`flags` 为 1 时 SHOULD NOT，设备 MUST 能处理多余的通知）。
 
 ## 运行
 
