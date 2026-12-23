@@ -14,11 +14,11 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Rounds {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use List, None, Some, Option, [], cond, eqb, false, length, ltb, true, ℕ, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use List, None, Some, Option, [], cond, eqb, false, length, ltb, true, ℕ, ⊤, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-replicate, replicate, set
 from Prim.Native.Nat use suc, zero
 from std.Logic use inl, inr
-from std.Path use refl, subst, sym
+from std.Path use refl, subst, sym, ◌∙◌
 from Rattle.core.crate.declarations use ops-Drop-Members
 from Rattle.core.specs.Lemmas.Lists use at_replicate
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
@@ -31,13 +31,14 @@ from Rattle.kernel.types use
     sched-Next, Run, Exited, syscall-Request, Nothing, Fork, Exec, Spawn, process-Family, process-Life, Free, Alive, Zombie,
     trampoline-Code, trampoline-Instr
 from Rattle.kernel.specs use Settled, Resumable
-from Rattle.kernel.specs.Account use NoLeak
-from Rattle.kernel.specs.Cpu use Cpu, run, trap, Ran
-from Rattle.kernel.specs.Isolation use Live, Saved, UserMode
-from Rattle.kernel.specs.Paging use octet, satp
+from Rattle.kernel.specs.Account use NoLeak, accounted_page
+from Rattle.kernel.specs.Cpu use Cpu, Ran, WritesFor, run, trap
+from Rattle.kernel.specs.Isolation use Live, Saved, Untouched, UserMode, home_lent, home_owned, iso_step, trap_write, untouched_trans
+from Rattle.kernel.specs.Paging use byte, octet, satp, slot, translate, unread_by
 from Rattle.kernel.specs.Process use Added, Collected, Holds, Left
-from Rattle.kernel.specs.Space use UserByte
-from Rattle.kernel.specs.Trampoline use Current, Enters, Placed, context_at, round_accounted, trampoline_at
+from Rattle.kernel.specs.Space use Owned, Space, UserAt, UserByte, lent_high, lent_none, local_data, user_not_lent
+from Rattle.kernel.specs.Trampoline use
+    Current, Enters, Placed, Restored, context_at, satp_root, trampoline_at, user_accounted, user_data, user_keeps, user_runs
 from RattleDescriptions.Calls use ThisCall
 from RattleOwnership.Formula.Binders {0, 𝓁} use Raised
 from RattleOwnership.Formula.Forms {𝓁} use Trivial
@@ -219,9 +220,35 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     , λ i q. let r : Resumable k.new.sched (Run i) = subst (λ z. Resumable k.new.sched z) q e.value in
         ((r.0, e.isolated.0, e.entry.1, e.procs.0, e.frames, e.breaks), e.procs.1) )
 
-  pub turn_keeps : (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) (m m' : ℕ → ℕ) → Laid k → Current m k i t → NoLeak m k → Turn k t m m' →
-      Current m' k i t × NoLeak m' k
-  turn_keeps k i t m m' laid cur held y =
+  -- User mode leaves the memory of every task but the one whose turn it is.
+  pub user_others : (n : ℕ) (m mn : ℕ → ℕ) (k : kernel-Kernel) (i j : ℕ) (t u : kernel-Task) → Current m k i t → WritesFor n m t.root mn →
+      j ≢ i → Live k.sched.live j → get_elem? k.tasks j ≡ Some u → Untouched m k.frames mn u.root
+  user_others zero m mn k i j t u cur w ne lj uj = rw (w) (λ b. refl, λ a own. refl)
+  user_others (suc n) m mn k i j t u cur w ne lj uj =
+    let home = (cur.0.2 i t cur.2 cur.3).0 in
+    let loc = local_data m w.0 k.frames t.root home.0 (user_data m w.0 k i t cur w.1) in
+    let st = iso_step m w.0 k.frames k.frames k.kernel_root k.machine i k.sched.live k.tasks k.tasks t t None cur.0 cur.2 cur.3
+      (loc.0, lent_none w.0 k.frames t.root, λ b _. loc.1 b) cur.3 refl refl (λ x _. refl) in
+    untouched_trans m w.0 mn k.frames k.frames u.root (cur.0.2 j u lj uj).0.0 refl refl (st.2 j u ne lj uj)
+      (user_others n w.0 mn k i j t u (user_keeps m w.0 k i t cur w.1) w.2 ne lj uj)
+
+  -- What a turn of task i, which is t, comes to. This and `user_others` are all that the theorems below know of the CPU
+  -- model.
+  pub record Turned (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) (m m' : ℕ → ℕ) (y : Turn k t m m') : Type 0 where
+    pub keeps : Current m' k i t
+    pub owned : NoLeak m' k
+    -- The registers come from the page and go back to it.
+    pub starts : ((r : ℕ) → 0 < r → r < 32 → y.s1.x r ≡ m (t.trap_frame * 4096 + 8 * r))
+      × (y.s1.pc ≡ m (t.trap_frame * 4096 + 264) - m (t.trap_frame * 4096 + 264) % 2) × (y.s1.mem ≡ m)
+    pub ends : ((r : ℕ) → 0 < r → r < 32 → m' (t.trap_frame * 4096 + 8 * r) ≡ y.u.x r)
+      × (m' (t.trap_frame * 4096 + 264) ≡ y.u.pc - y.u.pc % 2)
+    -- User mode's memory is that of the task's invariants, and `__alltraps` writes only the page.
+    pub user : Current y.u.mem k i t × ((a : ℕ) → a / 4096 ≢ t.trap_frame → m' a ≡ y.u.mem a)
+    pub others : (j : ℕ) (u : kernel-Task) → j ≢ i → Live k.sched.live j → get_elem? k.tasks j ≡ Some u → Untouched m k.frames m' u.root
+
+  pub turned : (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) (m m' : ℕ → ℕ) → Laid k → Current m k i t → NoLeak m k → (y : Turn k t m m') →
+      Turned k i t m m' y
+  turned k i t m m' laid cur held y =
     let cs : Current y.s.mem k i t = subst (λ z. Current z k i t) (sym y.from_kernel) cur in
     let rd = tab.round code k i t y.s cs laid.0 laid.1 y.enters in
     let same0 : rd.0 ≡ y.s1 = grind (rd.1, y.restored) in
@@ -229,10 +256,25 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let sv : end.0 ≡ y.v = grind (end.2, y.trapped) in
     let sw : end.1 ≡ y.w = grind (subst (λ z. run code (length c.alltraps) z ≡ Some end.1) sv end.3, y.filed) in
     let mw : end.1.mem ≡ m' = grind (sw, y.to_kernel) in
-    ( subst (λ z. Current z k i t) mw end.8
-    , subst (λ z. NoLeak z k) (sym y.to_kernel)
-        (round_accounted c.alltraps c.restore tab.saves tab.restores code k i t y.s y.s1 y.u y.v y.w cs laid.0 laid.1 y.enters
-          (subst (λ z. NoLeak z k) (sym y.from_kernel) held) y.restored y.ran y.trapped y.filed) )
+    let back : Restored y.s t.trap_frame t.root y.s1 = subst (λ z. Restored y.s t.trap_frame t.root z) same0 rd.2 in
+    let m1 : y.s1.mem ≡ m = back.7 ∙ y.from_kernel in
+    let root : y.s1.satp % 2 ^ 44 ≡ t.root = rw (back.2) (satp_root t.root (cur.0.2 i t cur.2 cur.3).0.0.0.0.0) in
+    let writes : WritesFor y.ran.0.0 m t.root y.u.mem =
+      subst (λ z. WritesFor y.ran.0.0 z t.root y.u.mem) m1 (subst (λ z. WritesFor y.ran.0.0 y.s1.mem z y.u.mem) root y.ran.0.1) in
+    let user : Current y.u.mem k i t = user_runs y.ran.0.0 m y.u.mem k i t cur writes in
+    let vm : y.v.mem ≡ y.u.mem = grind (y.trapped) in
+    let only : (a : ℕ) → a / 4096 ≢ t.trap_frame → m' a ≡ y.u.mem a = λ a na.
+      subst (λ z. z a ≡ y.u.mem a) mw (end.7.6 a na ∙ subst (λ z. z.mem a ≡ y.u.mem a) (sym sv) (subst (λ z. z a ≡ y.u.mem a) (sym vm) refl)) in
+    record {
+      keeps = subst (λ z. Current z k i t) mw end.8;
+      owned = accounted_page y.u.mem m' k.frames k.kernel_root k.machine i k.sched.live k.tasks t user.0 user.2 user.3 only
+        (user_accounted y.ran.0.0 m y.u.mem k i t cur writes held);
+      starts = (λ r lo hi. grind (back.0 r lo hi, y.from_kernel), grind (back.1, y.from_kernel), m1);
+      ends = (λ r lo hi. grind (end.4 r lo hi, mw), grind (end.5, mw));
+      user = (user, only);
+      others = λ j u ne lj uj. untouched_trans m y.u.mem m' k.frames k.frames u.root (cur.0.2 j u lj uj).0.0 refl refl
+        (user_others y.ran.0.0 m y.u.mem k i j t u cur writes ne lj uj)
+        ((trap_write y.u.mem m' k.frames k.kernel_root k.machine i k.sched.live k.tasks t user.0 user.2 user.3 only).2 j u ne lj uj) }
 
   -- After the current task's turn, with its page lent, trap may be called.
   pub trap_ready : (k : kernel-Kernel) (h h1 : H) (i : ℕ) (t : kernel-Task) → Rests (I.mem h) k (Run i) → get_elem? k.tasks k.sched.current ≡ Some t →
@@ -241,8 +283,8 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   trap_ready k h h1 i t rests at turn lent k1 h2 ctx ctx' cause stval =
     let st = (rests.2 i refl).0 in
     let live : Live k.sched.live k.sched.current = st.0.3 k.sched.current st.0.0 (λ e. absurd (grind (e, st.0.1))) in
-    let turned = turn_keeps k k.sched.current t (I.mem h) (I.mem h1) rests.1 (st.1, st.2, live, at) st.4 turn in
-    (st.0, turned.0.0, λ u e. grind (e, at, lent), turned.0.1, st.3, (rests.2 i refl).1, turned.1, st.5)
+    let hart = turned k k.sched.current t (I.mem h) (I.mem h1) rests.1 (st.1, st.2, live, at) st.4 turn in
+    (st.0, hart.keeps.0, λ u e. grind (e, at, lent), hart.keeps.1, st.3, (rests.2 i refl).1, hart.owned, st.5)
 
   -- After trap, with the page given back, reap may be called.
   pub reap_ready : (k k1 : kernel-Kernel) (h1 h2 h3 : H) (ctx ctx' : trap-TrapContext) (cause : trap-Cause) (stval : ℕ) (next : sched-Next)
@@ -459,6 +501,126 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
                   | inl a ↦ a.1
                   | inr a ↦ absurd (a.0 same) ] in
                 rw (← code) got.2 ] ] ]
+
+  -- A step leaves every other live task's entry and memory as they were: its page tables, its user memory, and its
+  -- TrapContext page, which holds its registers. The allocator may hand out other frames, but its range stays.
+  pub step_others : (k k' : kernel-Kernel) (h h' : H) (i j : ℕ) (u : kernel-Task) (next : sched-Next) → Rests (I.mem h) k (Run i) →
+      Step k h k' h' next → j ≢ i → Live k.sched.live j → get_elem? k.tasks j ≡ Some u →
+      Live k'.sched.live j × (get_elem? k'.tasks j ≡ Some u) × Untouched (I.mem h) k.frames (I.mem h') u.root
+      × (k'.frames.base ≡ k.frames.base) × (k'.frames.count ≡ k.frames.count)
+  step_others k k' h h' i j u next rests y ne lj uj =
+    let r = step_rests k k' h h' i next rests y in
+    let gives = y.traps r.0 in
+    let done = y.reaps r.1 in
+    let st = (rests.2 i refl).0 in
+    let me = k.sched.current in
+    let other : j ≢ me = λ e. ne (grind (e, rests.0.1)) in
+    let live : Live k.sched.live me = st.0.3 me st.0.0 (λ e. absurd (grind (e, st.0.1))) in
+    let hart = turned k me y.t (I.mem h) (I.mem y.h1) rests.1 (st.1, st.2, live, y.at) st.4 y.turn in
+    let iso = r.0.1 in
+    let space = (iso.2 j u lj uj).0.0 in
+    -- The page that the glue gives back is not u's.
+    let away : (x : ℕ) → Owned (I.mem y.h1) k.frames u.root (x / 4096) → I.mem y.h3 x ≡ I.mem y.h1 x = λ x own.
+      let far : x / 4096 ≢ y.t.trap_frame = λ e. iso.3 j me u y.t other lj live uj y.at (x / 4096) own
+        (rw (e) (home_owned (I.mem y.h1) k.frames k.kernel_root k.machine me k.sched.live k.tasks y.t iso live y.at)) in
+      grind (y.returns.2 x far, gives.bytes j u other lj uj x own) in
+    let tables = unread_by (I.mem y.h1) (I.mem y.h3) u.root space.0.0 (λ f x tab lt.
+      let fa : slot f x / 4096 ≡ f = omega (lt) in away (slot f x) (inl (rw (fa) tab))) in
+    let unburied : y.k1.sched.reaping ≢ Some j = λ e.
+      let gone = subst (λ z. elim z [
+        | Some x ↦ x < 64 × get_elem? y.k1.sched.status x ≡ Some Exited × get_elem? y.k1.sched.live x ≡ Some true
+        | None ↦ ⊤ ]) e gives.value.3 in
+      gives.value.6 j gone.0 other (λ was. absurd (grind (st.0.5 j gone.0 was lj, st.0.4))) gone.1 in
+    let unasked : (y.k1.request ≡ Nothing) ⊎ (j ≢ y.k1.sched.current) =
+      elim (trap_asks k y.k1 y.h1 y.h2 y.ctx y.ctx' y.cause y.stval next y.t.trap_frame gives y.lends.1) [
+        | inl none ↦ inl none
+        | inr same ↦ inr (λ e. other (grind (e, same.0))) ] in
+    let end = done.others j u unasked unburied (grind (gives.value.1, lj)) (grind (gives.still.0 j other, uj)) in
+    ( end.1, end.0
+    , untouched_trans (I.mem h) (I.mem y.h1) (I.mem h') k.frames k.frames u.root (st.1.2 j u lj uj).0.0 refl refl (hart.others j u other lj uj)
+        (untouched_trans (I.mem y.h1) (I.mem y.h3) (I.mem h') k.frames y.k1.frames u.root space gives.pool.0 gives.pool.1 (tables.2, away) end.2)
+    , grind (gives.pool.0, done.pool.0), grind (gives.pool.1, done.pool.1) )
+
+  -- In none of these steps is it task j's turn.
+  pub Idles : ℕ → {k0 : kernel-Kernel} {h0 : H} {next0 : sched-Next} {n : ℕ} {k : kernel-Kernel} {h : H} {next : sched-Next} →
+      After k0 h0 next0 n k h next → Type 0
+  Idles j Here = ⊤
+  Idles j (Then n i k k' h h' next run y) = Idles j run × (j ≢ i)
+
+  pub after_others : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) (j : ℕ) (u : kernel-Task) →
+      Rests (I.mem h0) k0 next0 → Space (I.mem h0) k0.frames u.root → (run : After k0 h0 next0 n k h next) → Idles j run →
+      Live k0.sched.live j → get_elem? k0.tasks j ≡ Some u →
+      Live k.sched.live j × (get_elem? k.tasks j ≡ Some u) × Untouched (I.mem h0) k0.frames (I.mem h) u.root
+      × (k.frames.base ≡ k0.frames.base) × (k.frames.count ≡ k0.frames.count)
+  unfolding Idles
+  after_others k0 h0 next0 _ _ _ _ j u rests space Here idle lj uj = (lj, uj, (λ b. refl, λ a own. refl), refl, refl)
+  after_others k0 h0 next0 _ _ _ _ j u rests space (Then n i k k' h h' next run y) idle lj uj =
+    let r = after_others k0 h0 next0 n k h (Run i) j u rests space run idle.0 lj uj in
+    let s = step_others k k' h h' i j u next (after_rests k0 h0 next0 n k h (Run i) rests run).0 y idle.1 r.0 r.1 in
+    ( s.0, s.1, untouched_trans (I.mem h0) (I.mem h) (I.mem h') k0.frames k.frames u.root space r.3 r.4 r.2 s.2
+    , grind (s.3, r.3), grind (s.4, r.4) )
+
+  -- A timer interrupt goes unnoticed. It takes the processor from task j in the step y0. When the task's next turn
+  -- begins, in the step y, any number of steps later, its registers are those that it trapped with, its pc is the one
+  -- that it trapped at but for the lowest bit, which sepc does not keep and the CPU model does not say is 0, and every
+  -- address that it could use then leads to the same byte with the same permissions.
+  pub unnoticed : (k0 k1 : kernel-Kernel) (h0 h1 : H) (next1 : sched-Next) (n : ℕ) (k k' : kernel-Kernel) (h h' : H) (next : sched-Next) (j : ℕ) →
+      Rests (I.mem h0) k0 (Run j) → (y0 : Step k0 h0 k1 h1 next1) → y0.cause ≡ Timer → (run : After k1 h1 next1 n k h (Run j)) → Idles j run →
+      (y : Step k h k' h' next) →
+      ((r : ℕ) → 0 < r → r < 32 → y.turn.s1.x r ≡ y0.turn.u.x r) × (y.turn.s1.pc ≡ y0.turn.u.pc - y0.turn.u.pc % 2)
+      × ((va need pa : ℕ) → UserAt y0.turn.u.mem y0.t.root va need pa →
+           UserAt y.turn.s1.mem y.t.root va need pa × (byte y.turn.s1.mem pa ≡ byte y0.turn.u.mem pa))
+  unnoticed k0 k1 h0 h1 next1 n k k' h h' next j rests y0 timer run idle y =
+    let first = step_rests k0 k1 h0 h1 j next1 rests y0 in
+    let gives = y0.traps first.0 in
+    let done = y0.reaps first.1 in
+    let t = y0.t in
+    let f = t.trap_frame in
+    let me = k0.sched.current in
+    let mine : me ≡ j = rests.0.1 in
+    let st = (rests.2 j refl).0 in
+    let live : Live k0.sched.live me = st.0.3 me st.0.0 (λ e. absurd (grind (e, st.0.1))) in
+    let hart0 = turned k0 me t (I.mem h0) (I.mem y0.h1) rests.1 (st.1, st.2, live, y0.at) st.4 y0.turn in
+    -- The interrupt changes neither the registers nor memory, and asks for nothing.
+    let quiet : y0.cause ≢ UserEcall = λ e. absurd (grind (e, timer)) in
+    let still = gives.still.1 quiet in
+    let left = done.memory (gives.request.1 quiet) in
+    let kept = done.others j t (inl (gives.request.1 quiet)) (λ e. absurd (grind (e, (gives.fate.0 timer).1)))
+      (grind (gives.value.1, live, mine)) (grind (still.1, y0.at, mine)) in
+    let iso = done.isolated.0 in
+    let space = (iso.2 j t kept.1 kept.0).0.0 in
+    -- While the others run, what the task owns stays as it is.
+    let waited = after_others k1 h1 next1 n k h (Run j) j t first.2 space run idle kept.1 kept.0 in
+    let rests1 = (after_rests k1 h1 next1 n k h (Run j) first.2 run).0 in
+    let st1 = (rests1.2 j refl).0 in
+    let me1 : k.sched.current ≡ j = rests1.0.1 in
+    let same : y.t ≡ t = grind (y.at, waited.1, me1) in
+    let hart = turned k k.sched.current y.t (I.mem h) (I.mem y.h1) rests1.1 (st1.1, st1.2, grind (waited.0, me1), y.at) st1.4 y.turn in
+    let page : (b : ℕ) → b < 4096 → I.mem h (f * 4096 + b) ≡ I.mem y0.h3 (f * 4096 + b) = λ b lt.
+      let fb : (f * 4096 + b) / 4096 ≡ f = omega (lt) in
+      grind (waited.2.1 (f * 4096 + b) (rw (fb) (home_owned (I.mem h1) k1.frames k1.kernel_root k1.machine j k1.sched.live k1.tasks t iso kept.1 kept.0)), left.0) in
+    let rest : (a : ℕ) → a / 4096 ≢ f → I.mem h1 a ≡ y0.turn.u.mem a = λ a far. grind (left.0, y0.returns.2 a far, still.0, hart0.user.1 a far) in
+    let home = (hart0.user.0.0.2 me t live y0.at).0 in
+    let maps = (local_data y0.turn.u.mem (I.mem h1) k0.frames t.root home.0
+      (λ a out. rest a (λ e. out (rw (e) (4503599627370494, 3, home.1, home.2))))).1 in
+    ( λ r lo hi.
+        let slot : 8 * r < 4096 = omega (hi) in
+        grind (hart.starts.0 r lo hi, same, page (8 * r) slot, y0.returns.1.5 r hi, gives.registers quiet, y0.lends.1.5 r hi, hart0.ends.0 r lo hi)
+    , let pc : I.mem h (f * 4096 + 264) ≡ y0.turn.u.pc - y0.turn.u.pc % 2 =
+        grind (page 264 omega, y0.returns.1.1, gives.resume.1 quiet, y0.lends.1.1, hart0.ends.1) in
+      rw (hart.starts.1, same, pc) omega
+    , λ va need pa here.
+        let there : translate (I.mem h1) t.root (va / 4096) ≡ Some (here.0, here.1) = maps (va / 4096) ∙ here.2 in
+        let far : pa / 4096 ≢ f = λ e.
+          user_not_lent y0.turn.u.mem t.root va need pa (Some f) (lent_high y0.turn.u.mem k0.frames t.root (Some f)
+            (home_lent y0.turn.u.mem k0.frames k0.machine t home)) here (rw (e) refl) in
+        let word : (pa - pa % 8) / 4096 ≡ pa / 4096 = omega in
+        let frame : pa / 4096 ≡ here.0 = omega (here.5) in
+        let owned : Owned (I.mem h1) k1.frames t.root ((pa - pa % 8) / 4096) =
+          rw (word, frame) (inr (va / 4096, here.1, there, space.4 (va / 4096) here.0 here.1 there (omega (here.4)))) in
+        rw (hart.starts.2, same)
+          ( (here.0, here.1, waited.2.0 (va / 4096) ∙ there, here.3, here.4, here.5)
+          , grind (waited.2.1 (pa - pa % 8) owned, rest (pa - pa % 8) (λ e. far (sym word ∙ e))) ) )
 
   -- The hart's part of a step is there: a turn in which user mode does nothing before it traps.
   pub turn_exists : (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) (m : ℕ → ℕ) → Laid k → Current m k i t → (m' : ℕ → ℕ) × Turn k t m m'
