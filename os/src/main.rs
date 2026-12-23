@@ -34,8 +34,6 @@ const STACK_PAINT: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 /// Fields of sstatus and sie (RISC-V privileged specification, the sstatus and sie registers).
 const SSTATUS_SPIE: u64 = 1 << 5;
 const SSTATUS_UXL_64: u64 = 2 << 32;
-/// SIE, UBE, SPP, VS and FS.
-const SSTATUS_MUST_BE_0: u64 = 1 << 1 | 1 << 6 | 1 << 8 | 3 << 9 | 3 << 13;
 const SIE_STIE: u64 = 1 << 5;
 
 /// The sstatus that tasks run with, built from zero, so no bit comes from the firmware. UXL 2: user
@@ -154,7 +152,7 @@ extern "C" fn rust_main() -> ! {
     // The premise of kernel::boot, specs.isolation.UserMode, which no proof checks here. It is about the
     // value that boot gets, so nothing may stand between this check and the call.
     let status = machine.user_sstatus;
-    assert!(status & SSTATUS_MUST_BE_0 == 0 && status >> 32 & 3 == 2, "user_sstatus is not one for user mode");
+    assert!(status & !SSTATUS_SPIE == SSTATUS_UXL_64, "user_sstatus is not one for user mode");
     let next = k::boot(kernel(), platform(), machine);
     let satp = k::kernel_satp(kernel());
     // SAFETY: satp is the kernel's address space (kernel_satp's contract), which maps the kernel

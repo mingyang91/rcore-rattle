@@ -22,7 +22,8 @@ ghost { from Rattle.kernel.specs.Perform use AppAt, Named, Unnamed, Runs, Perfor
 ghost { from Rattle.kernel.specs.Elf use LoadFails };
 ghost { from Rattle.kernel.specs.Count use free };
 ghost { from Rattle.kernel.specs.Process use Planted, Left };
-ghost { from Rattle.kernel.specs.Paging use Same };
+ghost { from Rattle.kernel.specs.Paging use Same, Unread };
+ghost { from Rattle.kernel.specs.Space use Owned };
 ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, Starts, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set };
@@ -130,7 +131,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
         × Unused k.old.family × ((i : ℕ) → i < 64 → get_elem? k.old.sched.status i ≡ Some types.Exited) × k.old.request ≡ types.Nothing
     }
     ensures { Resumable k.new.sched result }
-    ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None }
+    ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.machine ≡ m }
     ensures entry { Initial (H-Hal.mem h.new) k.new × Entry (H-Hal.mem h.new) k.new }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing × Planted k.old.family k.new.family }
     ensures frames { NoLeak (H-Hal.mem h.new) k.new }
@@ -180,7 +181,7 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: 
     }
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.kernel_root ≡ k.old.kernel_root
-        × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
+        × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
     ensures entry { Entry (H-Hal.mem h.new) k.new }
     ensures others {
@@ -245,7 +246,7 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> boo
     ensures breaks { Breaks k.old.sched.live k.old.tasks → Breaks k.new.sched.live k.new.tasks }
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.sched ≡ k.old.sched
-        × k.new.kernel_root ≡ k.old.kernel_root × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
+        × k.new.kernel_root ≡ k.old.kernel_root × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
         × k.new.machine ≡ k.old.machine × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
     }
     ensures entry { Entry (H-Hal.mem h.new) k.new }
@@ -347,11 +348,15 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     }
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ H-Hal.lent h.old
-        × k.new.kernel_root ≡ k.old.kernel_root × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
+        × k.new.kernel_root ≡ k.old.kernel_root × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
     }
     ensures others {
         (i : ℕ) (t : TaskState) → i ≢ k.old.sched.current → Live k.old.sched.live i → get_elem? k.old.tasks i ≡ Some t →
-            Untouched (H-Hal.mem h.old) k.old.frames (H-Hal.mem h.new) t.root
+            Same (H-Hal.mem h.old) (H-Hal.mem h.new) t.root
+    }
+    ensures bytes {
+        (i : ℕ) (t : TaskState) → i ≢ k.old.sched.current → Live k.old.sched.live i → get_elem? k.old.tasks i ≡ Some t →
+            (a : ℕ) → Owned (H-Hal.mem h.old) k.old.frames t.root (a / 4096) → H-Hal.mem h.new a ≡ H-Hal.mem h.old a
     }
     ensures context {
         ctx.new.sstatus ≡ ctx.old.sstatus × ctx.new.kernel_satp ≡ ctx.old.kernel_satp × ctx.new.kernel_sp ≡ ctx.old.kernel_sp
@@ -376,7 +381,12 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
         (m : ℕ → ℕ) → ((a : ℕ) → a / 4096 ≢ t.trap_frame → m a ≡ H-Hal.mem h.new a) →
         Saved UserMode m k.new.kernel_root k.new.machine.kernel_stack_top k.new.machine.trap_handler t.trap_frame →
-            Inv m k.new × Entry m k.new × NoLeak m k.new
+            Inv m k.new × Entry m k.new
+    }
+    ensures frames {
+        (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
+        (m : ℕ → ℕ) → ((a : ℕ) → a / 4096 ≢ t.trap_frame → m a ≡ H-Hal.mem h.new a) →
+        Saved UserMode m k.new.kernel_root k.new.machine.kernel_stack_top k.new.machine.trap_handler t.trap_frame → NoLeak m k.new
     }
 {
     let current = k.sched.current;
@@ -443,7 +453,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures entry { Entry (H-Hal.mem h.new) k.new }
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ H-Hal.lent h.old
-        × k.new.kernel_root ≡ k.old.kernel_root × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
+        × k.new.kernel_root ≡ k.old.kernel_root × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
         × k.new.machine ≡ k.old.machine
     }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing }
@@ -500,7 +510,7 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
-        × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
+        × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
     ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
@@ -540,7 +550,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
-        × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
+        × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
     ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
@@ -566,7 +576,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
-        × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
+        × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
     ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
@@ -593,7 +603,7 @@ fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
-        × Same (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
+        × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
     ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
 {
