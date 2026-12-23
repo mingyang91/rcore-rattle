@@ -12,7 +12,7 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, at_bound, at_set,
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym
 from Rattle.kernel.types use frame-Frames, kernel-Task, kernel-Kernel, hal-Machine
-from Rattle.kernel.specs.Paging use taken, translate, IsTable, Good, Same, Unread, unread_by, slot, satp, store
+from Rattle.kernel.specs.Paging use taken, translate, IsTable, Good, Same, Unread, unread_by, unread_trans, slot, satp, store
 from Rattle.kernel.specs.Space use
     InPool, Owned, Space, Lent, Step, Fresh, FreedOwned, bool_split, owned_taken, pool_move, pool_back,
     owned_pool, kept_by, good_kept, space_kept, space_unread, local_data, lent_none, HighKernel, high_kernel_kept,
@@ -153,7 +153,7 @@ pub iso_step : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr : ℕ) (mc : hal
     Isolated mo fo kr mc live tasks → Live live c → get_elem? tasks c ≡ Some t → Step mo fo mn fn t.root l →
     get_elem? tasks' c ≡ Some t' → t'.root ≡ t.root → t'.trap_frame ≡ t.trap_frame →
     ((i : ℕ) → i ≢ c → get_elem? tasks' i ≡ get_elem? tasks i) →
-    Isolated mn fn kr mc live tasks' × Same mo mn kr
+    Isolated mn fn kr mc live tasks' × Unread mo mn kr
     × ((i : ℕ) (u : kernel-Task) → i ≢ c → Live live i → get_elem? tasks i ≡ Some u → Untouched mo fo mn u.root)
 iso_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er et others =
   let loc = st.0 in
@@ -207,7 +207,7 @@ iso_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er et oth
             | inr oj ↦
                 iso.3 i j u v ne li lj oi.1 oj.1 f ((other i u oi.0 li oi.1).1 f ou) ((other j v oj.0 lj oj.1).1 f ov) ] ]
     , kernel_map_keep mo mn kr mc iso.4 (keeps_same mo mn kr un.2) )
-  , un.2
+  , un
   , λ i u ne li ui.
       ( (other i u ne li ui).2
       , λ a own. loc.0 a (λ oc. iso.3 c i t u (λ e. ne (sym e)) lc li tc ui (a / 4096) oc own)
@@ -217,7 +217,7 @@ iso_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er et oth
 -- other live task's space alone.
 pub trap_write : (m mn : ℕ → ℕ) (fr : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool) (tasks : List kernel-Task)
     (t : kernel-Task) → Isolated m fr kr mc live tasks → Live live i → get_elem? tasks i ≡ Some t →
-    ((a : ℕ) → a / 4096 ≢ t.trap_frame → mn a ≡ m a) → Isolated mn fr kr mc live tasks × Same m mn kr
+    ((a : ℕ) → a / 4096 ≢ t.trap_frame → mn a ≡ m a) → Isolated mn fr kr mc live tasks × Unread m mn kr
     × ((j : ℕ) (u : kernel-Task) → j ≢ i → Live live j → get_elem? tasks j ≡ Some u → Untouched m fr mn u.root)
 trap_write m mn fr kr mc i live tasks t iso li ti only =
   let home = (iso.2 i t li ti).0 in
@@ -490,7 +490,7 @@ fresh_untouched mo mn fo fn kr mc live tasks j u iso fr lj uj =
 -- hold again, and the kernel's tree and every other live task are as they were.
 abbrev pub Replaced : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → hal-Machine → ℕ → List Bool → List kernel-Task → kernel-Task → Type 0
 Replaced m0 fo m2 f2 kr mc i live tasks t' =
-  Isolated m2 f2 kr mc live (set tasks i t') × Same m0 m2 kr
+  Isolated m2 f2 kr mc live (set tasks i t') × Unread m0 m2 kr
   × AllSaved UserMode m2 kr mc.kernel_stack_top mc.trap_handler live (set tasks i t')
   × ((j : ℕ) (u : kernel-Task) → j ≢ i → Live live j → get_elem? tasks j ≡ Some u → Untouched m0 fo m2 u.root)
 
@@ -509,7 +509,7 @@ replaced m0 m1 m2 fo f1 f2 kr mc i live tasks t t' iso all li ti fr home only fr
   let saved = saved_admit UserMode m0 m1 m2 fo kr mc mc.kernel_stack_top mc.trap_handler i live tasks t' iso
       (saved_fresh UserMode m0 m1 fo f1 kr mc mc.kernel_stack_top mc.trap_handler live tasks iso all fr) free wrote cur in
   ( w.0
-  , λ b. grind (w.1 b, (fresh_unread m0 m1 fo f1 kr iso.0 fr).2 b)
+  , unread_trans m0 m1 m2 kr (fresh_unread m0 m1 fo f1 kr iso.0 fr) w.1
   , λ j u lj uj. saved j u (live_set live i j lj) uj
   , λ j u ne lj uj.
       let un1 = fresh_untouched m0 m1 fo f1 kr mc live tasks j u iso fr lj uj in
@@ -525,7 +525,7 @@ replaced m0 m1 m2 fo f1 f2 kr mc i live tasks t t' iso all li ti fr home only fr
 -- is free, and such an entry has no memory either (`Swept`).
 abbrev pub Joined : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → hal-Machine → ℕ → List Bool → List kernel-Task → kernel-Task → Type 0
 Joined m0 fo m2 f1 kr mc i live tasks t' =
-  Isolated m2 f1 kr mc (set live i true) (set tasks i t') × Same m0 m2 kr
+  Isolated m2 f1 kr mc (set live i true) (set tasks i t') × Unread m0 m2 kr
   × AllSaved UserMode m2 kr mc.kernel_stack_top mc.trap_handler (set live i true) (set tasks i t')
   × ((j : ℕ) (u : kernel-Task) → j ≢ i → Live live j → get_elem? tasks j ≡ Some u → Untouched m0 fo m2 u.root)
 
@@ -539,7 +539,7 @@ joined m0 m1 m2 fo f1 kr mc i live tasks t' bl bt iso all fr home only wrote cur
   let w = trap_write m1 m2 f1 kr mc i (set live i true) (set tasks i t') t' ad (at_set_same live i true bl) (at_set_same tasks i t' bt) wrote in
   let free : taken fo t'.trap_frame ≡ false = only t'.trap_frame (inr (4503599627370494, 3, home.1, home.2)) in
   ( w.0
-  , λ b. grind (w.1 b, (fresh_unread m0 m1 fo f1 kr iso.0 fr).2 b)
+  , unread_trans m0 m1 m2 kr (fresh_unread m0 m1 fo f1 kr iso.0 fr) w.1
   , saved_admit UserMode m0 m1 m2 fo kr mc mc.kernel_stack_top mc.trap_handler i live tasks t' iso
       (saved_fresh UserMode m0 m1 fo f1 kr mc mc.kernel_stack_top mc.trap_handler live tasks iso all fr) free wrote cur
   , λ j u ne lj uj.
