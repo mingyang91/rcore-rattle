@@ -1,0 +1,271 @@
+//! What the kernel knows of a process's threads beside their scheduling (sched.rt): the numbers by which the process knows them, what they
+//! exited with, and the registers of those that do not run.
+//!
+//! A process has one TrapContext page, and it holds the registers of the thread that has the process's seat: the one of its threads that ran
+//! last, or runs next. The other threads' registers are kept here. So the trampoline, the address spaces and the glue know nothing of threads.
+
+use crate::config::PAGE_SIZE;
+use crate::frame::Frames;
+use crate::hal::Hal;
+use crate::kernel::Task;
+use crate::sched::{self, Sched, Status};
+use crate::space;
+
+ghost { from native.List use get_elem?, set };
+ghost { from Rattle.kernel.specs.Space use Space, Lent, Step };
+ghost { from Rattle.kernel.specs.Stride use Of };
+ghost { from Rattle.kernel.specs.Thread use Alone, Beside, Creates, Crewed, Disbanded, Joins, Named, Next, Paged, Quits, Sat, Unnamed };
+
+#[derive(Drop)]
+pub struct Crew {
+    /// The number by which its process knows a thread that is not a main thread, from 1 up, or 0 if the entry is free. A thread that has
+    /// exited keeps it until its process has waited for it.
+    pub tid: [u64; 128],
+    /// What a thread exited with: an i32 as its bits.
+    pub code: [u32; 128],
+    /// The registers and the pc of a thread that does not have its process's seat.
+    pub x: [[u64; 32]; 128],
+    pub sepc: [u64; 128],
+    /// Of each process, the thread whose registers its TrapContext page holds.
+    pub seat: [Option<usize>; 64],
+}
+
+impl Crew {
+    pub const EMPTY: Crew = Crew { tid: [0; 128], code: [0; 128], x: [[0; 32]; 128], sepc: [0; 128], seat: [None; 64] };
+}
+
+/// The entries from here on are those of threads that are not main threads.
+const EXTRA: usize = 64;
+/// The most threads that a process has beside its main thread.
+const MOST: u64 = 64;
+const FAIL: u64 = u64::MAX;
+/// -2: the thread that `waittid` waits for still runs, so the caller tries again.
+const AGAIN: u64 = u64::MAX - 1;
+/// Below the end of user memory each thread but the main one has 16 KiB: two pages of stack above two that stay unmapped.
+const STACKS: u64 = 0x3f_fff0_0000;
+const STACK_STRIDE: u64 = 0x4000;
+const STACK_SIZE: u64 = 0x2000;
+/// Where the pc lies in a TrapContext page, behind the 32 registers and sstatus.
+const SEPC: u64 = 264;
+
+/// Whether process `p` has its main thread alone.
+#[total]
+pub fn alone(c: &Crew, home: &[usize; 128], p: usize) -> bool
+    requires { p < 64 }
+    ensures { (result ≡ true → Alone c.now home.now p) × (result ≡ false → Alone c.now home.now p → ⊥) }
+{
+    let mut i: usize = 0;
+    while i < 128 {
+        if c.tid[i] != 0 && sched::home_of(home, i) == p {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// gettid: the number by which process `p` knows its thread `t`. A main thread has 0 in the table.
+#[total]
+pub fn number(c: &Crew, t: usize) -> u64
+    requires { t < 128 }
+    ensures { (home : List ℕ) (st : List types.sched-Status) (p : ℕ) → Crewed c.now home st → Of home t p → get_elem? st t ≢ Some types.Exited → Named c.now home p t result }
+{
+    c.tid[t]
+}
+
+/// The thread that process `p` knows by the number `n`, which is not 0.
+#[total]
+fn find(c: &Crew, home: &[usize; 128], p: usize, n: u64) -> Option<usize>
+    requires { p < 64 }
+    ensures some { (t : ℕ) → result ≡ Some t → Of home.now t p × get_elem? c.now.tid t ≡ Some n }
+    ensures none { result ≡ None → Unnamed c.now home.now p n }
+{
+    let mut i: usize = 0;
+    while i < 128 {
+        if c.tid[i] == n && sched::home_of(home, i) == p {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The least number that no thread of process `p` has, if there is one.
+#[total]
+fn unused(c: &Crew, home: &[usize; 128], p: usize) -> Option<u64>
+    requires { p < 64 }
+    ensures some { (n : ℕ) → result ≡ Some n → Next c.now home.now p n }
+    ensures none { result ≡ None → (m : ℕ) → 1 ≤ m → m ≤ 64 → Unnamed c.now home.now p m → ⊥ }
+{
+    let mut n: u64 = 1;
+    while n <= MOST {
+        if find(c, home, p, n).is_none() {
+            return Some(n);
+        }
+        n += 1;
+    }
+    None
+}
+
+/// An entry that no thread has.
+#[total]
+fn vacant(c: &Crew) -> Option<usize>
+    ensures some { (t : ℕ) → result ≡ Some t → 64 ≤ t × t < 128 × get_elem? c.now.tid t ≡ Some 0 }
+    ensures none { result ≡ None → (t : ℕ) → 64 ≤ t → t < 128 → get_elem? c.now.tid t ≢ Some 0 }
+{
+    let mut i: usize = EXTRA;
+    while i < 128 {
+        if c.tid[i] == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The bottom of the stack of the thread that a process knows by the number `n`.
+#[total]
+fn stack_of(n: u64) -> u64
+    requires { 1 ≤ n × n ≤ 64 }
+    ensures { result ≡ specs.thread.stack_of n }
+{
+    STACKS + (n - 1) * STACK_STRIDE + STACK_SIZE
+}
+
+/// thread_create: a new thread of process `p`, which starts at `entry` with `arg` in a0, on a stack of its own that holds zeros. Returns its
+/// number, or -1 if there is no entry, no number or no stack for it.
+pub fn create<H: Hal>(h: &mut H, frames: &mut Frames, task: &Task, c: &mut Crew, s: &mut Sched, p: usize, entry: u64, arg: u64) -> u64
+    requires {
+        Space (H-Hal.mem h.old) frames.old task.now.root × Lent (H-Hal.mem h.old) frames.old task.now.root (H-Hal.lent h.old)
+        × p < 64
+    }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.now.root (H-Hal.lent h.old) }
+    ensures creates { Creates (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) task.now.root c.old c.new s.old s.new p entry arg result }
+{
+    let Some(t) = vacant(c) else {
+        return FAIL;
+    };
+    let Some(n) = unused(c, &s.home, p) else {
+        return FAIL;
+    };
+    let bottom = stack_of(n);
+    if !space::mmap(h, frames, task.root, bottom, STACK_SIZE, 3) {
+        return FAIL;
+    }
+    let mut x = [0; 32];
+    x[2] = bottom + STACK_SIZE;
+    x[10] = arg;
+    c.tid[t] = n;
+    c.x[t] = x;
+    c.sepc[t] = entry;
+    sched::enlist(s, t, p);
+    n
+}
+
+/// waittid, by the thread `me` of process `p`: if the thread that `p` knows by `number` has exited, frees its number and its stack and returns
+/// its exit code, an i32. Returns -2 if it has not, and -1 if there is no such thread or it is the caller.
+pub fn join<H: Hal>(h: &mut H, frames: &mut Frames, task: &Task, c: &mut Crew, s: &Sched, p: usize, me: usize, number: u64) -> u64
+    requires {
+        Space (H-Hal.mem h.old) frames.old task.now.root × Lent (H-Hal.mem h.old) frames.old task.now.root (H-Hal.lent h.old)
+        × Crewed c.old s.now.home s.now.status × Of s.now.home me p × get_elem? s.now.status p ≢ Some types.Exited
+    }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.now.root (H-Hal.lent h.old) }
+    ensures joins { Joins (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root c.old c.new s.now p me number result }
+{
+    if number == 0 {
+        // The main thread. The process ends with it, so it has not exited.
+        return if me == p { FAIL } else { AGAIN };
+    }
+    let Some(t) = find(c, &s.home, p, number) else {
+        return FAIL;
+    };
+    if t == me {
+        return FAIL;
+    }
+    let Status::Exited = s.status[t] else {
+        return AGAIN;
+    };
+    space::munmap(h, frames, task.root, stack_of(number), STACK_SIZE);
+    c.tid[t] = 0;
+    let code = c.code[t] as u64;
+    if code < 1 << 31 { code } else { code + 0xffff_ffff_0000_0000 }
+}
+
+/// The thread `t` of process `p`, not its main thread, exits with `code`.
+#[total]
+pub fn quit(c: &mut Crew, p: usize, t: usize, code: u32)
+    requires { p < 64 × t < 128 }
+    ensures { Quits c.old c.new p t code }
+{
+    c.code[t] = code;
+    c.seat[p] = None;
+}
+
+/// Process `p` has ended, and all its threads with it.
+#[total]
+pub fn disband(c: &mut Crew, home: &[usize; 128], p: usize)
+    requires { p < 64 }
+    ensures { Disbanded c.old c.new home.now p }
+{
+    let mut t: usize = 0;
+    while t < 128 {
+        if sched::home_of(home, t) == p {
+            c.tid[t] = 0;
+        }
+        t += 1;
+    }
+    c.seat[p] = None;
+}
+
+/// Gives thread `t` the seat of its process `p`, whose TrapContext page is the frame `f`. The registers in the page go to the table, if they
+/// are another thread's, and those of `t` to the page. No page is lent.
+pub fn sit<H: Hal>(h: &mut H, c: &mut Crew, f: u64, p: usize, t: usize)
+    requires {
+        H-Hal.lent h.old ≡ None × p < 64 × t < 128 × f < 2 ^ 44 × ((s : ℕ) → get_elem? c.old.seat p ≡ Some (Some s) → s < 128)
+    }
+    ensures lent { H-Hal.lent h.new ≡ None × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures sat { Sat (H-Hal.mem h.old) (H-Hal.mem h.new) f c.old c.new p t }
+{
+    if let Some(s) = c.seat[p] {
+        if s == t {
+            return;
+        }
+        (c.x[s], c.sepc[s]) = file(h, f);
+    }
+    fetch(h, f, &c.x[t], c.sepc[t]);
+    c.seat[p] = Some(t);
+}
+
+/// The registers and the pc in the TrapContext page `f`.
+fn file<H: Hal>(h: &mut H, f: u64) -> ([u64; 32], u64)
+    requires { H-Hal.lent h.old ≡ None × f < 2 ^ 44 }
+    ensures still { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures paged { Paged (H-Hal.mem h.old) f result.0 result.1 }
+{
+    let page = f * PAGE_SIZE;
+    let mut x = [0u64; 32];
+    let mut r: usize = 0;
+    while r < 32 {
+        x[r] = h.read_u64(page + 8 * r as u64);
+        r += 1;
+    }
+    (x, h.read_u64(page + SEPC))
+}
+
+/// Puts the registers `x` and the pc `sepc` into the TrapContext page `f`.
+fn fetch<H: Hal>(h: &mut H, f: u64, x: &[u64; 32], sepc: u64)
+    requires { H-Hal.lent h.old ≡ None × f < 2 ^ 44 }
+    ensures lent { H-Hal.lent h.new ≡ None × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures paged { Paged (H-Hal.mem h.new) f x.now sepc }
+    ensures beside { (a : ℕ) → Beside f a → H-Hal.mem h.new a ≡ H-Hal.mem h.old a }
+{
+    let page = f * PAGE_SIZE;
+    let mut r: usize = 0;
+    while r < 32 {
+        h.write_u64(page + 8 * r as u64, x[r]);
+        r += 1;
+    }
+    h.write_u64(page + SEPC, sepc);
+}

@@ -1,12 +1,14 @@
-//! What each task waits for. So far that is a time only, for `sleep`.
+//! What each thread waits for. So far that is a time only, for `sleep`.
 //!
-//! No task is left with work to do in the kernel when it wakes: whoever wakes it has done the rest. So the call's answer,
+//! No thread is left with work to do in the kernel when it wakes: whoever wakes it has done the rest. So the call's answer,
 //! 0, can go into the caller's registers when it begins to wait.
 
-ghost { from native.List use get_elem?, set };
-ghost { from Rattle.kernel.specs.Waiting use Slept, Ticked };
+use crate::sched;
 
-/// What a task waits for: nothing, so that it can run; or the clock to read this or more.
+ghost { from native.List use get_elem?, set };
+ghost { from Rattle.kernel.specs.Waiting use Ended, Slept, Ticked };
+
+/// What a thread waits for: nothing, so that it can run; or the clock to read this or more.
 #[derive(Clone, Copy)]
 pub enum Wait {
     No,
@@ -15,34 +17,49 @@ pub enum Wait {
 
 #[derive(Drop)]
 pub struct Sync {
-    pub wait: [Wait; 64],
+    pub wait: [Wait; 128],
 }
 
 impl Sync {
-    pub const EMPTY: Sync = Sync { wait: [Wait::No; 64] };
+    pub const EMPTY: Sync = Sync { wait: [Wait::No; 128] };
 }
 
-/// sleep: task `me` waits until the clock reads `at`.
+/// sleep: thread `me` waits until the clock reads `at`.
 #[total]
 pub fn sleep(s: &mut Sync, me: usize, at: u64)
-    requires { me < 64 }
+    requires { me < 128 }
     ensures { Slept s.old s.new me at }
 {
     s.wait[me] = Wait::Until(at);
 }
 
-/// Wakes the tasks whose time has come.
+/// Wakes the threads whose time has come.
 #[total]
 pub fn tick(s: &mut Sync, now: u64)
-    ensures { Ticked 64 s.old s.new now }
+    ensures { Ticked 128 s.old s.new now }
 {
     let mut i: usize = 0;
-    while i < 64 {
+    while i < 128 {
         if let Wait::Until(t) = s.wait[i] {
             if t <= now {
                 s.wait[i] = Wait::No;
             }
         }
         i += 1;
+    }
+}
+
+/// Process `p` has ended: none of its threads waits.
+#[total]
+pub fn end(s: &mut Sync, p: usize, home: &[usize; 128])
+    requires { p < 64 }
+    ensures { Ended 128 s.old s.new p home.now }
+{
+    let mut t: usize = 0;
+    while t < 128 {
+        if sched::home_of(home, t) == p {
+            s.wait[t] = Wait::No;
+        }
+        t += 1;
     }
 }

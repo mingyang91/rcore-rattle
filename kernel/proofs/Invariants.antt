@@ -5,7 +5,8 @@ from Rattle.kernel.crate.given use
     fmt-push_hex-given, fmt-push_bytes-given, frame-impl-Frames-alloc-given, frame-impl-Frames-in_use-given,
     syscall-get_time-given, elf-le-given, page_table-is_empty-given, page_table-map-given, page_table-map_top-given,
     page_table-map_mid-given, page_table-map_leaf-given, page_table-unmap_leaf-given, page_table-prune-given, page_table-destroy-given, space-print_user-given, space-write_user-given, space-map_fresh-given, space-unmap_fresh-given, space-munmap-given, space-identity-given, loader-map_segments-given, loader-copy_segment-given, loader-same-given, loader-find-given,
-    sched-rouse-given, sync-tick-given, sched-pick-given, sched-lowest-given, process-room-given, process-disown-given, process-look-given, space-copy_page-given, space-copy_user-given, space-read_name-given
+    sched-rouse-given, sched-finish-given, sync-tick-given, sync-end-given, thread-alone-given, thread-find-given, thread-unused-given, thread-vacant-given,
+    thread-disband-given, thread-file-given, thread-fetch-given, sched-pick-given, sched-lowest-given, process-room-given, process-disown-given, process-look-given, space-copy_page-given, space-copy_user-given, space-read_name-given
 from Rattle.kernel.specs use hex_digit
 from Rattle.kernel.specs.Console use say, user_span
 from Rattle.kernel.specs.Paging use entry, index, valid, t1, t0
@@ -14,13 +15,14 @@ from Rattle.kernel.specs.Paging use Good, octet, translate
 from Rattle.kernel.specs.Elf use le as specs-le, SegmentAt, Loaded, Highest, InSegment, Pages
 from Rattle.kernel.types use elf-Segment
 from native.List use length
-from Rattle.kernel.types use Free
-from Rattle.kernel.specs.Stride use Sought, LowestTo, RousedTo, Up
+from Rattle.kernel.types use Exited, Free
+from Rattle.kernel.specs.Stride use FinishedTo, LowestTo, Of, RousedTo, Sought, Up
 from Rattle.kernel.specs.Process use Looked
 from Rattle.kernel.specs.Copy use PageCopy, CopyInv, NoUser
 from Rattle.kernel.specs.Perform use Text
 from Rattle.kernel.specs.Count use free, pages
-from Rattle.kernel.specs.Waiting use Ticked
+from Rattle.kernel.specs.Waiting use Ended, Ticked
+from Rattle.kernel.specs.Thread use Beside, Unnamed
 from RattleGenerated.Prelude use None, Some, false, length, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
 
@@ -46,23 +48,23 @@ fmt-push_bytes = record {
   loop-i-measure = λ now. length now.bytes - now.i;
 }
 
--- The best of the tasks at steps 1 to step - 1 after `from`.
+-- The best of the threads at steps 1 to step - 1 after `from`.
 abbrev pub sched-pick {𝓁} : sched-pick-given {𝓁, _}
 sched-pick = record {
   loop-step = λ now.
     1 ≤ now.step
-    × now.step ≤ 65
+    × now.step ≤ 129
     × Sought now.step now.s.now.status now.s.now.pass now.s.now.floor now.from now.best;
-  loop-step-measure = λ now. 65 - now.step;
+  loop-step-measure = λ now. 129 - now.step;
 }
 
--- The least pass of the tasks before j that have not exited, if there is one.
+-- The least pass of the threads before j that run or are ready, if there is one.
 abbrev pub sched-lowest {𝓁} : sched-lowest-given {𝓁, _}
 sched-lowest = record {
-  loop-j = λ now. (now.j ≤ 64) × elim now.low [
+  loop-j = λ now. (now.j ≤ 128) × elim now.low [
     | Some x ↦ LowestTo now.j now.s.now.status now.s.now.pass now.s.now.floor x
     | None ↦ (i : ℕ) → i < now.j → Up now.s.now.status i → ⊥ ];
-  loop-j-measure = λ now. 64 - now.j;
+  loop-j-measure = λ now. 128 - now.j;
 }
 
 -- get_time: the bytes before i are those of the seconds and microseconds on entry, and what is
@@ -349,12 +351,79 @@ loader-find gen = record { loop-i = λ now. (j : ℕ) → j < now.i → get_elem
 
 abbrev pub sync-tick {𝓁} : sync-tick-given {𝓁, _}
 sync-tick = record {
-  loop-i = λ now. (now.i ≤ 64) × Ticked now.i now.args.s.old now.s.old now.now;
-  loop-i-measure = λ now. 64 - now.i;
+  loop-i = λ now. (now.i ≤ 128) × Ticked now.i now.args.s.old now.s.old now.now;
+  loop-i-measure = λ now. 128 - now.i;
 }
 
 abbrev pub sched-rouse {𝓁} : sched-rouse-given {𝓁, _}
 sched-rouse = record {
-  loop-i = λ now. (now.i ≤ 64) × RousedTo now.i now.args.s.old now.s.old now.wait.now;
-  loop-i-measure = λ now. 64 - now.i;
+  loop-i = λ now. (now.i ≤ 128) × RousedTo now.i now.args.s.old now.s.old now.wait.now;
+  loop-i-measure = λ now. 128 - now.i;
+}
+
+abbrev pub sched-finish {𝓁} : sched-finish-given {𝓁, _}
+sched-finish = record {
+  loop-t = λ now.
+    (now.t ≤ 128) × (now.s.old ≡ record now.args.s.old { status = now.s.old.status })
+    × FinishedTo now.t now.args.s.old.home now.args.s.old.status now.s.old.status now.p;
+  loop-t-measure = λ now. 128 - now.t;
+}
+
+abbrev pub sync-end {𝓁} : sync-end-given {𝓁, _}
+sync-end = record {
+  loop-t = λ now. (now.t ≤ 128) × Ended now.t now.args.s.old now.s.old now.p now.home.now;
+  loop-t-measure = λ now. 128 - now.t;
+}
+
+-- None of the entries before i is that of another thread of p.
+abbrev pub thread-alone {𝓁} : thread-alone-given {𝓁, _}
+thread-alone = record {
+  loop-i = λ now. (t n : ℕ) → t < now.i → get_elem? now.c.now.tid t ≡ Some n → Of now.home.now t now.p → n ≡ 0;
+  loop-i-measure = λ now. 128 - now.i;
+}
+
+-- None of the entries before i has the number n.
+abbrev pub thread-find {𝓁} : thread-find-given {𝓁, _}
+thread-find = record {
+  loop-i = λ now. (t : ℕ) → t < now.i → Of now.home.now t now.p → get_elem? now.c.now.tid t ≢ Some now.n;
+  loop-i-measure = λ now. 128 - now.i;
+}
+
+-- Every number below n is some thread's.
+abbrev pub thread-unused {𝓁} : thread-unused-given {𝓁, _}
+thread-unused = record {
+  loop-n = λ now. (1 ≤ now.n) × ((m : ℕ) → 1 ≤ m → m < now.n → Unnamed now.c.now now.home.now now.p m → ⊥);
+  loop-n-measure = λ now. 65 - now.n;
+}
+
+abbrev pub thread-vacant {𝓁} : thread-vacant-given {𝓁, _}
+thread-vacant = record {
+  loop-i = λ now. (64 ≤ now.i) × ((t : ℕ) → 64 ≤ t → t < now.i → get_elem? now.c.now.tid t ≢ Some 0);
+  loop-i-measure = λ now. 128 - now.i;
+}
+
+-- The threads of p before t have no number any more, and nothing else has changed.
+abbrev pub thread-disband {𝓁} : thread-disband-given {𝓁, _}
+thread-disband = record {
+  loop-t = λ now.
+    (now.t ≤ 128) × (now.c.old ≡ record now.args.c.old { tid = now.c.old.tid })
+    × ((u : ℕ) → u < 128 → ((u < now.t) × Of now.home.now u now.p → get_elem? now.c.old.tid u ≡ Some 0)
+         × ((now.t ≤ u) ⊎ (Of now.home.now u now.p → ⊥) → get_elem? now.c.old.tid u ≡ get_elem? now.args.c.old.tid u));
+  loop-t-measure = λ now. 128 - now.t;
+}
+
+-- The registers below r are read, or written.
+abbrev pub thread-file {𝓁} : (generics : _) → thread-file-given {𝓁, _} generics
+thread-file gen = record {
+  loop-r = λ now.
+    (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ None) × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old)
+    × ((j : ℕ) → j < now.r → get_elem? now.x j ≡ Some (gen.H-Hal.mem now.args.h.old (now.f * 4096 + 8 * j)));
+}
+
+abbrev pub thread-fetch {𝓁} : (generics : _) → thread-fetch-given {𝓁, _} generics
+thread-fetch gen = record {
+  loop-r = λ now.
+    (gen.H-Hal.lent now.h.old ≡ None) × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old)
+    × ((j : ℕ) → j < now.r → get_elem? now.x.now j ≡ Some (gen.H-Hal.mem now.h.old (now.f * 4096 + 8 * j)))
+    × ((a : ℕ) → Beside now.f a → gen.H-Hal.mem now.h.old a ≡ gen.H-Hal.mem now.args.h.old a);
 }
