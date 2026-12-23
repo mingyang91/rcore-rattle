@@ -32,16 +32,16 @@
 | `boots` | `boot` 之后的状态满足 `Rests`：可以运行一个任务、等中断或关机，各个不变式成立，没有留下的请求，跳板在原位。`boot` 的合约另外说明，接着运行的就是初始进程 |
 | `step_rests` | 从 `Rests` 出发的一步里，`trap` 和 `reap` 的每一条前提都成立，走完仍是 `Rests` |
 | `poll_rests` | 从 `Rests` 出发、没有任务可运行时，`poll` 的每一条前提都成立，走完仍是 `Rests` |
-| `after_rests` | 任意多步之后仍是 `Rests`。所以在每个还要运行任务或等中断的时刻，进程内存互相隔离，每一帧都有主，TrapContext 页都能回到内核，描述符表的计数都对，只有活着的进程有描述符。进程表只会变老：旧 pid 还在原来那一项，僵尸仍是僵尸，退出码不变 |
-| `after_driven` | 任意多步之后，磁盘驱动仍是空闲的，设备可以接下一个请求，每个扇区的内容与开始时相同。开始时的条件由 `boot` 的 `disk` 子句给出 |
+| `after_rests` | 任意多步之后仍是 `Rests`。所以在每个还要运行任务或等中断的时刻，进程内存互相隔离，每一帧都有主，TrapContext 页都能回到内核，描述符表的计数都对，只有活着的进程有描述符，打开的文件都是盘上的文件，磁盘驱动空闲。进程表只会变老：旧 pid 还在原来那一项，僵尸仍是僵尸，退出码不变 |
+| `after_files` | 任意多步之后，每个扇区的内容与开始时相同，镜像各部分的位置也是，所以每个名字仍指向相同的字节 |
 | `never_again` | 退出的进程不再运行。陈述是：一个已经发出的 pid，如果此刻没有活着的进程持有它，以后要运行的进程就都不是它。不论父进程有没有回收它，也不论它在表里的那一项后来给了谁 |
 | `same_process` | pid 不重复。以后带着一个旧 pid 的进程，在表里还是当时那一项 |
 | `exit_reaches` | 进程以退出码 c 结束（自己调用 `exit`，或被内核结束），任意多步之后 `waitpid` 返回它的 pid 时，写给父进程的四个字节就是 c |
 | `after_others` | 没有轮到一个活任务的任意多步之后，它的表项、页表、用户内存和 TrapContext 页都没有变 |
 | `unnoticed` | 时钟中断不被察觉。被中断的任务下次开始运行时，x1 到 x31 与陷入那一刻相同，`pc` 是陷入那一刻的 `pc` 清掉最低位；它当时能访问的每个地址，仍以同样的权限通到同样的字节。中间隔了多少步都可以 |
-| `boot_ready` | 调度器、进程表、描述符表、等待表和磁盘驱动取 `Sched::EMPTY`、`Family::EMPTY`、`Table::EMPTY`、`Sync::EMPTY` 和 `Driver::RESTING`、没有请求的内核对象，在没有动过的磁盘上满足 `boot` 的前提。五个常量的值直接取自代码 |
+| `boot_ready` | 调度器、进程表、描述符表、块缓存、等待表和磁盘驱动取 `Sched::EMPTY`、`Family::EMPTY`、`Table::EMPTY`、`Cache::EMPTY`、`Sync::EMPTY` 和 `Driver::RESTING`、没有请求的内核对象，在没有动过的磁盘上满足 `boot` 的前提。六个常量的值直接取自代码 |
 | `turn_exists`、`step_open` | hart 和胶水层的假设与合约的前提相容，见下一节 |
-| `filing_open` | `trap` 的合约允许 `dup`、`close` 对描述符表做的每一种改动，都与 `trap` 的其余子句相容，见 `docs/descriptors-report.md` |
+| `filing_open` | `trap` 的合约允许 `dup`、`openat`、`close` 做的每一种改动，都与 `trap` 的其余子句相容 |
 
 `trap` 要求的前提由哪里来：
 
@@ -51,7 +51,7 @@
 | `Inv`、`Entry` | `boot`、`reap`、`poll` 的 `isolated`、`entry`，再由 `turned` 带过用户态，它用的是 `Round` |
 | `NoLeak` | `boot`、`reap`、`poll` 的 `frames`，再由 `turned` 带过用户态 |
 | `Procs`、没有请求、`Breaks` | `boot`、`reap`、`poll` 的 `procs`、`breaks` |
-| 描述符表的 `Tabled` | `boot`、`reap` 的 `store`；`poll` 的 `store` 说它不改描述符表。它只说内核对象，用户态和胶水层不改 |
+| 内核文件部分的 `Stored`（含描述符表的 `Tabled`） | `boot`、`reap` 的 `store`；`poll` 的 `store` 说它不改描述符表。它说的是内核对象和设备，用户态和胶水层都不改 |
 | `LentCurrent` | `lends` |
 
 `reap` 要求的前提由哪里来：
@@ -61,7 +61,7 @@
 | `Picked`、`LiveUnlessExited`、`Reapable`、`Swept`、`Paced` | `trap` 的无名子句 |
 | `Inv`、`Entry`、`NoLeak` | `trap` 的 `entry` 和 `frames`，用在归还之后的内存上。它要的四个字段由 `context` 和 `returns` 给出 |
 | `Procs`、`Breaks`、有请求则 `AtTrap` | `trap` 的 `procs`、`breaks`、`request` |
-| 描述符表的 `Tabled` | `trap` 的 `store` |
+| `Stored` | `trap` 的 `store` |
 | 没有借出的页 | `returns` |
 
 ## 假设会不会互相冲突
@@ -90,7 +90,7 @@
 
 内核在 QEMU 上启动、运行测例和关机，每次调用都返回了，这是旁证。
 
-`boot` 的前提里，关于内核对象的几条由 `boot_ready` 证明。`Kernel::EMPTY` 确实由那五个常量和 `Request::Nothing` 组成，这一点靠读代码（`TRUST.md` 的转写清单）；写错时没有检查会发现。
+`boot` 的前提里，关于内核对象的几条由 `boot_ready` 证明。`Kernel::EMPTY` 确实由那六个常量和 `Request::Nothing` 组成，这一点靠读代码（`TRUST.md` 的转写清单）；写错时没有检查会发现。
 
 ## 没有说的
 
