@@ -88,6 +88,10 @@ pub fn main() -> i32 {
     check!(close(4) == 0);
     check!(close(5) == 0);
     check!(read(3, &mut rest) == -1);
+    // An entry of the kernel's table that is used again is read from the start.
+    check!(open("filea\0", OpenFlags::RDONLY) == 3);
+    check!(next(3, 0));
+    check!(close(3) == 0);
     println!("the files are as they should be");
     0
 }
