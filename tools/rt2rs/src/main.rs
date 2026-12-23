@@ -22,7 +22,8 @@
 //!   (calls pass no ghost argument in code, so a call has nothing to erase);
 //! - models: an `impl Model for T { .. }` (with generics too) and a `use` of `..::marker::Model;`;
 //! - `Drop` in a `#[derive(..)]`, with one comma beside it, or the whole attribute if it derives
-//!   only `Drop`: Rust types may be dropped without it.
+//!   only `Drop`, and `+ Drop` at the end of a type parameter's bounds: Rust types may be dropped
+//!   without it.
 //! Any other use of `ghost` is refused, as is an annotation that does not have one of these forms.
 
 use std::process::ExitCode;
@@ -200,6 +201,8 @@ fn annotations(tokens: &[Token]) -> Result<Vec<(usize, usize)>, String> {
             model_use(tokens, at)
         } else if is(tokens, at, Kind::Ident, "derive") && punct(tokens, at + 1, "(") && at >= 2 && punct(tokens, at - 1, "[") {
             derive_drop(tokens, at)?
+        } else if punct(tokens, at, "+") && is(tokens, at + 1, Kind::Ident, "Drop") && (punct(tokens, at + 2, ">") || punct(tokens, at + 2, ",")) {
+            Some((at, at + 2))
         } else {
             None
         };
@@ -414,6 +417,11 @@ mod tests {
     fn erases_ghost_items() {
         let source = "ghost { from native.List use get_elem? };\nstruct S {\n    n: u8,\n    ghost even: { n % 2 ≡ 0 },\n}\n";
         assert_eq!(erased(source), "struct S {\n    n: u8,\n}\n");
+    }
+
+    #[test]
+    fn erases_drop_bounds() {
+        assert_eq!(erased("fn f<H: Hal + Drop, T: A + Drop + B>(h: H) {}\n"), "fn f<H: Hal , T: A + Drop + B>(h: H) {}\n");
     }
 
     #[test]
