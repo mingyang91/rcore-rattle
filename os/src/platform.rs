@@ -141,19 +141,30 @@ impl Hal for Platform {
 
     fn set_disk_register(&mut self, at: u64, value: u32) {
         fence();
-        // SAFETY: a register of the disk. The device reaches memory only once the steps of specs.virtio.starting have given it
-        // the area (this method's contract).
+        // SAFETY: a register of the disk. A device may use a queue as soon as it knows where it is, and this method's contract
+        // allows only the steps of specs.virtio.starting, in their order, so no queue lies anywhere but in the area.
         unsafe { register(at).write_volatile(value) };
         fence();
     }
 
     fn disk_capacity(&mut self) -> u64 {
-        read_register(0x100) as u64 + ((read_register(0x104) as u64) << 32)
+        // The legacy interface has nothing that says whether the two halves belong together, so read until they repeat.
+        let mut last = None;
+        loop {
+            let capacity = read_register(0x100) as u64 + ((read_register(0x104) as u64) << 32);
+            if last == Some(capacity) {
+                return capacity;
+            }
+            last = Some(capacity);
+        }
     }
 
     fn dma_read(&mut self, at: u64) -> u64 {
         // SAFETY: a word of the area.
-        unsafe { area::<u64>(at).read_volatile() }
+        let value = unsafe { area::<u64>(at).read_volatile() };
+        // The hart must not read later than it writes the index of the available ring: the device may have changed the word then.
+        fence();
+        value
     }
 
     fn dma_write(&mut self, at: u64, value: u64) {

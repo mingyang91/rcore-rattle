@@ -7,7 +7,8 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
 - `kernel/`: the ch5 kernel as a Rattle crate with `src/`, `specs/` and `proofs/`.
-- `fs/`: the block cache, bitmaps and fields that the file system is built from, a crate that the kernel uses.
+- `fs/`: the block cache, bitmaps and fields that the file system is built from, a crate of its own. The kernel uses only its
+  device interface so far.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
 - `mutants/`: changes that must fail verification (`scripts/mutants.py`).
 - `.github/workflows/`: on every PR and on main, CI checks the proofs, erases and compiles the kernel,

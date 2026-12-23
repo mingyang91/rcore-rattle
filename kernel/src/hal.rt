@@ -6,7 +6,7 @@ use crate::trap::TrapContext;
 ghost { from native.List use get_elem? };
 ghost { from Rattle.kernel.specs.Paging use store };
 ghost { from Rattle.kernel.specs.Console use on };
-ghost { from Rattle.kernel.specs.Virtio use Ask, Busy, Filled, Filling, Held, Offered, Put, Got, Started, Torn, Word, lend, given_back };
+ghost { from Rattle.kernel.specs.Virtio use Ask, Busy, Filled, Filling, Held, Offered, Put, Got, Next, Started, Torn, Word, lend, given_back };
 
 /// The addresses the linker gives and the values the glue reads at boot.
 #[derive(Clone, Copy)]
@@ -110,11 +110,12 @@ pub trait Hal {
             mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
             × dev self.new ≡ on (dev self.old) (record (dev self.old).disk { steps = (dev self.old).disk.steps ++ (Got at result ∷ []); fenced = true })
         };
-    /// Writes it, likewise. Writing 7 to Status, at offset 112, sets DRIVER_OK: the device is live then, and serves the queue. So
-    /// that may only be the last of the steps that start it.
+    /// Writes it, likewise. Every write has to be the next of the steps that start the device, since a device may use a queue as
+    /// soon as it knows where it is (virtio 1.2, 3.1.2), and only these steps keep it to the area. Writing 7 to Status, at offset
+    /// 112, sets DRIVER_OK: the device is live then, and serves the queue. So that may only be the last of them.
     fn set_disk_register(&mut self, at: u64, value: u32)
         requires {
-            at % 4 ≡ 0 × at < 256 × (dev self.old).disk.live ≡ false
+            at % 4 ≡ 0 × at < 256 × (dev self.old).disk.live ≡ false × Next dma (dev self.old).disk.steps (Put at value)
             × (at ≡ 112 → value ≡ 7 → Started dma ((dev self.old).disk.steps ++ (Put at value ∷ [])))
         }
         ensures {
@@ -122,14 +123,16 @@ pub trait Hal {
             × dev self.new ≡ on (dev self.old) (record (dev self.old).disk {
                 steps = (dev self.old).disk.steps ++ (Put at value ∷ []); live = eqb at 112 && eqb value 7; fenced = true })
         };
-    /// How many sectors of 512 bytes the disk has: `capacity`, at offset 0x100, which is two registers of 32 bits.
+    /// How many sectors of 512 bytes the disk has: `capacity`, at offset 0x100, which is two registers of 32 bits. The glue
+    /// reads them until two readings agree.
     fn disk_capacity(&mut self) -> u64
         requires { (dev self.old).disk.live ≡ true }
         ensures {
             result ≡ (dev self.old).disk.capacity × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
             × dev self.new ≡ on (dev self.old) (record (dev self.old).disk { fenced = true })
         };
-    /// Reads the word at offset `at` of the area, which the device is not writing.
+    /// Reads the word at offset `at` of the area, which the device is not writing. The glue puts a fence after it, so that it is no
+    /// access that the next `publish` would have to wait for.
     fn dma_read(&mut self, at: u64) -> u64
         requires { Word at × (Filling (dev self.old).disk.out at → ⊥) }
         ensures { result ≡ (dev self.old).disk.ram at × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };

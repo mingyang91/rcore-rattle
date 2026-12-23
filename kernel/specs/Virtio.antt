@@ -21,8 +21,11 @@
 -- fails leaves anything. The device serves requests in any order (virtio 1.2, 5.2.6), so no request goes out for a sector
 -- while another one is on its way that has to do with the same sector, unless both read it (`Alone`).
 
+from Prim.Native.Nat use suc, zero
+from native.List use drop, get_elem?, take
 from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from std.List use ◌++◌
+from std.Path use refl
 
 -- The driver wrote the value x to the register at offset r of the device, or read it there.
 pub data Step : Type 0 where
@@ -136,29 +139,60 @@ given_back d h q ram s = record d {
 abbrev pub Busy : Disk → Type 0
 Busy d = (h : ℕ) × (q : Ask) × (d.out h ≡ Some q)
 
+-- The features that the driver accepts of those that the device offers, f: RO, bit 5 (5.2.3), and ANY_LAYOUT, bit 27 (6.3), if they
+-- are offered, and no other. So the queue has no event index and no indirect descriptors.
+abbrev pub accepted : ℕ → ℕ
+accepted f = f / 2 ^ 5 % 2 * 2 ^ 5 + f / 2 ^ 27 % 2 * 2 ^ 27
+
 -- The registers of the legacy interface (virtio 1.2, table 4.2) in the order in which the driver reads and writes them to start
 -- the device: 3.1.1 without the steps 5 and 6, as 3.1.2 asks, and the seven steps that 4.2.4 gives for the queue. MagicValue is
--- "virt", Version 1 is the legacy interface, and DeviceID 2 is a block device (5.2.1). The driver takes no feature, so the queue
--- has no event index and no indirect descriptors, and a write that is done is stable if the device offers FLUSH at all (5.2.6.2).
--- n is how many descriptors the device allows. The page of the queue is dma's.
-abbrev pub starting : ℕ → ℕ → List Step
-starting dma n =
+-- "virt", Version 1 is the legacy interface, and DeviceID 2 is a block device (5.2.1). The reset is done once the status reads as
+-- 0 (2.4.2). f is what the device offers of the features 0 to 31, and n how many descriptors it allows. The page of the queue is
+-- dma's.
+abbrev pub starting : ℕ → ℕ → ℕ → List Step
+starting dma f n =
   Got 0 1953655158 ∷ Got 4 1 ∷ Got 8 2
-  ∷ Put 112 0 ∷ Put 112 1 ∷ Put 112 3 ∷ Put 36 0 ∷ Put 32 0
+  ∷ Put 112 0 ∷ Got 112 0 ∷ Put 112 1 ∷ Put 112 3 ∷ Put 20 0 ∷ Got 16 f ∷ Put 36 0 ∷ Put 32 (accepted f)
   ∷ Put 40 4096 ∷ Put 48 0 ∷ Got 64 0 ∷ Got 52 n ∷ Put 56 16 ∷ Put 60 4096 ∷ Put 64 (dma / 4096)
   ∷ Put 112 7 ∷ []
 
 abbrev pub Started : ℕ → List Step → Type 0
-Started dma steps = (n : ℕ) × (16 ≤ n) × (steps ≡ starting dma n)
+Started dma steps = (f n : ℕ) × (16 ≤ n) × (steps ≡ starting dma f n)
 
--- The driver gave up, for what it read there: no virtio device, not the legacy interface, no block device, a queue that is in
--- use, or one with fewer than 16 descriptors.
-abbrev pub Unfit : List Step → Type 0
-Unfit steps = (r x : ℕ) × (before : List Step) × (steps ≡ before ++ (Got r x ∷ []))
-  × (((r ≡ 0) × (x ≢ 1953655158)) ⊎ (((r ≡ 4) × (x ≢ 1)) ⊎ (((r ≡ 8) × (x ≢ 2)) ⊎ (((r ≡ 64) × (x ≢ 0)) ⊎ ((r ≡ 52) × (x < 16))))))
+-- After these steps, s may be the next one of those that start the device.
+abbrev pub Next : ℕ → List Step → Step → Type 0
+Next dma steps s = (f n : ℕ) × (rest : List Step) × (starting dma f n ≡ steps ++ (s ∷ rest))
 
--- What the driver finds before it starts: nothing was asked of the device, and the queue holds zeros. The area is in the
--- kernel's BSS, which the glue clears.
+-- The answer x to a read of the register r says that the driver cannot use the device: no virtio device, not the legacy interface,
+-- no block device, a status that is not 0 after the reset, a queue that is in use, or one with fewer than 16 descriptors.
+abbrev pub Wrong : ℕ → ℕ → Type 0
+Wrong r x =
+  ((r ≡ 0) × (x ≢ 1953655158)) ⊎ (((r ≡ 4) × (x ≢ 1)) ⊎ (((r ≡ 8) × (x ≢ 2)) ⊎ (((r ≡ 112) × (x ≢ 0)) ⊎ (((r ≡ 64) × (x ≢ 0)) ⊎ ((r ≡ 52) × (x < 16))))))
+
+-- The driver gave up for what it read last. Until then it had done what starts a device, so a device that it can use does not
+-- give such an answer.
+abbrev pub Unfit : ℕ → List Step → Type 0
+Unfit dma steps = (r x y : ℕ) × (before : List Step) × (steps ≡ before ++ (Got r x ∷ [])) × Next dma before (Got r y) × Wrong r x
+
+-- What the driver finds before it starts: nothing was asked of the device, so the indices of both rings are 0. That they are, and
+-- the rest of the area with them, is the glue's part: the area is in the kernel's BSS, which it clears (TRUST.md A24). The
+-- contracts do not say what is in the area otherwise.
 abbrev pub Untried : Disk → Type 0
 Untried d =
   (d.steps ≡ []) × (d.live ≡ false) × (d.queued ≡ 0) × (d.ready ≡ 0) × (d.popped ≡ 0) × ((h : ℕ) → d.out h ≡ None)
+
+-- Lemmas.
+
+pub rebuild : (l : List Step) (k : ℕ) (s : Step) → get_elem? l k ≡ Some s → l ≡ take k l ++ (s ∷ drop (suc k) l)
+rebuild [] k s at = absurd (grind (at))
+rebuild (x ∷ l) zero s at = grind (at)
+rebuild (x ∷ l) (suc k) s at = let ih = rebuild l k s (grind (at)) in grind (ih)
+
+-- Step number k comes after the first k.
+pub next_at : (dma f n k : ℕ) (steps : List Step) (s : Step) → steps ≡ take k (starting dma f n) → get_elem? (starting dma f n) k ≡ Some s → Next dma steps s
+next_at dma f n k steps s e at = (f, n, drop (suc k) (starting dma f n), rw (e) (rebuild (starting dma f n) k s at))
+
+-- The driver read x where the first k steps lead to a read of the register r, and stops for it.
+pub stops : (dma f n k r x y : ℕ) (steps : List Step) → steps ≡ take k (starting dma f n) ++ (Got r x ∷ []) → get_elem? (starting dma f n) k ≡ Some (Got r y) →
+    Wrong r x → Unfit dma steps
+stops dma f n k r x y steps e at wrong = (r, x, y, take k (starting dma f n), e, next_at dma f n k _ _ refl at, wrong)

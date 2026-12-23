@@ -16,6 +16,11 @@ ghost { from std.List use ◌++◌ };
 pub const SLOTS: usize = 5;
 pub const BUFFERS: u64 = 16;
 
+/// The features that the driver accepts if the device offers them: the disk may be write-protected, in which case it refuses
+/// writes, and the parts of a request may be split between descriptors in any way.
+const RO: u32 = 5;
+const ANY_LAYOUT: u32 = 27;
+
 /// What a slot's request does, if `busy`: it writes `buffer` to `sector`, or reads it from there.
 #[derive(Clone, Copy)]
 pub struct Job {
@@ -180,7 +185,7 @@ pub fn transfer<H: Hal>(v: &mut Driver, h: &mut H, write: bool, sector: u64) -> 
 }
 
 /// Starts the device, as virtio 1.2 asks in 3.1.1, 3.1.2 and 4.2.4. It fails if what is in the slot is not a block device
-/// with the legacy interface, or its queue is too short.
+/// with the legacy interface, or the device does not reset, or its queue is in use or too short.
 pub fn start<H: Hal>(h: &mut H) -> bool
     requires { Untried (H-Hal.dev h.old).disk }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
@@ -190,17 +195,22 @@ pub fn start<H: Hal>(h: &mut H) -> bool
         × (H-Hal.dev h.new).disk.refused ≡ (H-Hal.dev h.old).disk.refused
     }
     ensures live { result ≡ true → (H-Hal.dev h.new).disk.live ≡ true × Tied specs.blocks.resting (H-Hal.dev h.new).disk }
-    ensures not { result ≡ false → specs.virtio.Unfit (H-Hal.dev h.new).disk.steps }
+    ensures not { result ≡ false → specs.virtio.Unfit H-Hal.dma (H-Hal.dev h.new).disk.steps }
 {
     if h.disk_register(0) != 0x7472_6976 || h.disk_register(4) != 1 || h.disk_register(8) != 2 {
         return false;
     }
     let base = h.dma_base();
     h.set_disk_register(0x70, 0);
+    if h.disk_register(0x70) != 0 {
+        return false;
+    }
     h.set_disk_register(0x70, 1);
     h.set_disk_register(0x70, 3);
+    h.set_disk_register(0x14, 0);
+    let offered = h.disk_register(0x10);
     h.set_disk_register(0x24, 0);
-    h.set_disk_register(0x20, 0);
+    h.set_disk_register(0x20, (offered >> RO) % 2 * (1 << RO) + (offered >> ANY_LAYOUT) % 2 * (1 << ANY_LAYOUT));
     h.set_disk_register(0x28, 4096);
     h.set_disk_register(0x30, 0);
     if h.disk_register(0x40) != 0 || h.disk_register(0x34) < 16 {
