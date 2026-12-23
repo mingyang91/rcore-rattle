@@ -1,0 +1,356 @@
+-- Descriptors, and what the system calls on them do. `Tabled` is the invariant of the table, and `Filing` says what a trap makes
+-- of each call that has to do with them.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, leb, length, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-none, length-replicate, length-set, replicate, set
+from Rattle.core.specs.Lemmas.Lists use at_replicate
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_elements, same_or_not
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌∙◌
+from Prim.Native.Nat use suc, zero
+from Rattle.kernel.types use process-Life, process-Family, syscall-Request, Fork, Spawn, Alive, files-Open, files-Object, files-Table, Stdin, Stdout
+from Rattle.kernel.specs.Count use count, count_drop, count_none, count_same
+from Rattle.kernel.specs.Process use Added, Reclaimed
+from Rattle.kernel.specs.Space use bool_split
+from Rattle.kernel.specs.Syscall use Failed, OnFiles
+
+-- Descriptor fd of process p names the open object j; or p has 16 descriptors and this one names nothing.
+abbrev pub At : files-Table → ℕ → ℕ → ℕ → Type 0
+At t p fd j = (row : List (Option ℕ)) × (get_elem? t.slots p ≡ Some row) × (get_elem? row fd ≡ Some (Some j))
+
+abbrev pub Vacant : files-Table → ℕ → ℕ → Type 0
+Vacant t p fd = (row : List (Option ℕ)) × (get_elem? t.slots p ≡ Some row) × (get_elem? row fd ≡ Some None)
+
+abbrev pub Free : files-Table → ℕ → Type 0
+Free t j = (e : files-Open) × (get_elem? t.opens j ≡ Some e) × (e.refs ≡ 0)
+
+-- Whether descriptor number n of all, 16 for each process, names j.
+abbrev pub is_it : ℕ → Option (Option ℕ) → Bool
+is_it j None = false
+is_it j (Some None) = false
+is_it j (Some (Some i)) = eqb i j
+
+abbrev pub in_row : ℕ → ℕ → Option (List (Option ℕ)) → Bool
+in_row j fd None = false
+in_row j fd (Some row) = is_it j (get_elem? row fd)
+
+abbrev pub points : files-Table → ℕ → ℕ → Bool
+points t j n = in_row j (n % 16) (get_elem? t.slots (n / 16))
+
+abbrev pub holders : files-Table → ℕ → ℕ
+holders t j = count (points t j) 1024
+
+-- An entry counts the descriptors that name it, a descriptor names an entry, the first two entries are standard input and output,
+-- and only a live process has descriptors.
+pub record Tabled (t : files-Table) (life : List process-Life) : Type 0 where
+  pub counted : (j : ℕ) (e : files-Open) → get_elem? t.opens j ≡ Some e → e.refs ≡ holders t j + cond (leb 2 j) 0 1
+  pub real : (p fd j : ℕ) → At t p fd j → j < 128
+  pub stdin : (e : files-Open) → get_elem? t.opens 0 ≡ Some e → (e.object ≡ Stdin) × (e.read ≡ true) × (e.write ≡ false)
+  pub stdout : (e : files-Open) → get_elem? t.opens 1 ≡ Some e → (e.object ≡ Stdout) × (e.read ≡ false) × (e.write ≡ true)
+  pub living : (p fd j : ℕ) → At t p fd j → get_elem? life p ≡ Some Alive
+
+-- What happens to the table.
+
+-- fd is the least descriptor that p does not use.
+abbrev pub Least : files-Table → ℕ → ℕ → Type 0
+Least t p fd = (fd < 16) × Vacant t p fd × ((i : ℕ) → i < fd → Vacant t p i → ⊥)
+
+-- Descriptor fd of p is x now, and every other one is what it was.
+abbrev pub Points : files-Table → files-Table → ℕ → ℕ → Option ℕ → Type 0
+Points t t' p fd x = (row : List (Option ℕ)) × (get_elem? t.slots p ≡ Some row) × (t'.slots ≡ set t.slots p (set row fd x))
+
+abbrev pub Given : files-Table → files-Table → ℕ → ℕ → ℕ → Type 0
+Given t t' p fd j = Points t t' p fd (Some j)
+  × ((e : files-Open) × (get_elem? t.opens j ≡ Some e) × (t'.opens ≡ set t.opens j (record e { refs = e.refs + 1 })))
+
+abbrev pub Fresh : files-Table → files-Table → ℕ → ℕ → ℕ → files-Open → Type 0
+Fresh t t' p fd j e = Points t t' p fd (Some j) × Free t j × (t'.opens ≡ set t.opens j e)
+
+-- The entry e, number j, has one descriptor less.
+abbrev pub Closes : files-Table → files-Table → ℕ → ℕ → ℕ → files-Open → Type 0
+Closes t t' p fd j e = At t p fd j × Points t t' p fd None × (get_elem? t.opens j ≡ Some e)
+  × (t'.opens ≡ set t.opens j (record e { refs = e.refs - 1 }))
+
+-- The objects are what they were, but for how many descriptors name them.
+abbrev pub SameObjects : files-Table → files-Table → Type 0
+SameObjects t t' = (j : ℕ) (e e' : files-Open) → get_elem? t.opens j ≡ Some e → get_elem? t'.opens j ≡ Some e' → 1 ≤ e.refs → 1 ≤ e'.refs →
+  e' ≡ record e { refs = e'.refs }
+
+-- fork: q's descriptors are p's.
+abbrev pub Copied : files-Table → files-Table → ℕ → ℕ → Type 0
+Copied t t' p q = (row : List (Option ℕ)) × (get_elem? t.slots p ≡ Some row) × (t'.slots ≡ set t.slots q row) × SameObjects t t'
+
+-- exit: p has no descriptor any more.
+abbrev pub Vacated : files-Table → files-Table → ℕ → Type 0
+Vacated t t' p = (t'.slots ≡ set t.slots p (None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ []))
+  × SameObjects t t'
+
+-- Descriptors 0, 1 and 2 of a new process: standard input, and output twice. boot and spawn give them.
+abbrev pub Standard : files-Table → files-Table → ℕ → Type 0
+Standard t t' p =
+  (t'.slots ≡ set t.slots p (Some 0 ∷ Some 1 ∷ Some 1 ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ []))
+  × SameObjects t t'
+
+-- What the calls mean.
+
+-- Descriptor fd of p names an object x that p may read (or write), at entry j, which is e.
+abbrev pub Names : files-Table → ℕ → ℕ → ℕ → files-Open → Type 0
+Names t p fd j e = At t p fd j × (get_elem? t.opens j ≡ Some e)
+
+abbrev pub Reads : files-Table → ℕ → ℕ → files-Object → Type 0
+Reads t p fd x = (j : ℕ) × (e : files-Open) × Names t p fd j e × (e.object ≡ x) × (e.read ≡ true)
+
+abbrev pub Writes : files-Table → ℕ → ℕ → files-Object → Type 0
+Writes t p fd x = (j : ℕ) × (e : files-Open) × Names t p fd j e × (e.object ≡ x) × (e.write ≡ true)
+
+abbrev pub Close : files-Table → files-Table → ℕ → ℕ → ℕ → Type 0
+Close t t' p fd r =
+  ((r ≡ 0) × ((j : ℕ) × (e : files-Open) × Closes t t' p fd j e))
+  ⊎ (Failed r × (t' ≡ t) × ((j : ℕ) → At t p fd j → ⊥))
+
+abbrev pub Dups : files-Table → files-Table → ℕ → ℕ → ℕ → Type 0
+Dups t t' p fd r =
+  ((j : ℕ) × At t p fd j × Least t p r × Given t t' p r j)
+  ⊎ (Failed r × (t' ≡ t) × (((j : ℕ) → At t p fd j → ⊥) ⊎ ((i : ℕ) → i < 16 → Vacant t p i → ⊥)))
+
+-- What call id does to the table (t to t') for process p: a0 is its argument, and r is what it leaves in a0. read and write are in
+-- `Reading` and `Shows` (Console.antt).
+abbrev pub Filing : files-Table → files-Table → ℕ → ℕ → ℕ → ℕ → Type 0
+Filing t t' p id a0 r =
+  (id ≡ 24 → Dups t t' p a0 r)
+  × (id ≡ 57 → Close t t' p a0 r)
+  × ((OnFiles id → ⊥) → id ≢ 93 → t' ≡ t)
+
+-- What the table becomes when `reap` carries out a request for process p: after fork the child, entry i, has p's descriptors, after
+-- spawn it has the standard ones, and exec changes nothing. A call that fails changes nothing.
+abbrev pub Follows : syscall-Request → process-Family → process-Family → files-Table → files-Table → ℕ → Type 0
+Follows q old new t t' p =
+  ((new ≡ old) × (t' ≡ t))
+  ⊎ ((i : ℕ) × Added old new p i × (q ≡ Fork → Copied t t' p i) × (q ≡ Spawn → Standard t t' i))
+
+-- The table changes in one place at a time.
+
+-- Descriptor fd of p was y and is x now. So one more descriptor names x, and one less names y.
+pub holders_set : (t t' : files-Table) (p fd : ℕ) (row : List (Option ℕ)) (x y : Option ℕ) → p < 64 → fd < 16 → length t.slots ≡ 64 → length row ≡ 16 →
+    get_elem? t.slots p ≡ Some row → get_elem? row fd ≡ Some y → t'.slots ≡ set t.slots p (set row fd x) →
+    (j : ℕ) → holders t' j + cond (is_it j (Some y)) 1 0 ≡ holders t j + cond (is_it j (Some x)) 1 0
+holders_set t t' p fd row x y lp lf ls lr at was new j =
+  let n : ℕ = p * 16 + fd in
+  let ln : n < 1024 = omega (lp, lf) in
+  let d : n / 16 ≡ p = omega (lf) in
+  let m : n % 16 ≡ fd = omega (lf) in
+  let here : get_elem? t'.slots p ≡ Some (set row fd x) = rw (new) (at_set_same t.slots p (set row fd x) (omega (lp, ls))) in
+  let slot : get_elem? (set row fd x) fd ≡ Some x = at_set_same row fd x (omega (lf, lr)) in
+  let now : points t' j n ≡ is_it j (Some x) = rw (d, m, here, slot) refl in
+  let old : points t j n ≡ is_it j (Some y) = rw (d, m, at, was) refl in
+  let rest : (i : ℕ) → i < 1024 → i ≢ n → points t' j i ≡ points t j i = λ i lt ne. elim (same_or_not (i / 16) p) [
+    | inl e ↦
+        let o : i % 16 ≢ fd = λ q. ne (omega (e, q)) in
+        rw (e, here, at, at_set_other row fd (i % 16) x o) refl
+    | inr o ↦ rw (new, at_set_other t.slots p (i / 16) (set row fd x) o) refl ] in
+  elim (bool_split (is_it j (Some x))) [
+  | inl a ↦ elim (bool_split (is_it j (Some y))) [
+      | inl b ↦ grind (a, b, count_same (points t' j) (points t j) 1024 (λ i lt. elim (same_or_not i n) [ | inl e ↦ grind (e, now, old, a, b) | inr ne ↦ rest i lt ne ]))
+      | inr b ↦ grind (a, b, count_drop (points t' j) (points t j) 1024 n ln (grind (now, a)) (grind (old, b)) rest) ]
+  | inr a ↦ elim (bool_split (is_it j (Some y))) [
+      | inl b ↦ grind (a, b, count_drop (points t j) (points t' j) 1024 n ln (grind (old, b)) (grind (now, a)) (λ i lt ne. sym (rest i lt ne)))
+      | inr b ↦ grind (a, b, count_same (points t' j) (points t j) 1024 (λ i lt. elim (same_or_not i n) [ | inl e ↦ grind (e, now, old, a, b) | inr ne ↦ rest i lt ne ])) ] ]
+
+-- A descriptor that names j after the change: it is the one that changed, or it named j before.
+pub at_after : (t t' : files-Table) (p fd : ℕ) (row : List (Option ℕ)) (x : Option ℕ) → get_elem? t.slots p ≡ Some row →
+    t'.slots ≡ set t.slots p (set row fd x) → (q gd j : ℕ) → At t' q gd j → ((q ≡ p) × (x ≡ Some j)) ⊎ At t q gd j
+at_after t t' p fd row x at new q gd j names = elim (at_set t.slots p q (set row fd x) (rw (new) at names.1)) [
+  | inr other ↦ inr (names.0, other.1, names.2)
+  | inl same ↦ elim (at_set row fd gd x (rw (same.1) at names.2)) [
+      | inl is ↦ inl (same.0, sym is.1)
+      | inr was ↦ inr (row, rw (same.0) at, was.1) ] ]
+
+-- What makes the new table one: the entries count that change, and the first two stay what they are.
+pub tabled_set : (t t' : files-Table) (life : List process-Life) (p fd : ℕ) (row : List (Option ℕ)) (x y : Option ℕ) → Tabled t life →
+    p < 64 → fd < 16 → length t.slots ≡ 64 → length row ≡ 16 →
+    get_elem? t.slots p ≡ Some row → get_elem? row fd ≡ Some y → t'.slots ≡ set t.slots p (set row fd x) →
+    ((j : ℕ) → x ≡ Some j → (j < 128) × (get_elem? life p ≡ Some Alive)) →
+    ((j : ℕ) (e' : files-Open) → get_elem? t'.opens j ≡ Some e' → (e : files-Open) × (get_elem? t.opens j ≡ Some e)
+       × (e'.refs + cond (is_it j (Some y)) 1 0 ≡ e.refs + cond (is_it j (Some x)) 1 0)
+       × (j < 2 → (e'.object ≡ e.object) × (e'.read ≡ e.read) × (e'.write ≡ e.write))) → Tabled t' life
+tabled_set t t' life p fd row x y old lp lf ls lr at was new names entries = record {
+  counted = λ j e' is.
+    let e = entries j e' is in
+    omega (e.2, old.counted j e.0 e.1, holders_set t t' p fd row x y lp lf ls lr at was new j);
+  real = λ q gd j now. elim (at_after t t' p fd row x at new q gd j now) [ | inl here ↦ (names j here.1).0 | inr there ↦ old.real q gd j there ];
+  stdin = λ e' is. let e = entries 0 e' is in let s = e.3 omega in let o = old.stdin e.0 e.1 in (grind (s.0, o.0), grind (s.1, o.1), grind (s.2, o.2));
+  stdout = λ e' is. let e = entries 1 e' is in let s = e.3 omega in let o = old.stdout e.0 e.1 in (grind (s.0, o.0), grind (s.1, o.1), grind (s.2, o.2));
+  living = λ q gd j now. elim (at_after t t' p fd row x at new q gd j now) [
+    | inl here ↦ rw (here.0) (names j here.1).1
+    | inr there ↦ old.living q gd j there ] }
+
+-- The table while the processes change.
+
+-- A process that is not alive has no descriptor, so it may become alive.
+pub tabled_alive : (t : files-Table) (life : List process-Life) (q : ℕ) → Tabled t life → q < length life → Tabled t (set life q Alive)
+tabled_alive t life q old lt = record {
+  counted = old.counted; real = old.real; stdin = old.stdin; stdout = old.stdout;
+  living = λ p fd j at. elim (same_or_not p q) [
+    | inl e ↦ rw (e) (at_set_same life q Alive lt)
+    | inr ne ↦ grind (at_set_other life q p Alive ne, old.living p fd j at) ] }
+
+-- One without descriptors may become anything.
+pub tabled_gone : (t : files-Table) (life life' : List process-Life) (q : ℕ) → Tabled t life → ((fd j : ℕ) → At t q fd j → ⊥) →
+    ((p : ℕ) → p ≢ q → get_elem? life' p ≡ get_elem? life p) → Tabled t life'
+tabled_gone t life life' q old none same = record {
+  counted = old.counted; real = old.real; stdin = old.stdin; stdout = old.stdout;
+  living = λ p fd j at. elim (same_or_not p q) [
+    | inl e ↦ absurd (none fd j (rw (e) at at))
+    | inr ne ↦ grind (same p ne, old.living p fd j at) ] }
+
+pub tabled_reclaimed : (t : files-Table) (f f' : process-Family) → Tabled t f.life → Reclaimed f f' → Tabled t f'.life
+tabled_reclaimed t f f' old done = elim done [
+  | inl same ↦ rw (same) old
+  | inr w ↦ tabled_gone t f.life f'.life w.0 old (λ fd j at. absurd (grind (old.living w.0 fd j at, w.2)))
+      (λ p ne. rw (w.3) (at_set_other f.life w.0 p _ ne)) ]
+
+-- Copying, closing all and starting with the standard ones change one row, descriptor by descriptor.
+
+-- The entries of t' are those of t, but for their counts.
+abbrev pub Recounted : files-Table → files-Table → Type 0
+Recounted t t' = (j : ℕ) (e' : files-Open) → get_elem? t'.opens j ≡ Some e' → (e : files-Open) × (get_elem? t.opens j ≡ Some e) × (e' ≡ record e { refs = e'.refs })
+
+-- p's descriptors are `row` now.
+abbrev pub Became : files-Table → files-Table → ℕ → List (Option ℕ) → Type 0
+Became t t' p row = (t'.slots ≡ set t.slots p row) × (length row ≡ 16) × Recounted t t'
+
+pub became_objects : (t t' : files-Table) (p : ℕ) (row : List (Option ℕ)) → Became t t' p row → SameObjects t t'
+became_objects t t' p row b j e e' at at' _ _ = let w = b.2 j e' at' in grind (w.1, w.2, at)
+
+pub became_first : (t : files-Table) (p : ℕ) (row : List (Option ℕ)) → get_elem? t.slots p ≡ Some row → length row ≡ 16 → Became t t p row
+became_first t p row at len =
+  ( same_elements t.slots (set t.slots p row) (λ i. elim (same_or_not i p) [
+      | inl e ↦ rw (e, at) (sym (at_set_same t.slots p row (at_bound t.slots p at)))
+      | inr ne ↦ sym (at_set_other t.slots p i row ne) ])
+  , len, λ j e' is. (e', is, refl) )
+
+pub became_here : (t t' : files-Table) (p : ℕ) (row : List (Option ℕ)) → Became t t' p row → p < length t.slots → get_elem? t'.slots p ≡ Some row
+became_here t t' p row b lt = rw (b.0) (at_set_same t.slots p row lt)
+
+pub became_next : (t t1 t2 : files-Table) (p fd j n : ℕ) (row : List (Option ℕ)) (x : Option ℕ) (e : files-Open) → Became t t1 p row → p < length t.slots →
+    Points t1 t2 p fd x → get_elem? t1.opens j ≡ Some e → t2.opens ≡ set t1.opens j (record e { refs = n }) → Became t t2 p (set row fd x)
+became_next t t1 t2 p fd j n row x e b lt at entry new =
+  let here : get_elem? t1.slots p ≡ Some row = became_here t t1 p row b lt in
+  let mine : at.0 ≡ row = grind (here, at.1) in
+  ( rw (at.2, mine, b.0) (same_elements (set (set t.slots p row) p (set row fd x)) (set t.slots p (set row fd x)) (λ i. elim (same_or_not i p) [
+      | inl e ↦ rw (e) (at_set_same (set t.slots p row) p (set row fd x) (rw (length-set t.slots p row) lt) ∙ sym (at_set_same t.slots p (set row fd x) lt))
+      | inr ne ↦ at_set_other (set t.slots p row) p i (set row fd x) ne ∙ (at_set_other t.slots p i row ne ∙ sym (at_set_other t.slots p i (set row fd x) ne)) ]))
+  , grind (length-set row fd x, b.1)
+  , λ i e' is. elim (at_set t1.opens j i (record e { refs = n }) (rw (new) at is)) [
+      | inl same ↦ let w = b.2 j e entry in (w.0, rw (same.0) w.1, grind (same.1, w.2))
+      | inr other ↦ b.2 i e' other.1 ] )
+
+pub stood : (t t1 t2 : files-Table) (p fd j : ℕ) (row : List (Option ℕ)) → Became t t1 p row → p < length t.slots → Given t1 t2 p fd j → Became t t2 p (set row fd (Some j))
+stood t t1 t2 p fd j row b lt g = became_next t t1 t2 p fd j _ row (Some j) g.1.0 b lt g.0 g.1.1 g.1.2
+
+abbrev pub nothing : Option ℕ
+nothing = None
+
+pub row_empty : (row : List (Option ℕ)) → length row ≡ 16 → ((i : ℕ) → i < 16 → get_elem? row i ≡ Some None) → row ≡ replicate 16 nothing
+row_empty row len none = same_elements row (replicate 16 nothing) (λ i. elim (inside i) [
+    | inl lt ↦ grind (none i lt, at_replicate 16 i nothing lt)
+    | inr ge ↦ grind (get_elem?-eq-none row {n = i} (omega (ge, len)), get_elem?-eq-none (replicate 16 nothing) {n = i} (rw (length-replicate 16 nothing) ge)) ])
+  where
+    inside : (i : ℕ) → (i < 16) ⊎ (16 ≤ i)
+    inside i = omega
+
+-- A row holds nothing where it holds no entry's number.
+pub slot_empty : (row : List (Option ℕ)) (i : ℕ) → i < length row → ((j : ℕ) → get_elem? row i ≡ Some (Some j) → ⊥) → get_elem? row i ≡ Some None
+slot_empty row i lt none = go (has_some row i lt).0 (has_some row i lt).1
+  where
+    go : (x : Option ℕ) → get_elem? row i ≡ Some x → get_elem? row i ≡ Some None
+    go None e = e
+    go (Some j) e = absurd (none j e)
+
+-- p's row, if p has no descriptor.
+pub row_unused : (t : files-Table) (p : ℕ) (row : List (Option ℕ)) → get_elem? t.slots p ≡ Some row → length row ≡ 16 → ((fd j : ℕ) → At t p fd j → ⊥) →
+    (i : ℕ) → i < 16 → get_elem? row i ≡ Some None
+row_unused t p row at len none i lt = slot_empty row i (omega (lt, len)) (λ j e. none i j (row, at, e))
+
+-- A process that is not alive has an empty row.
+pub begun : (t : files-Table) (q : ℕ) (life : List process-Life) → Tabled t life → get_elem? life q ≢ Some Alive → q < 64 → length t.slots ≡ 64 →
+    ((row : List (Option ℕ)) → get_elem? t.slots q ≡ Some row → length row ≡ 16) →
+    (row : List (Option ℕ)) × Became t t q row × (get_elem? t.slots q ≡ Some row) × ((i : ℕ) → i < 16 → get_elem? row i ≡ Some None)
+begun t q life old dead lt ls lr =
+  let r = has_some t.slots q (omega (lt, ls)) in
+  let len = lr r.0 r.1 in
+  (r.0, became_first t q r.0 r.1 len, r.1, row_unused t q r.0 r.1 len (λ fd j at. dead (old.living q fd j at)))
+
+pub vacated_none : (t t' : files-Table) (p : ℕ) → Vacated t t' p → (fd j : ℕ) → At t' p fd j → ⊥
+unfolding replicate
+vacated_none t t' p gone fd j at = elim (at_set t.slots p p (replicate 16 nothing) (rw (gone.0) at at.1)) [
+  | inl same ↦
+      let e : get_elem? (replicate 16 nothing) fd ≡ Some (Some j) = rw (same.1) at at.2 in
+      let lt : fd < 16 = rw (length-replicate 16 nothing) at (at_bound (replicate 16 nothing) fd e) in
+      absurd (grind (e, at_replicate 16 fd nothing lt))
+  | inr other ↦ absurd (other.0 refl) ]
+
+-- An entry that a descriptor names counts at least that one.
+pub held : (t : files-Table) (life : List process-Life) (p fd j : ℕ) (e : files-Open) → Tabled t life → p < 64 → length t.slots ≡ 64 →
+    ((row : List (Option ℕ)) → get_elem? t.slots p ≡ Some row → length row ≡ 16) → At t p fd j → get_elem? t.opens j ≡ Some e → 1 ≤ e.refs
+held t life p fd j e old lp ls lr at is =
+  let len = lr at.0 at.1 in
+  let less = holders_set t (record t { slots = set t.slots p (set at.0 fd None) }) p fd at.0 None (Some j) lp (rw (len) at (at_bound at.0 fd at.2)) ls len at.1 at.2 refl j in
+  let one : is_it j (Some (Some j)) ≡ true = grind in
+  omega (rw (one) at less, old.counted j e is)
+
+-- An open object is one thing, so a descriptor stands for one.
+pub reads_one : (t : files-Table) (p fd : ℕ) (x y : files-Object) → Reads t p fd x → Reads t p fd y → x ≡ y
+reads_one t p fd x y a b =
+  let row : a.2.0.0 ≡ b.2.0.0 = grind (a.2.0.1, b.2.0.1) in
+  let j : a.0 ≡ b.0 = grind (a.2.0.2, b.2.0.2, row) in
+  grind (a.2.1, b.2.1, j, a.3, b.3)
+
+pub writes_one : (t : files-Table) (p fd : ℕ) (x y : files-Object) → Writes t p fd x → Writes t p fd y → x ≡ y
+writes_one t p fd x y a b =
+  let row : a.2.0.0 ≡ b.2.0.0 = grind (a.2.0.1, b.2.0.1) in
+  let j : a.0 ≡ b.0 = grind (a.2.0.2, b.2.0.2, row) in
+  grind (a.2.1, b.2.1, j, a.3, b.3)
+
+-- The table that the kernel starts with (`Table::EMPTY`, src/files.rt): nobody has a descriptor.
+abbrev pub unused_entry : files-Open
+unused_entry = record { object = Stdin; refs = 0; read = false; write = false }
+
+abbrev pub first_opens : List files-Open
+first_opens = record { object = Stdin; refs = 1; read = true; write = false } ∷ record { object = Stdout; refs = 1; read = false; write = true } ∷ replicate 126 unused_entry
+
+pub every_one : {A : Type 0} (n i : ℕ) (x y : A) → get_elem? (replicate n x) i ≡ Some y → (i < n) × (y ≡ x)
+every_one n i x y e =
+  let below : i < n = rw (length-replicate n x) at (at_bound (replicate n x) i e) in
+  (below, grind (e, at_replicate n i x below))
+
+pub unpointed : (t : files-Table) (j n : ℕ) → ((p fd i : ℕ) → At t p fd i → ⊥) → points t j n ≡ false
+unpointed t j n none = go (get_elem? t.slots (n / 16)) refl
+  where
+    slot : (row : List (Option ℕ)) → get_elem? t.slots (n / 16) ≡ Some row → (x : Option (Option ℕ)) → get_elem? row (n % 16) ≡ x → is_it j x ≡ false
+    slot row at None e = refl
+    slot row at (Some None) e = refl
+    slot row at (Some (Some i)) e = absurd (none (n / 16) (n % 16) i (row, at, e))
+    go : (o : Option (List (Option ℕ))) → get_elem? t.slots (n / 16) ≡ o → in_row j (n % 16) o ≡ false
+    go None e = refl
+    go (Some row) e = slot row e (get_elem? row (n % 16)) refl
+
+pub tabled_empty : (t : files-Table) (life : List process-Life) → t.slots ≡ replicate 64 (replicate 16 nothing) → t.opens ≡ first_opens →
+    Tabled t life × ((p fd j : ℕ) → At t p fd j → ⊥)
+tabled_empty t life slots opens =
+  ( record {
+      counted = λ j e is. rw (count_none (points t j) 1024 (λ n _. unpointed t j n none)) (omega (entry j e (rw (opens) at is)));
+      real = λ p fd j at. absurd (none p fd j at);
+      stdin = λ e is. let first : e ≡ record { object = Stdin; refs = 1; read = true; write = false } = grind (rw (opens) at is) in rw (first) (refl, refl, refl);
+      stdout = λ e is. let second : e ≡ record { object = Stdout; refs = 1; read = false; write = true } = grind (rw (opens) at is) in rw (second) (refl, refl, refl);
+      living = λ p fd j at. absurd (none p fd j at) }
+  , none )
+  where
+    none : (p fd j : ℕ) → At t p fd j → ⊥
+    none p fd j at =
+      let row = (every_one 64 p (replicate 16 nothing) at.0 (rw (slots) at at.1)).1 in
+      absurd (grind ((every_one 16 fd nothing (Some j) (rw (row) at at.2)).1))
+    entry : (j : ℕ) (e : files-Open) → get_elem? first_opens j ≡ Some e → e.refs ≡ cond (leb 2 j) 0 1
+    entry zero e is = grind (is)
+    entry (suc zero) e is = grind (is)
+    entry (suc (suc i)) e is = let same = (every_one 126 i unused_entry e is).1 in let far : leb 2 (suc (suc i)) ≡ true = grind in rw (same, far) refl

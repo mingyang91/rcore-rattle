@@ -1,0 +1,238 @@
+//! What the descriptors of the processes stand for. A descriptor is a number below 16 that names an open object, and an open
+//! object is an entry of one table: standard input or standard output. Descriptors that came from one another by dup or fork
+//! share the entry. An entry counts the descriptors that name it, and is free when none does (`specs.files.Tabled`).
+
+ghost { from native.List use get_elem?, set };
+ghost { from Rattle.kernel.types use files-Open as Entry };
+ghost { from Rattle.kernel.specs.Files use At, Closes, Copied, Free, Fresh, Given, Least, Reads, Standard, Tabled, Vacant, Vacated, Writes };
+
+const DESCRIPTORS: usize = 16;
+const OPENS: usize = 128;
+
+/// Files, pipes, the keyboard and the screen will be cases of this.
+#[derive(Clone, Copy)]
+pub enum Object {
+    Stdin,
+    Stdout,
+}
+
+#[derive(Clone, Copy)]
+pub struct Open {
+    pub object: Object,
+    /// How many descriptors name this entry. Entries 0 and 1, standard input and output, count one more, and stay.
+    pub refs: u32,
+    pub read: bool,
+    pub write: bool,
+}
+
+#[derive(Drop)]
+pub struct Table {
+    /// The descriptors of each process.
+    pub slots: [[Option<usize>; 16]; 64],
+    pub opens: [Open; 128],
+}
+
+/// All that the kernel keeps for files: one field of `Kernel`.
+#[derive(Drop)]
+pub struct Store {
+    pub table: Table,
+}
+
+/// What `close` leaves of an open object.
+#[derive(Clone, Copy)]
+pub enum Closed {
+    /// The descriptor named nothing.
+    Bad,
+    /// Other descriptors still name the object.
+    Shared,
+    /// That was the last one.
+    Last(Object),
+}
+
+/// The entries of standard input and output.
+const STDIN: usize = 0;
+const STDOUT: usize = 1;
+
+const FREE: Open = Open { object: Object::Stdin, refs: 0, read: false, write: false };
+
+impl Table {
+    /// Nobody has a descriptor.
+    pub const EMPTY: Table = {
+        let mut opens = [FREE; 128];
+        opens[STDIN] = Open { object: Object::Stdin, refs: 1, read: true, write: false };
+        opens[STDOUT] = Open { object: Object::Stdout, refs: 1, read: false, write: true };
+        Table { slots: [[None; 16]; 64], opens }
+    };
+}
+
+/// The open object that descriptor `fd` of process `p` names.
+#[total]
+pub fn named(t: &Table, p: usize, fd: usize) -> Option<usize>
+    requires { p < 64 }
+    ensures some { (j : ℕ) → result ≡ Some j → At t.now p fd j }
+    ensures none { result ≡ None → (j : ℕ) → At t.now p fd j → ⊥ }
+{
+    if fd < DESCRIPTORS { t.slots[p][fd] } else { None }
+}
+
+/// What process `p` may read through descriptor `fd`.
+#[total]
+pub fn readable(t: &Table, p: usize, fd: usize) -> Option<Object>
+    requires { ((life : List types.process-Life) × Tabled t.now life) × p < 64 }
+    ensures some { (x : types.files-Object) → result ≡ Some x → Reads t.now p fd x }
+    ensures none { result ≡ None → (x : types.files-Object) → Reads t.now p fd x → ⊥ }
+{
+    let entry = t.opens[named(t, p, fd)?];
+    if entry.read { Some(entry.object) } else { None }
+}
+
+/// What process `p` may write through descriptor `fd`.
+#[total]
+pub fn writable(t: &Table, p: usize, fd: usize) -> Option<Object>
+    requires { ((life : List types.process-Life) × Tabled t.now life) × p < 64 }
+    ensures some { (x : types.files-Object) → result ≡ Some x → Writes t.now p fd x }
+    ensures none { result ≡ None → (x : types.files-Object) → Writes t.now p fd x → ⊥ }
+{
+    let entry = t.opens[named(t, p, fd)?];
+    if entry.write { Some(entry.object) } else { None }
+}
+
+/// The least descriptor that process `p` does not use.
+#[total]
+fn vacant(t: &Table, p: usize) -> Option<usize>
+    requires { p < 64 }
+    ensures some { (fd : ℕ) → result ≡ Some fd → Least t.now p fd }
+    ensures none { result ≡ None → (fd : ℕ) → fd < 16 → Vacant t.now p fd → ⊥ }
+{
+    let mut fd: usize = 0;
+    while fd < DESCRIPTORS {
+        if let None = t.slots[p][fd] {
+            return Some(fd);
+        }
+        fd += 1;
+    }
+    None
+}
+
+/// Descriptor `fd` of process `p`, which named nothing, names the open object `j` from here on.
+#[total]
+fn point(t: &mut Table, p: usize, fd: usize, j: usize)
+    requires { ((life : List types.process-Life) × Tabled t.old life) × Vacant t.old p fd × p < 64 × fd < 16 × j < 128 }
+    ensures table { (life : List types.process-Life) → Tabled t.old life → get_elem? life p ≡ Some types.Alive → Tabled t.new life }
+    ensures given { Given t.old t.new p fd j }
+{
+    t.slots[p][fd] = Some(j);
+    t.opens[j].refs += 1;
+}
+
+/// Gives process `p` a new descriptor, the least that it does not use, for the open object `j`: dup, and the end of open.
+#[total]
+pub fn give(t: &mut Table, p: usize, j: usize) -> Option<usize>
+    requires { ((life : List types.process-Life) × Tabled t.old life) × p < 64 × j < 128 }
+    ensures table { (life : List types.process-Life) → Tabled t.old life → get_elem? life p ≡ Some types.Alive → Tabled t.new life }
+    ensures some { (fd : ℕ) → result ≡ Some fd → Least t.old p fd × Given t.old t.new p fd j }
+    ensures none { result ≡ None → t.new ≡ t.old × ((fd : ℕ) → fd < 16 → Vacant t.old p fd → ⊥) }
+{
+    let fd = vacant(t, p)?;
+    point(t, p, fd, j);
+    Some(fd)
+}
+
+/// Opens an object: a free entry, and the least free descriptor of process `p` for it.
+#[total]
+pub fn open(t: &mut Table, p: usize, object: Object, read: bool, write: bool) -> Option<usize>
+    requires { ((life : List types.process-Life) × Tabled t.old life) × p < 64 }
+    ensures table { (life : List types.process-Life) → Tabled t.old life → get_elem? life p ≡ Some types.Alive → Tabled t.new life }
+    ensures some {
+        (fd : ℕ) → result ≡ Some fd → Least t.old p fd
+            × ((j : ℕ) × Fresh t.old t.new p fd j (record { object = object; refs = 1; read = read; write = write }))
+    }
+    ensures none {
+        result ≡ None → t.new ≡ t.old
+            × (((fd : ℕ) → fd < 16 → Vacant t.old p fd → ⊥) ⊎ ((j : ℕ) → j < 128 → Free t.old j → ⊥))
+    }
+{
+    let fd = vacant(t, p)?;
+    let mut j: usize = 0;
+    while j < OPENS {
+        if t.opens[j].refs == 0 {
+            t.slots[p][fd] = Some(j);
+            t.opens[j] = Open { object, refs: 1, read, write };
+            return Some(fd);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Takes descriptor `fd` from process `p`.
+#[total]
+pub fn close(t: &mut Table, p: usize, fd: usize) -> Closed
+    requires { ((life : List types.process-Life) × Tabled t.old life) × p < 64 }
+    ensures table { (life : List types.process-Life) → Tabled t.old life → Tabled t.new life }
+    ensures bad { result ≡ types.Bad → t.new ≡ t.old × ((j : ℕ) → At t.old p fd j → ⊥) }
+    ensures shared { result ≡ types.Shared → (j : ℕ) × (e : Entry) × Closes t.old t.new p fd j e × 2 ≤ e.refs }
+    ensures last {
+        (x : types.files-Object) → result ≡ types.Last x → (j : ℕ) × (e : Entry) × Closes t.old t.new p fd j e × e.refs ≡ 1 × e.object ≡ x
+    }
+{
+    let Some(j) = named(t, p, fd) else {
+        return Closed::Bad;
+    };
+    t.slots[p][fd] = None;
+    t.opens[j].refs -= 1;
+    if t.opens[j].refs == 0 { Closed::Last(t.opens[j].object) } else { Closed::Shared }
+}
+
+/// fork: process `q`, which is new, gets the descriptors that `p` has.
+#[total]
+pub fn copy(t: &mut Table, p: usize, q: usize)
+    requires {
+        ((life : List types.process-Life) × Tabled t.old life × get_elem? life p ≡ Some types.Alive × get_elem? life q ≢ Some types.Alive
+         × length life ≡ 64)
+        × p < 64 × q < 64
+    }
+    ensures table {
+        (life : List types.process-Life) → Tabled t.old life → get_elem? life q ≢ Some types.Alive → length life ≡ 64 →
+            Tabled t.new (set life q types.Alive)
+    }
+    ensures copied { Copied t.old t.new p q }
+{
+    let row = t.slots[p];
+    let mut fd: usize = 0;
+    while fd < DESCRIPTORS {
+        if let Some(j) = row[fd] {
+            point(t, q, fd, j);
+        }
+        fd += 1;
+    }
+}
+
+/// boot and spawn: process `q`, which is new, gets standard input and, twice, standard output.
+#[total]
+pub fn standard(t: &mut Table, q: usize)
+    requires { ((life : List types.process-Life) × Tabled t.old life × get_elem? life q ≢ Some types.Alive × length life ≡ 64) × q < 64 }
+    ensures table {
+        (life : List types.process-Life) → Tabled t.old life → get_elem? life q ≢ Some types.Alive → length life ≡ 64 →
+            Tabled t.new (set life q types.Alive)
+    }
+    ensures standard { Standard t.old t.new q }
+{
+    point(t, q, 0, STDIN);
+    point(t, q, 1, STDOUT);
+    point(t, q, 2, STDOUT);
+}
+
+/// exit: process `p` closes every descriptor that it has.
+#[total]
+pub fn vacate(t: &mut Table, p: usize)
+    requires { ((life : List types.process-Life) × Tabled t.old life) × p < 64 }
+    ensures table { (life : List types.process-Life) → Tabled t.old life → Tabled t.new life }
+    ensures vacated { Vacated t.old t.new p }
+{
+    let mut fd: usize = 0;
+    while fd < DESCRIPTORS {
+        close(t, p, fd);
+        fd += 1;
+    }
+}

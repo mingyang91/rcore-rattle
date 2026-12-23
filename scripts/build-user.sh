@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Build the ch5 user tests and their checker from the reference repositories, at pinned commits.
+# Build the ch5 user tests and their checker from the reference repositories, at pinned commits, and this
+# repository's own tests in user/.
 #
 # Usage: scripts/build-user.sh WORKDIR
 #
 # WORKDIR/user and WORKDIR/checker are clones of the two repositories; the script clones them if
 # they are missing and checks out the pinned commits. It then builds the tests offline, with the
 # crates and Cargo.lock that the checker ships, and leaves:
-#   WORKDIR/elf/NAME.elf   the ch2 to ch5 tests (what the checker's `make test CHAPTER=5` builds)
+#   WORKDIR/elf/NAME.elf   the ch2 to ch5 tests (what the checker's `make test CHAPTER=5` builds) and those in user/
 #   WORKDIR/check/         the checker's patterns, with ch5b.py and ch5.py the ones for this chapter
 # As the checker does, every "OK" and "passed" in the tests and patterns gets a random suffix, so
 # that a kernel cannot print them itself.
@@ -20,6 +21,7 @@ TOOLCHAIN=nightly-2024-05-02
 TARGET=riscv64gc-unknown-none-elf
 
 work=$(cd "${1:?WORKDIR}" && pwd)
+own=$(cd "$(dirname "$0")/../user" && pwd)
 
 checkout() { # <repository> <commit> <dir>
   [ -d "$3/.git" ] || git clone -q "$1" "$3"
@@ -44,9 +46,11 @@ suffix=$((RANDOM * 2 + RANDOM % 2))
 find "$build/src/bin" "$work/check" -type f \( -name '*.rs' -o -name '*.py' \) \
   -exec sed -i -e "s/OK/OK$suffix/g" -e "s/passed/passed$suffix/g" {} +
 
+cp "$own"/*.rs "$build/src/bin/"
+
 (cd "$build" && cargo "+$TOOLCHAIN" build --quiet --release --offline)
 
-for source in "$build"/src/bin/ch[2345]*.rs; do
+for source in "$build"/src/bin/ch[2345]*.rs "$own"/*.rs; do
   name=$(basename "$source" .rs)
   cp "$build/target/$TARGET/release/$name" "$work/elf/$name.elf"
 done

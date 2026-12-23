@@ -8,6 +8,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
 - `kernel/`: the ch5 kernel as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
+- `user/`: user programs of our own that the shell runs beside the reference tests.
 - `mutants/`: changes that must fail verification (`scripts/mutants.py`).
 - `.github/workflows/`: on every PR and on main, CI checks the proofs, erases and compiles the kernel,
   boots it on QEMU, compares its trampoline with the proved tables and counts the budget; on main it also runs every mutant.
@@ -18,3 +19,4 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/ch5-report.md`: processes, waitpid and stride scheduling.
 - `docs/rounds-report.md`: what follows from the contracts for any number of traps in a row.
 - `docs/io-report.md`: what `write` prints and `read` takes, and the shell.
+- `docs/descriptors-report.md`: the descriptor table, dup and close.

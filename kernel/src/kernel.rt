@@ -4,6 +4,7 @@
 #![dialect(Rust)]
 
 use crate::config::{CLOCK_FREQ, MEMORY_END, PAGE_SIZE, TICKS_PER_SEC};
+use crate::files::{self, Store, Table};
 use crate::frame::Frames;
 use crate::hal::{Hal, Machine};
 use crate::loader::{self, Image};
@@ -30,6 +31,7 @@ ghost { from native.List use get_elem?, set };
 ghost { from Rattle.kernel.specs.Console use Reading, Shows };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later, Quiet, Waits };
 ghost { from Rattle.kernel.specs.Process use Unused };
+ghost { from Rattle.kernel.specs.Files use At, Filing, Follows, Reads, Standard, Tabled, Vacated, Writes };
 
 /// A task's memory.
 #[derive(Clone, Copy)]
@@ -50,6 +52,7 @@ pub struct Kernel {
     pub request: Request,
     pub tasks: [Task; 64],
     pub frames: Frames,
+    pub store: Store,
     pub kernel_root: u64,
     pub machine: Machine,
 }
@@ -71,6 +74,7 @@ impl Kernel {
         request: Request::Nothing,
         tasks: [NO_TASK; 64],
         frames: Frames::EMPTY,
+        store: Store { table: Table::EMPTY },
         kernel_root: 0,
         machine: Machine {
             stext: 0,
@@ -130,8 +134,11 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     requires {
         specs.Idle k.old.sched × ((i : ℕ) → Live k.old.sched.live i → ⊥) × H-Hal.lent h.old ≡ None × UserMode m.user_sstatus
         × Unused k.old.family × ((i : ℕ) → i < 64 → get_elem? k.old.sched.status i ≡ Some types.Exited) × k.old.request ≡ types.Nothing
+        × Tabled k.old.store.table k.old.family.life × ((p fd j : ℕ) → At k.old.store.table p fd j → ⊥)
     }
     ensures { Resumable k.new.sched result }
+    ensures store { Tabled k.new.store.table k.new.family.life }
+    ensures files { Standard k.old.store.table k.new.store.table 0 }
     ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.machine ≡ m }
     ensures entry { Initial (H-Hal.mem h.new) k.new × Entry (H-Hal.mem h.new) k.new }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing × Planted k.old.family k.new.family }
@@ -164,6 +171,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     if !load_task(k, h, 0, data, m.user_sstatus) {
         panic!("cannot load the initial process");
     }
+    files::standard(&mut k.store.table, 0);
     process::plant(&mut k.family);
     arm_timer(h);
     sched::start(&mut k.sched)
@@ -181,7 +189,7 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: 
     ensures breaks { Breaks k.old.sched.live k.old.tasks → Breaks k.new.sched.live k.new.tasks }
     ensures sched {
         (result ≡ true → Admitted k.old.sched k.new.sched i) × (result ≡ false → k.new.sched ≡ k.old.sched)
-        × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
+        × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request × k.new.store ≡ k.old.store
     }
     ensures isolated {
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.kernel_root ≡ k.old.kernel_root
@@ -252,6 +260,7 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> boo
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.sched ≡ k.old.sched
         × k.new.kernel_root ≡ k.old.kernel_root × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
         × k.new.machine ≡ k.old.machine × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
+        × k.new.store ≡ k.old.store
     }
     ensures entry { Entry (H-Hal.mem h.new) k.new }
     ensures others {
@@ -305,16 +314,26 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     requires {
         AtTrap k.old.sched × Inv (H-Hal.mem h.old) k.old × LentCurrent (H-Hal.lent h.old) k.old × Entry (H-Hal.mem h.old) k.old
         × Procs k.old × k.old.request ≡ types.Nothing × NoLeak (H-Hal.mem h.old) k.old
-        × Breaks k.old.sched.live k.old.tasks
+        × Breaks k.old.sched.live k.old.tasks × Tabled k.old.store.table k.old.family.life
     }
     ensures { Handled k.old.sched k.new.sched result }
+    ensures store { Tabled k.new.store.table k.new.family.life }
+    ensures files {
+        (cause ≡ types.Timer → k.new.store ≡ k.old.store)
+        × (cause ≢ types.Timer → cause ≢ types.UserEcall → Vacated k.old.store.table k.new.store.table k.old.sched.current)
+        × (cause ≡ types.UserEcall → (id a0 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
+             → get_elem? ctx.new.x 10 ≡ Some r →
+             (id ≡ 93 → Vacated k.old.store.table k.new.store.table k.old.sched.current)
+             × Filing k.old.store.table k.new.store.table k.old.sched.current id a0 r)
+    }
     ensures dev {
         (cause ≡ types.Timer → H-Hal.dev h.new ≡ specs.console.due (H-Hal.dev h.old) (H-Hal.clock h.old + 100000))
         × (cause ≢ types.Timer → cause ≢ types.UserEcall → specs.console.Logs (H-Hal.dev h.old) (H-Hal.dev h.new))
         × (cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
              (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
              → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
-             Shows (H-Hal.mem h.old) t.root (H-Hal.dev h.old) (H-Hal.dev h.new) id a0 a1 a2 ctx.new.x)
+             Shows (Writes k.old.store.table k.old.sched.current a0 types.Stdout) (H-Hal.mem h.old) t.root (H-Hal.dev h.old) (H-Hal.dev h.new)
+                 id a1 a2 ctx.new.x)
     }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures still {
@@ -379,8 +398,8 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
         (a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some 63 → get_elem? ctx.old.x 10 ≡ Some a0
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
-            Reading (Effect k.old.sched k.new.sched) (H-Hal.mem h.old) (H-Hal.mem h.new) t.root (H-Hal.dev h.old) (H-Hal.dev h.new)
-                a0 a1 a2 ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
+            Reading (Effect k.old.sched k.new.sched) (Reads k.old.store.table k.old.sched.current a0 types.Stdin)
+                (H-Hal.mem h.old) (H-Hal.mem h.new) t.root (H-Hal.dev h.old) (H-Hal.dev h.new) a1 a2 ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
     }
     ensures registers { cause ≢ types.UserEcall → ctx.new.x ≡ ctx.old.x }
     ensures answer {
@@ -392,7 +411,8 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
             × (Later id → ctx.new.x ≡ ctx.old.x)
             × (id ≢ 93 → id ≢ 124 → id ≢ 63 → (Later id → ⊥) →
                  (r : ℕ) × (ctx.new.x ≡ set ctx.old.x 10 r)
-                 × Answer (H-Hal.mem h.old) k.old.frames (H-Hal.mem h.new) (H-Hal.clock h.old) pid t t' id a0 a1 a2 r)
+                 × Answer (Writes k.old.store.table k.old.sched.current a0 types.Stdout) (H-Hal.mem h.old) k.old.frames (H-Hal.mem h.new)
+                     (H-Hal.clock h.old) pid t t' id a0 a1 a2 r)
     }
     ensures entry {
         (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
@@ -410,7 +430,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     let code = exit_code(cause, ctx.x[10]);
     let outcome = match cause {
         Cause::UserEcall => {
-            syscall::dispatch(h, &mut k.frames, &mut k.tasks[current], &mut k.family, current, &mut k.request, ctx)
+            syscall::dispatch(h, &mut k.frames, &mut k.tasks[current], &mut k.family, &mut k.store.table, current, &mut k.request, ctx)
         }
         Cause::Timer => {
             arm_timer(h);
@@ -436,6 +456,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         }
     };
     if let Outcome::Exit = outcome {
+        files::vacate(&mut k.store.table, current);
         process::leave(&mut k.family, current, code);
     }
     sched::switch(&mut k.sched, outcome)
@@ -452,8 +473,11 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
         × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old × Swept k.old.sched × Procs k.old
         × (k.old.request ≢ types.Nothing → AtTrap k.old.sched) × NoLeak (H-Hal.mem h.old) k.old
         × Breaks k.old.sched.live k.old.tasks × specs.stride.Paced k.old.sched
+        × Tabled k.old.store.table k.old.family.life
     }
     ensures { Resumable k.new.sched next }
+    ensures store { Tabled k.new.store.table k.new.family.life }
+    ensures files { Follows k.old.request k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures memory {
         k.old.request ≡ types.Nothing →
@@ -507,7 +531,7 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures idle { k.old.sched.reaping ≡ None → k.new ≡ k.old }
     ensures rest {
         Reaped k.old.sched k.new.sched × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
-        × k.new.kernel_root ≡ k.old.kernel_root × k.new.machine ≡ k.old.machine
+        × k.new.kernel_root ≡ k.old.kernel_root × k.new.machine ≡ k.old.machine × k.new.store ≡ k.old.store
     }
     ensures dev {
         (k.old.sched.reaping ≢ Some 0 → H-Hal.dev h.new ≡ H-Hal.dev h.old)
@@ -529,7 +553,9 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
     ensures done {
         request ≢ types.Nothing → Performed H-Hal.apps request (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result
     }
-    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
+    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing × Tabled k.old.store.table k.old.family.life }
+    ensures store { Tabled k.new.store.table k.new.family.life }
+    ensures files { Follows request k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
@@ -569,7 +595,9 @@ fn named<H: Hal>(k: &Kernel, h: &mut H) -> Option<&'static [u8]>
 fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done { Performed H-Hal.apps types.Fork (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
-    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
+    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing × Tabled k.old.store.table k.old.family.life }
+    ensures store { Tabled k.new.store.table k.new.family.life }
+    ensures files { Follows types.Fork k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
@@ -588,6 +616,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     h.write_u64(trap_frame * PAGE_SIZE + 80, 0);
     k.tasks[i] = Task { root, trap_frame, heap_bottom: parent.heap_bottom, brk: parent.brk };
     sched::admit(&mut k.sched, i);
+    files::copy(&mut k.store.table, me, i);
     process::add(&mut k.family, me, i)
 }
 
@@ -595,7 +624,9 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
 fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done { Performed H-Hal.apps types.Spawn (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
-    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
+    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing × Tabled k.old.store.table k.old.family.life }
+    ensures store { Tabled k.new.store.table k.new.family.life }
+    ensures files { Follows types.Spawn k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
@@ -614,6 +645,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     if !load_task(k, h, i, data, sstatus) {
         return FAIL;
     }
+    files::standard(&mut k.store.table, i);
     process::add(&mut k.family, me, i)
 }
 
@@ -622,7 +654,9 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
 fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done { Performed H-Hal.apps types.Exec (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
-    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
+    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing × Tabled k.old.store.table k.old.family.life }
+    ensures store { Tabled k.new.store.table k.new.family.life }
+    ensures files { Follows types.Exec k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root

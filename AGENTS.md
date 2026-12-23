@@ -10,9 +10,9 @@
 
 `.rt`（Rattle 的 Rust 方言加合约）是唯一源码。`kernel/` 是整个内核的 Rattle crate。`tools/rt2rs` 擦除合约和 ghost，生成部署用的 `.rs`；生成物放在 `target/gen`，不提交、不手改。跳板的汇编也是生成物：`tools/trampoline-asm` 由 `kernel/src/trampoline.rt` 的指令表打印，`scripts/check-trampoline.py` 把最终映像与表逐条核对。只有平台垫片 `os/src`（其余汇编、链接脚本、SBI 与 CSR 胶水、HAL 的实现、陷入路径）手写，它们属于 `TRUST.md` 的第四条，登记在那里的胶水登记表中，改动后交给独立审阅。
 
-内核模块分两种方言。`fmt`、`sched`、`process`、`frame`、`page_table`、`space` 用普通 Rattle，溢出和越界都是证明目标；其余模块在文件开头写 `#![dialect(Rust)]`，溢出和越界在运行时 panic，内存安全自动证明，它们同样可以带合约（`elf`、`loader`、`syscall`、`kernel` 都带）。生成的代码因此用 `-C overflow-checks=on` 编译。
+内核模块分两种方言。`fmt`、`sched`、`process`、`files`、`frame`、`page_table`、`space` 用普通 Rattle，溢出和越界都是证明目标；其余模块在文件开头写 `#![dialect(Rust)]`，溢出和越界在运行时 panic，内存安全自动证明，它们同样可以带合约（`elf`、`loader`、`syscall`、`kernel` 都带）。生成的代码因此用 `-C overflow-checks=on` 编译。
 
-规格只有一份：合约用到的 AnTT 定义写在 `kernel/specs/` 里（分页、帧分配器和 HAL 的内存模型在 `Paging.antt`，地址空间和用户内存的内容在 `Space.antt`，两个空间之间的复制在 `Copy.antt`，空闲帧和已映射页的计数在 `Count.antt`，`fork`、`exec`、`spawn` 的结果和失败原因在 `Perform.antt`，分配器的账目在 `Account.antt`，调度在 `Stride.antt`，进程树在 `Process.antt`，各任务之间的隔离不变式在 `Isolation.antt`，系统调用的返回值在 `Syscall.antt`，定时器和控制台在 `Console.antt`，ELF 的字段在 `Elf.antt`，跳板用到的 CPU 模型在 `Cpu.antt`，跳板的定理在 `Trampoline.antt`，模型能识别的错误在 `Mistakes.antt`），引理也陈述在这同一组定义上。不另建可能与代码漂移的独立模型。页表的每一步是一次写入，它的引理在 `Paging.antt` 里，`proofs/Lib.antt` 只把引理套到代码上。跨多次陷入的定理在 `proofs/Rounds.antt`，它引用生成的合约，而 `specs/` 在合约之前检查，所以只能放在 `proofs/`。
+规格只有一份：合约用到的 AnTT 定义写在 `kernel/specs/` 里（分页、帧分配器和 HAL 的内存模型在 `Paging.antt`，地址空间和用户内存的内容在 `Space.antt`，两个空间之间的复制在 `Copy.antt`，空闲帧和已映射页的计数在 `Count.antt`，`fork`、`exec`、`spawn` 的结果和失败原因在 `Perform.antt`，分配器的账目在 `Account.antt`，调度在 `Stride.antt`，进程树在 `Process.antt`，各任务之间的隔离不变式在 `Isolation.antt`，系统调用的返回值在 `Syscall.antt`，定时器和控制台在 `Console.antt`，描述符表和它的系统调用在 `Files.antt`，ELF 的字段在 `Elf.antt`，跳板用到的 CPU 模型在 `Cpu.antt`，跳板的定理在 `Trampoline.antt`，模型能识别的错误在 `Mistakes.antt`），引理也陈述在这同一组定义上。不另建可能与代码漂移的独立模型。页表的每一步是一次写入，它的引理在 `Paging.antt` 里，`proofs/Lib.antt` 只把引理套到代码上。跨多次陷入的定理在 `proofs/Rounds.antt`，它引用生成的合约，而 `specs/` 在合约之前检查，所以只能放在 `proofs/`。
 
 ## 可信边界
 
@@ -31,6 +31,6 @@
 3. 把 `third_party/rattle` 链到 `DIR/upstream/rattle`，在 `user.bazelrc` 里写本机的 `--repository_cache`、`--repo_env=CC=...` 和并行度（这两个路径都在 `.gitignore` 里）。
 4. `bazel build //kernel` 验证内核，构建通过即证明通过；`.bazelrc` 固定了 `--define checked=take`，它只采信 Rattle 自己的逻辑和标准库的证明，内核的证明每次都检查。CI 的 `proof` 工作流在每个 PR 和 main 上做同样的事。`python3 -I scripts/mutants.py` 先做同样的证明，再套用 `mutants/*.tsv` 里的每个反例，每个都必须验证失败，并且失败的目标里要有这一行写明的那个，少一条就不通过。反例各用一份预热好的 AnTT 缓存的副本，正式证明不用这份缓存；`--cold` 让每个反例从空缓存开始，换工具链时跑一遍，与平时的结果（`target/mutants.tsv`）对照；每次运行都先删掉这个文件，所以运行之前要把平时的结果另存一份。CI 的 `mutants` 工作流在 main 的 push 和手动触发时跑全表：只改根目录的 `.md` 或 `docs/` 的 push 不跑，新的运行会取消同一分支上还没跑完的旧运行。它不在 PR 上跑，所以改动合约、证明或反例的 PR 要自己先跑一遍。
 5. `scripts/rt2rs-check.sh` 擦除、做往返检查并把内核 crate 编到 `riscv64gc-unknown-none-elf`。
-6. `scripts/run-qemu.sh WORKDIR` 按固定提交号取参考测例和检查器、离线构建测例（需要 `nightly-2024-05-02` 和 riscv 目标）、构建内核映像，在系统的 `qemu-system-riscv64 -machine virt -bios default` 上启动，再核对串口输出。检查器的 ch5b 和 ch5 用不同的初始进程，所以构建并启动两次，各用对应的模式。在这之前它用真正的初始进程启动一次，由 `scripts/shell.py` 向 shell 输入命令并核对输出。CI 的 `qemu` 工作流做同样的事。
+6. `scripts/run-qemu.sh WORKDIR` 按固定提交号取参考测例和检查器、离线构建测例（需要 `nightly-2024-05-02` 和 riscv 目标）、构建内核映像，在系统的 `qemu-system-riscv64 -machine virt -bios default` 上启动，再核对串口输出。检查器的 ch5b 和 ch5 用不同的初始进程，所以构建并启动两次，各用对应的模式。在这之前它用真正的初始进程启动一次，由 `scripts/shell.py` 向 shell 输入命令并核对输出，其中有本仓库自编的测例（`user/`）。CI 的 `qemu` 工作流做同样的事。
 
 仓库将来公开：不放密钥、本机绝对路径、主机名或 IP、账号信息，也不提交社区构建的二进制。
