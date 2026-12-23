@@ -118,17 +118,21 @@ class Checker:
     def warm(self) -> pathlib.Path:
         """Fills a cache with the kernel's own check.
 
-        AnTT keeps a module's records by declaration only once it checks the module again (`keeps_records` in
-        upstream's compiler/antt-facade/src/check.rs). A comment at the end of each file has it do so and
-        changes no declaration. The last pass is over the real files again.
+        AnTT keeps a module's records by declaration only if it finds a file of an earlier check of that module, "even
+        one that does not parse" (`artifact_found` in upstream's antt/crates/antt-elab/src/session/graph.rs). So each
+        module of proofs/ and specs/ gets an empty one, which holds no result and which AnTT writes anew. Should a new
+        toolchain name the files otherwise or ignore an empty one, a mutant would recheck more and take longer.
         """
         folder = self.lay(self.work / "warm")
-        for comment in ("", "\n-- again\n", ""):
-            for path in self.kernel.rglob("*.antt"):
-                (folder / path.relative_to(self.work)).write_text(path.read_text() + comment)
-            code, log = self.trial(folder, CORES)
-            if code != 0:
-                raise SystemExit(f"the kernel itself fails:\n{log}")
+        cache = folder / "state/theorem.cache"
+        cache.mkdir(parents=True)
+        for source, library in ("specs", "specs"), ("proofs", "crate-proofs"):
+            for path in (self.kernel / source).glob("*.antt"):
+                module = {"Lib": library, "Invariants": "crate-invariants"}.get(path.stem, f"{library}.{path.stem}")
+                (cache / f"Rattle-kernel-{module}.oantt").touch()
+        code, log = self.trial(folder, CORES)
+        if code != 0:
+            raise SystemExit(f"the kernel itself fails:\n{log}")
         for path in (folder / "state").rglob("*"):
             if path.is_file():
                 path.chmod(0o444)
