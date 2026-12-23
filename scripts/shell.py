@@ -34,6 +34,10 @@ STEPS = [
     (b"ch6b_cat\n", [NUMBERS, b"exited with code 0"]),
     # tests/files.rs: what openat, read, dup, fork and close do to files of the disk.
     (b"files\n", [b"the files are as they should be", b"exited with code 0"]),
+    # The reference tests of openat and write; the second writes over filea.
+    (b"ch6_file0\n", [b"Test file0 OK", b"exited with code 0"]),
+    (b"ch6b_filetest_simple\n", [b"file_test passed", b"exited with code 0"]),
+    (b"ch6b_cat\n", [b"Hello, world!", b"exited with code 0"]),
     # Typed at once, so most of it comes while the programs run. None of it may be lost.
     (b"ch3_sleep\n" + b"ch2b_hello_world\n" * 12, [b"exited with code 0"] + [HELLO, b"exited with code 0"] * 12),
 ]

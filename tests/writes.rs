@@ -1,0 +1,210 @@
+//! What openat, write and read do to files of the disk that are made, written, written over and emptied, and what they do when
+//! the disk is full. `scripts/run-qemu.sh` boots it twice on one disk. The first run ends with the disk full. The
+//! second finds the file that says so, and checks that everything is as the first left it. It exits with 0 if all is as it should
+//! be; a check that fails ends it with the number of its line.
+#![no_std]
+#![no_main]
+
+#[macro_use]
+extern crate user_lib;
+
+use user_lib::{close, dup, exit, open, read, write, OpenFlags};
+
+fn check(line: u32, holds: bool) {
+    if !holds {
+        println!("line {} does not hold", line);
+        exit(line as i32);
+    }
+}
+
+macro_rules! check {
+    ($holds:expr) => {
+        check(line!(), $holds)
+    };
+}
+
+const PIECE: usize = 30_000;
+static mut BUFFER: [u8; PIECE] = [0; PIECE];
+
+/// Byte `i` of a file that is made of the seed `seed`. No block is like another.
+fn byte(seed: usize, i: usize) -> u8 {
+    (i / 512 * 7 + i * 3 + seed) as u8
+}
+
+/// Writes bytes `from` to `to` of such a file, and returns how many went in.
+fn put(fd: usize, seed: usize, from: usize, to: usize) -> usize {
+    // SAFETY: the program has one thread, and no other borrow of BUFFER lives.
+    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(BUFFER) };
+    let mut at = from;
+    while at < to {
+        let n = PIECE.min(to - at);
+        for (i, b) in buffer[..n].iter_mut().enumerate() {
+            *b = byte(seed, at + i);
+        }
+        let done = write(fd, &buffer[..n]);
+        if done < 0 {
+            break;
+        }
+        at += done as usize;
+        if done as usize != n {
+            break;
+        }
+    }
+    at - from
+}
+
+/// Whether the rest of `fd` is bytes `from` to `to` of such a file.
+fn has(fd: usize, seed: usize, from: usize, to: usize) -> bool {
+    // SAFETY: as in `put`.
+    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(BUFFER) };
+    let mut at = from;
+    loop {
+        let n = read(fd, buffer);
+        if n <= 0 {
+            return n == 0 && at == to;
+        }
+        if !buffer[..n as usize].iter().enumerate().all(|(i, b)| *b == byte(seed, at + i)) {
+            return false;
+        }
+        at += n as usize;
+    }
+}
+
+fn opened(path: &str, flags: OpenFlags) -> usize {
+    let fd = open(path, flags);
+    check!(fd >= 3);
+    fd as usize
+}
+
+/// More than the 156 blocks that an inode and its first list have, and not a whole number of blocks.
+const LARGE: usize = 150_001;
+const NEW: OpenFlags = OpenFlags::from_bits_truncate(1 << 9 | 1);
+
+/// The small calls: what is allowed, and where the bytes go.
+fn small() {
+    // No such flags, and names that no file can have.
+    // SAFETY: the bits only go to the kernel, which is to refuse them.
+    check!(open("a\0", unsafe { OpenFlags::from_bits_unchecked(1 << 9 | 4) }) == -1);
+    check!(open("a\0", unsafe { OpenFlags::from_bits_unchecked(1 << 11 | 1 << 9) }) == -1);
+    check!(open("a\0", OpenFlags::CREATE | OpenFlags::WRONLY | OpenFlags::RDWR) == -1);
+    check!(open("\0", NEW) == -1);
+    check!(open("a name of twenty-eight bytes\0", NEW) == -1);
+    check!(open("a\0", OpenFlags::TRUNC | OpenFlags::WRONLY) == -1);
+    check!(open("a\0", OpenFlags::RDONLY) == -1);
+    let long = opened("a name of twenty-seven byte\0", NEW);
+    check!(write(long, b"27") == 2);
+    check!(close(long) == 0);
+
+    // CREATE alone makes a file that can only be read, and one for writing only cannot be read.
+    let mut bytes = [0u8; 2000];
+    let fd = opened("a\0", OpenFlags::CREATE);
+    check!(write(fd, b"x") == -1);
+    check!(read(fd, &mut bytes) == 0);
+    check!(close(fd) == 0);
+    let fd = opened("a\0", OpenFlags::WRONLY);
+    check!(write(fd, b"hello, world") == 12);
+    check!(read(fd, &mut bytes) == -1);
+    // What dup made writes on from the same place, and a place opened anew starts over and shortens nothing.
+    let other = dup(fd) as usize;
+    check!(write(other, b", again") == 7);
+    check!(close(other) == 0);
+    check!(write(fd, b"") == 0);
+    // A buffer that is not the program's: nothing is written, and the place stays.
+    // SAFETY: no Rust code reads through the slice; the kernel, which gets its address, refuses it.
+    check!(write(fd, unsafe { core::slice::from_raw_parts(0x7000_0000 as *const u8, 6) }) == -1);
+    check!(write(fd, b".") == 1);
+    check!(close(fd) == 0);
+    let fd = opened("a\0", OpenFlags::RDWR);
+    check!(write(fd, b"HELLO") == 5);
+    check!(read(fd, &mut bytes) == 15 && &bytes[..15] == b", world, again.");
+    check!(close(fd) == 0);
+    let fd = opened("a\0", OpenFlags::RDONLY);
+    check!(read(fd, &mut bytes) == 20 && &bytes[..20] == b"HELLO, world, again.");
+    check!(close(fd) == 0);
+
+    // A file that is emptied while another descriptor is far into it: there are zeros up to that descriptor's place.
+    let far = opened("a\0", OpenFlags::WRONLY);
+    check!(put(far, 1, 0, 1500) == 1500);
+    let fd = opened("a\0", OpenFlags::TRUNC | OpenFlags::RDWR);
+    check!(read(fd, &mut bytes) == 0);
+    check!(write(far, b"end") == 3);
+    check!(read(fd, &mut bytes) == 1503);
+    check!(bytes[..1500].iter().all(|b| *b == 0) && &bytes[1500..1503] == b"end");
+    check!(close(fd) == 0);
+    check!(close(far) == 0);
+}
+
+/// Two files that grow by turns, so that their blocks lie mixed on the disk. The sizes leave parts of blocks.
+fn large() {
+    let (one, two) = (opened("one\0", NEW), opened("two\0", NEW));
+    let step = 7_001;
+    let mut at = 0;
+    while at < LARGE {
+        let to = LARGE.min(at + step);
+        check!(put(one, 1, at, to) == to - at);
+        check!(put(two, 2, at, to) == to - at);
+        at = to;
+    }
+    check!(close(one) == 0);
+    check!(close(two) == 0);
+}
+
+/// Writes until there is no block left, and returns how long the file got.
+fn fill() -> usize {
+    let fd = opened("full\0", NEW);
+    let size = put(fd, 3, 0, usize::MAX);
+    check!(size > LARGE && size % 512 == 0);
+    check!(write(fd, b"x") == -1);
+    check!(close(fd) == 0);
+    size
+}
+
+/// The file `full` has `size` bytes, and no more go in; but what it has can be written over.
+fn stays_full(size: usize) {
+    let fd = opened("full\0", OpenFlags::RDWR);
+    check!(put(fd, 3, 0, 600) == 600);
+    check!(has(fd, 3, 600, size));
+    check!(write(fd, b"x") == -1);
+    check!(close(fd) == 0);
+    for (path, seed) in [("one\0", 1), ("two\0", 2)] {
+        let fd = opened(path, OpenFlags::RDONLY);
+        check!(has(fd, seed, 0, LARGE));
+        check!(close(fd) == 0);
+    }
+}
+
+#[no_mangle]
+pub fn main() -> i32 {
+    let mut size = [0u8; 8];
+    let kept = open("size\0", OpenFlags::RDONLY);
+    if kept >= 0 {
+        check!(read(kept as usize, &mut size) == 8);
+        check!(close(kept as usize) == 0);
+        stays_full(usize::from_le_bytes(size));
+        println!("the disk kept every file");
+        return 0;
+    }
+    small();
+    large();
+    // This block is taken before the disk is full.
+    let fd = opened("size\0", NEW);
+    check!(write(fd, &size) == 8);
+    let first = fill();
+    stays_full(first);
+    // Emptying a file gives all its blocks back, and the next one that grows gets them, with the lists.
+    check!(close(opened("one\0", OpenFlags::TRUNC | OpenFlags::WRONLY)) == 0);
+    let more = opened("more\0", NEW);
+    let got = put(more, 4, 0, usize::MAX);
+    check!(got >= LARGE && got < LARGE + 512);
+    check!(close(opened("more\0", OpenFlags::TRUNC | OpenFlags::WRONLY)) == 0);
+    let one = opened("one\0", OpenFlags::WRONLY);
+    check!(put(one, 1, 0, LARGE) == LARGE);
+    check!(close(one) == 0);
+    stays_full(first);
+    check!(close(fd) == 0);
+    let fd = opened("size\0", OpenFlags::WRONLY);
+    check!(write(fd, &first.to_le_bytes()) == 8);
+    check!(close(fd) == 0);
+    println!("the files are written as they should be; the last one got {} bytes", first);
+    0
+}

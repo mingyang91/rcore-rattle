@@ -1,4 +1,4 @@
-//! What openat, read and close do with files of the disk, what dup and fork do with the place a file is read at, and what the
+//! What openat, read and close do with files of the disk that are only read, what dup and fork do with the place a file is read at, and what the
 //! kernel refuses. The disk has `filea`: the numbers [0000] to [0199], 1200 bytes. `scripts/shell.py` starts it. It says that
 //! all was as it should be and exits with 0; a check that fails ends it with the number of its line.
 #![no_std]
@@ -41,13 +41,8 @@ fn next(fd: usize, n: usize) -> bool {
 
 #[no_mangle]
 pub fn main() -> i32 {
-    // Only a file that is there opens, and only for reading.
+    // Only a file that is there opens.
     check!(open("no_such_file\0", OpenFlags::RDONLY) == -1);
-    check!(open("filea\0", OpenFlags::WRONLY) == -1);
-    check!(open("filea\0", OpenFlags::RDWR) == -1);
-    check!(open("filea\0", OpenFlags::TRUNC) == -1);
-    check!(open("new\0", OpenFlags::CREATE | OpenFlags::WRONLY) == -1);
-    check!(open("new\0", OpenFlags::RDONLY) == -1);
     // A file that is no program is not run.
     check!(spawn("filea\0") == -1);
     check!(exec("filea\0", &[core::ptr::null()]) == -1);
