@@ -1,17 +1,18 @@
 //! What the kernel keeps for files, and what its calls do with the files on the disk. The fs crate reads the disk through
-//! `blocks::Device`, which borrows the driver and the platform for one call. Nothing here writes to the disk.
+//! `blocks::Device`, which borrows the driver and the platform for one call.
 
 use crate::blocks::{self, Device};
 use crate::disk::Driver;
 use crate::files::{self, Object, Table};
 use crate::hal::Hal;
-use crate::page_table::PERM_W;
+use crate::page_table::{PERM_R, PERM_W};
 use crate::space;
 use fs::cache::Cache;
 use fs::check;
 use fs::device::Got;
 use fs::store;
 use fs::volume::Volume;
+use fs::write::{self, Named};
 
 ghost { from native.List use get_elem?, take };
 ghost { from Rattle.fs.types use Here, Refused };
@@ -20,7 +21,8 @@ ghost { from Rattle.kernel.types use files-Open as Entry, frame-Frames as Alloca
 ghost { from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal, on };
 ghost { from Rattle.kernel.specs.Perform use FileAt };
 ghost { from Rattle.kernel.specs.Space use Lent, Space, Step, UserChecked };
-ghost { from Rattle.kernel.specs.Store use Mounted, Opens, Placed, ReadsFile, Stored, Unmounted };
+ghost { from Rattle.fs.specs.Write use BadName, Cleared, Created, NoEntry, NoInode, Put, SameMarks, SameStore, Stretched };
+ghost { from Rattle.kernel.specs.Store use Mounted, Opens, Placed, ReadsFile, Stored, Unmounted, WritesFile, empties };
 
 /// The longest program: exec reads it whole before it lets go of the old one.
 pub const PROGRAM: usize = 1 << 17;
@@ -109,6 +111,68 @@ fn fetch<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k:
     store::read(&mut d, c, l, k, at, buffer)
 }
 
+/// Makes file `k` as long as `to`, or as long as the disk has room for, and returns its length.
+fn stretch<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, to: u32) -> u32
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k × k ≢ 0 }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures stretched { Stretched l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors k (max (size l.now (H-Hal.dev h.old).disk.sectors k) to) result }
+{
+    let mut d = Device { h, v };
+    write::stretch(&mut d, c, l, k, to)
+}
+
+/// Writes `data` to file `k` from `at` on, inside the file and inside one block.
+fn put<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, at: u32, data: &[u8])
+    requires {
+        Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k × k ≢ 0
+        × at + length data.now ≤ size l.now (H-Hal.dev h.old).disk.sectors k × at % 512 + length data.now ≤ 512
+    }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures put { Put l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors k at data.now }
+    ensures marks { SameMarks l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors }
+{
+    let mut d = Device { h, v };
+    write::write(&mut d, c, l, k, at, data);
+}
+
+/// Takes every byte from file `k`.
+fn clear<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32)
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k × k ≢ 0 }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures cleared { Cleared l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors k }
+{
+    let mut d = Device { h, v };
+    write::clear(&mut d, c, l, k);
+}
+
+/// Makes an empty file with this name, which no file has.
+fn create<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, name: &[u8]) -> Option<u32>
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Absent l.now (H-Hal.dev h.old).disk.sectors name.now }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures some { (k : ℕ) → result ≡ Some k → Created l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors name.now k }
+    ensures none {
+        result ≡ None → (BadName name.now ⊎ (NoInode l.now (H-Hal.dev h.old).disk.sectors ⊎ NoEntry l.now (H-Hal.dev h.old).disk.sectors)) × SameStore l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors
+    }
+{
+    let mut d = Device { h, v };
+    match write::create(&mut d, c, l, name) {
+        Named::Done(k) => Some(k),
+        _ => None,
+    }
+}
+
 /// Reads the whole program `name` to the start of `s.program`, and returns its length, or None if there is no such file, it is
 /// longer than that, or the disk refuses a block of it.
 pub fn load<H: Hal + Drop>(s: &mut Store, h: &mut H, name: &[u8]) -> Option<usize>
@@ -151,7 +215,15 @@ pub fn load<H: Hal + Drop>(s: &mut Store, h: &mut H, name: &[u8]) -> Option<usiz
     Some(done)
 }
 
-/// openat: a descriptor of process `p`, for reading, for the file whose name stands at user address `va`. No flag is allowed yet.
+/// The flags of openat. Without the first two, the file is only read; the first makes it for writing only.
+const WRITE_ONLY: u32 = 1;
+const READ_WRITE: u32 = 2;
+const CREATE: u32 = 1 << 9;
+const TRUNCATE: u32 = 1 << 10;
+
+/// openat: a descriptor of process `p` for the file whose name stands at user address `va`. CREATE makes the file if there is none,
+/// and both CREATE and TRUNCATE empty one that there is. It makes sure first that the table has room, so that a call that fails
+/// changes nothing.
 pub fn open<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u64, flags: u32) -> Option<usize>
     requires {
         ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old) × get_elem? life p ≡ Some types.Alive) × p < 64
@@ -161,20 +233,38 @@ pub fn open<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u6
         ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → get_elem? life p ≡ Some types.Alive → Stored s.new life (H-Hal.dev h.new))
         × s.new.volume ≡ s.old.volume
     }
-    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+        × (empties flags ≡ false → (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors)
+    }
     ensures opens {
         Opens s.old.volume (H-Hal.mem h.old) root s.old.table s.new.table (H-Hal.dev h.old) (H-Hal.dev h.new) p va flags result
     }
 {
-    if flags != 0 {
+    let mode = flags % 4;
+    if mode == WRITE_ONLY + READ_WRITE || flags / 4 % 128 != 0 || flags >= 2 * TRUNCATE {
         return None;
     }
     let mut name = [0u8; 64];
     let length = space::read_name(h, root, va, &mut name)?;
-    let Got::Here(Some(k)) = find(&mut s.driver, &mut s.cache, &s.volume, h, &name[..length]) else {
-        return None;
+    let (fd, j) = files::room(&s.table, p)?;
+    let k = match find(&mut s.driver, &mut s.cache, &s.volume, h, &name[..length]) {
+        Got::Here(Some(k)) => {
+            if flags >= CREATE {
+                clear(&mut s.driver, &mut s.cache, &s.volume, h, k);
+            }
+            k
+        }
+        Got::Here(None) => {
+            if flags / CREATE % 2 == 0 {
+                return None;
+            }
+            create(&mut s.driver, &mut s.cache, &s.volume, h, &name[..length])?
+        }
+        Got::Refused(_) => return None,
     };
-    files::open(&mut s.table, p, Object::File(k), true, false)
+    files::open(&mut s.table, p, fd, j, Object::File(k), flags % 2 == 0, mode >= WRITE_ONLY);
+    Some(fd)
 }
 
 /// Reads bytes of file `k` from `at` on to user address `va`, and returns how many: up to the end of a block or of the file, but
@@ -247,4 +337,51 @@ pub fn read<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u64
     }
     s.table.opens[j].offset = start + done as u32;
     Some(done)
+}
+
+/// write, of `len` bytes from user address `va`, to file `k`, which the open object `j` is: None if it fails. It makes sure first
+/// that user mode may read all of the buffer. The file gets as long as it has to be before anything goes in, so what ends the
+/// call early is that there is no room.
+pub fn write<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u64, va: u64, len: u64) -> Option<u64>
+    requires {
+        ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old))
+        × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+        × ((e : Entry) × (get_elem? s.old.table.opens j ≡ Some e) × (1 ≤ e.refs) × (e.object ≡ types.File k))
+    }
+    ensures stored {
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume
+    }
+    ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures writes {
+        (e : Entry) → get_elem? s.old.table.opens j ≡ Some e →
+            WritesFile s.old.volume (H-Hal.mem h.old) root s.old.table s.new.table (H-Hal.dev h.old) (H-Hal.dev h.new) j e k va len result
+    }
+{
+    if !space::check_user(h, root, va, len, PERM_R) {
+        return None;
+    }
+    if len == 0 {
+        return Some(0);
+    }
+    let start = s.table.opens[j].offset;
+    let end = start as u64 + len;
+    let to = if end > write::LIMIT as u64 { write::LIMIT } else { end as u32 };
+    let size = stretch(&mut s.driver, &mut s.cache, &s.volume, h, k, to);
+    if size <= start {
+        return None;
+    }
+    let room = (size - start) as u64;
+    let n = if len < room { len } else { room };
+    let mut done: u64 = 0;
+    while done < n {
+        let at = start + done as u32;
+        let left = (BLOCK - at as usize % BLOCK) as u64;
+        let m = (if n - done < left { n - done } else { left }) as usize;
+        let mut bytes = [0u8; BLOCK];
+        space::read_user(h, root, va + done, &mut bytes, m);
+        put(&mut s.driver, &mut s.cache, &s.volume, h, k, at, &bytes[..m]);
+        done += m as u64;
+    }
+    s.table.opens[j].offset = start + n as u32;
+    Some(n)
 }

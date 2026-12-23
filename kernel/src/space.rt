@@ -18,10 +18,10 @@ ghost {
 ghost { from Rattle.kernel.specs.Isolation use Apart, Untouched };
 ghost { from Rattle.kernel.specs.Copy use PageCopy, NoUser, Twin };
 ghost { from Rattle.kernel.specs.Perform use UserString };
-ghost { from Rattle.kernel.specs.Console use Prints };
+ghost { from Rattle.kernel.specs.Console use Prints, user_byte };
 ghost { from Rattle.kernel.specs.Count use free, pages, Short };
 ghost { from Rattle.kernel.specs.Syscall use Past, InUse, Barred, MmapFails, MunmapFails };
-ghost { from native.List use take };
+ghost { from native.List use get_elem?, take };
 
 #[total]
 pub fn floor(va: u64) -> u64
@@ -253,6 +253,26 @@ pub fn write_user<H: Hal>(h: &mut H, root: u64, va: u64, bytes: &[u8]) -> bool
         i += 1;
     }
     true
+}
+
+/// Reads the first `n` bytes of `bytes` from user address `va` on, where user mode may read them all.
+pub fn read_user<H: Hal>(h: &mut H, root: u64, va: u64, bytes: &mut [u8; 512], n: usize)
+    requires {
+        root < 2 ^ 44 × LentOff (H-Hal.mem h.old) root (H-Hal.lent h.old) × LentHigh (H-Hal.mem h.old) root (H-Hal.lent h.old)
+        × n ≤ 512 × UserChecked (H-Hal.mem h.old) root va n 1
+    }
+    ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures read { (i : ℕ) → i < n → get_elem? bytes.new i ≡ Some (user_byte (H-Hal.mem h.old) root (va + i)) }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
+{
+    let mut i: usize = 0;
+    while i < n {
+        let Some(pa) = user_pa(h, root, va + i as u64, R) else {
+            return;
+        };
+        bytes[i] = h.read_u8(pa);
+        i += 1;
+    }
 }
 
 /// Reads the string at user address `va` up to its NUL into `name` and returns its length. It fails at a
