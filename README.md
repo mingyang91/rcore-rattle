@@ -8,8 +8,8 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
 - `kernel/`: the ch5 kernel as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
-- `sail/`: the trampoline on Sail's RISC-V model. `sail/step` proves that each step of the kernel's CPU model is a step of
-  Sail's, and `sail/whole` that the two tables run on Sail's model from end to end. The model and the theorems about it are
+- `sail/`: the trampoline on Sail's RISC-V model. `sail/step` proves that a step of the kernel's CPU model is a step of
+  Sail's, as far as the two tables use that model, and `sail/whole` that the two tables run on Sail's model from end to end. The model and the theorems about it are
   a translation from Lean, which the build fetches by its hash from `rcore-rattle-sail`.
 - `mutants/`: changes that must fail verification (`scripts/mutants.py`).
 - `.github/workflows/`: on every PR and on main, CI checks the proofs, erases and compiles the kernel,
