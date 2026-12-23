@@ -4,6 +4,9 @@
 use crate::trap::TrapContext;
 
 ghost { from native.List use get_elem? };
+ghost { from Rattle.kernel.specs.Paging use store };
+ghost { from Rattle.kernel.specs.Console use on };
+ghost { from Rattle.kernel.specs.Virtio use Ask, Busy, Filled, Filling, Held, Offered, Put, Got, Started, Torn, Word, lend, given_back };
 
 /// The addresses the linker gives and the values the glue reads at boot.
 #[derive(Clone, Copy)]
@@ -38,8 +41,8 @@ pub trait Hal {
     ghost lent: { Self → Option ℕ };
     /// The value of the `time` CSR when the next method is called.
     ghost clock: { Self → ℕ };
-    /// The timer's deadline, and what was written to and read from the console. Only `set_timer` and the
-    /// three console methods change it. The contracts say what deadline is set, and not that an interrupt
+    /// The timer's deadline, what was written to and read from the console, and the disk. Only `set_timer`, the
+    /// three console methods and the methods from `disk_register` to `used_elem` change it. The contracts say what deadline is set, and not that an interrupt
     /// comes then: nothing relates one `clock` to the next.
     ghost dev: { Self → specs.console.Io };
 
@@ -93,6 +96,98 @@ pub trait Hal {
             × mem self.new (pa + 264) ≡ result.new.sepc
             × ((j : ℕ) → j < 32 → get_elem? result.new.x j ≡ Some (mem self.new (pa + 8 * j)))
             × dev self.new ≡ dev self.old
+        };
+    /// The physical address of the DMA area, 16 KiB in the kernel image that the device shares with the
+    /// kernel (specs/Virtio.antt). `mem` does not cover it. Its ghost state is `dev`'s `disk`, and only the methods
+    /// from here to `used_elem` change that. What they promise of the device is in TRUST.md, A15 to A24.
+    ghost dma: { ℕ };
+    fn dma_base(&self) -> u64
+        ensures { result ≡ dma × dma % 4096 ≡ 0 × dma + 16384 ≤ 2 ^ 44 };
+    /// Reads the register at offset `at` of the disk's virtio-mmio slot. The glue puts a `fence iorw, iorw` before and after.
+    fn disk_register(&mut self, at: u64) -> u32
+        requires { at % 4 ≡ 0 × at < 256 }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ on (dev self.old) (record (dev self.old).disk { steps = (dev self.old).disk.steps ++ (Got at result ∷ []); fenced = true })
+        };
+    /// Writes it, likewise. Writing 7 to Status, at offset 112, sets DRIVER_OK: the device is live then, and serves the queue. So
+    /// that may only be the last of the steps that start it.
+    fn set_disk_register(&mut self, at: u64, value: u32)
+        requires {
+            at % 4 ≡ 0 × at < 256 × (dev self.old).disk.live ≡ false
+            × (at ≡ 112 → value ≡ 7 → Started dma ((dev self.old).disk.steps ++ (Put at value ∷ [])))
+        }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ on (dev self.old) (record (dev self.old).disk {
+                steps = (dev self.old).disk.steps ++ (Put at value ∷ []); live = eqb at 112 && eqb value 7; fenced = true })
+        };
+    /// How many sectors of 512 bytes the disk has: `capacity`, at offset 0x100, which is two registers of 32 bits.
+    fn disk_capacity(&mut self) -> u64
+        requires { (dev self.old).disk.live ≡ true }
+        ensures {
+            result ≡ (dev self.old).disk.capacity × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ on (dev self.old) (record (dev self.old).disk { fenced = true })
+        };
+    /// Reads the word at offset `at` of the area, which the device is not writing.
+    fn dma_read(&mut self, at: u64) -> u64
+        requires { Word at × (Filling (dev self.old).disk.out at → ⊥) }
+        ensures { result ≡ (dev self.old).disk.ram at × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };
+    /// Writes it. No part of it is on loan, not even for the device to read.
+    fn dma_write(&mut self, at: u64, value: u64)
+        requires { Word at × (Held (dev self.old).disk.out at → ⊥) }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ on (dev self.old) (record (dev self.old).disk { ram = store (dev self.old).disk.ram at value; fenced = false })
+        };
+    /// `fence iorw, iorw`.
+    fn fence(&mut self)
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ on (dev self.old) (record (dev self.old).disk { fenced = true })
+        };
+    /// Writes `head` to the entry of the available ring for request number `turn`, which the device has read already.
+    fn offer(&mut self, turn: u64, head: u64)
+        requires { turn ≡ (dev self.old).disk.queued × turn < (dev self.old).disk.popped + 16 × head < 16 }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ on (dev self.old) (record (dev self.old).disk { ring = store (dev self.old).disk.ring (turn % 16) head; fenced = false })
+        };
+    /// Writes `turn` to the index of the available ring. From here on the device may serve the request, whether or not
+    /// it is notified, so this is where the loan begins.
+    fn publish(&mut self, turn: u64)
+        requires {
+            turn ≡ (dev self.old).disk.queued + 1 × (dev self.old).disk.fenced ≡ true × (dev self.old).disk.live ≡ true
+            × ((q : Ask) × Offered dma (dev self.old).disk q)
+        }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × ((q : Ask) → Offered dma (dev self.old).disk q →
+                 (s : ℕ → ℕ → ℕ) × Torn (dev self.old).disk q s × (dev self.new ≡ on (dev self.old) (lend (dev self.old).disk q s)))
+        };
+    /// Tells the device to look at the queue (MMIO QueueNotify). Without it the device may never look.
+    fn notify(&mut self)
+        requires { (dev self.old).disk.fenced ≡ true }
+        ensures { mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };
+    /// The index of the used ring: how many requests the device has finished, modulo 2^16.
+    fn used(&mut self) -> u16
+        requires { (dev self.old).disk.popped ≤ (dev self.old).disk.queued }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × ((n : ℕ) × (result ≡ n % 65536) × ((dev self.old).disk.popped ≤ n) × (n ≤ (dev self.old).disk.queued)
+               × ((dev self.old).disk.popped < n → Busy (dev self.old).disk)
+               × (dev self.new ≡ on (dev self.old) (record (dev self.old).disk { ready = n; fenced = false })))
+        };
+    /// The first descriptor of the request that the device finished as number `turn`. The loan of its memory ends.
+    fn used_elem(&mut self, turn: u64) -> u32
+        requires {
+            turn ≡ (dev self.old).disk.popped × turn < (dev self.old).disk.ready × (dev self.old).disk.fenced ≡ true
+            × Busy (dev self.old).disk
+        }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × ((q : Ask) × (ram : ℕ → ℕ) × (s : ℕ → ℕ → ℕ) × ((dev self.old).disk.out result ≡ Some q) × Filled (dev self.old).disk q ram s
+               × (dev self.new ≡ on (dev self.old) (given_back (dev self.old).disk result q ram s)))
         };
     /// The blobs that the glue links into the kernel: for each application its name, and then its ELF
     /// image. They never change, so `apps` belongs to the implementation and not to its state

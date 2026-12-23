@@ -1,12 +1,13 @@
 # rcore-rattle
 
-Personal experiment: formal verification of rCore ch4, and then ch5, with Rattle (`anthropics/rattle@3237c1496`,
+Personal experiment: formal verification of rCore ch4, then ch5, and now the disk of ch9, with Rattle (`anthropics/rattle@3237c1496`,
 community build). `.rt` files are the only source; `tools/rt2rs` erases contracts and ghost code to
 produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 -machine virt`.
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
 - `kernel/`: the ch5 kernel as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `fs/`: the block cache, bitmaps and fields that the file system is built from, a crate that the kernel uses.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
 - `mutants/`: changes that must fail verification (`scripts/mutants.py`).
 - `.github/workflows/`: on every PR and on main, CI checks the proofs, erases and compiles the kernel,
@@ -17,4 +18,5 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/m0-report.md` to `docs/m4-report.md`: milestone reports; M4's ends with a summary of ch4 and the known gaps.
 - `docs/ch5-report.md`: processes, waitpid and stride scheduling.
 - `docs/rounds-report.md`: what follows from the contracts for any number of traps in a row.
+- `docs/disk-report.md`: the virtio block driver and the `fs` crate.
 - `docs/io-report.md`: what `write` prints and `read` takes, and the shell.

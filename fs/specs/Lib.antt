@@ -1,0 +1,228 @@
+-- What the block cache and the bitmaps promise. `v b w` is word w of block b as the file system sees it: the cache's
+-- where an entry holds the block, else the disk's.
+from RattleGenerated.Prelude use
+    Bool, List, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌⊎◌, length
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, set
+from native.Nat use div-div-eq-div-mul, pow-succ', suc-add, zero-add, zero-div
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
+from Rattle.fs.types use cache-Cache
+
+abbrev pub At : cache-Cache → ℕ → ℕ → Type 0
+At c i b = (get_elem? c.used i ≡ Some true) × (get_elem? c.block i ≡ Some b)
+
+-- Word w of entry i is x.
+abbrev pub Word : cache-Cache → ℕ → ℕ → ℕ → Type 0
+Word c i w x = (row : List ℕ) × (get_elem? c.words i ≡ Some row) × (get_elem? row w ≡ Some x)
+
+-- No block is in two entries, an entry that is not dirty is what the disk has, and every block is one of the disk's n.
+abbrev pub Good : cache-Cache → (ℕ → ℕ → ℕ) → ℕ → Type 0
+Good c d n =
+  ((i j b : ℕ) → At c i b → At c j b → i ≡ j)
+  × ((i b w : ℕ) → At c i b → get_elem? c.dirty i ≡ Some false → w < 64 → Word c i w (d b w))
+  × ((i b : ℕ) → At c i b → b < n)
+
+abbrev pub Holds : cache-Cache → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → Type 0
+Holds c d v =
+  ((i b w : ℕ) → At c i b → w < 64 → Word c i w (v b w))
+  × ((b w : ℕ) → ((i : ℕ) → At c i b → ⊥) → w < 64 → v b w ≡ d b w)
+
+abbrev pub put_word : (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+put_word v b w x b' w' = cond (eqb b' b && eqb w' w) x (v b' w')
+
+-- Bit i of the bitmap that starts at block s, and the disk with that bit set or cleared.
+abbrev pub bit : (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+bit v s i = v (s + i / 4096) (i / 64 % 64) / 2 ^ (i % 64) % 2
+
+abbrev pub flip : (ℕ → ℕ → ℕ) → ℕ → ℕ → Bool → ℕ → ℕ → ℕ
+flip v s i on = let old = v (s + i / 4096) (i / 64 % 64) in
+  put_word v (s + i / 4096) (i / 64 % 64) (cond on (old + 2 ^ (i % 64)) (old - 2 ^ (i % 64)))
+
+-- u32 number i of block b, and the disk after it becomes x.
+abbrev pub half : (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+half v b i = cond (eqb (i % 2) 0) (v b (i / 2) % 2 ^ 32) (v b (i / 2) / 2 ^ 32 % 2 ^ 32)
+
+abbrev pub put_half : (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+put_half v b i x = put_word v b (i / 2)
+  (cond (eqb (i % 2) 0) (v b (i / 2) / 2 ^ 32 % 2 ^ 32 * 2 ^ 32 + x) (x * 2 ^ 32 + v b (i / 2) % 2 ^ 32))
+
+pub bool_split : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_split true = inl refl
+bool_split false = inr refl
+
+pub word_one : (c : cache-Cache) (i w x y : ℕ) → Word c i w x → Word c i w y → x ≡ y
+word_one c i w x y a b = grind (a.1, a.2, b.1, b.2)
+
+pub at_or_not : (c : cache-Cache) (i b : ℕ) → length c.used ≡ 16 → length c.block ≡ 16 → i < 16 → At c i b ⊎ (At c i b → ⊥)
+at_or_not c i b lu lb lt =
+  let u = has_some c.used i (omega (lu, lt)) in
+  let k = has_some c.block i (omega (lb, lt)) in
+  elim (bool_split u.0) [
+  | inl on ↦ elim (same_or_not k.0 b) [
+      | inl same ↦ inl (grind (u.1, on), grind (k.1, same))
+      | inr other ↦ inr (λ at. other (grind (k.1, at.1))) ]
+  | inr off ↦ inr (λ at. absurd (grind (u.1, off, at.0))) ]
+
+-- What evict does to the disk: the entry's block is there now, and no other block changed.
+abbrev pub Backed : cache-Cache → ℕ → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → Type 0
+Backed c i d d' = ((b w : ℕ) → At c i b → w < 64 → Word c i w (d' b w)) × ((b w : ℕ) → (At c i b → ⊥) → d' b w ≡ d b w)
+
+mod _ (c : cache-Cache) (i : ℕ) (d d' : ℕ → ℕ → ℕ) (n : ℕ) where
+  abbrev pub out : cache-Cache
+  out = record c { used = set c.used i false }
+
+  pub out_at : (j b : ℕ) → At out j b → (j ≢ i) × At c j b
+  out_at j b at = elim (at_set c.used i j false at.0) [
+    | inl here ↦ absurd (grind (here.1))
+    | inr there ↦ (there.0, (there.1, at.1)) ]
+
+  pub evict_good : Good c d n → Backed c i d d' → Good out d' n
+  evict_good good backed =
+    ( λ j k b x y. good.0 j k b (out_at j b x).1 (out_at k b y).1
+    , λ j b w x clean lt.
+        let at = out_at j b x in
+        subst (λ z. Word c j w z) (sym (backed.1 b w (λ here. at.0 (good.0 j i b at.1 here)))) (good.1 j b w at.1 clean lt)
+    , λ j b x. good.2 j b (out_at j b x).1 )
+
+  pub evict_holds : (v : ℕ → ℕ → ℕ) → Good c d n → Backed c i d d' → length c.used ≡ 16 → length c.block ≡ 16 → i < 16 → Holds c d v → Holds out d' v
+  evict_holds v good backed lu lb lt holds =
+    ( λ j b w x below. holds.0 j b w (out_at j b x).1 below
+    , λ b w none below. elim (at_or_not c i b lu lb lt) [
+        | inl here ↦ word_one c i w (v b w) (d' b w) (holds.0 i b w here below) (backed.0 b w here below)
+        | inr not_here ↦
+            holds.1 b w (λ j at. elim (same_or_not j i) [
+              | inl same ↦ not_here (subst (λ z. At c z b) same at)
+              | inr other ↦ none j (grind (at.0, at_set_other c.used i j false other), at.1) ]) below
+            ∙ sym (backed.1 b w not_here) ] )
+
+-- Entry i holds nothing, so its words may be anything.
+mod _ (c : cache-Cache) (i : ℕ) (row : List ℕ) (d : ℕ → ℕ → ℕ) (n : ℕ) (empty : (x : ℕ) → At c i x → ⊥) where
+  abbrev pub spoiled : cache-Cache
+  spoiled = record c { words = set c.words i row }
+
+  word_kept : (j b w x : ℕ) → At c j b → Word c j w x → Word spoiled j w x
+  word_kept j b w x at word =
+    let ne : j ≢ i = λ e. empty b (subst (λ z. At c z b) e at) in
+    (word.0, grind (word.1, at_set_other c.words i j row ne), word.2)
+
+  pub spoiled_good : Good c d n → Good spoiled d n
+  spoiled_good good = (good.0, λ j b w at clean lt. word_kept j b w (d b w) at (good.1 j b w at clean lt), good.2)
+
+  pub spoiled_holds : (v : ℕ → ℕ → ℕ) → Holds c d v → Holds spoiled d v
+  spoiled_holds v holds = (λ j b w at lt. word_kept j b w (v b w) at (holds.0 j b w at lt), holds.1)
+
+-- Entry i, which held nothing, now holds block b as the disk has it.
+mod _ (c : cache-Cache) (i b : ℕ) (row : List ℕ) (d : ℕ → ℕ → ℕ) (h n : ℕ) (good : Good c d n) (inside : b < n)
+    (empty : (x : ℕ) → At c i x → ⊥) (none : (j : ℕ) → At c j b → ⊥)
+    (is : (w : ℕ) → w < 64 → get_elem? row w ≡ Some (d b w))
+    (lu : length c.used ≡ 16) (lb : length c.block ≡ 16) (ld : length c.words ≡ 16) (lt : i < 16) where
+  abbrev pub filled : cache-Cache
+  filled = record { block = set c.block i b; used = set c.used i true; dirty = set c.dirty i false; words = set c.words i row; hand = h }
+
+  pub filled_here : At filled i b
+  filled_here = (at_set_same c.used i true (omega (lu, lt)), at_set_same c.block i b (omega (lb, lt)))
+
+  pub filled_at : (j x : ℕ) → At filled j x → ((j ≡ i) × (x ≡ b)) ⊎ ((j ≢ i) × At c j x)
+  filled_at j x at = elim (at_set c.block i j b at.1) [
+    | inl here ↦ inl here
+    | inr there ↦ inr (there.0, (grind (at.0, at_set_other c.used i j true there.0), there.1)) ]
+
+  pub word_here : (w : ℕ) → w < 64 → Word filled i w (d b w)
+  word_here w below = (row, at_set_same c.words i row (omega (ld, lt)), is w below)
+
+  pub word_there : (j w x : ℕ) → j ≢ i → Word c j w x → Word filled j w x
+  word_there j w x ne at = (at.0, grind (at.1, at_set_other c.words i j row ne), at.2)
+
+  pub fill_good : Good filled d n
+  fill_good =
+    ( λ j k x p q. elim (filled_at j x p) [
+        | inl a ↦ elim (filled_at k x q) [ | inl e ↦ omega (a.0, e.0) | inr e ↦ absurd (none k (subst (λ z. At c k z) a.1 e.1)) ]
+        | inr a ↦ elim (filled_at k x q) [ | inl e ↦ absurd (none j (subst (λ z. At c j z) e.1 a.1)) | inr e ↦ good.0 j k x a.1 e.1 ] ]
+    , λ j x w p clean below. elim (filled_at j x p) [
+        | inl a ↦ rw (a.0, a.1) (word_here w below)
+        | inr a ↦ word_there j w (d x w) a.0 (good.1 j x w a.1 (grind (clean, at_set_other c.dirty i j false a.0)) below) ]
+    , λ j x p. elim (filled_at j x p) [ | inl a ↦ rw (a.1) inside | inr a ↦ good.2 j x a.1 ] )
+
+  pub fill_holds : (v : ℕ → ℕ → ℕ) → Holds c d v → Holds filled d v
+  fill_holds v holds =
+    ( λ j x w p below. elim (filled_at j x p) [
+        | inl a ↦ rw (a.0, a.1, holds.1 b w none below) (word_here w below)
+        | inr a ↦ word_there j w (v x w) a.0 (holds.0 j x w a.1 below) ]
+    , λ x w no below. holds.1 x w (λ j at. elim (same_or_not j i) [
+        | inl same ↦ empty x (subst (λ z. At c z x) same at)
+        | inr other ↦ no j (grind (at.0, at_set_other c.used i j true other), grind (at.1, at_set_other c.block i j b other)) ]) below )
+
+-- Word w of entry i, which holds block b, becomes x.
+mod _ (c : cache-Cache) (i b w x : ℕ) (row : List ℕ) (d : ℕ → ℕ → ℕ) (n : ℕ) (good : Good c d n) (here : At c i b) (is : get_elem? c.words i ≡ Some row)
+    (lr : length row ≡ 64) (below : w < 64) (lt : i < length c.dirty) where
+  abbrev pub changed : cache-Cache
+  changed = record c { words = set c.words i (set row w x); dirty = set c.dirty i true }
+
+  pub change_good : Good changed d n
+  change_good =
+    ( good.0
+    , λ j y u at clean lu. elim (at_set c.dirty i j true clean) [
+        | inl a ↦ absurd (grind (a.1))
+        | inr a ↦ let old = good.1 j y u at a.1 lu in (old.0, grind (old.1, at_set_other c.words i j (set row w x) a.0), old.2) ]
+    , good.2 )
+
+  pub change_holds : (v : ℕ → ℕ → ℕ) → Holds c d v → Holds changed d (put_word v b w x)
+  change_holds v holds =
+    ( λ j y u at lu. elim (same_or_not j i) [
+        | inl same ↦
+            let yb : y ≡ b = grind (at.1, here.1, same) in
+            let old = holds.0 i b u here lu in
+            ( set row w x, rw (same) (at_set_same c.words i (set row w x) (at_bound c.words i is))
+            , elim (same_or_not u w) [
+              | inl e ↦ rw (e) (grind (yb, at_set_same row w x (omega (lr, below))))
+              | inr ne ↦ grind (yb, ne, at_set_other row w u x ne, old.1, old.2, is) ] )
+        | inr other ↦
+            let old = holds.0 j y u at lu in
+            let yb : y ≢ b = λ e. other (good.0 j i b (subst (λ z. At c j z) e at) here) in
+            (old.0, grind (old.1, at_set_other c.words i j (set row w x) other), grind (old.2, yb)) ]
+    , λ y u no lu.
+        let yb : y ≢ b = λ e. no i (subst (λ z. At c i z) (sym e) here) in
+        grind (holds.1 y u no lu, yb) )
+
+pub backed_from : (c : cache-Cache) (i : ℕ) (d d' : ℕ → ℕ → ℕ) (n : ℕ) → Good c d n →
+    ((b : ℕ) × (row : List ℕ) × (get_elem? c.block i ≡ Some b) × (get_elem? c.words i ≡ Some row)
+      × ((w : ℕ) → w < 64 → get_elem? row w ≡ Some (d' b w)) × ((x w : ℕ) → x ≢ b → d' x w ≡ d x w) × (get_elem? c.used i ≡ Some true))
+    ⊎ ((d' ≡ d) × ((get_elem? c.used i ≡ Some false) ⊎ (get_elem? c.dirty i ≡ Some false))) → Backed c i d d'
+backed_from c i d d' n good (inl w) =
+  ( λ b u at lt. (w.1, w.3, subst (λ z. get_elem? w.1 u ≡ Some (d' z u)) (grind (w.2, at.1)) (w.4 u lt))
+  , λ b u not. w.5 b u (λ e. not (w.6, grind (w.2, e))) )
+backed_from c i d d' n good (inr k) =
+  ( λ b u at lt. elim k.1 [
+      | inl off ↦ absurd (grind (off, at.0))
+      | inr clean ↦ subst (λ z. Word c i u (z b u)) (sym k.0) (good.1 i b u at clean lt) ]
+  , λ b u not. subst (λ z. z b u ≡ d b u) (sym k.0) refl )
+
+-- Bit k + 1 of a word is bit k of its half.
+pub shift : (w j : ℕ) → w / 2 ^ suc j ≡ w / 2 / 2 ^ j
+shift w j = rw (div-div-eq-div-mul w 2 (2 ^ j)) (ap (λ z. w / z) (pow-succ' 2 j))
+
+pub double : (k : ℕ) → 2 ^ suc k ≡ 2 * 2 ^ k
+double k = pow-succ' 2 k
+
+pub bit_room : (n k w : ℕ) → w < 2 ^ suc (k + n) → w / 2 ^ k % 2 ≡ 0 → w + 2 ^ k < 2 ^ suc (k + n)
+bit_room n zero w lt clear =
+  let b : w < 2 * 2 ^ n = rw (zero-add n, double n) at lt in
+  rw (zero-add n, double n) (omega (b, clear))
+bit_room n (suc k) w lt clear =
+  let half : w / 2 < 2 ^ suc (k + n) = omega (rw (suc-add k n, double (suc (k + n))) at lt) in
+  let ih = bit_room n k (w / 2) half (rw (← shift w k) clear) in
+  rw (suc-add k n, double (suc (k + n)), double k) (omega (ih, double (k + n)))
+
+-- 1 << k does not wrap, nor does adding it to a word whose bit k is clear.
+pub one_bit : (k : ℕ) → k < 64 → 1 * 2 ^ k % 2 ^ 64 ≡ 2 ^ k
+one_bit k lt =
+  let e : suc (k + (63 - k)) ≡ 64 = omega (lt) in
+  let r : 0 + 2 ^ k < 2 ^ 64 = rw (e) at (bit_room (63 - k) k 0 (rw (e) omega) (rw (zero-div (2 ^ k)) refl)) in
+  omega (r)
+
+pub no_carry : (k w : ℕ) → k < 64 → w < 2 ^ 64 → w / 2 ^ k % 2 ≡ 0 → w + 2 ^ k < 2 ^ 64
+no_carry k w lt small clear =
+  let e : suc (k + (63 - k)) ≡ 64 = omega (lt) in
+  rw (e) at (bit_room (63 - k) k w (rw (e) small) clear)

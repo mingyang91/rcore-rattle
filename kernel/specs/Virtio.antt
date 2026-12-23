@@ -1,0 +1,164 @@
+-- A virtio block device (virtio 1.x, split virtqueues over MMIO, legacy layout, one queue of 16 descriptors) as the
+-- driver may rely on it. This file and the contracts of the DMA methods in hal.rt are the transcription of the
+-- specification (TRUST.md T5); that the device and the glue behave so is TRUST.md T4. The entries are A15 to A24.
+--
+-- The device reads and writes the DMA area and no other memory. The area is 16 KiB in the kernel image, so it is not
+-- among the frames that the HAL's `mem` describes. Offsets into it are in bytes, and memory is the u64 at each multiple
+-- of 8:
+--      0 ..   256   the 16 descriptors                       the device reads
+--    256 ..   294   the available ring                       the device reads
+--    512 ..  4096   the headers of requests                  the device reads
+--   4096 ..  4352   the used ring                            the device writes, at any time
+--   4352 ..  8192   the status words of requests             the device writes
+--   8192 .. 16384   sixteen buffers of 512 bytes             the device writes for a read, and reads for a write
+--
+-- Ownership. Between `publish` and `used_elem` a request's memory is on loan to the device (`Held`): the kernel neither
+-- writes any of it nor reads what the device may be writing. `ram` holds what the kernel wrote there last, not what is there.
+-- When the loan ends, `ram` takes what the device left (`Filled`).
+--
+-- What is on the disk. From the moment that a write is published until its loan ends, nothing is said of what its sector
+-- holds: `sectors` takes any value there (`Torn`). A write that succeeds leaves the buffer's words in the sector, one that
+-- fails leaves anything. The device serves requests in any order (virtio 1.2, 5.2.6), so no request goes out for a sector
+-- while another one is on its way that has to do with the same sector, unless both read it (`Alone`).
+
+from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.List use ◌++◌
+
+-- The driver wrote the value x to the register at offset r of the device, or read it there.
+pub data Step : Type 0 where
+  Put : ℕ → ℕ → Step
+  Got : ℕ → ℕ → Step
+
+-- A request: whether it writes to the disk, its second and third descriptors, where its parts lie, and the sector.
+pub record Ask : Type 0 where
+  pub write : Bool
+  pub second : ℕ
+  pub third : ℕ
+  pub header : ℕ
+  pub place : ℕ
+  pub status : ℕ
+  pub sector : ℕ
+
+pub record Disk : Type 0 where
+  -- The DMA area, but for the two rings.
+  pub ram : ℕ → ℕ
+  -- The entries of the available ring.
+  pub ring : ℕ → ℕ
+  -- How many requests the kernel has published, how many of them it has seen to be done, and how many of those it has
+  -- taken back. The rings hold the first two modulo 2^16.
+  pub queued : ℕ
+  pub ready : ℕ
+  pub popped : ℕ
+  -- The requests on loan, by their first descriptor.
+  pub out : ℕ → Option Ask
+  -- What is on the disk: the 64 words of each sector.
+  pub sectors : ℕ → ℕ → ℕ
+  -- How many sectors the disk has. No request may go past them (virtio 1.2, 5.2.6.1).
+  pub capacity : ℕ
+  -- The sectors that the device said it could not read or write, one for each such request, the oldest first.
+  pub refused : List ℕ
+  -- What the kernel did to the device's registers since the machine started, the oldest first, and whether the device
+  -- serves the queue since then (`Started`).
+  pub steps : List Step
+  pub live : Bool
+  -- A fence came after the last access to the area, so the device sees everything before it before anything after it.
+  pub fenced : Bool
+
+abbrev pub Within : ℕ → ℕ → ℕ → Type 0
+Within lo n a = (lo ≤ a) × (a < lo + n)
+
+-- What the device reads, and what it writes, of the request q with first descriptor h.
+abbrev pub Reads : ℕ → Ask → ℕ → Type 0
+Reads h q a = Within (16 * h) 16 a ⊎ (Within (16 * q.second) 16 a ⊎ (Within (16 * q.third) 16 a ⊎ (Within q.header 16 a
+  ⊎ ((q.write ≡ true) × Within q.place 512 a))))
+
+abbrev pub Fills : Ask → ℕ → Type 0
+Fills q a = ((q.write ≡ false) × Within q.place 512 a) ⊎ Within q.status 8 a
+
+abbrev pub Held : (ℕ → Option Ask) → ℕ → Type 0
+Held out a = (h : ℕ) × (q : Ask) × (out h ≡ Some q) × (Reads h q a ⊎ Fills q a)
+
+abbrev pub Filling : (ℕ → Option Ask) → ℕ → Type 0
+Filling out a = (h : ℕ) × (q : Ask) × (out h ≡ Some q) × Fills q a
+
+-- Offset a is a word of the area outside the two rings.
+abbrev pub Word : ℕ → Type 0
+Word a = (a % 8 ≡ 0) × (a < 16384) × ((a < 256) ⊎ (512 ≤ a)) × ((a < 4096) ⊎ (4352 ≤ a))
+
+-- The descriptors from h on and the header describe the request q, and the device would touch nothing but q's parts. dma is
+-- the area's physical address. A descriptor is the address, and then the length, the flags (NEXT 1, WRITE 2) and the
+-- next descriptor; a header is the type (0 to read, 1 to write) and the sector.
+abbrev pub Placed : ℕ → (ℕ → ℕ) → ℕ → Ask → Type 0
+Placed dma ram h q =
+  (h < 16) × (q.second < 16) × (q.third < 16) × (h ≢ q.second) × (h ≢ q.third) × (q.second ≢ q.third)
+  × (ram (16 * h) ≡ dma + q.header) × (ram (16 * h + 8) ≡ 16 + 1 * 2 ^ 32 + q.second * 2 ^ 48)
+  × (ram (16 * q.second) ≡ dma + q.place) × (ram (16 * q.second + 8) ≡ 512 + cond q.write 1 3 * 2 ^ 32 + q.third * 2 ^ 48)
+  × (ram (16 * q.third) ≡ dma + q.status) × (ram (16 * q.third + 8) ≡ 1 + 2 * 2 ^ 32)
+  × (q.header % 8 ≡ 0) × (512 ≤ q.header) × (q.header + 16 ≤ 4096)
+  × (q.place % 8 ≡ 0) × (8192 ≤ q.place) × (q.place + 512 ≤ 16384)
+  × (q.status % 8 ≡ 0) × (4352 ≤ q.status) × (q.status + 8 ≤ 8192)
+  × (ram q.header ≡ cond q.write 1 0) × (ram (q.header + 8) ≡ q.sector)
+
+-- No other request on its way has to do with q's sector, unless both read it.
+abbrev pub Alone : (ℕ → Option Ask) → Ask → Type 0
+Alone out q = (h : ℕ) (p : Ask) → out h ≡ Some p → p.sector ≡ q.sector → (p.write ≡ false) × (q.write ≡ false)
+
+-- The next entry of the available ring names a request that may go: it is well-formed, its sector is one of the disk's and
+-- nobody else's meanwhile, and none of its memory is on loan.
+abbrev pub Offered : ℕ → Disk → Ask → Type 0
+Offered dma d q =
+  Placed dma d.ram (d.ring (d.queued % 16)) q × (q.sector < d.capacity) × Alone d.out q
+  × ((a : ℕ) → Reads (d.ring (d.queued % 16)) q a ⊎ Fills q a → Held d.out a → ⊥)
+
+abbrev pub put : (ℕ → Option Ask) → ℕ → Option Ask → ℕ → Option Ask
+put out h v x = cond (eqb x h) v (out x)
+
+-- What is on the disk is s now. Only the sector of q can differ, and only if q writes.
+abbrev pub Torn : Disk → Ask → (ℕ → ℕ → ℕ) → Type 0
+Torn d q s = (n j : ℕ) → (q.write ≡ false) ⊎ (n ≢ q.sector) → s n j ≡ d.sectors n j
+
+abbrev pub lend : Disk → Ask → (ℕ → ℕ → ℕ) → Disk
+lend d q s = record d { queued = d.queued + 1; out = put d.out (d.ring (d.queued % 16)) (Some q); fenced = false; sectors = s }
+
+-- What the device leaves of the request q, in the memory ram and on the disk s: it wrote only what q lets it write. If the
+-- status byte is 0, the sector of a read is in the buffer, and what was in the buffer of a write is in the sector.
+abbrev pub Filled : Disk → Ask → (ℕ → ℕ) → (ℕ → ℕ → ℕ) → Type 0
+Filled d q ram s =
+  ((a : ℕ) → (Fills q a → ⊥) → ram a ≡ d.ram a) × Torn d q s
+  × (ram q.status % 256 ≡ 0 → (j : ℕ) → j < 64 → ram (q.place + 8 * j) ≡ s q.sector j)
+
+abbrev pub given_back : Disk → ℕ → Ask → (ℕ → ℕ) → (ℕ → ℕ → ℕ) → Disk
+given_back d h q ram s = record d {
+  ram = ram; popped = d.popped + 1; out = put d.out h None; fenced = false; sectors = s;
+  refused = cond (eqb (ram q.status % 256) 0) d.refused (d.refused ++ (q.sector ∷ [])) }
+
+-- The kernel is waiting for something.
+abbrev pub Busy : Disk → Type 0
+Busy d = (h : ℕ) × (q : Ask) × (d.out h ≡ Some q)
+
+-- The registers of the legacy interface (virtio 1.2, table 4.2) in the order in which the driver reads and writes them to start
+-- the device: 3.1.1 without the steps 5 and 6, as 3.1.2 asks, and the seven steps that 4.2.4 gives for the queue. MagicValue is
+-- "virt", Version 1 is the legacy interface, and DeviceID 2 is a block device (5.2.1). The driver takes no feature, so the queue
+-- has no event index and no indirect descriptors, and a write that is done is stable if the device offers FLUSH at all (5.2.6.2).
+-- n is how many descriptors the device allows. The page of the queue is dma's.
+abbrev pub starting : ℕ → ℕ → List Step
+starting dma n =
+  Got 0 1953655158 ∷ Got 4 1 ∷ Got 8 2
+  ∷ Put 112 0 ∷ Put 112 1 ∷ Put 112 3 ∷ Put 36 0 ∷ Put 32 0
+  ∷ Put 40 4096 ∷ Put 48 0 ∷ Got 64 0 ∷ Got 52 n ∷ Put 56 16 ∷ Put 60 4096 ∷ Put 64 (dma / 4096)
+  ∷ Put 112 7 ∷ []
+
+abbrev pub Started : ℕ → List Step → Type 0
+Started dma steps = (n : ℕ) × (16 ≤ n) × (steps ≡ starting dma n)
+
+-- The driver gave up, for what it read there: no virtio device, not the legacy interface, no block device, a queue that is in
+-- use, or one with fewer than 16 descriptors.
+abbrev pub Unfit : List Step → Type 0
+Unfit steps = (r x : ℕ) × (before : List Step) × (steps ≡ before ++ (Got r x ∷ []))
+  × (((r ≡ 0) × (x ≢ 1953655158)) ⊎ (((r ≡ 4) × (x ≢ 1)) ⊎ (((r ≡ 8) × (x ≢ 2)) ⊎ (((r ≡ 64) × (x ≢ 0)) ⊎ ((r ≡ 52) × (x < 16))))))
+
+-- What the driver finds before it starts: nothing was asked of the device, and the queue holds zeros. The area is in the
+-- kernel's BSS, which the glue clears.
+abbrev pub Untried : Disk → Type 0
+Untried d =
+  (d.steps ≡ []) × (d.live ≡ false) × (d.queued ≡ 0) × (d.ready ≡ 0) × (d.popped ≡ 0) × ((h : ℕ) → d.out h ≡ None)

@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Prove the kernel, then check that each mutant fails verification at the goal it names.
+"""Prove the kernel and fs, then check that each mutant fails verification at the goal it names.
 
-Usage: python3 -I scripts/mutants.py [--cold] [--jobs N] [--memory-mb N] [mutants/NAME.tsv ...]
+Usage: python3 -I scripts/mutants.py [--cold] [--jobs N] [--memory-mb N] [--part I/N] [mutants/NAME.tsv ...]
 
-A line of a mutants file is: a file of the kernel crate (kernel/...), a sed expression (GNU sed), the goal that
+A line of a mutants file is: a file of a crate (kernel/... or fs/...), a sed expression (GNU sed), the goal that
 must fail, and what the mutant breaks, separated by tabs, none of them empty. A goal is named as in proofs/: a
 function and its goal, such as `space-mmap-returns-clause-mapped`, which Rattle reports as not proved; or an
 answer in proofs/Lib.antt, a loop invariant in proofs/Invariants.antt or a lemma in specs/, which Rattle reports
-as no longer checking. Without a file, every mutant of mutants/ runs.
+as no longer checking. Without a file, every mutant of mutants/ runs. --part 1/2 and --part 2/2 split them between two
+machines.
 
-The kernel's own proof is `bazel build //kernel`, which starts from an empty cache of AnTT and never reads the
-one below; Bazel skips it if nothing that it reads has changed since it last passed. Beside it, the script fills
-a cache with the command of `bazel run //kernel:kernel.dev`. Each mutant then gets its own copy of the sources
-and of that cache, and the same command checks it, so AnTT rechecks only what the mutant reaches. With --cold a
-mutant gets no cache. That takes far longer; use it to compare the two after a change of the toolchain.
+The real proof is `bazel build //kernel`, which proves fs too. It starts from an empty cache of AnTT and never reads
+the ones below; Bazel skips it if nothing that it reads has changed since it last passed. Beside it, the script fills
+a cache for each crate with the command of `bazel run //kernel:kernel.dev`, or that of fs. Each mutant then gets its own
+copy of its crate's sources and cache, and the same command checks that crate, so AnTT rechecks only what the mutant
+reaches. With --cold a mutant gets no cache. That takes far longer; use it to compare the two after a change of the toolchain.
 
 A mutant is killed if the check fails and the goal it names is among those that fail. The script fails unless
 it kills every mutant. The other verdicts are:
@@ -45,7 +46,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-RUNFILES = ROOT / "bazel-bin/kernel/kernel.dev.runfiles"
+CRATES = ("fs", "kernel")
 CORES = len(os.sched_getaffinity(0))
 # A mutant takes up to 830 MB on one thread (measured on 2026-12-22).
 MUTANT_BYTES = 900 << 20
@@ -63,15 +64,16 @@ def available() -> int:
 
 
 class Checker:
-    """Runs `rattle` on copies of the kernel, and stops every run once they take more memory than the cap."""
+    """Runs `rattle` on copies of the crates, and stops every run once they take more memory than the cap."""
 
     def __init__(self, work: pathlib.Path, cap: int):
         self.work, self.cap = work, cap
-        script = (RUNFILES.parent / "kernel.dev").read_text()
-        command = next(line for line in script.split("\n") if " theorem " in line)
-        self.arguments = shlex.split(command[command.index("'--trial'"):])
-        self.kernel = work / "kernel"
-        shutil.copytree(ROOT / "kernel", self.kernel)
+        self.arguments = {}
+        for crate in CRATES:
+            script = (ROOT / f"bazel-bin/{crate}/{crate}.dev").read_text()
+            command = next(line for line in script.split("\n") if " theorem " in line)
+            self.arguments[crate] = shlex.split(command[command.index("'--trial'"):])
+            shutil.copytree(ROOT / crate, work / crate)
         self.running: set[subprocess.Popen] = set()
         self.peak = 0
         threading.Thread(target=self.watch, daemon=True).start()
@@ -90,22 +92,25 @@ class Checker:
                     process.kill()
             time.sleep(0.1)
 
-    def lay(self, top: pathlib.Path) -> pathlib.Path:
-        """A copy of the sources, beside links to what the command names as ../NAME."""
+    def lay(self, top: pathlib.Path, crate: str) -> pathlib.Path:
+        """A copy of the crate's sources, beside links to what the command names as ../NAME, and to the interfaces of the
+        crates that it uses."""
         folder = top / "_main"
-        shutil.copytree(self.kernel, folder / "kernel")
-        for entry in RUNFILES.resolve().iterdir():
-            if entry.name != "_main":
-                (top / entry.name).symlink_to(entry)
+        shutil.copytree(self.work / crate, folder / crate)
+        runfiles = (ROOT / f"bazel-bin/{crate}/{crate}.dev.runfiles").resolve()
+        for entry in [*runfiles.iterdir(), *(runfiles / "_main").iterdir()]:
+            link = top / entry.relative_to(runfiles)
+            if not link.exists():
+                link.symlink_to(entry)
         return folder
 
-    def trial(self, folder: pathlib.Path, threads: int) -> tuple[int, str]:
+    def trial(self, folder: pathlib.Path, crate: str, threads: int) -> tuple[int, str]:
         """The exit code and the output of one check. AnTT's cache is in the folder's state/."""
         (folder / "state").mkdir(exist_ok=True)
         command = ["../rattle+/rattle", "theorem", "--threads", str(threads), "--untracked", "--output", "state/theorem"]
         with tempfile.TemporaryFile(dir=self.work) as log:
             if self.peak <= self.cap:
-                process = subprocess.Popen(command + self.arguments, cwd=folder, env=ENVIRONMENT,
+                process = subprocess.Popen(command + self.arguments[crate], cwd=folder, env=ENVIRONMENT,
                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
                 self.running.add(process)
                 process.wait()
@@ -115,40 +120,41 @@ class Checker:
             log.seek(0)
             return process.returncode, log.read().decode(errors="replace")
 
-    def warm(self) -> pathlib.Path:
-        """Fills a cache with the kernel's own check.
+    def warm(self, crate: str) -> pathlib.Path:
+        """Fills a cache with the crate's own check.
 
         AnTT keeps a module's records by declaration only once it checks the module again (`keeps_records` in
         upstream's compiler/antt-facade/src/check.rs). A comment at the end of each file has it do so and
         changes no declaration. The last pass is over the real files again.
         """
-        folder = self.lay(self.work / "warm")
+        folder = self.lay(self.work / f"warm-{crate}", crate)
         for comment in ("", "\n-- again\n", ""):
-            for path in self.kernel.rglob("*.antt"):
+            for path in (self.work / crate).rglob("*.antt"):
                 (folder / path.relative_to(self.work)).write_text(path.read_text() + comment)
-            code, log = self.trial(folder, CORES)
+            code, log = self.trial(folder, crate, CORES)
             if code != 0:
-                raise SystemExit(f"the kernel itself fails:\n{log}")
+                raise SystemExit(f"{crate} itself fails:\n{log}")
         for path in (folder / "state").rglob("*"):
             if path.is_file():
                 path.chmod(0o444)
         return folder / "state"
 
-    def check(self, mutant: list[str], cache: pathlib.Path | None) -> tuple[str, set[str]]:
+    def check(self, mutant: list[str], caches: dict[str, pathlib.Path]) -> tuple[str, set[str]]:
         """The verdict on a mutant, and every goal that failed."""
         file, expression, goal, breaks = mutant
+        crate = file.split("/")[0]
         with tempfile.TemporaryDirectory(dir=self.work) as top:
-            folder = self.lay(pathlib.Path(top))
+            folder = self.lay(pathlib.Path(top), crate)
             subprocess.run(["sed", "-i", "-e", expression, folder / file], check=True)
             changed = changed_declarations(self.work / file, folder / file)
             if changed is None:
                 print(f"not applied: {file}: {expression}", flush=True)
                 return "not applied", set()
-            if cache:
+            if caches:
                 # Links, not copies: AnTT writes a new file and renames it, so it never changes a shared one.
-                shutil.copytree(cache, folder / "state", copy_function=os.link)
+                shutil.copytree(caches[crate], folder / "state", copy_function=os.link)
             began = time.monotonic()
-            code, log = self.trial(folder, 1)
+            code, log = self.trial(folder, crate, 1)
             failed = failing(log, folder)
         if code == 0:
             verdict = "SURVIVED"
@@ -194,7 +200,7 @@ def failing(log: str, folder: pathlib.Path) -> set[str]:
             function = header[1]
         elif goal := re.match(r"    goal +([^ ]+?),?(?: |$)", line):
             found.add(f"{function}-{goal[1]}")
-    for path, at in re.findall(r"--> (kernel/(?:proofs|specs)/[A-Za-z]*\.antt):([0-9]+)", log):
+    for path, at in re.findall(r"--> ((?:kernel|fs)/(?:proofs|specs)/[A-Za-z]*\.antt):([0-9]+)", log):
         found.add(declaration((folder / path).read_text().split("\n"), int(at)))
     return found
 
@@ -212,6 +218,7 @@ def main() -> None:
     parser.add_argument("--cold", action="store_true", help="check each mutant from an empty cache")
     parser.add_argument("--jobs", type=int, default=16, help="mutants at once; fewer if the cores or the memory are")
     parser.add_argument("--memory-mb", type=int, help="the cap; by default three quarters of the available memory")
+    parser.add_argument("--part", default="1/1", help="I/N: check only each Nth mutant, from the Ith on")
     parser.add_argument("tables", nargs="*", type=pathlib.Path)
     options = parser.parse_args()
 
@@ -223,25 +230,29 @@ def main() -> None:
         mutants += [line.split("\t") for line in lines]
     if not mutants or any(len(mutant) != 4 or not all(mutant) for mutant in mutants):
         raise SystemExit("a table has no mutants, or a line without four fields that all have text")
+    part, parts = map(int, options.part.split("/"))
+    if not 1 <= part <= parts:
+        raise SystemExit(f"there is no part {options.part}")
+    mutants = mutants[part - 1::parts]
 
     cap = options.memory_mb << 20 if options.memory_mb else available() * 3 // 4
     jobs = max(1, min(options.jobs, CORES, cap // MUTANT_BYTES))
-    subprocess.run(["bazel", "build", "//kernel:kernel.dev"], cwd=ROOT, check=True)
+    subprocess.run(["bazel", "build", *(f"//{crate}:{crate}.dev" for crate in CRATES)], cwd=ROOT, check=True)
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="mutants-") as work:
         began = time.monotonic()
         checker = Checker(pathlib.Path(work), cap)
         print(f"{len(mutants)} mutants, {jobs} at once on {CORES} cores, at most {cap >> 20} MB", flush=True)
         with subprocess.Popen(["bazel", "build", "//kernel"], cwd=ROOT) as proof:
-            cache = None if options.cold else checker.warm()
+            caches = {} if options.cold else {crate: checker.warm(crate) for crate in CRATES}
         if proof.returncode != 0:
-            raise SystemExit("the kernel itself is not proved")
+            raise SystemExit("the kernel or fs is not proved")
         proved = time.monotonic()
-        before = cache and digest(cache)
+        before = [digest(cache) for cache in caches.values()]
         with ThreadPoolExecutor(jobs) as pool:
-            results = list(pool.map(lambda mutant: checker.check(mutant, cache), mutants))
-        if cache and digest(cache) != before:
-            raise SystemExit("a mutant changed the cache that all of them share, so no verdict counts")
+            results = list(pool.map(lambda mutant: checker.check(mutant, caches), mutants))
+        if [digest(cache) for cache in caches.values()] != before:
+            raise SystemExit("a mutant changed a cache that all of them share, so no verdict counts")
         ended = time.monotonic()
 
     with open(report, "w") as lines:
@@ -249,7 +260,7 @@ def main() -> None:
             print(verdict, file, goal, breaks, " ".join(sorted(failed)), sep="\t", file=lines)
     killed = sum(verdict == "killed" for verdict, _ in results)
     print(f"{killed} killed of {len(mutants)} mutants; {ended - began:.0f} s, of which {proved - began:.0f} s for the "
-          f"kernel's proof and the cache; rattle took up to {checker.peak >> 20} MB on the cache and the mutants")
+          f"proofs and the caches; rattle took up to {checker.peak >> 20} MB on the caches and the mutants")
     sys.exit(killed != len(mutants))
 
 

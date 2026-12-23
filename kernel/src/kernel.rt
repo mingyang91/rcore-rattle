@@ -3,7 +3,9 @@
 
 #![dialect(Rust)]
 
+use crate::blocks;
 use crate::config::{CLOCK_FREQ, MEMORY_END, PAGE_SIZE, TICKS_PER_SEC};
+use crate::files::Store;
 use crate::frame::Frames;
 use crate::hal::{Hal, Machine};
 use crate::loader::{self, Image};
@@ -27,7 +29,9 @@ ghost { from Rattle.kernel.specs.Space use Owned };
 ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, Starts, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set };
-ghost { from Rattle.kernel.specs.Console use Reading, Shows };
+ghost { from Rattle.kernel.specs.Console use LogsBeside, Reading, Shows };
+ghost { from Rattle.kernel.specs.Blocks use Driven };
+ghost { from Rattle.kernel.specs.Virtio use Untried };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later, Quiet, Waits };
 ghost { from Rattle.kernel.specs.Process use Unused };
 
@@ -52,6 +56,7 @@ pub struct Kernel {
     pub frames: Frames,
     pub kernel_root: u64,
     pub machine: Machine,
+    pub store: Store,
 }
 
 const NO_TASK: Task = Task { root: 0, trap_frame: 0, heap_bottom: 0, brk: 0 };
@@ -87,6 +92,7 @@ impl Kernel {
             trap_handler: 0,
             user_sstatus: 0,
         },
+        store: Store::EMPTY,
     };
 }
 
@@ -122,7 +128,8 @@ fn arm_timer<H: Hal>(h: &mut H)
 
 /// Builds the kernel's address space and starts the initial process. Runs with paging off; the glue then
 /// switches to the kernel's address space. The glue calls it on `Kernel::EMPTY`, whose tasks are not
-/// live, with no TrapContext page lent (TRUST.md A3). The allocator then has every frame between the end of
+/// live, with no TrapContext page lent (TRUST.md A3), and on a disk that nobody has touched (A24), which it starts and does
+/// not change. The allocator then has every frame between the end of
 /// the image and the end of memory, if the image ends in the 128 MiB from 2^31 on. The timer is set one time
 /// slice ahead of the clock, but the `dev` clause does not guarantee it: it can only call the reading the
 /// clock of some state of the platform, and almost any deadline is one slice after some such clock.
@@ -130,8 +137,13 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     requires {
         specs.Idle k.old.sched × ((i : ℕ) → Live k.old.sched.live i → ⊥) × H-Hal.lent h.old ≡ None × UserMode m.user_sstatus
         × Unused k.old.family × ((i : ℕ) → i < 64 → get_elem? k.old.sched.status i ≡ Some types.Exited) × k.old.request ≡ types.Nothing
+        × Untried (H-Hal.dev h.old).disk × k.old.store.driver ≡ specs.blocks.resting
     }
     ensures { Resumable k.new.sched result }
+    ensures store {
+        Driven k.new.store.driver (H-Hal.dev h.new).disk
+        × ((n i : ℕ) → (H-Hal.dev h.new).disk.sectors n i ≡ (H-Hal.dev h.old).disk.sectors n i)
+    }
     ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.machine ≡ m }
     ensures entry { Initial (H-Hal.mem h.new) k.new × Entry (H-Hal.mem h.new) k.new }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing × Planted k.old.family k.new.family }
@@ -139,7 +151,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
     ensures pace { get_elem? k.new.sched.prio 0 ≡ Some 16 × get_elem? k.new.sched.pass 0 ≡ Some k.new.sched.floor }
     ensures dev {
-        (glue : H) × (io : specs.console.Io) × specs.console.Logs (H-Hal.dev h.old) io
+        (glue : H) × (io : specs.console.Io) × LogsBeside (H-Hal.dev h.old) io
         × H-Hal.dev h.new ≡ specs.console.due io (H-Hal.clock glue + 100000)
     }
     ensures pool {
@@ -151,7 +163,8 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
             (d : List ℕ) × AppAt H-Hal.apps types.kernel-INITPROC d × Runs (H-Hal.mem h.new) t d m.user_sstatus
     }
 {
-    Message::new().text(b"[kernel] Hello, world!").send(h);
+    let sectors = blocks::start(&mut k.store.driver, h);
+    Message::new().text(b"[kernel] Hello, world! Sectors of the disk: ").hex(sectors).send(h);
     k.machine = m;
     k.frames.init(m.ekernel.div_ceil(PAGE_SIZE), MEMORY_END / PAGE_SIZE);
     match space::kernel_space(h, &mut k.frames, &m) {
@@ -173,6 +186,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
 /// `sstatus`. If the image cannot be loaded, every task is as it was.
 fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: u64) -> bool
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
+    ensures store { k.new.store ≡ k.old.store }
     requires {
         i < 64 × Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × UserMode sstatus
         × (Live k.old.sched.live i → ⊥)
@@ -243,6 +257,7 @@ fn enter<H: Hal>(h: &mut H, image: &Image, sstatus: u64, kernel_root: u64, m: &M
 /// old space holds the TrapContext page that the trap borrows. The page's sstatus carries over.
 fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> bool
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
+    ensures store { k.new.store ≡ k.old.store }
     requires {
         Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × Live k.old.sched.live i × H-Hal.lent h.old ≡ None
     }
@@ -308,6 +323,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × Breaks k.old.sched.live k.old.tasks
     }
     ensures { Handled k.old.sched k.new.sched result }
+    ensures store { k.new.store ≡ k.old.store × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
     ensures dev {
         (cause ≡ types.Timer → H-Hal.dev h.new ≡ specs.console.due (H-Hal.dev h.old) (H-Hal.clock h.old + 100000))
         × (cause ≢ types.Timer → cause ≢ types.UserEcall → specs.console.Logs (H-Hal.dev h.old) (H-Hal.dev h.new))
@@ -454,6 +470,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
         × Breaks k.old.sched.live k.old.tasks × specs.stride.Paced k.old.sched
     }
     ensures { Resumable k.new.sched next }
+    ensures store { k.new.store ≡ k.old.store × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures memory {
         k.old.request ≡ types.Nothing →
@@ -495,6 +512,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
 /// Frees the memory of the task that exited in the last trap, if one did.
 fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
+    ensures store { k.new.store ≡ k.old.store }
     requires { Reapable k.old.sched × Inv (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old }
     ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None }
     ensures isolated { Inv (H-Hal.mem h.new) k.new }
@@ -526,6 +544,7 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
 /// Carries out what the current process asked for, and returns its answer.
 fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
+    ensures store { k.new.store ≡ k.old.store }
     ensures done {
         request ≢ types.Nothing → Performed H-Hal.apps request (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result
     }
@@ -568,6 +587,7 @@ fn named<H: Hal>(k: &Kernel, h: &mut H) -> Option<&'static [u8]>
 /// resumes where its parent does, with 0 in a0.
 fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
+    ensures store { k.new.store ≡ k.old.store }
     ensures done { Performed H-Hal.apps types.Fork (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
@@ -594,6 +614,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
 /// spawn: adds a child that starts the image that the current process names, and returns its pid.
 fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
+    ensures store { k.new.store ≡ k.old.store }
     ensures done { Performed H-Hal.apps types.Spawn (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
@@ -621,6 +642,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
 /// that the image starts with.
 fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
+    ensures store { k.new.store ≡ k.old.store }
     ensures done { Performed H-Hal.apps types.Exec (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }

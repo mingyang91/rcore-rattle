@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the kernel image: the erased kernel crate (scripts/rt2rs-check.sh), the user tests that
+# Build the kernel image: the erased crates (scripts/rt2rs-check.sh), the user tests that
 # link_app.S places in the image, and the glue in os/src.
 #
 # Usage: scripts/build-kernel.sh ELFDIR   (ELFDIR/NAME.elf from scripts/build-user.sh)
