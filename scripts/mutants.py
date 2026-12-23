@@ -18,7 +18,10 @@ mutant gets no cache. That takes far longer; use it to compare the two after a c
 
 With --target, `bazel build LABEL` checks each mutant, in this checkout and one after another: a target above the
 kernel reads what the kernel's own steps write, so a trial of that target alone would not see a mutant of the kernel.
-Each file is put back after its mutant. sail/mutants.tsv is for //sail/whole:sail_whole.
+Such a table is for mistakes that the kernel's own proof does not see, so a mutant with which a declaration of
+kernel/ fails is not killed (KERNEL FAILS). Each file is put back after its mutant, also when the script is
+interrupted or terminated. Nothing can put it back after a SIGKILL: then look at `git diff`.
+sail/mutants.tsv is for //sail/whole:sail_whole.
 
 A mutant is killed if the check fails and the goal it names is among those that fail. The script fails unless
 it kills every mutant. The other verdicts are:
@@ -42,6 +45,7 @@ import pathlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -196,7 +200,11 @@ def check_by_build(target: str, mutant: list[str]) -> tuple[str, set[str]]:
             began = time.monotonic()
             built = subprocess.run(["bazel", "build", target], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             log = built.stdout.decode(errors="replace")
-            return judge(mutant, built.returncode, log, failing(log, ROOT), changed, began)
+            failed = failing(log, ROOT)
+            if "--> kernel/" in log:
+                print(f"KERNEL FAILS: {mutant[3]}; failed: {' '.join(sorted(failed))}", flush=True)
+                return "KERNEL FAILS", failed
+            return judge(mutant, built.returncode, log, failed, changed, began)
         finally:
             shutil.copy2(kept, path)
 
@@ -260,6 +268,8 @@ def main() -> None:
     if options.target:
         if not options.tables:
             raise SystemExit("--target needs a table: those of mutants/ are for the kernel's own trial")
+        # So that `finally` puts a mutant's file back.
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit("terminated"))
         subprocess.run(["bazel", "build", options.target], cwd=ROOT, check=True)
         results = [check_by_build(options.target, mutant) for mutant in mutants]
         killed = sum(verdict == "killed" for verdict, _ in results)
