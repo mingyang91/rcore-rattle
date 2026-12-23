@@ -7,7 +7,7 @@
 # process, and fails unless every pattern of the checker's ch5b and ch5 files matches. Those run neither
 # every test of the earlier chapters nor every pattern of their files, so it then boots with each test
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
-# system call trace, which ch5 has no more. It boots with three tests of ch8, whose checker needs a file system, and
+# system call trace, which ch5 has no more. It boots with eight tests of ch8, whose checker needs a file system, and
 # with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process and
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 set -euo pipefail
@@ -25,12 +25,15 @@ machine=(qemu-system-riscv64 -machine virt -nographic -m 128M -bios default -ker
 scripts/build-kernel.sh "$work/elf"
 python3 -I scripts/shell.py "$work/qemu-shell.log" "${machine[@]}"
 
-boot() { # <name of the image to run as the initial process>
+start() { # <name of the image to run as the initial process>
   cp "$work/elf/$1.elf" "$work/elf/ch5b_initproc.elf"
   scripts/build-kernel.sh "$work/elf"
   # The kernel shuts the machine down through SBI SRST when the initial process exits; the timeout stops a
   # kernel that hangs.
   timeout 180 "${machine[@]}" | tee "$work/qemu-$1.log"
+}
+boot() { # <name>
+  start "$1"
   grep -q "the initial process exited" "$work/qemu-$1.log"
 }
 absent() { # <name> <pattern>
@@ -56,17 +59,33 @@ boot ch5b_forktree
 boot sleep
 grep -q "sleep test passed" "$work/qemu-sleep.log"
 [ "$(grep -oE 'woke after [0-9]+' "$work/qemu-sleep.log" | tr -dc '0-9\n' | tr '\n' ' ')" = "300 600 900 " ]
-# Threads. The checker's ch8b.py has the first two patterns.
-boot ch8b_threads
-grep -q "threads test passed" "$work/qemu-ch8b_threads.log"
-boot ch8b_threads_arg
-grep -q "threads with arg test passed" "$work/qemu-ch8b_threads_arg.log"
-boot ch8b_race_adder_atomic
-grep -q "race adder using atomic test passed" "$work/qemu-ch8b_race_adder_atomic.log"
+# Threads, mutexes, semaphores and condition variables. All patterns but the one about atomic are from the checker's ch8b.py.
+ch8() { # <name> <pattern>
+  boot "ch8b_$1"
+  grep -q "$2" "$work/qemu-ch8b_$1.log"
+}
+ch8 threads "threads test passed"
+ch8 threads_arg "threads with arg test passed"
+ch8 race_adder_atomic "race adder using atomic test passed"
+ch8 race_adder_mutex_spin "race adder using spin mutex test passed"
+ch8 mpsc_sem "mpsc_sem passed"
+ch8 sync_sem "sync_sem passed"
+ch8 test_condvar "test_condvar passed"
+ch8 phil_din_mutex "philosopher dining problem with mutex test passed"
 boot threads
 grep -q "thread calls test passed" "$work/qemu-threads.log"
 # The process ends with its main thread, whatever its other threads do.
 boot early_exit
 grep -q "main thread exits" "$work/qemu-early_exit.log"
 absent early_exit "woke too late"
+boot barrier
+grep -q "barrier test passed" "$work/qemu-barrier.log"
+boot locks
+grep -q "lock calls test passed" "$work/qemu-locks.log"
+# Every thread waits for another. The kernel says so, once the last one that sleeps has woken, and stops the machine. It gives the
+# firmware a failure as the reason, but QEMU exits with 0 here all the same.
+start stuck
+grep -A1 "the main thread woke" "$work/qemu-stuck.log" | grep -q "every thread waits for another; nothing can run"
+absent stuck "the initial process exited"
+absent stuck "[Pp]anicked"
 echo "every boot passed"

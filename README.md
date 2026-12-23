@@ -6,7 +6,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the kernel, ch5 with `sleep` and threads, as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores and condition variables, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
 - `sail/`: the trampoline on Sail's RISC-V model. `sail/step` proves that a step of the kernel's CPU model is a step of
   Sail's, as far as the two tables use that model, and `sail/whole` that the two tables run on Sail's model from end
