@@ -38,6 +38,10 @@ impl Hal for Platform {
         assert!(crate::sbi::console_write(pa as usize, len as usize), "SBI cannot write to the console");
     }
 
+    fn console_read(&mut self) -> Option<u8> {
+        crate::sbi::console_read()
+    }
+
     fn time(&mut self) -> u64 {
         let time: u64;
         // SAFETY: reads the time CSR, which has no side effect.

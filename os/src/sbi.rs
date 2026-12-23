@@ -1,4 +1,4 @@
-//! SBI calls (SBI specification 2.0): BASE to probe, DBCN to write to the console, TIME to arm the
+//! SBI calls (SBI specification 2.0): BASE to probe, DBCN to write to and read from the console, TIME to arm the
 //! timer, SRST to shut down. No legacy extension is used.
 
 use core::arch::asm;
@@ -49,6 +49,18 @@ pub fn console_write(pa: usize, len: usize) -> bool {
         done += written;
     }
     true
+}
+
+/// The next byte that the console has read, or None if there is none yet (DBCN function 1, console_read, which
+/// does not wait). Panics if the firmware reports an error.
+pub fn console_read() -> Option<u8> {
+    let mut byte = 0u8;
+    // Kernel memory is mapped to itself, so the address of `byte` is its physical address.
+    let at = (&raw mut byte).expose_provenance();
+    let (error, read) = call(EID_DBCN, 1, 1, at, 0);
+    assert!(error == 0 && read <= 1, "SBI cannot read from the console");
+    // The asm! block may write memory, so `byte` is read again after it.
+    if read == 1 { Some(byte) } else { None }
 }
 
 /// Asks for a timer interrupt when `time` reaches `deadline` (TIME function 0, set_timer).

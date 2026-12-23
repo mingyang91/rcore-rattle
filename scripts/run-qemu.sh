@@ -7,7 +7,8 @@
 # process, and fails unless every pattern of the checker's ch5b and ch5 files matches. Those run neither
 # every test of the earlier chapters nor every pattern of their files, so it then boots with each test
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
-# system call trace, which ch5 has no more. The serial output is left in WORKDIR/qemu-NAME.log.
+# system call trace, which ch5 has no more. Before all of these it boots with the real initial process and
+# types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # As scripts/build-kernel.sh does, but before scripts/build-user.sh may fail.
@@ -17,13 +18,18 @@ work=$(cd "${1:?WORKDIR}" && pwd)
 scripts/build-user.sh "$work"
 qemu-system-riscv64 --version | head -1
 
+# -bios default is the firmware of the system's opensbi package.
+machine=(qemu-system-riscv64 -machine virt -nographic -m 128M -bios default -kernel target/riscv/os)
+
+scripts/build-kernel.sh "$work/elf"
+python3 -I scripts/shell.py "$work/qemu-shell.log" "${machine[@]}"
+
 boot() { # <name of the image to run as the initial process>
   cp "$work/elf/$1.elf" "$work/elf/ch5b_initproc.elf"
   scripts/build-kernel.sh "$work/elf"
-  # -bios default is the firmware of the system's opensbi package. The kernel shuts the machine down
-  # through SBI SRST when the initial process exits; the timeout stops a kernel that hangs.
-  timeout 180 qemu-system-riscv64 -machine virt -nographic -m 128M -bios default \
-    -kernel target/riscv/os | tee "$work/qemu-$1.log"
+  # The kernel shuts the machine down through SBI SRST when the initial process exits; the timeout stops a
+  # kernel that hangs.
+  timeout 180 "${machine[@]}" | tee "$work/qemu-$1.log"
   grep -q "the initial process exited" "$work/qemu-$1.log"
 }
 absent() { # <name> <pattern>
