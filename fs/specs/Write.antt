@@ -5,11 +5,11 @@ from Prim.Native.Nat use suc
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym, ◌∙◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some, same_or_not
-from Rattle.fs.types use volume-Volume
-from Rattle.fs.specs use bit, bool_split, half, is_clear, octet, octet_push, put_half, put_word
+from Rattle.fs.types use volume-Volume, write-Named, Done, BadName as BadName', Taken, Full as NoRoom
+from Rattle.fs.specs use bit, bool_split, flip, flip_set, four_bytes, half, is_clear, octet, octet_first, octet_push, put_half, put_word
 from Rattle.fs.specs.Count use count, count_drop, count_next, count_same
 from Rattle.fs.specs.Check use called_one
-from Rattle.fs.specs.Store use Absent, Called, Entry, Finds, Live, Sound, blocks_for, byte, in_use, kind, number, size
+from Rattle.fs.specs.Store use Absent, Called, Entry, Filed, Finds, Live, Sound, blocks_for, byte, in_use, kind, number, size
 from Rattle.fs.specs.Tree use Carried, cell_small, carried_same, carried_trans, field_bits, field_blocks, field_owned, field_set, field_words, half_same, having, inode_low, needs, owned_same, same_block, without, without_was
 from Rattle.fs.specs.Volume use Laid, Owned, block, cell, field, marked_as, on_inode, twice, uses
 
@@ -83,6 +83,13 @@ NoInode l v = (k : ℕ) → k < l.count → bit v 1 k ≡ 1
 
 abbrev pub NoEntry : volume-Volume → (ℕ → ℕ → ℕ) → Type 0
 NoEntry l v = ((n : ℕ) → 32 * n + 32 ≤ size l v 0 → byte l v 0 (32 * n) ≢ 0) × (size l v 0 % 512 ≡ 0) × Full l v 0
+
+-- What `create` finds, and w is the disk after it. If it makes no file, nothing changed.
+abbrev pub Makes : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → List ℕ → write-Named → Type 0
+Makes l v w s (Done k) = Created l v w s k
+Makes l v w s BadName' = BadName s × SameStore l v w
+Makes l v w s Taken = ((k : ℕ) × Finds l v s k) × SameStore l v w
+Makes l v w s NoRoom = (NoInode l v ⊎ NoEntry l v) × SameStore l v w
 
 -- What a change of file k leaves: every block has its owner, and all other inodes are what they were.
 abbrev pub Changed : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → Type 0
@@ -499,21 +506,22 @@ having_size l v k n is own = marked_as l v (bit v l.bits) (bit v l.bits) _ _ own
   | inl e ↦ rw (e, is) (grind only) | inr ne ↦ grind only (ne) ])
 
 -- Bytes went into the block of file k that has byte `at`, and they lie within the file.
-pub put_in : (l : volume-Volume) (v w : ℕ → ℕ → ℕ) (k at : ℕ) (xs : List ℕ) → Sound l v → k < l.count → 1 ≤ length xs → at + length xs ≤ size l v k → at % 512 + length xs ≤ 512 →
+pub put_in : (l : volume-Volume) (v w : ℕ → ℕ → ℕ) (k at : ℕ) (xs : List ℕ) → Laid l → l.count ≤ (l.inodes - 1) * 4096 →
+    ((j : ℕ) → j < l.count → size l v j ≤ 16540 * 512) → Owned l v (in_use l v) → k < l.count → 1 ≤ length xs → at + length xs ≤ size l v k → at % 512 + length xs ≤ 512 →
     Spliced v w (block l v k (at / 512)) (at % 512) xs →
     Changed l v w k × (size l w k ≡ size l v k) × ((i x : ℕ) → get_elem? xs i ≡ Some x → byte l w k (at + i) ≡ x)
     × ((i : ℕ) → i < size l v k → (i < at) ⊎ (at + length xs ≤ i) → byte l w k i ≡ byte l v k i)
-put_in l v w k at xs s kc some inside near new =
+put_in l v w k at xs laid low rooms own kc some inside near new =
   let n = at / 512 in
-  let room = s.room k kc in
+  let room = rooms k kc in
   let on = byte_on l v k at room (omega (some, inside)) in
-  let sp = spliced l s.laid s.inodes.1 v w (in_use l v) k n s.owned kc on.1 on.0 new.0 in
+  let sp = spliced l laid low v w (in_use l v) k n own kc on.1 on.0 new.0 in
   let c = sp.1 in
   let sizes : (j : ℕ) → j < l.count → size l w j ≡ size l v j = λ j jc. c.fields j 0 jc (inl refl) in
   let here : (i : ℕ) → i / 512 ≡ n → byte l w k i ≡ byte_in w (block l v k n) (i % 512) = λ i e. byte_split l w k i ∙ (rw (e, sp.2) refl) in
   ( ( marked_as l w (bit w l.bits) (bit w l.bits) _ _ sp.0 (λ _ _. refl) (λ j t jc. rw (sizes j jc) refl)
     , λ j jc ne. (c.bits j jc, c.fields j 31 jc (inr refl), sizes j jc
-        , λ i lt. let a = byte_on l v j i (s.room j jc) lt in byte_carried l v w _ j i c jc (with_out (in_use l v) k n j (i / 512) a.1 (λ e. ne e.0)) a.0)
+        , λ i lt. let a = byte_on l v j i (rooms j jc) lt in byte_carried l v w _ j i c jc (with_out (in_use l v) k n j (i / 512) a.1 (λ e. ne e.0)) a.0)
     , c.bits k kc, c.fields k 31 kc (inr refl) )
   , sizes k kc
   , λ i x is.
@@ -534,3 +542,111 @@ emptied l v w k s kc own c =
   let u = having (in_use l v) k 0 0 in
   let y = resized l s.laid s.inodes.1 v w u u k 0 own c kc omega s.room (λ _ _ on. on) (λ j t ne on. grind only (ne, on))
     (λ j t. sym (or_none (eqb j k) (uses 0 t) (in_use l v j t))) in (y.0, y.1)
+
+-- create. Inode k, which was free, is in use now, and is a file's. No other inode changed.
+pub inode_taken : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k : ℕ) → Sound l v → k < l.count → bit v 1 k ≡ 0 →
+    let z = put_half (flip v 1 k true) (l.inodes + k / 4) (k % 4 * 32 + 31) 0 in
+    Owned l z (in_use l z) × ((j : ℕ) → j < l.count → j ≢ k → SameFile l v z j) × (bit z 1 k ≡ 1) × (size l z k ≡ 0) × (kind l z k ≡ 0)
+inode_taken l v k s kc clear =
+  let w = flip v 1 k true in
+  let u = in_use l v in
+  let own = s.owned in let low = s.inodes.1 in
+  let x : 1 + k / 4096 < l.inodes = omega (kc, low) in
+  let away : (b y : ℕ) → l.inodes ≤ b → w b y ≡ v b y = λ b y hi. let ne : b ≢ 1 + k / 4096 = λ e. omega (e, x, hi) in grind only (ne) in
+  let fields : (j i : ℕ) → field l w j i ≡ field l v j i = λ j i. half_same l s.laid v w (l.inodes + j / 4) (j % 4 * 32 + i) (away (l.inodes + j / 4) ((j % 4 * 32 + i) / 2) omega) in
+  let high : (j t : ℕ) → j < l.count → u j t ≡ true → l.inodes ≤ block l v j t = λ j t jc on. omega ((own.mine j t jc on).0.0, s.laid.2, s.laid.3) in
+  let cells : (j t : ℕ) → j < l.count → on_inode t ≡ true → field l w j (cell t) ≡ field l v j (cell t) = λ j t _ _. fields j (cell t) in
+  let lists : (j t i : ℕ) → j < l.count → u j t ≡ true → 16540 ≤ t → i < 128 → half w (block l v j t) i ≡ half v (block l v j t) i = λ j t i jc on _ _.
+    half_same l s.laid v w (block l v j t) i (away (block l v j t) (i / 2) (high j t jc on)) in
+  let blocks = same_block l s.laid v w u own cells lists in
+  let own1 : Owned l w u = owned_same l s.laid v w u own cells lists (λ i _. rw (away (l.bits + i / 4096) (i / 64 % 64) (omega (s.laid.2))) refl) in
+  let z = put_half w (l.inodes + k / 4) (k % 4 * 32 + 31) 0 in
+  let set = field_set l s.laid w u k 31 0 own1 kc (inr refl) omega in
+  let sizes : (j : ℕ) → j < l.count → size l z j ≡ size l v j = λ j jc. set j 0 jc omega ∙ (rw (← fields j 0) (none (eqb j k) (field l w j 0))) in
+  let bits : (j : ℕ) → j < l.count → bit z 1 j ≡ cond (eqb j k) 1 (bit v 1 j) = λ j jc. field_bits l s.laid w u k 31 0 own1 kc (inr refl) omega j jc low ∙ flip_set v 1 k j clear in
+  let blocks2 = field_blocks l s.laid w u k 31 0 own1 kc (inr refl) omega in
+  let words2 = field_words l s.laid w u k 31 0 own1 kc (inr refl) omega in
+  ( marked_as l z (bit z l.bits) (bit z l.bits) u (in_use l z) (field_owned l s.laid w u k 31 0 own1 kc (inr refl) omega) (λ _ _. refl) (λ j t jc. rw (sizes j jc) refl)
+  , λ j jc ne.
+      ( bits j jc ∙ (grind only (ne)), set j 31 jc omega ∙ (rw (← fields j 31) (grind only (ne))), sizes j jc
+      , λ i lt.
+          let on = byte_on l v j i (s.room j jc) lt in
+          rw (blocks2 j (i / 512) jc on.1, words2 j (i / 512) (i % 512 / 8) jc on.1, blocks j (i / 512) jc on.1, away (block l v j (i / 512)) (i % 512 / 8) (high j (i / 512) jc on.1)) refl )
+  , bits k kc ∙ (grind only), sizes k kc ∙ s.free k kc (λ on. absurd (omega (on, clear))), set k 31 kc omega ∙ (grind only) )
+  where
+    none : (a : Bool) (x : ℕ) → cond (a && eqb 0 31) 0 x ≡ x
+    none a x = grind
+
+pub taken_filed : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k n : ℕ) → Sound l v → k < l.count → bit v 1 k ≡ 0 → l.data + l.blocks ≤ n →
+    let z = put_half (flip v 1 k true) (l.inodes + k / 4) (k % 4 * 32 + 31) 0 in Filed l z n × (size l z 0 ≡ size l v 0)
+taken_filed l v k n s kc clear fits =
+  let t = inode_taken l v k s kc clear in
+  ( (s.laid, s.inodes.0, fits, t.0, λ j jc. elim (same_or_not j k) [ | inl e ↦ rw (e, t.3) omega | inr ne ↦ rw ((t.1 j jc ne).2) (s.room j jc) ])
+  , (t.1 0 s.root.0.0 (λ e. absurd (omega (rw (← e) at clear, s.root.0.1)))).2 )
+
+-- An entry is free if its first byte, the lowest of its first word, is 0.
+pub entry_start : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (n : ℕ) → byte l v 0 (32 * n) ≡ v (block l v 0 (n / 16)) (n % 16 * 4) % 256
+entry_start l v n =
+  let a : 32 * n / 512 ≡ n / 16 = omega in
+  let b : 32 * n % 512 / 8 ≡ n % 16 * 4 = omega in
+  let c : 32 * n % 8 ≡ 0 = omega in rw (a, b, c) (sym (octet_first (v (block l v 0 (n / 16)) (n % 16 * 4))))
+
+-- The 32 bytes of an entry with the name s for inode k.
+abbrev pub EntryBytes : List ℕ → ℕ → List ℕ → Type 0
+EntryBytes s k xs =
+  (length xs ≡ 32) × ((j c : ℕ) → get_elem? s j ≡ Some c → get_elem? xs j ≡ Some c) × (get_elem? xs (length s) ≡ Some 0)
+  × ((j : ℕ) → j < 4 → get_elem? xs (28 + j) ≡ Some (octet k j))
+
+abbrev pub GoodName : List ℕ → Type 0
+GoodName s = (1 ≤ length s) × (length s ≤ 27) × ((j c : ℕ) → get_elem? s j ≡ Some c → c ≢ 0)
+
+-- Then they go into entry m, which is free. v is the disk before the inode was taken.
+pub entered : (l : volume-Volume) (v w : ℕ → ℕ → ℕ) (k m : ℕ) (s xs : List ℕ) → Sound l v → Absent l v s → GoodName s → k < l.count → k < 2 ^ 32 → bit v 1 k ≡ 0 →
+    32 * m + 32 ≤ size l v 0 → byte l v 0 (32 * m) ≡ 0 → EntryBytes s k xs →
+    let z = put_half (flip v 1 k true) (l.inodes + k / 4) (k % 4 * 32 + 31) 0 in
+    Spliced z w (block l z 0 (m / 16)) (m % 16 * 32) xs → Sound l w × Created l v w s k
+entered l v w k m s xs so none good kc small clear at free is new =
+  let z = put_half (flip v 1 k true) (l.inodes + k / 4) (k % 4 * 32 + 31) 0 in
+  let t = inode_taken l v k so kc clear in
+  let c0 = so.root.0.0 in
+  let nk : 0 ≢ k = λ e. absurd (omega (rw (← e) at clear, so.root.0.1)) in
+  let dir = t.1 0 c0 nk in
+  let rooms = (taken_filed l v k (l.data + l.blocks) so kc clear omega).0.4 in
+  let e1 : 32 * m / 512 ≡ m / 16 = omega in
+  let e2 : 32 * m % 512 ≡ m % 16 * 32 = omega in
+  let long = is.0 in
+  let y = put_in l z w 0 (32 * m) xs so.laid so.inodes.1 rooms t.0 c0 (omega (long)) (rw (dir.2) (omega (long, at))) (omega (long)) (rw (e1, e2) new) in
+  let there : (j c : ℕ) → get_elem? xs j ≡ Some c → byte l w 0 (32 * m + j) ≡ c = y.2 in
+  let num : (j : ℕ) → j < 4 → byte l w 0 (32 * m + (28 + j)) ≡ octet k j = λ j lt. there (28 + j) (octet k j) (is.3 j lt) in
+  let sz : size l w 0 ≡ size l v 0 = y.1 ∙ dir.2 in
+  let entry : Entry l w m s k =
+    ( rw (sz) at
+    , ( good.0, good.1, λ j c e. (good.2 j c e, there j c (is.1 j c e)), there (length s) 0 is.2 )
+    , rw (number_bytes l w m, num 0 omega, num 1 omega, num 2 omega, num 3 omega) (four_bytes k small) ) in
+  let mine = y.0.1 k kc (λ e. nk (sym e)) in
+  created l v w m k s so none y.0.0 at free entry kc (λ on. absurd (omega (on, clear))) (y.0.2 ∙ dir.0, y.0.3 ∙ dir.1, sz)
+    (λ i lt out. y.3 i (rw (dir.2) lt) (rw (long) out) ∙ dir.3 i lt)
+    (λ j jc ne nz. same_file_trans l v z w j (t.1 j jc ne) (y.0.1 j jc nz)) (mine.0 ∙ t.2, mine.2 ∙ t.3, mine.1 ∙ t.4)
+
+pub same_names_trans : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) → SameNames l v w → SameNames l w z → SameNames l v z
+same_names_trans l v w z a b = (λ s k. (λ f. (b.0 s k).0 ((a.0 s k).0 f), λ f. (a.0 s k).1 ((b.0 s k).1 f)), λ k. b.1 k ∙ a.1 k)
+
+-- The directory may have got longer before, and the cache is written back afterwards.
+pub created_after : (l : volume-Volume) (u v w : ℕ → ℕ → ℕ) (s : List ℕ) (k : ℕ) → SameNames l u v → ((j : ℕ) → j < l.count → j ≢ 0 → SameFile l u v j) → Created l v w s k → Created l u w s k
+created_after l u v w s k names files c =
+  let n = c.5 in
+  ( c.0, c.1, λ on. c.2 ((files k c.0 c.1).0 ∙ on), c.3, c.4
+  , (λ j f. n.0 j ((names.0 s j).0 f), n.1, λ t j ne. (λ f. (n.2 t j ne).0 ((names.0 t j).0 f), λ f. (names.0 t j).1 ((n.2 t j ne).1 f)), λ j. n.3 j ∙ (rw (names.1 j) refl))
+  , λ j jc ne nz. same_file_trans l u v w j (files j jc nz) (c.6 j jc ne nz) )
+
+pub created_before : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (s : List ℕ) (k : ℕ) → 1 ≤ l.count → Created l v w s k → ((j : ℕ) → j < l.count → SameFile l w z j) → Created l v z s k
+created_before l v w z s k some c same =
+  let n = c.5 in
+  let names = names_same l w z (same 0 some) in
+  let mine = same k c.0 in
+  ( c.0, c.1, c.2, mine.0 ∙ c.3, mine.2 ∙ c.4
+  , (n.0, (names.0 s k).0 n.1, λ t j ne. (λ f. (names.0 t j).0 ((n.2 t j ne).0 f), λ f. (n.2 t j ne).1 ((names.0 t j).1 f)), λ j. names.1 j ∙ n.3 j)
+  , λ j jc ne nz. same_file_trans l v w z j (c.6 j jc ne nz) (same j jc) )
+
+pub store_settled : (l : volume-Volume) (w z : ℕ → ℕ → ℕ) → 1 ≤ l.count → ((j : ℕ) → j < l.count → SameFile l w z j) → SameStore l w z
+store_settled l w z some same = (λ j jc _. same j jc, names_same l w z (same 0 some))
