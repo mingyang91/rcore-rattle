@@ -8,7 +8,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
 - `kernel/`: the ch5 kernel as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
-- `mutants/`: changes that must fail verification (`scripts/mutants.sh`).
+- `mutants/`: changes that must fail verification (`scripts/mutants.py`).
 - `.github/workflows/`: on every PR and on main, CI checks the proofs, erases and compiles the kernel,
   boots it on QEMU, compares its trampoline with the proved tables and counts the budget; on main it also runs every mutant.
 - `tools/trampoline-asm`, `scripts/check-trampoline.py`: print the trampoline's assembly from the proved tables, and

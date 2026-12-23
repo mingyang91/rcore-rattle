@@ -1,52 +1,36 @@
 name: mutants
 
-# Every mutant must fail verification at the goal it names (scripts/mutants.sh). The table takes about
-# two and a half hours of machine time, so it is split into shards and runs after a merge or by hand.
+# Prove the kernel, then check that every mutant fails verification at the goal it names
+# (scripts/mutants.py). It runs after a merge or by hand.
 on:
   push:
-    branches: [main]
+    # The PR's branch too, only until the filter below and the cancelling are tested.
+    branches: [main, mingyang91/fast-mutants]
+    # No check reads these. Documents elsewhere do not count: upstream's rules allow only .antt files in
+    # kernel/proofs/, so there even a new .md file would stop the build.
+    paths-ignore: ['*.md', 'docs/**']
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer commit's table covers what an older one's would show, so it stops the older one.
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  shard:
-    name: Shard ${{ matrix.shard }}
+  mutants:
+    name: Every mutant killed
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rattle
-      - name: Run this shard's mutants
-        run: scripts/mutants.sh --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+      - name: Prove the kernel and run every mutant
+        run: python3 -I scripts/mutants.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mutants-killed-${{ matrix.shard }}
-          path: target/mutants-killed.tsv
-          overwrite: true
-
-  total:
-    name: Every mutant killed once
-    needs: shard
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: mutants-killed-*
-          path: target/killed
-      - name: Compare the shards' mutants with the whole table
-        run: |
-          grep -hvE '^(#|$)' mutants/*.tsv | LC_ALL=C sort > target/all.tsv
-          cat target/killed/*/mutants-killed.tsv | LC_ALL=C sort > target/killed.tsv
-          echo "$(wc -l < target/killed.tsv) killed of $(wc -l < target/all.tsv) mutants"
-          test -s target/all.tsv
-          diff target/all.tsv target/killed.tsv
+          name: mutants
+          path: target/mutants.tsv
