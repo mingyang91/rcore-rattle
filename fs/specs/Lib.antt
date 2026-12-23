@@ -90,7 +90,24 @@ at_or_not c i b lu lb lt =
 abbrev pub Backed : cache-Cache → ℕ → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → Type 0
 Backed c i d d' = ((b w : ℕ) → At c i b → w < 64 → Word c i w (d' b w)) × ((b w : ℕ) → (At c i b → ⊥) → d' b w ≡ d b w)
 
-mod _ (c : cache-Cache) (i : ℕ) (d d' : ℕ → ℕ → ℕ) (n : ℕ) where
+-- Entry i is written back, and is what the disk has now.
+mod _ (c : cache-Cache) (i : ℕ) (d d' : ℕ → ℕ → ℕ) (n : ℕ) (good : Good c d n) (backed : Backed c i d d') where
+  abbrev pub flushed : cache-Cache
+  flushed = record c { dirty = set c.dirty i false }
+
+  pub flush_good : Good flushed d' n
+  flush_good =
+    ( good.0
+    , λ j b w x clean lt. elim (at_set c.dirty i j false clean) [
+        | inl here ↦ rw (here.0) (backed.0 b w (rw (here.0) at x) lt)
+        | inr there ↦ subst (λ z. Word c j w z) (sym (backed.1 b w (λ a. there.0 (good.0 j i b x a)))) (good.1 j b w x there.1 lt) ]
+    , good.2 )
+
+  pub flush_holds : (v : ℕ → ℕ → ℕ) → Holds c d v → Holds flushed d' v
+  flush_holds v holds = (holds.0, λ b w none below. holds.1 b w none below ∙ sym (backed.1 b w (none i)))
+
+-- Entry i holds nothing any more, and it was what the disk has.
+mod _ (c : cache-Cache) (i : ℕ) (d : ℕ → ℕ → ℕ) (n : ℕ) (good : Good c d n) (clean : get_elem? c.used i ≡ Some true → get_elem? c.dirty i ≡ Some false) where
   abbrev pub out : cache-Cache
   out = record c { used = set c.used i false }
 
@@ -99,24 +116,27 @@ mod _ (c : cache-Cache) (i : ℕ) (d d' : ℕ → ℕ → ℕ) (n : ℕ) where
     | inl here ↦ absurd (grind (here.1))
     | inr there ↦ (there.0, (there.1, at.1)) ]
 
-  pub evict_good : Good c d n → Backed c i d d' → Good out d' n
-  evict_good good backed =
-    ( λ j k b x y. good.0 j k b (out_at j b x).1 (out_at k b y).1
-    , λ j b w x clean lt.
-        let at = out_at j b x in
-        subst (λ z. Word c j w z) (sym (backed.1 b w (λ here. at.0 (good.0 j i b at.1 here)))) (good.1 j b w at.1 clean lt)
-    , λ j b x. good.2 j b (out_at j b x).1 )
+  pub evict_good : Good out d n
+  evict_good = (λ j k b x y. good.0 j k b (out_at j b x).1 (out_at k b y).1, λ j b w x. good.1 j b w (out_at j b x).1, λ j b x. good.2 j b (out_at j b x).1)
 
-  pub evict_holds : (v : ℕ → ℕ → ℕ) → Good c d n → Backed c i d d' → length c.used ≡ 16 → length c.block ≡ 16 → i < 16 → Holds c d v → Holds out d' v
-  evict_holds v good backed lu lb lt holds =
+  pub evict_holds : (v : ℕ → ℕ → ℕ) → length c.used ≡ 16 → length c.block ≡ 16 → i < 16 → Holds c d v → Holds out d v
+  evict_holds v lu lb lt holds =
     ( λ j b w x below. holds.0 j b w (out_at j b x).1 below
     , λ b w none below. elim (at_or_not c i b lu lb lt) [
-        | inl here ↦ word_one c i w (v b w) (d' b w) (holds.0 i b w here below) (backed.0 b w here below)
+        | inl here ↦ word_one c i w (v b w) (d b w) (holds.0 i b w here below) (good.1 i b w here (clean here.0) below)
         | inr not_here ↦
             holds.1 b w (λ j at. elim (same_or_not j i) [
               | inl same ↦ not_here (subst (λ z. At c z b) same at)
-              | inr other ↦ none j (grind (at.0, at_set_other c.used i j false other), at.1) ]) below
-            ∙ sym (backed.1 b w not_here) ] )
+              | inr other ↦ none j (grind (at.0, at_set_other c.used i j false other), at.1) ]) below ] )
+
+-- Once no entry has a change that the disk lacks, the disk is what the file system sees.
+pub written_back : (c : cache-Cache) (d v : ℕ → ℕ → ℕ) (n m : ℕ) → length c.used ≡ 16 → length c.block ≡ 16 → Good c d n → Tidy c → Holds c d v →
+    m ≤ 16 → (b w : ℕ) → ((j : ℕ) → m ≤ j → At c j b → ⊥) → w < 64 → d b w ≡ v b w
+written_back c d v n zero lu lb good tidy holds le b w none lt = sym (holds.1 b w (λ j. none j omega) lt)
+written_back c d v n (suc m) lu lb good tidy holds le b w none lt = elim (at_or_not c m b lu lb (omega (le))) [
+  | inl here ↦ word_one c m w (d b w) (v b w) (good.1 m b w here (tidy m here.0) lt) (holds.0 m b w here lt)
+  | inr not_here ↦ written_back c d v n m lu lb good tidy holds (omega (le)) b w
+      (λ j low at. elim (same_or_not j m) [ | inl e ↦ not_here (subst (λ z. At c z b) e at) | inr ne ↦ none j (omega (low, ne)) at ]) lt ]
 
 -- Entry i holds nothing, so its words may be anything.
 mod _ (c : cache-Cache) (i : ℕ) (row : List ℕ) (d : ℕ → ℕ → ℕ) (n : ℕ) (empty : (x : ℕ) → At c i x → ⊥) where
@@ -206,19 +226,6 @@ mod _ (c : cache-Cache) (i b w x : ℕ) (row : List ℕ) (d : ℕ → ℕ → �
     , λ y u no lu.
         let yb : y ≢ b = λ e. no i (subst (λ z. At c i z) (sym e) here) in
         grind (holds.1 y u no lu, yb) )
-
-pub backed_from : (c : cache-Cache) (i : ℕ) (d d' : ℕ → ℕ → ℕ) (n : ℕ) → Good c d n →
-    ((b : ℕ) × (row : List ℕ) × (get_elem? c.block i ≡ Some b) × (get_elem? c.words i ≡ Some row)
-      × ((w : ℕ) → w < 64 → get_elem? row w ≡ Some (d' b w)) × ((x w : ℕ) → x ≢ b → d' x w ≡ d x w) × (get_elem? c.used i ≡ Some true))
-    ⊎ ((d' ≡ d) × ((get_elem? c.used i ≡ Some false) ⊎ (get_elem? c.dirty i ≡ Some false))) → Backed c i d d'
-backed_from c i d d' n good (inl w) =
-  ( λ b u at lt. (w.1, w.3, subst (λ z. get_elem? w.1 u ≡ Some (d' z u)) (grind (w.2, at.1)) (w.4 u lt))
-  , λ b u not. w.5 b u (λ e. not (w.6, grind (w.2, e))) )
-backed_from c i d d' n good (inr k) =
-  ( λ b u at lt. elim k.1 [
-      | inl off ↦ absurd (grind (off, at.0))
-      | inr clean ↦ subst (λ z. Word c i u (z b u)) (sym k.0) (good.1 i b u at clean lt) ]
-  , λ b u not. subst (λ z. z b u ≡ d b u) (sym k.0) refl )
 
 -- Bit k + 1 of a word is bit k of its half.
 pub shift : (w j : ℕ) → w / 2 ^ suc j ≡ w / 2 / 2 ^ j

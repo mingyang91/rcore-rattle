@@ -11,20 +11,20 @@ pub mod Write
 pub mod Create
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other, at_bound, has_some, same_or_not
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other, at_bound, same_or_not
 from Rattle.fs.crate.needs use
     half-write-returns-clause-holds-goal,
-    cache-find-returns-goal, cache-evict-returns-goal, cache-evict-write_block-done-requires-goal, cache-evict-returns-clause-holds-goal, cache-load-returns-goal, cache-load-returns-then-not-read_block-goal, cache-load-returns-then-not-read_block-clause-holds-goal,
+    cache-find-returns-goal, cache-flush-write_block-done-requires-goal, cache-flush-returns-goal, cache-evict-returns-goal, cache-evict-returns-clause-holds-goal, cache-load-returns-goal, cache-load-returns-then-not-read_block-goal, cache-load-returns-then-not-read_block-clause-holds-goal,
     cache-load-returns-clause-holds-goal, cache-read-in_bounds-c-words-goal, cache-write-in_bounds-c-words-goal,
-    cache-read-returns-clause-holds-goal, cache-get-returns-clause-holds-goal, cache-write-returns-goal, cache-write-returns-clause-holds-goal, cache-sync-returns-clause-holds-goal, cache-sync-returns-clause-tidy-goal,
+    cache-read-returns-clause-holds-goal, cache-get-returns-clause-holds-goal, cache-write-returns-goal, cache-write-returns-clause-holds-goal, cache-sync-returns-clause-holds-goal, cache-sync-returns-clause-tidy-goal, cache-sync-loop-i-preserved-goal,
     half-read-returns-clause-holds-goal, half-get-returns-clause-holds-goal, bitmap-reserve-loop-i-init-goal, bitmap-reserve-returns-then-n-need-clause-holds-goal, bitmap-reserve-loop-i-preserved-goal,
     bitmap-set-overflow_add-word-goal, bitmap-set-returns-clause-holds-goal, bitmap-clear-overflow_sub-word-goal, bitmap-clear-returns-clause-holds-goal
 from Rattle.fs.specs use
-    At, Backed, backed_from, no_carry, one_bit, change_good, change_holds, evict_good, evict_holds, fill_good,
+    At, Backed, flush_good, written_back, no_carry, one_bit, change_good, change_holds, evict_good, evict_holds, fill_good,
     bit_low, fill_holds, is_clear, ones, out_at, spoiled_good, spoiled_holds
 from Rattle.fs.specs.Count use Found, count, count_gap, count_next, count_none, found_later, found_next
-from RattleGenerated.Prelude use cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
-from native.List use lengths
+from RattleGenerated.Prelude use Some, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, lengths
 from std.Logic use inl, inr
 from std.Path use refl, sym, ◌∙◌
 
@@ -34,39 +34,37 @@ pub cache-find-returns {𝓁} : cache-find-returns-goal {𝓁}
 cache-find-returns known = λ i at.
   known.loop-i.invariant.1 i (omega (at_bound known.args.c.now.used i at.0, known.ranges.c-used-length, known.loop-i-test.is, known.loop-i.invariant.0)) at
 
-pub cache-evict-write_block-done-requires {𝓁} : cache-evict-write_block-done-requires-goal {𝓁}
-cache-evict-write_block-done-requires gen known =
+pub cache-flush-write_block-done-requires {𝓁} : cache-flush-write_block-done-requires-goal {𝓁}
+cache-flush-write_block-done-requires gen known =
   (known.requires.1, known.requires.0.2 known.args.i known.element-c-block.value (grind (known.element-c-used.is, known.if-used.is), known.element-c-block.is))
+
+pub cache-flush-returns {𝓁} : cache-flush-returns-goal {𝓁}
+cache-flush-returns gen known =
+  let c = known.args.c.old in
+  elim known.after-if-used.branch [
+  | inl w ↦
+      let y = w.write_block-done.ensures in
+      let b : Backed c known.args.i (gen.D-BlockDevice.disk known.args.d.old) (gen.D-BlockDevice.disk known.args.d.new) =
+        ( λ x u at lt.
+            let same : x ≡ w.element-c-block.value = grind (w.element-c-block.is, at.1) in
+            (w.element-c-words.value, w.element-c-words.is, rw (same) (y.words w.assert!if-done.is u lt))
+        , λ x u other. y.others x u (λ e. other (grind (known.element-c-used.is, w.if-used.is), grind (w.element-c-block.is, e))) ) in
+      rw (known.end-c, w.c-dirty-is, y.value.2) (flush_good c known.args.i _ _ (gen.D-BlockDevice.capacity known.args.d.old) known.requires.0 b)
+  | inr w ↦ rw (known.end-c, w.c-dirty-is, w.end-d) known.requires.0 ]
 
 pub cache-evict-returns {𝓁} : cache-evict-returns-goal {𝓁}
 cache-evict-returns gen known =
-  let di = gen.D-BlockDevice.disk in
-  let c = known.args.c.old in
-  let b : Backed c known.args.i (di known.args.d.old) (di known.args.d.new) =
-    backed_from c known.args.i (di known.args.d.old) (di known.args.d.new) (gen.D-BlockDevice.capacity known.args.d.old) known.requires.0 (elim known.after-if-used.branch [
-    | inl w ↦ inl ( w.element-c-block.value, w.element-c-words.value, w.element-c-block.is, w.element-c-words.is
-                  , w.write_block-done.ensures.words w.assert!if-done.is, w.write_block-done.ensures.others, grind (known.element-c-used.is, w.if-used.is) )
-    | inr w ↦ inr (grind (w.end-d), elim w.not-then-used.branch [
-        | inl off ↦ inl (grind (known.element-c-used.is, off.if-used.is))
-        | inr on ↦ inr (grind (on.element-c-dirty.is, on.if-dirty.is)) ]) ]) in
-  let cap : gen.D-BlockDevice.capacity known.args.d.new ≡ gen.D-BlockDevice.capacity known.args.d.old = elim known.after-if-used.branch [
-    | inl w ↦ w.write_block-done.ensures.value.2 | inr w ↦ grind (w.end-d) ] in
-  rw (known.end-c, cap) (evict_good c known.args.i (di known.args.d.old) (di known.args.d.new) (gen.D-BlockDevice.capacity known.args.d.old) known.requires.0 b
-    , λ x at. (out_at c known.args.i (di known.args.d.old) (di known.args.d.new) (gen.D-BlockDevice.capacity known.args.d.old) known.args.i x at).0 refl)
+  let c = known.borrow-flush.new in let y = known.flush.ensures in
+  let clean = rw (← y.same.0) at y.clean.0 in
+  rw (known.end-c)
+    ( evict_good c known.args.i (gen.D-BlockDevice.disk known.args.d.new) (gen.D-BlockDevice.capacity known.args.d.new) y.value clean
+    , λ x at. (out_at c known.args.i (gen.D-BlockDevice.disk known.args.d.new) (gen.D-BlockDevice.capacity known.args.d.new) y.value clean known.args.i x at).0 refl )
 
 pub cache-evict-returns-clause-holds {𝓁} : cache-evict-returns-clause-holds-goal {𝓁}
-cache-evict-returns-clause-holds gen known =
-  let di = gen.D-BlockDevice.disk in
-  let c = known.args.c.old in
-  let b : Backed c known.args.i (di known.args.d.old) (di known.args.d.new) =
-    backed_from c known.args.i (di known.args.d.old) (di known.args.d.new) (gen.D-BlockDevice.capacity known.args.d.old) known.requires.0 (elim known.after-if-used.branch [
-    | inl w ↦ inl ( w.element-c-block.value, w.element-c-words.value, w.element-c-block.is, w.element-c-words.is
-                  , w.write_block-done.ensures.words w.assert!if-done.is, w.write_block-done.ensures.others, grind (known.element-c-used.is, w.if-used.is) )
-    | inr w ↦ inr (grind (w.end-d), elim w.not-then-used.branch [
-        | inl off ↦ inl (grind (known.element-c-used.is, off.if-used.is))
-        | inr on ↦ inr (grind (on.element-c-dirty.is, on.if-dirty.is)) ]) ]) in
-  λ v holds. rw (known.end-c) (evict_holds c known.args.i (di known.args.d.old) (di known.args.d.new) (gen.D-BlockDevice.capacity known.args.d.old) v known.requires.0 b
-    known.ranges.c-used-length known.ranges.c-block-length known.requires.2 holds)
+cache-evict-returns-clause-holds gen known v holds =
+  let c = known.borrow-flush.new in let y = known.flush.ensures in
+  rw (known.end-c) (evict_holds c known.args.i (gen.D-BlockDevice.disk known.args.d.new) (gen.D-BlockDevice.capacity known.args.d.new) y.value (rw (← y.same.0) at y.clean.0) v
+    known.ranges-returned-c.c-used-length known.ranges-returned-c.c-block-length known.requires.2 (y.holds v holds))
 
 pub cache-read-in_bounds-c-words {𝓁} : cache-read-in_bounds-c-words-goal {𝓁}
 cache-read-in_bounds-c-words gen known =
@@ -106,21 +104,28 @@ cache-write-returns-clause-holds gen known = λ v holds.
     known.element-c-words.is (known.ranges-returned-c.c-words-items-length i known.element-c-words.value known.element-c-words.is) known.requires.3
     (at_bound known.borrow-load.new.dirty i known.element-c-dirty.is) v (known.load.ensures.holds v holds))
 
-pub cache-sync-returns-clause-holds {𝓁} : cache-sync-returns-clause-holds-goal {𝓁}
-cache-sync-returns-clause-holds gen known = λ v holds.
-  let inv = known.loop-i.invariant in
-  let now = inv.4 v holds in
-  rw (known.end-c, known.end-d)
-    ( now
-    , λ b w below. sym (now.1 b w
-        (λ j at. inv.3 j b (omega (at_bound known.loop-i.c.used j at.0, known.ranges-loop-i.c-used-length, known.loop-i-test.is)) at) below) )
+pub cache-sync-loop-i-preserved {𝓁} : cache-sync-loop-i-preserved-goal {𝓁}
+cache-sync-loop-i-preserved gen known =
+  let inv = known.loop-i.invariant in let y = known.flush.ensures in
+  ( omega (known.i.is, known.loop-i-test.is), y.value, grind (y.ready, inv.2)
+  , λ j lt on. let on' = rw (y.same.0) at on in
+      elim (same_or_not j known.loop-i.i) [ | inl e ↦ rw (e) (y.clean.0 (rw (e) at on')) | inr ne ↦ y.clean.1 j (inv.3 j (omega (lt, known.i.is, ne)) on') ]
+  , λ v holds. y.holds v (inv.4 v holds) )
 
 pub cache-sync-returns-clause-tidy {𝓁} : cache-sync-returns-clause-tidy-goal {𝓁}
 cache-sync-returns-clause-tidy gen known = rw (known.end-c) (λ i on.
-  let c = known.loop-i.c in
-  let lt = at_bound c.used i on in
-  let b = has_some c.block i (omega (lt, known.ranges-loop-i.c-used-length, known.ranges-loop-i.c-block-length)) in
-  absurd (known.loop-i.invariant.3 i b.0 (omega (lt, known.ranges-loop-i.c-used-length, known.loop-i-test.is)) (on, b.1)))
+  known.loop-i.invariant.3 i (omega (at_bound known.loop-i.c.used i on, known.ranges-loop-i.c-used-length, known.loop-i-test.is)) on)
+
+pub cache-sync-returns-clause-holds {𝓁} : cache-sync-returns-clause-holds-goal {𝓁}
+cache-sync-returns-clause-holds gen known v holds =
+  let inv = known.loop-i.invariant in let c = known.loop-i.c in
+  let now = inv.4 v holds in
+  let tidy : (i : ℕ) → get_elem? c.used i ≡ Some true → get_elem? c.dirty i ≡ Some false = λ i on.
+    inv.3 i (omega (at_bound c.used i on, known.ranges-loop-i.c-used-length, known.loop-i-test.is)) on in
+  rw (known.end-c, known.end-d)
+    ( now
+    , λ b w. written_back c (gen.D-BlockDevice.disk known.loop-i.d) v (gen.D-BlockDevice.capacity known.loop-i.d) 16 known.ranges-loop-i.c-used-length known.ranges-loop-i.c-block-length
+        inv.1 tidy now omega b w (λ j far at. absurd (omega (at_bound c.used j at.0, known.ranges-loop-i.c-used-length, far))) )
 
 pub cache-load-returns-then-not-read_block {𝓁} : cache-load-returns-then-not-read_block-goal {𝓁}
 cache-load-returns-then-not-read_block gen known =

@@ -5,6 +5,7 @@
 
 use crate::device::{BlockDevice, Got};
 
+ghost { from native.List use get_elem? };
 ghost { from std.List use ◌++◌ };
 ghost { from Rattle.fs.specs use At, Good, Holds, Tidy, put_word };
 
@@ -39,6 +40,29 @@ fn find(c: &Cache, block: u32) -> Option<usize>
     None
 }
 
+/// Writes the block of entry `i` back to the disk if it changed. The entry keeps it.
+fn flush<D: BlockDevice>(d: &mut D, c: &mut Cache, i: usize)
+    requires { Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old × i < 16 }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds { (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → Holds c.new (D-BlockDevice.disk d.new) v }
+    ensures tidy { Tidy c.old → Tidy c.new × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old }
+    ensures same { c.new.used ≡ c.old.used × c.new.block ≡ c.old.block }
+    ensures clean {
+        (get_elem? c.old.used i ≡ Some true → get_elem? c.new.dirty i ≡ Some false)
+        × ((j : ℕ) → get_elem? c.old.dirty j ≡ Some false → get_elem? c.new.dirty j ≡ Some false)
+    }
+{
+    if c.used[i] && c.dirty[i] {
+        let done = d.write_block(c.block[i], &c.words[i]);
+        assert!(done, "the disk refuses to write a block");
+        c.dirty[i] = false;
+    }
+}
+
 /// Gives entry `i` up: its block goes back to the disk if it changed.
 fn evict<D: BlockDevice>(d: &mut D, c: &mut Cache, i: usize)
     requires { Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old × i < 16 }
@@ -51,10 +75,7 @@ fn evict<D: BlockDevice>(d: &mut D, c: &mut Cache, i: usize)
     ensures tidy { Tidy c.old → Tidy c.new × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old }
     ensures gone { (j b : ℕ) → At c.new j b → At c.old j b }
 {
-    if c.used[i] && c.dirty[i] {
-        let done = d.write_block(c.block[i], &c.words[i]);
-        assert!(done, "the disk refuses to write a block");
-    }
+    flush(d, c, i);
     c.used[i] = false;
 }
 
@@ -166,7 +187,7 @@ pub fn write<D: BlockDevice>(d: &mut D, c: &mut Cache, block: u32, w: usize, val
     }
 }
 
-/// Writes every change back, so that the disk is what the file system sees.
+/// Writes every change back, so that the disk is what the file system sees. The cache keeps its blocks.
 pub fn sync<D: BlockDevice>(d: &mut D, c: &mut Cache)
     requires { Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old }
     ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
@@ -182,7 +203,7 @@ pub fn sync<D: BlockDevice>(d: &mut D, c: &mut Cache)
 {
     let mut i: usize = 0;
     while i < 16 {
-        evict(d, c, i);
+        flush(d, c, i);
         i += 1;
     }
 }
