@@ -31,7 +31,7 @@
 | 进程表 | `trap` 的 `family`，`Left`、`Added`、`Collected`（`Process.antt`） | 退出或被杀时记下退出码并过继子进程；`waitpid` 之外的调用不动它 |
 | waitpid | `Waits`（`Syscall.antt`） | 四种结果：没有子进程，都没退出，回收了一个，地址不可写 |
 | 调度 | `Turn`、`Paced`（`Stride.antt`） | 选中的是 pass 最小的就绪任务；未退出任务的 pass 相差不超过 2^61 |
-| 抢占 | HAL 的 `timer`，`trap` 和 `reap` 的 `timer` 子句 | 时钟中断把截止时刻设在一个时间片之后，别的陷入和 `reap` 不改它 |
+| 抢占 | HAL 的 `dev`（写这份报告时叫 `timer`），`trap` 和 `reap` 的 `dev` 子句 | 时钟中断把截止时刻设在一个时间片之后，别的陷入和 `reap` 不改它 |
 
 退出码的值：`exit` 是参数的低 32 位，非法指令是 −3，缺页和其他异常是 −2。
 

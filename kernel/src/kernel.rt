@@ -27,6 +27,7 @@ ghost { from Rattle.kernel.specs.Space use Owned };
 ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, Starts, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set };
+ghost { from Rattle.kernel.specs.Console use Shows };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later, Quiet, Waits };
 ghost { from Rattle.kernel.specs.Process use Unused };
 
@@ -113,7 +114,7 @@ pub fn current_trap_frame(k: &Kernel) -> u64
 /// Asks for the next timer interrupt one time slice from now.
 fn arm_timer<H: Hal>(h: &mut H)
     ensures { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.clock h.old + 100000 }
+    ensures dev { H-Hal.dev h.new ≡ specs.console.due (H-Hal.dev h.old) (H-Hal.clock h.old + 100000) }
 {
     let now = h.time();
     h.set_timer(now + CLOCK_FREQ / TICKS_PER_SEC);
@@ -123,7 +124,7 @@ fn arm_timer<H: Hal>(h: &mut H)
 /// switches to the kernel's address space. The glue calls it on `Kernel::EMPTY`, whose tasks are not
 /// live, with no TrapContext page lent (TRUST.md A3). The allocator then has every frame between the end of
 /// the image and the end of memory, if the image ends in the 128 MiB from 2^31 on. The timer is set one time
-/// slice ahead of the clock, but the `timer` clause does not guarantee it: it can only call the reading the
+/// slice ahead of the clock, but the `dev` clause does not guarantee it: it can only call the reading the
 /// clock of some state of the platform, and almost any deadline is one slice after some such clock.
 pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     requires {
@@ -137,7 +138,10 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures frames { NoLeak (H-Hal.mem h.new) k.new }
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
     ensures pace { get_elem? k.new.sched.prio 0 ≡ Some 16 × get_elem? k.new.sched.pass 0 ≡ Some k.new.sched.floor }
-    ensures timer { (glue : H) × H-Hal.timer h.new ≡ H-Hal.clock glue + 100000 }
+    ensures dev {
+        (glue : H) × (io : specs.console.Io) × specs.console.Logs (H-Hal.dev h.old) io
+        × H-Hal.dev h.new ≡ specs.console.due io (H-Hal.clock glue + 100000)
+    }
     ensures pool {
         2 ^ 31 ≤ m.ekernel → m.ekernel + 4096 ≤ 557056 * 4096 →
             k.new.frames.base ≡ (m.ekernel + 4095) / 4096 × k.new.frames.count ≡ 557056 - (m.ekernel + 4095) / 4096
@@ -197,7 +201,7 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8], sstatus: 
         (result ≡ true → (t : TaskState) × k.new.tasks ≡ set k.old.tasks i t) × (result ≡ false → k.new.tasks ≡ k.old.tasks)
     }
     ensures reason { result ≡ false → LoadFails data.now (free k.old.frames) }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let Some(image) = loader::load(h, &mut k.frames, data, &k.machine) else {
         return false;
@@ -218,7 +222,7 @@ fn enter<H: Hal>(h: &mut H, image: &Image, sstatus: u64, kernel_root: u64, m: &M
         Saved (Is sstatus) (H-Hal.mem h.new) kernel_root m.now.kernel_stack_top m.now.trap_handler image.now.trap_frame
     }
     ensures starts { Starts (H-Hal.mem h.new) image.now.trap_frame image.now.entry image.now.stack_top }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let kernel_satp = page_table::token(kernel_root);
     let ctx = h.trap_context(image.trap_frame * PAGE_SIZE);
@@ -262,7 +266,7 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, data: &[u8]) -> boo
         (result ≡ true → (t : TaskState) × k.new.tasks ≡ set k.old.tasks i t) × (result ≡ false → k.new.tasks ≡ k.old.tasks)
     }
     ensures reason { result ≡ false → LoadFails data.now (free k.old.frames) }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let old = k.tasks[i];
     let sstatus = h.read_u64(old.trap_frame * PAGE_SIZE + 256);
@@ -304,8 +308,13 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × Breaks k.old.sched.live k.old.tasks
     }
     ensures { Handled k.old.sched k.new.sched result }
-    ensures timer {
-        (cause ≡ types.Timer → H-Hal.timer h.new ≡ H-Hal.clock h.old + 100000) × (cause ≢ types.Timer → H-Hal.timer h.new ≡ H-Hal.timer h.old)
+    ensures dev {
+        (cause ≡ types.Timer → H-Hal.dev h.new ≡ specs.console.due (H-Hal.dev h.old) (H-Hal.clock h.old + 100000))
+        × (cause ≢ types.Timer → cause ≢ types.UserEcall → specs.console.Logs (H-Hal.dev h.old) (H-Hal.dev h.new))
+        × (cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
+             (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
+             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+             Shows (H-Hal.mem h.old) t.root (H-Hal.dev h.old) (H-Hal.dev h.new) id a0 a1 a2 ctx.new.x)
     }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures still {
@@ -459,7 +468,10 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing }
     ensures frames { NoLeak (H-Hal.mem h.new) k.new }
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev {
+        (k.old.sched.reaping ≢ Some 0 → H-Hal.dev h.new ≡ H-Hal.dev h.old)
+        × (k.old.sched.reaping ≡ Some 0 → specs.console.Logs (H-Hal.dev h.old) (H-Hal.dev h.new))
+    }
 {
     bury(k, h);
     let request = k.request;
@@ -489,7 +501,10 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
         Reaped k.old.sched k.new.sched × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
         × k.new.kernel_root ≡ k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev {
+        (k.old.sched.reaping ≢ Some 0 → H-Hal.dev h.new ≡ H-Hal.dev h.old)
+        × (k.old.sched.reaping ≡ Some 0 → specs.console.Logs (H-Hal.dev h.old) (H-Hal.dev h.new))
+    }
 {
     if let Some(task) = sched::reap(&mut k.sched) {
         page_table::destroy(h, &mut k.frames, k.tasks[task].root);
@@ -512,7 +527,7 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
         × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     match request {
         Request::Nothing => FAIL,
@@ -532,7 +547,7 @@ fn named<H: Hal>(k: &Kernel, h: &mut H) -> Option<&'static [u8]>
               | Some d ↦ Named H-Hal.apps (H-Hal.mem h.old) t d.now
               | None ↦ Unnamed H-Hal.apps (H-Hal.mem h.old) t ]
     }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let task = k.tasks[k.sched.current];
     let va = h.read_u64(task.trap_frame * PAGE_SIZE + 80);
@@ -552,7 +567,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
         × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let me = k.sched.current;
     let Some(i) = process::room(&k.family) else {
@@ -578,7 +593,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
         × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let me = k.sched.current;
     let Some(i) = process::room(&k.family) else {
@@ -605,7 +620,7 @@ fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
         k.new.sched.current ≡ k.old.sched.current × k.new.kernel_root ≡ k.old.kernel_root
         × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
     }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let Some(data) = named(k, h) else {
         return FAIL;

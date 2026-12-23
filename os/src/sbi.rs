@@ -35,19 +35,20 @@ pub fn has_all() -> bool {
     has(EID_TIME) && has(EID_SRST) && has(EID_DBCN)
 }
 
-/// Writes `len` bytes of physical memory at `pa` to the console. DBCN may write fewer bytes than
-/// asked, so this calls it until all are written; it stops if the firmware reports an error. A
+/// Writes `len` bytes of physical memory at `pa` to the console, and returns whether it could. DBCN may
+/// write fewer bytes than asked, so this calls it until all are written or the firmware reports an error. A
 /// firmware that kept reporting success with no byte written would keep this loop going; OpenSBI
 /// writes to its UART before it returns, so it always makes progress.
-pub fn console_write(pa: usize, len: usize) {
+pub fn console_write(pa: usize, len: usize) -> bool {
     let mut done = 0;
     while done < len {
         let (error, written) = call(EID_DBCN, 0, len - done, pa + done, 0);
         if error != 0 {
-            return;
+            return false;
         }
         done += written;
     }
+    true
 }
 
 /// Asks for a timer interrupt when `time` reaches `deadline` (TIME function 0, set_timer).
