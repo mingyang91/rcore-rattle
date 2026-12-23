@@ -24,7 +24,7 @@
 | --- | --- | --- |
 | fork、exec、spawn | `Performed`、`Answered`（`Perform.antt`） | 子进程是父进程的副本而 a0 为 0；新程序的段、权限、栈、寄存器和断点；答案写到哪里；请求恰好做一次 |
 | 失败原因 | `ForkFails`、`ExecFails`、`SpawnFails`、`LoadFails`，以及 `Syscall.antt` 里的各条 | 返回 −1 时至少有一条原因成立，说的都是调用之前的状态；失败时别的都不变 |
-| 其他进程 | `trap` 和 `reap` 的 `others`、`still` | 别的活任务的表项、翻译和内存不变 |
+| 其他进程 | `trap` 的 `others`、`bytes`、`still`，`reap` 的 `others` | 别的活任务的表项、翻译和内存不变 |
 | 帧的账目 | `NoLeak`（`Account.antt`） | 每个分配出去的帧是内核的页表，或者属于一个活任务 |
 | 程序的内存 | `Image`（`Elf.antt`） | 有段，有清零的两页栈，此外没有别的用户页，栈下的保护页没有映射 |
 | 用户内存的内容 | `Wiped`、`Intact`（`Space.antt`） | `mmap`、`sbrk` 给的新页全为 0；仍然映射着的页内容不变，不论调用成败 |
