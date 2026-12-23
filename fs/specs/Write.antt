@@ -10,7 +10,7 @@ from Rattle.fs.specs use bit, bool_split, flip, flip_set, four_bytes, half, is_c
 from Rattle.fs.specs.Count use count, count_drop, count_next, count_same
 from Rattle.fs.specs.Check use called_one
 from Rattle.fs.specs.Store use Absent, Called, Entry, Filed, Finds, Live, Sound, blocks_for, byte, in_use, kind, number, size
-from Rattle.fs.specs.Tree use Carried, cell_small, carried_same, carried_trans, field_bits, field_blocks, field_owned, field_set, field_words, half_same, having, inode_low, needs, owned_same, same_block, without, without_was
+from Rattle.fs.specs.Tree use Carried, cell_small, carried_same, carried_trans, field_bits, field_blocks, field_first, field_owned, field_set, field_words, half_same, having, inode_low, needs, owned_same, same_block, without, without_was
 from Rattle.fs.specs.Volume use Laid, Owned, block, cell, field, marked_as, on_inode, twice, uses
 
 -- Inode k is what it was: in use or free, and with the same bytes.
@@ -91,9 +91,10 @@ Makes l v w s BadName' = BadName s × SameStore l v w
 Makes l v w s Taken = ((k : ℕ) × Finds l v s k) × SameStore l v w
 Makes l v w s NoRoom = (NoInode l v ⊎ NoEntry l v) × SameStore l v w
 
--- What a change of file k leaves: every block has its owner, and all other inodes are what they were.
+-- What a change of file k leaves: every block has its owner, all other inodes are what they were, and so is the superblock.
 abbrev pub Changed : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → Type 0
 Changed l v w k = Owned l w (in_use l w) × ((j : ℕ) → j < l.count → j ≢ k → SameFile l v w j) × (bit w 1 k ≡ bit v 1 k) × (kind l w k ≡ kind l v k)
+  × ((x : ℕ) → x < 64 → w 0 x ≡ v 0 x)
 
 -- File k has n bytes: those that it had, and then zeros.
 abbrev pub Sized : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → ℕ → Type 0
@@ -190,6 +191,7 @@ mod _ (l : volume-Volume) (laid : Laid l) (low : l.count ≤ (l.inodes - 1) * 40
     let blocks = same_block l laid v w u own cells lists in
     ( owned_same l laid v w u own cells lists (λ i il. rw (out (l.bits + i / 4096) (i / 64 % 64) (λ e. omega (e, mine.0.0, il, laid.3, laid.4))) refl)
     , record {
+        first = λ x. out 0 x (λ e. omega (e, mine.0.0, laid.0, laid.2, laid.3));
         fields = λ j i jc _. inodes j i jc;
         bits = λ j jc. rw (out (1 + j / 4096) (j / 64 % 64) (λ e. omega (e, mine.0.0, jc, low, laid.2, laid.3))) refl;
         blocks = λ j t jc a. blocks j t jc (without_was u k n j t a).0;
@@ -221,7 +223,8 @@ mod _ (l : volume-Volume) (laid : Laid l) (low : l.count ≤ (l.inodes - 1) * 40
               let on = byte_on l v j i (room j jc) lt in
               let a = others j (i / 512) ne on.1 in
               rw (blocks j (i / 512) jc (wide j (i / 512) a), words j (i / 512) (i % 512 / 8) jc (wide j (i / 512) a)) (byte_carried l v w u0 j i c jc a on.0) )
-      , bits k kc ∙ c.bits k kc, kinds k kc )
+      , bits k kc ∙ c.bits k kc, kinds k kc
+      , λ y _. field_first l laid w u k 0 x own kc (inl refl) small y ∙ c.first y )
     , mine
     , λ i on. rw (blocks k (i / 512) kc on, words k (i / 512) (i % 512 / 8) kc on) refl )
 
@@ -276,7 +279,7 @@ pub same_file_trans : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (j : ℕ
 same_file_trans l v w z j a b = (b.0 ∙ a.0, b.1 ∙ a.1, b.2 ∙ a.2, λ i lt. b.3 i (rw (a.2) lt) ∙ a.3 i lt)
 
 pub changed_trans : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (k : ℕ) → Changed l v w k → Changed l w z k → Changed l v z k
-changed_trans l v w z k a b = (b.0, λ j jc ne. same_file_trans l v w z j (a.1 j jc ne) (b.1 j jc ne), b.2 ∙ a.2, b.3 ∙ a.3)
+changed_trans l v w z k a b = (b.0, λ j jc ne. same_file_trans l v w z j (a.1 j jc ne) (b.1 j jc ne), b.2 ∙ a.2, b.3 ∙ a.3, λ x lt. b.4 x lt ∙ a.4 x lt)
 
 -- The number in an entry, from its bytes.
 upper_half : (w : ℕ) → w / 2 ^ 32 % 2 ^ 32 ≡ octet w 4 + 2 ^ 8 * octet w 5 + 2 ^ 16 * octet w 6 + 2 ^ 24 * octet w 7
@@ -369,8 +372,9 @@ settled l w d s agree =
   ( sound_from l w d (same 0 s.root.0.0) s own' (λ j jc _. let y = same j jc in (y.0, y.1, rw (y.2) (s.room j jc), λ off. y.2 ∙ s.free j jc off)), same )
 
 -- So what a call did to w, it did to d.
-pub changed_settled : (l : volume-Volume) (v w d : ℕ → ℕ → ℕ) (k : ℕ) → Changed l v w k → k < l.count → Sound l d → ((j : ℕ) → j < l.count → SameFile l w d j) → Changed l v d k
-changed_settled l v w d k c kc s same = changed_trans l v w d k c (s.owned, λ j jc _. same j jc, (same k kc).0, (same k kc).1)
+pub changed_settled : (l : volume-Volume) (v w d : ℕ → ℕ → ℕ) (k : ℕ) → Changed l v w k → k < l.count → Sound l d → ((j : ℕ) → j < l.count → SameFile l w d j) →
+    ((b x : ℕ) → x < 64 → d b x ≡ w b x) → Changed l v d k
+changed_settled l v w d k c kc s same agree = changed_trans l v w d k c (s.owned, λ j jc _. same j jc, (same k kc).0, (same k kc).1, agree 0)
 
 pub full_settled : (l : volume-Volume) (w d : ℕ → ℕ → ℕ) (k : ℕ) → size l d k ≡ size l w k → ((b x : ℕ) → x < 64 → d b x ≡ w b x) → Full l w k → Full l d k
 full_settled l w d k same agree full =
@@ -522,7 +526,7 @@ put_in l v w k at xs laid low rooms own kc some inside near new =
   ( ( marked_as l w (bit w l.bits) (bit w l.bits) _ _ sp.0 (λ _ _. refl) (λ j t jc. rw (sizes j jc) refl)
     , λ j jc ne. (c.bits j jc, c.fields j 31 jc (inr refl), sizes j jc
         , λ i lt. let a = byte_on l v j i (rooms j jc) lt in byte_carried l v w _ j i c jc (with_out (in_use l v) k n j (i / 512) a.1 (λ e. ne e.0)) a.0)
-    , c.bits k kc, c.fields k 31 kc (inr refl) )
+    , c.bits k kc, c.fields k 31 kc (inr refl), λ x _. c.first x )
   , sizes k kc
   , λ i x is.
       let lt = at_bound xs i is in
@@ -604,7 +608,7 @@ GoodName s = (1 ≤ length s) × (length s ≤ 27) × ((j c : ℕ) → get_elem?
 pub entered : (l : volume-Volume) (v w : ℕ → ℕ → ℕ) (k m : ℕ) (s xs : List ℕ) → Sound l v → Absent l v s → GoodName s → k < l.count → k < 2 ^ 32 → bit v 1 k ≡ 0 →
     32 * m + 32 ≤ size l v 0 → byte l v 0 (32 * m) ≡ 0 → EntryBytes s k xs →
     let z = put_half (flip v 1 k true) (l.inodes + k / 4) (k % 4 * 32 + 31) 0 in
-    Spliced z w (block l z 0 (m / 16)) (m % 16 * 32) xs → Sound l w × Created l v w s k
+    Spliced z w (block l z 0 (m / 16)) (m % 16 * 32) xs → Sound l w × Created l v w s k × ((x : ℕ) → w 0 x ≡ v 0 x)
 entered l v w k m s xs so none good kc small clear at free is new =
   let z = put_half (flip v 1 k true) (l.inodes + k / 4) (k % 4 * 32 + 31) 0 in
   let t = inode_taken l v k so kc clear in
@@ -624,9 +628,14 @@ entered l v w k m s xs so none good kc small clear at free is new =
     , ( good.0, good.1, λ j c e. (good.2 j c e, there j c (is.1 j c e)), there (length s) 0 is.2 )
     , rw (number_bytes l w m, num 0 omega, num 1 omega, num 2 omega, num 3 omega) (four_bytes k small) ) in
   let mine = y.0.1 k kc (λ e. nk (sym e)) in
-  created l v w m k s so none y.0.0 at free entry kc (λ on. absurd (omega (on, clear))) (y.0.2 ∙ dir.0, y.0.3 ∙ dir.1, sz)
+  let used = rw (e1) at (byte_on l z 0 (32 * m) (rooms 0 c0) (rw (dir.2) (omega (at)))).1 in
+  let low = (t.0.mine 0 (m / 16) c0 used).0.0 in
+  let ne : 0 ≢ l.inodes + k / 4 = λ e. omega (e, so.laid.0) in
+  let super : (x : ℕ) → z 0 x ≡ v 0 x = λ x. grind only (ne) in
+  let done = created l v w m k s so none y.0.0 at free entry kc (λ on. absurd (omega (on, clear))) (y.0.2 ∙ dir.0, y.0.3 ∙ dir.1, sz)
     (λ i lt out. y.3 i (rw (dir.2) lt) (rw (long) out) ∙ dir.3 i lt)
-    (λ j jc ne nz. same_file_trans l v z w j (t.1 j jc ne) (y.0.1 j jc nz)) (mine.0 ∙ t.2, mine.2 ∙ t.3, mine.1 ∙ t.4)
+    (λ j jc ne nz. same_file_trans l v z w j (t.1 j jc ne) (y.0.1 j jc nz)) (mine.0 ∙ t.2, mine.2 ∙ t.3, mine.1 ∙ t.4) in
+  (done.0, done.1, λ x. new.0 0 x (λ e. omega (e, low, so.laid.0, so.laid.2, so.laid.3)) ∙ super x)
 
 pub same_names_trans : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) → SameNames l v w → SameNames l w z → SameNames l v z
 same_names_trans l v w z a b = (λ s k. (λ f. (b.0 s k).0 ((a.0 s k).0 f), λ f. (a.0 s k).1 ((b.0 s k).1 f)), λ k. b.1 k ∙ a.1 k)
