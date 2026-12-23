@@ -16,7 +16,7 @@ from typing import NoReturn
 
 PROMPT = b">> "
 HELLO = b"Hello, world from user mode program!"
-# What user/descriptors.rs writes to descriptors that are closed or for reading.
+# What tests/descriptors.rs writes to descriptors that are closed or for reading.
 NEVER = b"this line must not appear"
 # What is typed at a prompt, and what must come before the prompts that answer it, in this order.
 STEPS = [
@@ -25,7 +25,7 @@ STEPS = [
     # 127 takes back the letter before it.
     (b"ch2b_hello_worlx\x7fd\n", [HELLO, b"exited with code 0"]),
     (b"no_such_program\n", [b"Error when executing!", b"exited with code -4"]),
-    # user/descriptors.rs: standard output is closed, and what dup made of it goes on.
+    # tests/descriptors.rs: standard output is closed, and what dup made of it goes on.
     (b"descriptors\n", [b"descriptor 3 still prints", b"the child has descriptor 3", b"the parent kept it", HELLO,
                         b"the descriptors are as they should be", b"exited with code 0"]),
     # Typed at once, so most of it comes while the programs run. None of it may be lost.

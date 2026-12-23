@@ -1,0 +1,69 @@
+-- Tasks that wait. So far they wait for a time only. Each function of src/sync.rt has its relation here, from the state
+-- before the call to the state after it.
+
+from RattleGenerated.Prelude use List, None, Option, Some, length, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same
+from std.Logic use inl, inr
+from std.Path use refl
+from Rattle.kernel.types use sync-Sync, sync-Wait, No, Until, sched-Outcome, Resume, Block
+
+-- sleep: task me waits until the clock reads t.
+abbrev pub Slept : sync-Sync → sync-Sync → ℕ → ℕ → Type 0
+Slept old new me t = new ≡ record old { wait = set old.wait me (Until t) }
+
+-- The clock: each task below k whose time has come may run, and nothing else changes.
+abbrev pub Due : sync-Wait → ℕ → Type 0
+Due w now = (t : ℕ) × (w ≡ Until t) × (t ≤ now)
+
+abbrev pub Ticked : ℕ → sync-Sync → sync-Sync → ℕ → Type 0
+Ticked k old new now =
+  (new ≡ record old { wait = new.wait }) × (length new.wait ≡ length old.wait)
+  × ((i : ℕ) (w : sync-Wait) → get_elem? old.wait i ≡ Some w →
+       ((i < k) × Due w now × (get_elem? new.wait i ≡ Some No))
+       ⊎ (((k ≤ i) ⊎ (Due w now → ⊥)) × (get_elem? new.wait i ≡ Some w)))
+
+-- The system calls that work on this state: sleep.
+abbrev pub Syncing : ℕ → Type 0
+Syncing id = id ≡ 101
+
+-- sleep for a0 milliseconds, made by task me when the clock reads `clock`, 10000 ticks to a millisecond. `got` is the
+-- answer: -1 at once, which changes nothing, for 2^40 ms or more; or None, since the caller waits.
+abbrev pub Called : sync-Sync → sync-Sync → ℕ → ℕ → ℕ → Option ℕ → Type 0
+Called old new me a0 clock got =
+  ((got ≡ Some 18446744073709551615) × (new ≡ old) × (2 ^ 40 ≤ a0))
+  ⊎ ((got ≡ None) × (a0 < 2 ^ 40) × Slept old new me (clock + a0 * 10000))
+
+-- Task i waits for nothing.
+abbrev pub Runs : sync-Sync → ℕ → Type 0
+Runs s i = get_elem? s.wait i ≡ Some No
+
+-- What a trap by the task `me` keeps, if the scheduler is then asked for o: nobody else begins to wait, and the caller
+-- waits exactly if it is blocked.
+abbrev pub Carries : sync-Sync → sync-Sync → ℕ → sched-Outcome → Type 0
+Carries old new me o =
+  ((i : ℕ) → i ≢ me → Runs old i → Runs new i) × (o ≡ Block → get_elem? new.wait me ≢ Some No) × (o ≢ Block → Runs new me)
+
+pub kept_called : (old new : sync-Sync) (me a0 clock : ℕ) (got : Option ℕ) (o : sched-Outcome) → Runs old me →
+    Called old new me a0 clock got → (((r : ℕ) × (got ≡ Some r)) × (o ≡ Resume)) ⊎ ((got ≡ None) × (o ≡ Block)) → Carries old new me o
+kept_called old new me a0 clock got o runs (inl failed) way =
+  rw (failed.1) (λ _ _ r. r, λ b. absurd (elim way [ | inl w ↦ grind (b, w.1) | inr w ↦ grind (w.0, failed.0) ]), λ _. runs)
+kept_called old new me a0 clock got o runs (inr slept) way =
+  let w : sync-Wait = Until (clock + a0 * 10000) in
+  ( λ i ne r. rw (slept.2) (grind (at_set_other old.wait me i w ne, r))
+  , λ _ e. absurd (grind (e, slept.2, at_set_same old.wait me w (at_bound old.wait me runs)))
+  , λ nb. absurd (elim way [ | inl v ↦ grind (v.0.1, slept.0) | inr v ↦ nb v.1 ]) )
+
+pub ticked_runs : (old new : sync-Sync) (now i : ℕ) → Ticked 64 old new now → Runs old i → Runs new i
+ticked_runs old new now i t r = elim (t.2 i No r) [ | inl due ↦ due.2 | inr not ↦ not.1 ]
+
+-- A call's answer, and what the scheduler is asked for.
+pub answers : (got : Option ℕ) (G : sched-Outcome → Type 0) {X : ℕ → Type 0} {Y : Type 0} →
+    elim got [ | Some r ↦ G Resume × X r | None ↦ G Block × Y ] → (((r : ℕ) × (got ≡ Some r)) × G Resume) ⊎ ((got ≡ None) × G Block)
+answers (Some r) G w = inl ((r, refl), w.0)
+answers None G w = inr (refl, w.0)
+
+pub answered : (got : Option ℕ) (F G : sched-Outcome → Type 0) → ((o : sched-Outcome) → F o → G o) → {X : ℕ → Type 0} {Y : Type 0} →
+    elim got [ | Some r ↦ F Resume × X r | None ↦ F Block × Y ] → elim got [ | Some r ↦ G Resume × X r | None ↦ G Block × Y ]
+answered (Some r) F G to w = (to Resume w.0, w.1)
+answered None F G to w = (to Block w.0, w.1)
