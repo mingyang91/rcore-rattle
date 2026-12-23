@@ -1,4 +1,4 @@
-//! The system calls of ch5, read from standard input, sleep and those about threads. Each works on the calling process: its memory,
+//! The system calls of ch5, read from standard input, sleep and those about threads, mutexes, semaphores and condition variables. Each works on the calling process: its memory,
 //! its TrapContext page, its records in the process table and its threads.
 
 #![dialect(Rust)]
@@ -11,7 +11,7 @@ use crate::page_table::PERM_W;
 use crate::process::{self, Family, Waited};
 use crate::sched::{Outcome, Sched};
 use crate::space;
-use crate::sync::{self, Sync};
+use crate::sync::{self, Sync, EACH};
 use crate::thread::{self, Crew};
 use crate::trap::TrapContext;
 
@@ -21,7 +21,7 @@ ghost { from Rattle.kernel.specs.Process use Tree, Reclaimed };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Barred, Goes, Later, Quiet, Sbrk, Waits };
 ghost { from Rattle.kernel.specs.Console use Reading, Shows, Takes };
 ghost { from native.List use get_elem?, set };
-ghost { from Rattle.kernel.specs.Waiting use Called, Syncing };
+ghost { from Rattle.kernel.specs.Waiting use Absent, Called, Local, Sound, Syncing, Within };
 ghost { from Rattle.kernel.specs.Thread use Crewed, Threading, Threads };
 
 pub const SYSCALL_READ: u64 = 63;
@@ -42,6 +42,15 @@ pub const SYSCALL_WAITPID: u64 = 260;
 pub const SYSCALL_SPAWN: u64 = 400;
 pub const SYSCALL_THREAD_CREATE: u64 = 460;
 pub const SYSCALL_WAITTID: u64 = 462;
+pub const SYSCALL_MUTEX_CREATE: u64 = 463;
+pub const SYSCALL_MUTEX_LOCK: u64 = 464;
+pub const SYSCALL_MUTEX_UNLOCK: u64 = 466;
+pub const SYSCALL_SEMAPHORE_CREATE: u64 = 467;
+pub const SYSCALL_SEMAPHORE_UP: u64 = 468;
+pub const SYSCALL_SEMAPHORE_DOWN: u64 = 470;
+pub const SYSCALL_CONDVAR_CREATE: u64 = 471;
+pub const SYSCALL_CONDVAR_SIGNAL: u64 = 472;
+pub const SYSCALL_CONDVAR_WAIT: u64 = 473;
 
 const FD_STDIN: u64 = 0;
 const FD_STDOUT: u64 = 1;
@@ -69,8 +78,8 @@ fn status(ok: bool) -> u64
 /// calls that return to the caller. `exit` ends the process if its main thread calls it, and else the caller alone; `yield` returns 0. A `read` that finds no input
 /// yields too, and leaves the registers and sepc as they are, so that the task makes the same call again.
 /// The calls that make a space or replace the task's own only leave a request and the registers as they
-/// are: `reap` reads the arguments there and answers once the trap has returned. `sleep` blocks the thread, with its
-/// answer, 0, in a0 already.
+/// are: `reap` reads the arguments there and answers once the trap has returned. A call that has to wait blocks the
+/// thread, with its answer, 0, in a0 already.
 /// `me` is the entry of the calling process, and the thread that calls is the one that the scheduler runs.
 pub fn dispatch<H: Hal>(
     h: &mut H,
@@ -88,6 +97,7 @@ pub fn dispatch<H: Hal>(
         Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old)
         × Tree family.old × task.old.heap_bottom ≤ task.old.brk × task.old.brk ≤ 2 ^ 38
         × specs.AtTrap sched.old × me ≡ sched.old.current × Crewed crew.old sched.old.home sched.old.status
+        × Sound sync.old × Local sched.old.home sched.old.status sync.old × get_elem? sync.old.wait sched.old.thread ≡ Some types.No
     }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
@@ -118,9 +128,9 @@ pub fn dispatch<H: Hal>(
                  × Answer (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
     }
     ensures sync {
-        (id a0 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 →
+        (id a0 a1 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1 →
             ((Syncing id → ⊥) → sync.new ≡ sync.old × result ≢ types.Block)
-            × (Syncing id → (got : Option ℕ) × Called sync.old sync.new sched.old.thread a0 (H-Hal.clock h.old) got
+            × (Syncing id → (got : Option ℕ) × Called sync.old sync.new sched.old.thread me id a0 a1 (H-Hal.clock h.old) got
                  × elim got [
                    | Some r ↦ result ≡ types.Resume × ctx.new.x ≡ set ctx.old.x 10 r
                    | None ↦ result ≡ types.Block × ctx.new.x ≡ set ctx.old.x 10 0 ])
@@ -183,7 +193,16 @@ pub fn dispatch<H: Hal>(
             }
             FAIL
         }
-        SYSCALL_SLEEP => match sleep(h, sync, sched.thread, a0) {
+        SYSCALL_SLEEP
+        | SYSCALL_MUTEX_CREATE
+        | SYSCALL_MUTEX_LOCK
+        | SYSCALL_MUTEX_UNLOCK
+        | SYSCALL_SEMAPHORE_CREATE
+        | SYSCALL_SEMAPHORE_UP
+        | SYSCALL_SEMAPHORE_DOWN
+        | SYSCALL_CONDVAR_CREATE
+        | SYSCALL_CONDVAR_SIGNAL
+        | SYSCALL_CONDVAR_WAIT => match synchronize(h, sync, sched.thread, me, id, a0, a1) {
             Some(answer) => answer,
             None => {
                 ctx.x[10] = 0;
@@ -211,18 +230,79 @@ pub fn dispatch<H: Hal>(
     Outcome::Resume
 }
 
-/// The caller waits for `ms` milliseconds: None, and the answer is 0 once it runs again. 2^40 or more are refused.
-fn sleep<H: Hal>(h: &mut H, sync: &mut Sync, me: usize, ms: u64) -> Option<u64>
-    requires { me < 128 }
+/// sleep, and the calls on mutexes, semaphores and condition variables, made by the thread `me` of process `p`: the answer, or None if `me`
+/// waits now. The answer is then 0, once it runs again.
+fn synchronize<H: Hal>(h: &mut H, sync: &mut Sync, me: usize, p: usize, id: u64, a0: u64, a1: u64) -> Option<u64>
+    requires { me < 128 × p < 64 × Sound sync.old }
     ensures still { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
-    ensures called { Called sync.old sync.new me ms (H-Hal.clock h.old) result }
+    ensures called { Syncing id → Called sync.old sync.new me p id a0 a1 (H-Hal.clock h.old) result }
 {
-    if ms >= 1 << 40 {
-        return Some(FAIL);
+    match id {
+        SYSCALL_SLEEP => {
+            if a0 >= 1 << 40 {
+                return Some(FAIL);
+            }
+            let now = h.time();
+            if sync::sleep(sync, me, now + a0 * (CLOCK_FREQ / 1000)) { None } else { Some(FAIL) }
+        }
+        SYSCALL_MUTEX_CREATE => Some(sync::new_lock(sync, p)),
+        SYSCALL_MUTEX_LOCK => match object(&sync.locks, p, a0) {
+            Some(m) => answered(sync::lock(sync, me, m)),
+            None => Some(FAIL),
+        },
+        SYSCALL_MUTEX_UNLOCK => match object(&sync.locks, p, a0) {
+            Some(m) => Some(status(sync::unlock(sync, me, m))),
+            None => Some(FAIL),
+        },
+        SYSCALL_SEMAPHORE_CREATE => Some(sync::new_sem(sync, p, a0)),
+        SYSCALL_SEMAPHORE_UP => match object(&sync.sems, p, a0) {
+            Some(q) => Some(status(sync::up(sync, q))),
+            None => Some(FAIL),
+        },
+        SYSCALL_SEMAPHORE_DOWN => match object(&sync.sems, p, a0) {
+            Some(q) => answered(sync::down(sync, me, q)),
+            None => Some(FAIL),
+        },
+        SYSCALL_CONDVAR_CREATE => Some(sync::new_cond(sync, p)),
+        SYSCALL_CONDVAR_SIGNAL => match object(&sync.conds, p, a0) {
+            Some(c) => {
+                sync::signal(sync, c);
+                Some(0)
+            }
+            None => Some(FAIL),
+        },
+        _ => {
+            let Some(c) = object(&sync.conds, p, a0) else {
+                return Some(FAIL);
+            };
+            let Some(m) = object(&sync.locks, p, a1) else {
+                return Some(FAIL);
+            };
+            if sync::wait(sync, me, c, m) { None } else { Some(FAIL) }
+        }
     }
-    let now = h.time();
-    sync::sleep(sync, me, now + ms * (CLOCK_FREQ / 1000));
-    None
+}
+
+/// The entry of the object that process `p` knows by the number `n`, if it has created one: `made` says how many it has.
+fn object(made: &[usize; 64], p: usize, n: u64) -> Option<usize>
+    requires { p < 64 }
+    ensures some { (o : ℕ) → result ≡ Some o → n < 8 × o ≡ p * 8 + n × Within made.now o × o < 512 }
+    ensures none { result ≡ None → Absent made.now p n }
+{
+    if n < EACH as u64 && n < made[p] as u64 { Some(p * EACH + n as usize) } else { None }
+}
+
+/// What a call that may have to wait returns now: nothing, if it waits.
+fn answered(answer: sync::Answer) -> Option<u64>
+    ensures {
+        (answer ≡ types.Done × result ≡ Some 0) ⊎ ((answer ≡ types.Waits × result ≡ None) ⊎ (answer ≡ types.Refused × result ≡ Some 18446744073709551615))
+    }
+{
+    match answer {
+        sync::Answer::Done => Some(0),
+        sync::Answer::Waits => None,
+        sync::Answer::Refused => Some(FAIL),
+    }
 }
 
 /// Reads one byte from standard input to user address `va` and returns 1, or None if there is none yet. `len`

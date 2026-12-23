@@ -173,7 +173,8 @@ extern "C" fn rust_main() -> ! {
     run(next)
 }
 
-/// Returns to user mode in the task that `next` names, once there is one, or shuts down.
+/// Returns to user mode in the task that `next` names, once there is one, or shuts down: when the initial process has exited, or, as a
+/// failure, when no thread will ever run again.
 fn run(mut next: Next) -> ! {
     loop {
         match next {
@@ -185,6 +186,10 @@ fn run(mut next: Next) -> ! {
                 unsafe { asm!("wfi", options(nomem, nostack)) };
                 // No page is lent: kernel::trap has returned (TRUST.md A3).
                 next = k::poll(kernel(), platform());
+            }
+            Next::Stuck => {
+                let _ = writeln!(Console, "[kernel] every thread waits for another; nothing can run");
+                sbi::shutdown(true)
             }
             Next::Shutdown => {
                 let _ = writeln!(Console, "[kernel] kernel stack used at most {} bytes", stack_used());
