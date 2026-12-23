@@ -1,4 +1,4 @@
-//! The system calls of ch5, and read from standard input. Each works on the calling process: its memory,
+//! The system calls of ch5, read from standard input, and sleep. Each works on the calling process: its memory,
 //! its TrapContext page and its records in the process table.
 
 #![dialect(Rust)]
@@ -11,6 +11,7 @@ use crate::page_table::PERM_W;
 use crate::process::{self, Family, Waited};
 use crate::sched::Outcome;
 use crate::space;
+use crate::sync::{self, Sync};
 use crate::trap::TrapContext;
 
 ghost { from Rattle.kernel.types use frame-Frames as Allocator };
@@ -19,10 +20,12 @@ ghost { from Rattle.kernel.specs.Process use Tree, Reclaimed };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Barred, Goes, Later, Quiet, Sbrk, Waits };
 ghost { from Rattle.kernel.specs.Console use Reading, Shows, Takes };
 ghost { from native.List use get_elem?, set };
+ghost { from Rattle.kernel.specs.Waiting use Called, Syncing };
 
 pub const SYSCALL_READ: u64 = 63;
 pub const SYSCALL_WRITE: u64 = 64;
 pub const SYSCALL_EXIT: u64 = 93;
+pub const SYSCALL_SLEEP: u64 = 101;
 pub const SYSCALL_YIELD: u64 = 124;
 pub const SYSCALL_SET_PRIORITY: u64 = 140;
 pub const SYSCALL_GET_TIME: u64 = 169;
@@ -61,20 +64,22 @@ fn status(ok: bool) -> u64
 /// calls that return to the task. `exit` ends the task and `yield` returns 0. A `read` that finds no input
 /// yields too, and leaves the registers and sepc as they are, so that the task makes the same call again.
 /// The calls that make a space or replace the task's own only leave a request and the registers as they
-/// are: `reap` reads the arguments there and answers once the trap has returned.
+/// are: `reap` reads the arguments there and answers once the trap has returned. `sleep` blocks the task, with its
+/// answer, 0, in a0 already.
 /// `me` is the entry of the calling process.
 pub fn dispatch<H: Hal>(
     h: &mut H,
     frames: &mut Frames,
     task: &mut Task,
     family: &mut Family,
+    sync: &mut Sync,
     me: usize,
     request: &mut Request,
     ctx: &mut TrapContext,
 ) -> Outcome
     requires {
         Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old)
-        × Tree family.old × task.old.heap_bottom ≤ task.old.brk × task.old.brk ≤ 2 ^ 38
+        × Tree family.old × task.old.heap_bottom ≤ task.old.brk × task.old.brk ≤ 2 ^ 38 × me < 64
     }
     ensures disk { (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
@@ -101,9 +106,17 @@ pub fn dispatch<H: Hal>(
             (id ≡ 93 → result ≡ types.Exit)
             × (id ≡ 124 → result ≡ types.Yield × ctx.new.x ≡ set ctx.old.x 10 0)
             × (Later id → result ≡ types.Resume × ctx.new.x ≡ ctx.old.x)
-            × (id ≢ 93 → id ≢ 124 → id ≢ 63 → (Later id → ⊥) →
+            × (id ≢ 93 → id ≢ 124 → id ≢ 63 → (Later id → ⊥) → (Syncing id → ⊥) →
                  (r : ℕ) × Goes id a0 result × (ctx.new.x ≡ set ctx.old.x 10 r)
                  × Answer (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
+    }
+    ensures sync {
+        (id a0 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 →
+            ((Syncing id → ⊥) → sync.new ≡ sync.old × result ≢ types.Block)
+            × (Syncing id → (got : Option ℕ) × Called sync.old sync.new me a0 (H-Hal.clock h.old) got
+                 × elim got [
+                   | Some r ↦ result ≡ types.Resume × ctx.new.x ≡ set ctx.old.x 10 r
+                   | None ↦ result ≡ types.Block × ctx.new.x ≡ set ctx.old.x 10 0 ])
     }
     ensures weighs { (p : ℕ) → result ≡ types.Weigh p → 2 ≤ p }
     ensures request { (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Asked id request.old request.new }
@@ -156,6 +169,13 @@ pub fn dispatch<H: Hal>(
             }
             FAIL
         }
+        SYSCALL_SLEEP => match sleep(h, sync, me, a0) {
+            Some(answer) => answer,
+            None => {
+                ctx.x[10] = 0;
+                return Outcome::Block;
+            }
+        },
         SYSCALL_FORK => {
             *request = Request::Fork;
             return Outcome::Resume;
@@ -172,6 +192,20 @@ pub fn dispatch<H: Hal>(
     };
     ctx.x[10] = result;
     Outcome::Resume
+}
+
+/// The caller waits for `ms` milliseconds: None, and the answer is 0 once it runs again. 2^40 or more are refused.
+fn sleep<H: Hal>(h: &mut H, sync: &mut Sync, me: usize, ms: u64) -> Option<u64>
+    requires { me < 64 }
+    ensures still { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures called { Called sync.old sync.new me ms (H-Hal.clock h.old) result }
+{
+    if ms >= 1 << 40 {
+        return Some(FAIL);
+    }
+    let now = h.time();
+    sync::sleep(sync, me, now + ms * (CLOCK_FREQ / 1000));
+    None
 }
 
 /// Reads one byte from standard input to user address `va` and returns 1, or None if there is none yet. `len`

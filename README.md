@@ -1,15 +1,16 @@
 # rcore-rattle
 
-Personal experiment: formal verification of rCore ch4, then ch5, and now the disk of ch9, with Rattle (`anthropics/rattle@3237c1496`,
+Personal experiment: formal verification of rCore ch4, ch5 and parts of ch9 and now the disk of ch9, with Rattle (`anthropics/rattle@3237c1496`,
 community build). `.rt` files are the only source; `tools/rt2rs` erases contracts and ghost code to
 produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 -machine virt`.
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the ch5 kernel as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the kernel, ch5 and `sleep`, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `fs/`: the block cache, bitmaps and fields that the file system is built from, a crate of its own. The kernel uses only its
   device interface so far.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
+- `tests/`: user programs of our own, for what the reference tests leave out (`scripts/run-qemu.sh`).
 - `mutants/`: changes that must fail verification (`scripts/mutants.py`).
 - `.github/workflows/`: on every PR and on main, CI checks the proofs, erases and compiles the kernel,
   boots it on QEMU, compares its trampoline with the proved tables and counts the budget; on main it also runs every mutant.

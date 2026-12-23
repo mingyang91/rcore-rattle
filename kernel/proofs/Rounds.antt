@@ -1,4 +1,4 @@
--- Many traps in a row. The contracts of `boot`, `trap` and `reap` each speak of one call, and Rattle does not check that
+-- Many traps in a row. The contracts of `boot`, `trap`, `reap` and `poll` each speak of one call, and Rattle does not check that
 -- what one of them ensures is enough for the next. The theorems here do, for any number of turns of user mode, and draw
 -- conclusions about whole runs. They cite the contracts themselves, not a model of them.
 --
@@ -10,6 +10,10 @@
 -- * between the calls nothing happens to the devices (`quiet`; A3);
 -- * trap and reap ensure what their contracts say, if what they require holds (`traps`, `reaps`). So a theorem has to
 --   prove what they require before it can use what they ensure.
+-- While no task can run, a `Poll` takes the place of a `Step`. It assumes that memory stays as it is while the glue waits
+-- for an interrupt and that no page is lent then (`waits`; A3), that nothing happens to the devices either (`quiet`; A3), and that
+-- poll ensures what its contract says, if what it
+-- requires holds (`polls`).
 -- Nothing is said of whether a call returns, or of which task runs how often.
 
 from RattleGenerated.Prelude use ThisTarget
@@ -25,19 +29,20 @@ from Rattle.core.specs.Lemmas.Lists use at_replicate
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
 from Rattle.kernel.contracts {𝓁} use
     hal-Hal-Members, kernel-boot-requires-as-written, kernel-boot-ensures-as-written, kernel-trap-requires-as-written,
-    kernel-trap-ensures-as-written, kernel-reap-requires-as-written, kernel-reap-ensures-as-written, trampoline-code-ensures-as-written
+    kernel-trap-ensures-as-written, kernel-reap-requires-as-written, kernel-reap-ensures-as-written, kernel-poll-requires-as-written, kernel-poll-ensures-as-written, trampoline-code-ensures-as-written
 from Rattle.kernel.crate.contracts {𝓁} use
-    disk-impl-Driver-RESTING-ensures-as-written, process-impl-Family-EMPTY-ensures-as-written, sched-impl-Sched-EMPTY-ensures-as-written
+    disk-impl-Driver-RESTING-ensures-as-written, process-impl-Family-EMPTY-ensures-as-written, sched-impl-Sched-EMPTY-ensures-as-written,
+    sync-impl-Sync-EMPTY-ensures-as-written
 from Rattle.kernel.types use
     kernel-Kernel, kernel-Task, hal-Machine, trap-TrapContext, trap-Cause, UserEcall, PageFault, IllegalInstruction, Timer, Other,
-    sched-Next, Run, Exited, syscall-Request, Nothing, Fork, Exec, Spawn, process-Family, process-Life, Free, Alive, Zombie,
+    sched-Next, Run, Wait, Exited, No, syscall-Request, Nothing, Fork, Exec, Spawn, process-Family, process-Life, Free, Alive, Zombie,
     trampoline-Code, trampoline-Instr
-from Rattle.kernel.specs use Settled, Resumable
-from Rattle.kernel.specs.Account use NoLeak, accounted_page
+from Rattle.kernel.specs use Settled, Resumable, Procs
+from Rattle.kernel.specs.Account use Breaks, NoLeak, accounted_page
 from Rattle.kernel.specs.Blocks use Driven
 from Rattle.kernel.specs.Console use Io
 from Rattle.kernel.specs.Cpu use Cpu, Ran, WritesFor, run, trap
-from Rattle.kernel.specs.Isolation use Live, Saved, Untouched, UserMode, home_lent, home_owned, iso_step, trap_write, untouched_trans
+from Rattle.kernel.specs.Isolation use Entry, Inv, Live, Saved, Untouched, UserMode, home_lent, home_owned, iso_step, trap_write, untouched_trans
 from Rattle.kernel.specs.Paging use byte, octet, satp, slot, translate, unread_by
 from Rattle.kernel.specs.Process use Added, Collected, Holds, Left
 from Rattle.kernel.specs.Space use Owned, Space, UserAt, UserByte, lent_high, lent_none, local_data, user_not_lent
@@ -172,6 +177,11 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   abbrev pub ReapGives : sched-Next → MutValue kernel-Kernel → MutValue H → Type 0
   ReapGives next k h = kernel-reap-ensures-as-written H I D (given next) o k h tt
 
+  abbrev pub PollNeeds : MutValue kernel-Kernel → MutValue H → Type 0
+  PollNeeds = kernel-poll-requires-as-written H I D g o
+  abbrev pub PollGives : MutValue kernel-Kernel → MutValue H → sched-Next → Type 0
+  PollGives = kernel-poll-ensures-as-written H I D g o
+
   -- The two tables lie in the trampoline's frame, one behind the other.
   abbrev pub Laid : kernel-Kernel → Type 0
   Laid k = Placed code k c.alltraps 0 × Placed code k c.restore (4 * length c.alltraps)
@@ -212,19 +222,31 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     pub reaps : ReapNeeds next (both k1 k') (both h3 h') → ReapGives next (both k1 k') (both h3 h')
     pub quiet : (I.dev h1 ≡ I.dev h) × (I.dev h3 ≡ I.dev h2)
 
+  -- No task runs. The glue waits for an interrupt, which changes no memory, and calls poll, with no page lent.
+  pub record Poll (k : kernel-Kernel) (h : H) (k' : kernel-Kernel) (h' : H) (next : sched-Next) : Type 0 where
+    pub h1 : H
+    pub waits : (I.mem h1 ≡ I.mem h) × (I.lent h1 ≡ None)
+    pub polls : PollNeeds (both k k') (both h1 h') → PollGives (both k k') (both h1 h') next
+    pub quiet : I.dev h1 ≡ I.dev h
+
+  -- What holds while no task runs.
+  abbrev pub Quieted : (ℕ → ℕ) → kernel-Kernel → Type 0
+  Quieted m k = Inv m k × Entry m k × Procs k × NoLeak m k × Breaks k.sched.live k.tasks × (k.request ≡ Nothing)
+
   -- What boot and reap leave, before the next turn or the shutdown. `Settled` (Lib.antt) has the invariants: the spaces of
   -- the live tasks are apart, their TrapContext pages lead back to the kernel, and every frame has an owner.
   abbrev pub Rests : (ℕ → ℕ) → kernel-Kernel → sched-Next → Type 0
-  Rests m k next = Resumable k.sched next × Laid k × ((i : ℕ) → next ≡ Run i → Settled m k × (k.request ≡ Nothing))
+  Rests m k next = Resumable k.sched next × Laid k × ((i : ℕ) → next ≡ Run i → Settled m k × (k.request ≡ Nothing)) × (next ≡ Wait → Quieted m k)
 
   -- The glue knows where the trampoline lies in terms of the machine mc that it gives to boot.
   pub boots : (k : MutValue kernel-Kernel) (h : MutValue H) (mc : hal-Machine) (next : sched-Next) → BootNeeds k h mc →
       (BootNeeds k h mc → BootGives k h mc next) → ((j : kernel-Kernel) → j.machine ≡ mc → Laid j) → Rests (I.mem h.new) k.new next
   boots k h mc next needs gives laid =
     let e = gives needs in
-    ( e.value, laid k.new e.isolated.2
-    , λ i q. let r : Resumable k.new.sched (Run i) = subst (λ z. Resumable k.new.sched z) q e.value in
-        ((r.0, e.isolated.0, e.entry.1, e.procs.0, e.frames, e.breaks), e.procs.1) )
+    ( e.value.0, laid k.new e.isolated.2
+    , λ i q. let r : Resumable k.new.sched (Run i) = subst (λ z. Resumable k.new.sched z) q e.value.0 in
+        ((r.0, e.isolated.0, e.entry.1, e.procs.0, e.frames, e.breaks), e.procs.1)
+    , λ _. (e.isolated.0, e.entry.1, e.procs.0, e.frames, e.breaks, e.procs.1) )
 
   -- User mode leaves the memory of every task but the one whose turn it is.
   pub user_others : (n : ℕ) (m mn : ℕ → ℕ) (k : kernel-Kernel) (i j : ℕ) (t u : kernel-Task) → Current m k i t → WritesFor n m t.root mn →
@@ -325,28 +347,30 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     ( needs, rneeds
     , ( done.value, rw (same) rests.1
       , λ j e. let r : Resumable k'.sched (Run j) = subst (λ z. Resumable k'.sched z) e done.value in
-          ((r.0, done.isolated.0, done.entry, done.procs.0, done.frames, done.breaks), done.procs.1) ) )
+          ((r.0, done.isolated.0, done.entry, done.procs.0, done.frames, done.breaks), done.procs.1)
+      , λ _. (done.isolated.0, done.entry, done.procs.0, done.frames, done.breaks, done.procs.1) ) )
 
-  -- trap leaves a request only for fork, exec and spawn, which change neither the scheduler nor the tasks.
+  -- trap leaves a request only for fork, exec and spawn, after which the same task runs, and no task has changed.
   pub trap_asks : (k k1 : kernel-Kernel) (h1 h2 : H) (ctx ctx' : trap-TrapContext) (cause : trap-Cause) (stval : ℕ) (next : sched-Next) (f : ℕ) →
       TrapGives (both k k1) (both h1 h2) (both ctx ctx') cause stval next → Page (I.mem h1) f ctx →
-      (k1.request ≡ Nothing) ⊎ ((k1.sched ≡ k.sched) × (k1.tasks ≡ k.tasks))
+      (k1.request ≡ Nothing) ⊎ ((k1.sched.current ≡ k.sched.current) × (k1.tasks ≡ k.tasks))
   trap_asks k k1 h1 h2 ctx ctx' cause stval next f gives page = go cause refl
     where
       id : ℕ
       id = I.mem h1 (f * 4096 + 8 * 17)
       e17 : get_elem? ctx.x 17 ≡ Some id
       e17 = page.5 17 omega
-      go : (x : trap-Cause) → cause ≡ x → (k1.request ≡ Nothing) ⊎ ((k1.sched ≡ k.sched) × (k1.tasks ≡ k.tasks))
+      go : (x : trap-Cause) → cause ≡ x → (k1.request ≡ Nothing) ⊎ ((k1.sched.current ≡ k.sched.current) × (k1.tasks ≡ k.tasks))
       go UserEcall e =
-        let same : id ≢ 93 → id ≢ 124 → id ≢ 140 → id ≢ 63 → id ≢ 214 → (k1.sched ≡ k.sched) × (k1.tasks ≡ k.tasks) = λ a b d f g.
-          ((gives.fate.2 e id e17).2 a b d f, gives.still.3 e id e17 g) in
+        let same : id ≢ 93 → id ≢ 124 → id ≢ 140 → id ≢ 63 → id ≢ 214 → id ≢ 101 → (k1.sched.current ≡ k.sched.current) × (k1.tasks ≡ k.tasks) = λ a b d f g n.
+          let on = (gives.fate.2 e id e17).2 a b d f n in
+          (grind (on.1.0, on.2), gives.still.3 e id e17 g) in
         elim (same_or_not id 220) [
-        | inl i ↦ inr (same (omega (i)) (omega (i)) (omega (i)) (omega (i)) (omega (i)))
+        | inl i ↦ inr (same (omega (i)) (omega (i)) (omega (i)) (omega (i)) (omega (i)) (omega (i)))
         | inr n1 ↦ elim (same_or_not id 221) [
-            | inl i ↦ inr (same (omega (i)) (omega (i)) (omega (i)) (omega (i)) (omega (i)))
+            | inl i ↦ inr (same (omega (i)) (omega (i)) (omega (i)) (omega (i)) (omega (i)) (omega (i)))
             | inr n2 ↦ elim (same_or_not id 400) [
-                | inl i ↦ inr (same (omega (i)) (omega (i)) (omega (i)) (omega (i)) (omega (i)))
+                | inl i ↦ inr (same (omega (i)) (omega (i)) (omega (i)) (omega (i)) (omega (i)) (omega (i)))
                 | inr n3 ↦ inl ((gives.request.0 e id e17).3 (λ l. elim l [ | inl a ↦ n1 a | inr r ↦ elim r [ | inl b ↦ n2 b | inr d ↦ n3 d ] ])) ] ] ]
       go Timer e = inl (gives.request.1 (λ u. absurd (grind (u, e))))
       go PageFault e = inl (gives.request.1 (λ u. absurd (grind (u, e))))
@@ -398,10 +422,24 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
         | inl y ↦ ages_added k1.family k'.family k1.sched.current y.0 y.3.0
         | inr n ↦ same n.0.1 ]
 
+  pub poll_rests : (k k' : kernel-Kernel) (h h' : H) (next : sched-Next) → Rests (I.mem h) k Wait → (y : Poll k h k' h' next) →
+      PollNeeds (both k k') (both y.h1 h') × Rests (I.mem h') k' next
+  poll_rests k k' h h' next rests y =
+    let q = rests.3 refl in
+    let w = y.waits in
+    let needs : PollNeeds (both k k') (both y.h1 h') = rw (w.0) (rests.0, q.0, w.1, q.1, q.2, q.5, q.3, q.4) in
+    let gives = y.polls needs in
+    let all : Quieted (I.mem h') k' = (gives.isolated.0, gives.entry, gives.procs.0, gives.frames, gives.breaks, gives.procs.1) in
+    ( needs, (gives.value, rw (gives.isolated.4) rests.1
+    , λ i e. let r : Resumable k'.sched (Run i) = subst (λ z. Resumable k'.sched z) e gives.value in ((r.0, all.0, all.1, all.2, all.3, all.4), all.5)
+    , λ _. all) )
+
   -- n steps, one after the other. The first begins in k0 and h0, where the glue does next0.
   pub data After (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) : ℕ → kernel-Kernel → H → sched-Next → Type 0 where
     Here : After k0 h0 next0 0 k0 h0 next0
     Then : (n i : ℕ) (k k' : kernel-Kernel) (h h' : H) (next : sched-Next) → After k0 h0 next0 n k h (Run i) → Step k h k' h' next →
+      After k0 h0 next0 (suc n) k' h' next
+    Else : (n : ℕ) (k k' : kernel-Kernel) (h h' : H) (next : sched-Next) → After k0 h0 next0 n k h Wait → Poll k h k' h' next →
       After k0 h0 next0 (suc n) k' h' next
 
   -- The invariants hold after any number of steps, and the process table has only aged. With `boots`, that is so of every
@@ -421,6 +459,11 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
         (trap_ages k y.k1 y.h1 y.h2 y.ctx y.ctx' y.cause y.stval next y.t r.0 gives y.at y.lends.1)
         (reap_ages y.k1 k' y.h3 h' next y.t (y.reaps r.1) asks)) )
 
+  after_rests k0 h0 next0 _ _ _ _ rests (Else n k k' h h' next run y) =
+    let so = after_rests k0 h0 next0 n k h Wait rests run in
+    let r = poll_rests k k' h h' next so.0 y in
+    (r.1, ages_trans k0.family k.family k'.family so.1 (ages_same k.family k'.family (y.polls r.0).still.3))
+
   -- The disk after any number of steps: the driver is idle and the device ready for its next request, and the sectors hold what
   -- they held. The clause `store` of boot gives the premise.
   pub after_driven : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) →
@@ -436,6 +479,11 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let disk : (I.dev h').disk ≡ (I.dev h).disk =
       reaped.1 ∙ (ap (λ z. z.disk) y.quiet.1 ∙ (trapped.1 ∙ ap (λ z. z.disk) y.quiet.0)) in
     rw (store, disk) so
+  after_driven k0 h0 next0 _ _ _ _ rests driven (Else n k k' h h' next run y) =
+    let so = after_driven k0 h0 next0 n k h Wait rests driven run in
+    let polled = (y.polls (poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y).0).store in
+    let disk : (I.dev h').disk ≡ (I.dev h).disk = polled.1 ∙ ap (λ z. z.disk) y.quiet in
+    rw (polled.0, disk) so
 
   -- A process that has exited never runs again. p is a pid that k0 had given out, and no process that is alive in k0 has
   -- it, whether its parent has waited for it or not. Then the process that is about to run after n steps is not p, whoever
@@ -568,6 +616,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       After k0 h0 next0 n k h next → Type 0
   Idles j Here = ⊤
   Idles j (Then n i k k' h h' next run y) = Idles j run × (j ≢ i)
+  Idles j (Else n k k' h h' next run y) = Idles j run
 
   pub after_others : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) (j : ℕ) (u : kernel-Task) →
       Rests (I.mem h0) k0 next0 → Space (I.mem h0) k0.frames u.root → (run : After k0 h0 next0 n k h next) → Idles j run →
@@ -581,6 +630,12 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let s = step_others k k' h h' i j u next (after_rests k0 h0 next0 n k h (Run i) rests run).0 y idle.1 r.0 r.1 in
     ( s.0, s.1, untouched_trans (I.mem h0) (I.mem h) (I.mem h') k0.frames k.frames u.root space r.3 r.4 r.2 s.2
     , grind (s.3, r.3), grind (s.4, r.4) )
+
+  after_others k0 h0 next0 _ _ _ _ j u rests space (Else n k k' h h' next run y) idle lj uj =
+    let r = after_others k0 h0 next0 n k h Wait j u rests space run idle lj uj in
+    let s = (y.polls (poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y).0).still in
+    let same : I.mem h' ≡ I.mem h = s.0 ∙ y.waits.0 in
+    rw (same, s.1, s.2, s.4) r
 
   -- A timer interrupt goes unnoticed. It takes the processor from task j in the step y0. When the task's next turn
   -- begins, in the step y, any number of steps later, its registers are those that it trapped with, its pc is the one
@@ -704,18 +759,20 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   -- and process table are those of `Sched::EMPTY` and `Family::EMPTY`, whose driver is `Driver::RESTING`, and which has no
   -- request.
   pub boot_ready : (k k' : kernel-Kernel) (h h' : H) (mc : hal-Machine) → sched-impl-Sched-EMPTY-ensures-as-written g o k.sched →
-      process-impl-Family-EMPTY-ensures-as-written g o k.family → k.request ≡ Nothing → I.lent h ≡ None → UserMode mc.user_sstatus →
+      process-impl-Family-EMPTY-ensures-as-written g o k.family → k.request ≡ Nothing → sync-impl-Sync-EMPTY-ensures-as-written g o k.sync → I.lent h ≡ None → UserMode mc.user_sstatus →
       disk-impl-Driver-RESTING-ensures-as-written g o k.store.driver → Untried (I.dev h).disk → BootNeeds (both k k') (both h h') mc
   unfolding replicate
-  boot_ready k k' h h' mc sched family quiet free user driver untried =
+  boot_ready k k' h h' mc sched family quiet sync free user driver untried =
     let status : k.sched.status ≡ replicate 64 Exited = rw (sched) refl in
     let live : k.sched.live ≡ replicate 64 false = rw (sched) refl in
     let prio : k.sched.prio ≡ replicate 64 16 = rw (sched) refl in
     let pass : k.sched.pass ≡ replicate 64 0 = rw (sched) refl in
     let life : k.family.life ≡ replicate 64 Free = rw (family) refl in
+    let wait : k.sync.wait ≡ replicate 64 No = rw (sync) refl in
     let exited : (i : ℕ) → i < 64 → get_elem? k.sched.status i ≡ Some Exited = λ i lt. rw (status) (at_replicate 64 i Exited lt) in
     let dead : (i : ℕ) → get_elem? k.sched.live i ≡ Some true → ⊥ = λ i e. absurd (grind ((every_one 64 i false true (rw (live) at e)).1)) in
     ( ( λ i lt e. absurd (grind (e, exited i lt)), λ i lt ne. absurd (ne (exited i lt)), rw (sched) refl, λ i lt e l. absurd (dead i l)
       , ( λ i p e. omega ((every_one 64 i 16 p (rw (prio) at e)).1)
-        , λ i x ne e. absurd (ne (exited i (every_one 64 i 0 x (rw (pass) at e)).0)) ) )
-    , dead, free, user, λ i l e. (every_one 64 i Free l (rw (life) at e)).1, exited, quiet, untried, driver )
+        , λ i x up e. let gone = exited i (every_one 64 i 0 x (rw (pass) at e)).0 in absurd (elim up [ | inl a ↦ grind (a, gone) | inr a ↦ grind (a, gone) ])
+        , λ i x b e. absurd (grind (b, exited i (every_one 64 i 0 x (rw (pass) at e)).0)) ) )
+    , dead, free, user, λ i l e. (every_one 64 i Free l (rw (life) at e)).1, exited, quiet, λ i lt. rw (wait) (at_replicate 64 i No lt), untried, driver )
