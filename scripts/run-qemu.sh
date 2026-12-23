@@ -7,7 +7,8 @@
 # process, and fails unless every pattern of the checker's ch5b and ch5 files matches. Those run neither
 # every test of the earlier chapters nor every pattern of their files, so it then boots with each test
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
-# system call trace, which ch5 has no more. It boots with this repository's own test, tests/sleep.rs, too. Before all of these it boots with the real initial process and
+# system call trace, which ch5 has no more. It boots with three tests of ch8, whose checker needs a file system, and
+# with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process and
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -55,4 +56,17 @@ boot ch5b_forktree
 boot sleep
 grep -q "sleep test passed" "$work/qemu-sleep.log"
 [ "$(grep -oE 'woke after [0-9]+' "$work/qemu-sleep.log" | tr -dc '0-9\n' | tr '\n' ' ')" = "300 600 900 " ]
+# Threads. The checker's ch8b.py has the first two patterns.
+boot ch8b_threads
+grep -q "threads test passed" "$work/qemu-ch8b_threads.log"
+boot ch8b_threads_arg
+grep -q "threads with arg test passed" "$work/qemu-ch8b_threads_arg.log"
+boot ch8b_race_adder_atomic
+grep -q "race adder using atomic test passed" "$work/qemu-ch8b_race_adder_atomic.log"
+boot threads
+grep -q "thread calls test passed" "$work/qemu-threads.log"
+# The process ends with its main thread, whatever its other threads do.
+boot early_exit
+grep -q "main thread exits" "$work/qemu-early_exit.log"
+absent early_exit "woke too late"
 echo "every boot passed"

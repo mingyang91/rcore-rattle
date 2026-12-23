@@ -22,7 +22,9 @@
 
 `traps` 和 `reaps` 直接引用 Rattle 从 `kernel.rt` 生成的合约。它们写成“前提成立才有结论”，所以定理要先证明前提，才能用结论。
 
-没有任务可运行时，下一步是 `Poll`：胶水层等一次中断，再调用 `poll`。它的假设有两项：`waits` 说等中断时内存不变、没有借出的页（A3），`polls` 说 `poll` 的 `requires` 成立时，它的 `ensures` 成立。`After` 由任意多个 `Step` 和 `Poll` 连成，所以下面说“任意多步”的定理都包括中间的等待。
+进程可以有几个线程。下面的“任务”是进程；一步由当前进程里正在运行的那个线程（`sched.thread`）走。进程只有一页 TrapContext，装的是占着位子的线程的寄存器，别的线程的寄存器在内核的表里（`crew`）。
+
+没有线程可运行时，下一步是 `Poll`：胶水层等一次中断，再调用 `poll`。它的假设有两项：`waits` 说等中断时内存不变、没有借出的页（A3），`polls` 说 `poll` 的 `requires` 成立时，它的 `ensures` 成立。`After` 由任意多个 `Step` 和 `Poll` 连成，所以下面说“任意多步”的定理都包括中间的等待。
 
 ## 结论
 
@@ -34,10 +36,13 @@
 | `after_rests` | 任意多步之后仍是 `Rests`。所以在每个还要运行任务或等中断的时刻，进程内存互相隔离，每一帧都有主，TrapContext 页都能回到内核。进程表只会变老：旧 pid 还在原来那一项，僵尸仍是僵尸，退出码不变 |
 | `never_again` | 退出的进程不再运行。陈述是：一个已经发出的 pid，如果此刻没有活着的进程持有它，以后要运行的进程就都不是它。不论父进程有没有回收它，也不论它在表里的那一项后来给了谁 |
 | `same_process` | pid 不重复。以后带着一个旧 pid 的进程，在表里还是当时那一项 |
-| `exit_reaches` | 进程以退出码 c 结束（自己调用 `exit`，或被内核结束），任意多步之后 `waitpid` 返回它的 pid 时，写给父进程的四个字节就是 c |
-| `after_others` | 没有轮到一个活任务的任意多步之后，它的表项、页表、用户内存和 TrapContext 页都没有变 |
-| `unnoticed` | 时钟中断不被察觉。被中断的任务下次开始运行时，x1 到 x31 与陷入那一刻相同，`pc` 是陷入那一刻的 `pc` 清掉最低位；它当时能访问的每个地址，仍以同样的权限通到同样的字节。中间隔了多少步都可以 |
-| `boot_ready` | 调度器、进程表和等待表取 `Sched::EMPTY`、`Family::EMPTY` 和 `Sync::EMPTY`、没有请求的内核对象，满足 `boot` 的前提。三个常量的值直接取自代码 |
+| `exit_reaches` | 进程以退出码 c 结束（主线程调用 `exit`，或被内核结束），任意多步之后 `waitpid` 返回它的 pid 时，写给父进程的四个字节就是 c |
+| `after_others` | 没有轮到一个活任务的任意多步之后，它的表项、页表和用户内存都没有变，TrapContext 页里变的至多是 33 个字的寄存器和 `pc`：接着轮到它、而且换了线程时，最后一步会写它们 |
+| `still_there` | 线程没有运行的任意多步之后，只要它的进程还在，它就还在，而且仍属于这个进程 |
+| `thread_waits` | 同样这些步子之后，它的寄存器和 `pc` 不变，不论同一进程的线程做了什么，也不论它们存在页里还是表里 |
+| `unnoticed` | 时钟中断不被寄存器察觉。被中断的线程下次开始运行时，x1 到 x31 与陷入那一刻相同，`pc` 是陷入那一刻的 `pc` 清掉最低位。中间隔了多少步都可以，同一进程的别的线程也可以运行 |
+| `undisturbed` | 中断之后整个进程都没有运行过时，它的内存也没有变：当时能访问的每个地址，仍以同样的权限通到同样的字节。同一进程的线程共用内存，所以这一条要求它们都没有运行 |
+| `boot_ready` | 调度器、进程表、线程表和等待表取 `Sched::EMPTY`、`Family::EMPTY`、`Crew::EMPTY` 和 `Sync::EMPTY`、没有请求的内核对象，满足 `boot` 的前提。四个常量的值直接取自代码 |
 | `turn_exists`、`step_open` | hart 和胶水层的假设与合约的前提相容，见下一节 |
 
 `trap` 要求的前提由哪里来：
@@ -49,14 +54,15 @@
 | `NoLeak` | `boot`、`reap`、`poll` 的 `frames`，再由 `turned` 带过用户态 |
 | `Procs`、没有请求、`Breaks` | `boot`、`reap`、`poll` 的 `procs`、`breaks` |
 | `LentCurrent` | `lends` |
+| `Seated` | `boot` 的 `procs`，`reap`、`poll` 的 `seat` |
 
 `reap` 要求的前提由哪里来：
 
 | 前提 | 来自 |
 | --- | --- |
-| `Picked`、`LiveUnlessExited`、`Reapable`、`Swept`、`Paced` | `trap` 的无名子句 |
+| `Picked`、`LiveUnlessExited`、`Reapable`、`Swept`、`Paced`、`Manned` | `trap` 的无名子句 |
 | `Inv`、`Entry`、`NoLeak` | `trap` 的 `entry` 和 `frames`，用在归还之后的内存上。它要的四个字段由 `context` 和 `returns` 给出 |
-| `Procs`、`Breaks`、有请求则 `AtTrap` | `trap` 的 `procs`、`breaks`、`request` |
+| `Procs`、`Breaks`、有请求则 `AtTrap` 和 `Seated` | `trap` 的 `procs`、`breaks`、`request` |
 | 没有借出的页 | `returns` |
 
 ## 假设会不会互相冲突
@@ -85,7 +91,7 @@
 
 内核在 QEMU 上启动、运行测例和关机，每次调用都返回了，这是旁证。
 
-`boot` 的前提里，关于内核对象的几条由 `boot_ready` 证明。`Kernel::EMPTY` 确实由那三个常量和 `Request::Nothing` 组成，这一点靠读代码（`TRUST.md` 的转写清单）；写错时没有检查会发现。
+`boot` 的前提里，关于内核对象的几条由 `boot_ready` 证明。`Kernel::EMPTY` 确实由那四个常量和 `Request::Nothing` 组成，这一点靠读代码（`TRUST.md` 的转写清单）；写错时没有检查会发现。
 
 ## 没有说的
 
@@ -95,10 +101,10 @@
 - `exit_reaches` 说的是 `trap` 返回时的内存。
 - 睡着的任务到期后多久运行。合约说的是到期之前不会醒，以及到期后的第一次时钟中断或 `poll` 时它就绪；中断一定会来不在合约里（A4）。
 - 决定关机以后，`Rests` 只剩“初始进程已退出”和跳板在原位，不含其他不变式。
-- `unnoticed` 只说时钟中断。系统调用让出或等待之后，寄存器除了答案也不变，由 `trap` 的 `answer`、`waits`、`reads` 和 `after_others` 推出，没有另写成一条。
+- `unnoticed` 只说时钟中断。系统调用让出或等待之后，寄存器除了答案也不变，由 `trap` 的 `answer`、`waits`、`reads` 和 `thread_waits` 推出，没有另写成一条。
 - `unnoticed` 里的 `pc` 清掉了最低位，因为 `sepc` 不保存这一位。CPU 模型允许用户态把 `pc` 改成任意数，没有说它是偶数，所以定理不说前后相等。真实的 hart 上这一位应当总是 0：在 sail-riscv 的源码里，`jal` 和分支的偏移量最低位固定是 0，`jalr` 清掉目标的最低位，`sret` 读 `sepc` 时也清掉它。这是读源码得出的，规范原文没有核对，也没有放进定理。
 - 定理不说用户态能读到什么，所以没有保密性的结论（A11）。
 
 ## 反例
 
-这里的反例把合约里的一句换成恒真句，失败的是 `Rounds.antt` 的引理；另有三条改的是启动前的内核对象，两条改的是定理里“一直没有轮到它”的定义。改弱合约的每一条都是“这个入口少保证一句，下一个入口的前提就证不出来”，或者“少了这一句，结论就证不出来”。能由其他子句推出的句子改弱了等于没改，所以没有列：各处的 `breaks`（审阅反例表时用 AnTT 证明过，证明不在仓库里），`trap` 的 `procs` 和 `request` 里的 `AtTrap`（独立审阅时用 AnTT 证明过，证明不在仓库里）。
+这里的反例把合约里的一句换成恒真句，失败的是 `Rounds.antt` 的引理；另有几条改的是启动前的内核对象，或者定理里“一直没有轮到它”的定义。改弱合约的每一条都是“这个入口少保证一句，下一个入口的前提就证不出来”，或者“少了这一句，结论就证不出来”。能由其他子句推出的句子改弱了等于没改，所以没有列：各处的 `breaks`（审阅反例表时用 AnTT 证明过，证明不在仓库里），`trap` 的 `procs` 和 `request` 里的 `AtTrap`（独立审阅时用 AnTT 证明过，证明不在仓库里）。
