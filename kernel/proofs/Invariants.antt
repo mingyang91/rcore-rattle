@@ -5,7 +5,7 @@ from Rattle.kernel.crate.given use
     fmt-push_hex-given, fmt-push_bytes-given, frame-impl-Frames-alloc-given, frame-impl-Frames-in_use-given,
     syscall-get_time-given, elf-le-given, page_table-is_empty-given, page_table-map-given, page_table-map_top-given,
     page_table-map_mid-given, page_table-map_leaf-given, page_table-unmap_leaf-given, page_table-prune-given, page_table-destroy-given, space-print_user-given, space-write_user-given, space-map_fresh-given, space-unmap_fresh-given, space-munmap-given, space-identity-given, loader-map_segments-given, loader-copy_segment-given, loader-same-given, loader-find-given,
-    sched-rouse-given, sched-finish-given, sync-first-given, sync-tick-given, sync-timeless-given, sync-abandon-given, sync-end-given, thread-alone-given, thread-find-given, thread-unused-given, thread-vacant-given,
+    sched-rouse-given, sched-finish-given, sync-first-given, sync-tick-given, sync-timeless-given, sync-abandon-given, sync-forget-given, sync-end-given, deadlock-held-given, deadlock-sieve-given, deadlock-jammed-given, thread-alone-given, thread-find-given, thread-unused-given, thread-vacant-given,
     thread-disband-given, thread-file-given, thread-fetch-given, sched-pick-given, sched-lowest-given, process-room-given, process-disown-given, process-look-given, space-copy_page-given, space-copy_user-given, space-read_name-given
 from Rattle.kernel.specs use hex_digit
 from Rattle.kernel.specs.Console use say, user_span
@@ -21,10 +21,11 @@ from Rattle.kernel.specs.Process use Looked
 from Rattle.kernel.specs.Copy use PageCopy, CopyInv, NoUser
 from Rattle.kernel.specs.Perform use Text
 from Rattle.kernel.specs.Count use free, pages
-from Rattle.kernel.specs.Waiting use Abandoned, Found, Ticked
+from Rattle.kernel.specs.Deadlock use Closed, Finds, In, Left, size
+from Rattle.kernel.specs.Waiting use Forgot, Found, Ticked, share
 from Rattle.kernel.specs.Thread use Beside, Unnamed
-from RattleGenerated.Prelude use None, Some, false, length, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.List use get_elem?
+from RattleGenerated.Prelude use Bool, None, Option, Some, false, length, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
 
 -- The digits before i are written, and every byte outside them is the line's on entry.
 abbrev pub fmt-push_hex {𝓁} : fmt-push_hex-given {𝓁, _}
@@ -364,7 +365,11 @@ sync-timeless = record {
 
 abbrev pub sync-abandon {𝓁} : sync-abandon-given {𝓁, _}
 sync-abandon = record {
-  loop-m = λ now. (now.m ≤ 512) × Abandoned now.m now.args.s.old now.s.old now.t;
+  loop-m = λ now.
+    (now.m ≤ 512) × (now.s.old ≡ record now.args.s.old { holder = now.s.old.holder }) × (length now.s.old.holder ≡ length now.args.s.old.holder)
+    × ((m : ℕ) (x : Option ℕ) → get_elem? now.args.s.old.holder m ≡ Some x →
+         ((m < now.m) × (x ≡ Some now.t) × (get_elem? now.s.old.holder m ≡ Some (Some 128)))
+         ⊎ (((now.m ≤ m) ⊎ (x ≢ Some now.t)) × (get_elem? now.s.old.holder m ≡ Some x)));
   loop-m-measure = λ now. 512 - now.m;
 }
 
@@ -392,10 +397,39 @@ sched-finish = record {
 abbrev pub sync-end {𝓁} : sync-end-given {𝓁, _}
 sync-end = record {
   loop-t = λ now.
-    (now.t ≤ 128) × (now.s.old ≡ record now.args.s.old { wait = now.s.old.wait }) × (length now.s.old.wait ≡ length now.args.s.old.wait)
+    (now.t ≤ 128) × (now.s.old ≡ record now.args.s.old { wait = now.s.old.wait; taken = now.s.old.taken })
+    × (length now.s.old.wait ≡ length now.args.s.old.wait)
     × ((i : ℕ) → i < 128 → ((i < now.t) × Of now.home.now i now.p → get_elem? now.s.old.wait i ≡ Some No)
-         × ((now.t ≤ i) ⊎ (Of now.home.now i now.p → ⊥) → get_elem? now.s.old.wait i ≡ get_elem? now.args.s.old.wait i));
+         × ((now.t ≤ i) ⊎ (Of now.home.now i now.p → ⊥) → get_elem? now.s.old.wait i ≡ get_elem? now.args.s.old.wait i))
+    × ((i : ℕ) → ((i / 8 < now.t) × Of now.home.now (i / 8) now.p → get_or now.s.old.taken i 0 ≡ 0)
+         × ((now.t ≤ i / 8) ⊎ (Of now.home.now (i / 8) now.p → ⊥) → get_or now.s.old.taken i 0 ≡ get_or now.args.s.old.taken i 0));
   loop-t-measure = λ now. 128 - now.t;
+}
+
+abbrev pub sync-forget {𝓁} : sync-forget-given {𝓁, _}
+sync-forget = record {
+  loop-n = λ now. (now.n ≤ 8) × (now.s.old ≡ record now.args.s.old { taken = now.s.old.taken }) × Forgot now.n now.args.s.old.taken now.s.old.taken now.t;
+  loop-n-measure = λ now. 8 - now.n;
+}
+
+-- Each of the threads before t that has permits of q is left.
+abbrev pub deadlock-held {𝓁} : deadlock-held-given {𝓁, _}
+deadlock-held = record {
+  loop-t = λ now. (t : ℕ) → t < now.t → Of now.home.now t (now.q / 8) → share now.s.now t now.q ≢ 0 → Left now.left.now t;
+  loop-t-measure = λ now. 128 - now.t;
+}
+
+abbrev pub deadlock-sieve {𝓁} : deadlock-sieve-given {𝓁, _}
+deadlock-sieve = record {
+  loop-t = λ now. (now.t ≤ 128) × Finds now.t now.s.now now.home.now now.me now.w now.args.left.old now.left.old now.any;
+  loop-t-measure = λ now. 128 - now.t;
+}
+
+-- No thread of a closed set has been crossed out.
+abbrev pub deadlock-jammed {𝓁} : deadlock-jammed-given {𝓁, _}
+deadlock-jammed = record {
+  loop-s = λ now. (U : ℕ → Bool) → Closed now.s.now now.home.now now.me now.w (In U) → (t : ℕ) → In U t → Left now.left t;
+  loop-s-measure = λ now. size now.left;
 }
 
 -- None of the entries before i is that of another thread of p.

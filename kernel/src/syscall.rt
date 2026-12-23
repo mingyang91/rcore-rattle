@@ -1,9 +1,10 @@
-//! The system calls of ch5, read from standard input, sleep and those about threads, mutexes, semaphores and condition variables. Each works on the calling process: its memory,
-//! its TrapContext page, its records in the process table and its threads.
+//! The system calls of ch5, read from standard input, sleep and those about threads, mutexes, semaphores, condition variables and deadlocks.
+//! Each works on the calling process: its memory, its TrapContext page, its records in the process table and its threads.
 
 #![dialect(Rust)]
 
 use crate::config::CLOCK_FREQ;
+use crate::deadlock;
 use crate::frame::Frames;
 use crate::hal::Hal;
 use crate::kernel::Task;
@@ -11,7 +12,7 @@ use crate::page_table::PERM_W;
 use crate::process::{self, Family, Waited};
 use crate::sched::{Outcome, Sched};
 use crate::space;
-use crate::sync::{self, Sync, EACH};
+use crate::sync::{self, Sync, Wait, EACH};
 use crate::thread::{self, Crew};
 use crate::trap::TrapContext;
 
@@ -22,6 +23,7 @@ ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Barred, Goes, Later,
 ghost { from Rattle.kernel.specs.Console use Reading, Shows, Takes };
 ghost { from native.List use get_elem?, set };
 ghost { from Rattle.kernel.specs.Waiting use Absent, Called, Local, Sound, Syncing, Within };
+ghost { from Rattle.kernel.specs.Deadlock use Detects };
 ghost { from Rattle.kernel.specs.Thread use Crewed, Threading, Threads };
 
 pub const SYSCALL_READ: u64 = 63;
@@ -47,6 +49,7 @@ pub const SYSCALL_MUTEX_LOCK: u64 = 464;
 pub const SYSCALL_MUTEX_UNLOCK: u64 = 466;
 pub const SYSCALL_SEMAPHORE_CREATE: u64 = 467;
 pub const SYSCALL_SEMAPHORE_UP: u64 = 468;
+pub const SYSCALL_ENABLE_DEADLOCK_DETECT: u64 = 469;
 pub const SYSCALL_SEMAPHORE_DOWN: u64 = 470;
 pub const SYSCALL_CONDVAR_CREATE: u64 = 471;
 pub const SYSCALL_CONDVAR_SIGNAL: u64 = 472;
@@ -58,6 +61,8 @@ const FD_STDOUT: u64 = 1;
 pub const FAIL: u64 = u64::MAX;
 /// -2: a child that `waitpid` may wait for still runs, so the caller tries again.
 const AGAIN: u64 = u64::MAX - 1;
+/// -0xdead: the caller would wait for ever.
+const DEADLOCK: u64 = u64::MAX - 0xdeac;
 
 /// What a system call leaves for `reap` to do, once the trap has returned and no page is lent.
 #[derive(Clone, Copy)]
@@ -135,6 +140,10 @@ pub fn dispatch<H: Hal>(
                    | Some r ↦ result ≡ types.Resume × ctx.new.x ≡ set ctx.old.x 10 r
                    | None ↦ result ≡ types.Block × ctx.new.x ≡ set ctx.old.x 10 0 ])
     }
+    ensures detects {
+        (id a0 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 →
+            Detects sync.old sched.old.home sched.old.thread me id a0 (get_elem? ctx.new.x 10)
+    }
     ensures sched { (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 460 → sched.new ≡ sched.old }
     ensures crew { (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 460 → id ≢ 462 → crew.new ≡ crew.old }
     ensures threads {
@@ -199,10 +208,11 @@ pub fn dispatch<H: Hal>(
         | SYSCALL_MUTEX_UNLOCK
         | SYSCALL_SEMAPHORE_CREATE
         | SYSCALL_SEMAPHORE_UP
+        | SYSCALL_ENABLE_DEADLOCK_DETECT
         | SYSCALL_SEMAPHORE_DOWN
         | SYSCALL_CONDVAR_CREATE
         | SYSCALL_CONDVAR_SIGNAL
-        | SYSCALL_CONDVAR_WAIT => match synchronize(h, sync, sched.thread, me, id, a0, a1) {
+        | SYSCALL_CONDVAR_WAIT => match synchronize(h, sync, &sched.home, sched.thread, me, id, a0, a1) {
             Some(answer) => answer,
             None => {
                 ctx.x[10] = 0;
@@ -230,12 +240,13 @@ pub fn dispatch<H: Hal>(
     Outcome::Resume
 }
 
-/// sleep, and the calls on mutexes, semaphores and condition variables, made by the thread `me` of process `p`: the answer, or None if `me`
-/// waits now. The answer is then 0, once it runs again.
-fn synchronize<H: Hal>(h: &mut H, sync: &mut Sync, me: usize, p: usize, id: u64, a0: u64, a1: u64) -> Option<u64>
+/// sleep, enable_deadlock_detect, and the calls on mutexes, semaphores and condition variables, made by the thread `me` of process `p`: the
+/// answer, or None if `me` waits now. The answer is then 0, once it runs again. `home` says whose the threads are.
+fn synchronize<H: Hal>(h: &mut H, sync: &mut Sync, home: &[usize; 128], me: usize, p: usize, id: u64, a0: u64, a1: u64) -> Option<u64>
     requires { me < 128 × p < 64 × Sound sync.old }
     ensures still { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
     ensures called { Syncing id → Called sync.old sync.new me p id a0 a1 (H-Hal.clock h.old) result }
+    ensures detects { Detects sync.old home.now me p id a0 result }
 {
     match id {
         SYSCALL_SLEEP => {
@@ -247,7 +258,12 @@ fn synchronize<H: Hal>(h: &mut H, sync: &mut Sync, me: usize, p: usize, id: u64,
         }
         SYSCALL_MUTEX_CREATE => Some(sync::new_lock(sync, p)),
         SYSCALL_MUTEX_LOCK => match object(&sync.locks, p, a0) {
-            Some(m) => answered(sync::lock(sync, me, m)),
+            Some(m) => {
+                if deadlock::detected(sync, home, p, me, Wait::Lock(m)) {
+                    return Some(DEADLOCK);
+                }
+                answered(sync::lock(sync, me, m))
+            }
             None => Some(FAIL),
         },
         SYSCALL_MUTEX_UNLOCK => match object(&sync.locks, p, a0) {
@@ -256,13 +272,25 @@ fn synchronize<H: Hal>(h: &mut H, sync: &mut Sync, me: usize, p: usize, id: u64,
         },
         SYSCALL_SEMAPHORE_CREATE => Some(sync::new_sem(sync, p, a0)),
         SYSCALL_SEMAPHORE_UP => match object(&sync.sems, p, a0) {
-            Some(q) => Some(status(sync::up(sync, q))),
+            Some(q) => Some(status(sync::up(sync, me, q))),
             None => Some(FAIL),
         },
         SYSCALL_SEMAPHORE_DOWN => match object(&sync.sems, p, a0) {
-            Some(q) => answered(sync::down(sync, me, q)),
+            Some(q) => {
+                if deadlock::detected(sync, home, p, me, Wait::Sem(q)) {
+                    return Some(DEADLOCK);
+                }
+                answered(sync::down(sync, me, q))
+            }
             None => Some(FAIL),
         },
+        SYSCALL_ENABLE_DEADLOCK_DETECT => {
+            if a0 > 1 {
+                return Some(FAIL);
+            }
+            sync.watch[p] = a0 == 1;
+            Some(0)
+        }
         SYSCALL_CONDVAR_CREATE => Some(sync::new_cond(sync, p)),
         SYSCALL_CONDVAR_SIGNAL => match object(&sync.conds, p, a0) {
             Some(c) => {

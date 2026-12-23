@@ -49,6 +49,10 @@ pub use Rattle.kernel.specs.Syscall as syscall
 pub mod Waiting
 pub use Rattle.kernel.specs.Waiting as waiting
 
+-- When a thread would wait for ever.
+pub mod Deadlock
+pub use Rattle.kernel.specs.Deadlock as deadlock
+
 -- The threads' numbers, exit codes and registers.
 pub mod Thread
 pub use Rattle.kernel.specs.Thread as thread
@@ -452,7 +456,8 @@ abbrev pub Coupled : List sched-Status → List sync-Wait → Type 0
 Coupled st wait = (i : ℕ) → i < 128 →
   (get_elem? st i ≡ Some Blocked → get_elem? wait i ≢ Some No) × (get_elem? st i ≢ Some Blocked → get_elem? wait i ≡ Some No)
 
--- An entry whose process has ended, or that never had one, has no mutex, semaphore or condition variable. So a new process finds none.
+-- An entry whose process has ended, or that never had one, has no mutex, semaphore or condition variable, and deadlocks are not looked for. So a
+-- new process finds nothing of the last one's.
 abbrev pub Vacated : List process-Life → sync-Sync → Type 0
 Vacated life s = (p : ℕ) → p < 64 → get_elem? life p ≢ Some Alive → Bare s p
 
@@ -466,10 +471,12 @@ Procs k = Tree k.family × Matched k.family.life k.sched.status × Coupled k.sch
 abbrev pub Seated : kernel-Kernel → Type 0
 Seated k = get_elem? k.crew.seat k.sched.current ≡ Some (Some k.sched.thread)
 
--- Before any task has run, no thread waits, no mutex, semaphore or condition variable has been created, and no thread has a number or a seat.
+-- Before any task has run, no thread waits or has permits, no mutex, semaphore or condition variable has been created, no process has asked for
+-- deadlocks to be found, and no thread has a number or a seat.
 abbrev pub Sleepless : sync-Sync → Type 0
 Sleepless s = Sound s × ((i : ℕ) → i < 128 → get_elem? s.wait i ≡ Some No)
   × ((p n : ℕ) → get_elem? s.locks p ≡ Some n → n ≡ 0) × ((p n : ℕ) → get_elem? s.sems p ≡ Some n → n ≡ 0) × ((p n : ℕ) → get_elem? s.conds p ≡ Some n → n ≡ 0)
+  × ((p : ℕ) (on : Bool) → get_elem? s.watch p ≡ Some on → on ≡ false) × ((i : ℕ) → get_or s.taken i 0 ≡ 0)
 
 abbrev pub Unmanned : thread-Crew → Type 0
 Unmanned c = ((t n : ℕ) → get_elem? c.tid t ≡ Some n → n ≡ 0) × ((p s : ℕ) → get_elem? c.seat p ≢ Some (Some s))
@@ -760,7 +767,7 @@ sound_left old mid new o c c' y y' r ls lp small at e lh sound local out =
   let l = leaves mid new o e in
   let w = go o l.0 l.1 out in
   ( w.0
-  , rw (l.3, home) (local_alive old.home l.0 new.status y' (λ h alive x. alive ((l.2 h Exited (λ x. absurd (grind (x))) (λ x. absurd (grind (x)))).1 x)) w.1) )
+  , rw (l.3, home) (local_alive old.home l.0 new.status y' (λ h x. (l.2 h Exited (λ x. absurd (grind (x))) (λ x. absurd (grind (x)))).1 x) w.1) )
   where
     home : mid.home ≡ old.home
     home = grind (r.0)
@@ -770,7 +777,7 @@ sound_left old mid new o c c' y y' r ls lp small at e lh sound local out =
     was h e = back old mid y'.wait r ls lp small h (bound old mid y'.wait r ls lp small h Exited e) Exited (λ x. absurd (grind (x))) e
     -- Nobody has exited.
     stays : (st : List sched-Status) → ((h : ℕ) → get_elem? st h ≡ Some Exited → get_elem? mid.status h ≡ Some Exited) → y' ≡ y → Sound y' × Local old.home st y'
-    stays st on same = rw (same) (sound, local_alive old.home old.status st y (λ h alive e. alive (was h (on h e))) local)
+    stays st on same = rw (same) (sound, local_alive old.home old.status st y (λ h e. was h (on h e)) local)
     put : (x : sched-Status) → x ≢ Exited → (st : List sched-Status) → st ≡ set mid.status mid.thread x → (h : ℕ) → get_elem? st h ≡ Some Exited →
       get_elem? mid.status h ≡ Some Exited
     put x nx st es h e = elim (at_set mid.status mid.thread h x (grind (es, e))) [ | inl a ↦ absurd (nx (sym a.1)) | inr a ↦ a.1 ]
@@ -781,12 +788,12 @@ sound_left old mid new o c c' y y' r ls lp small at e lh sound local out =
     go Block st l out = stays st (put Blocked (λ x. absurd (grind (x))) st l) out.1
     go Quit st l out =
       let a = abandoned_keeps y y' old.thread old.home old.status st out.1 lh at.0.0
-        (λ h ne alive e. alive (was h (grind (l, r.0, at_set_other mid.status old.thread h Exited ne, e)))) sound local in
+        (λ h ne e. was h (grind (l, r.0, at_set_other mid.status old.thread h Exited ne, e))) sound local in
       (a.0, a.1)
     go Exit st l out =
       let l' : Finished old.home mid.status st old.current = rw (home, current) at l in
       ended_keeps y y' old.current old.home old.status st out.1 sound local at.0.1.0
-        (λ h q ne of alive e. alive (was h (sym ((l'.1 h (small_of old.home h q of)).1 (λ mine. ne (of_one old.home h q old.current of mine))) ∙ e)))
+        (λ h q ne of e. was h (sym ((l'.1 h (small_of old.home h q of)).1 (λ mine. ne (of_one old.home h q old.current of mine))) ∙ e))
 
 -- What tells the glue to wait or to give up says nothing else of the scheduler.
 pub judged_handled : (old new : sched-Sched) (wait : List sync-Wait) (next result : sched-Next) → Judged wait next result → Handled old new next → Handled old new result
@@ -865,7 +872,7 @@ polled old mid new y y' next now life c r ls lp small match both sound local cre
   , λ i li. let b = h.0 i Blocked (λ x. absurd (grind (x))) (λ x. absurd (grind (x))) in (λ x. (c1 i li).0 (b.1 x), λ n. (c1 i li).1 (λ x. n (b.0 x)))
   , live next p ∙ grind (r.0), home
   , same, sound_ticked y y' now t sound
-  , rw (home) (local_alive old.home old.status new.status y' (λ i alive e. alive (same i e)) (local_ticked old.home old.status y y' now t local))
+  , rw (home) (local_alive old.home old.status new.status y' (λ i e. same i e) (local_ticked old.home old.status y y' now t local))
   , rw (home) (crewed_held c old.home mid.status new.status (roused_crewed old mid y'.wait r ls lp small c old.home crewed) (λ i. h.0 i Exited xr xn)) )
   where
     live : (n : sched-Next) → Passed mid.status mid new n → new.live ≡ mid.live
@@ -899,12 +906,13 @@ matched_reclaimed f f' st match done = elim done [
           ( λ a. (match i lt).0 (grind (a, w.3, sl)), λ n. grind ((match i lt).1 n, w.3, sl) ) ] ]
 
 -- What has been created goes with its process.
-pub vacated_none : (life : List process-Life) (s : sync-Sync) → Sleepless s → length s.locks ≡ 64 → length s.sems ≡ 64 → length s.conds ≡ 64 → Vacated life s
-vacated_none life s calm ll ls lc p lt _ =
+pub vacated_none : (life : List process-Life) (s : sync-Sync) → Sleepless s → length s.locks ≡ 64 → length s.sems ≡ 64 → length s.conds ≡ 64 → length s.watch ≡ 64 → Vacated life s
+vacated_none life s calm ll ls lc lw p lt _ =
   let a = has_some s.locks p (omega (lt, ll)) in
   let b = has_some s.sems p (omega (lt, ls)) in
   let c = has_some s.conds p (omega (lt, lc)) in
-  (rw (← calm.2 p a.0 a.1) a.1, rw (← calm.3 p b.0 b.1) b.1, rw (← calm.4 p c.0 c.1) c.1)
+  let d = has_some s.watch p (omega (lt, lw)) in
+  (rw (← calm.2 p a.0 a.1) a.1, rw (← calm.3 p b.0 b.1) b.1, rw (← calm.4 p c.0 c.1) c.1, rw (← calm.5 p d.0 d.1) d.1)
 
 pub vacated_added : (life life' : List process-Life) (s : sync-Sync) (i : ℕ) → i < length life → life' ≡ set life i Alive → Vacated life s → Vacated life' s
 vacated_added life life' s i bl e v p lt dead = elim (same_or_not p i) [
@@ -923,8 +931,9 @@ pub vacated_kept : (life : List process-Life) (s s' : sync-Sync) (me : ℕ) → 
 vacated_kept life s s' me alive same v p lt dead = bare_counts s s' p (same p (λ e. dead (rw (e) alive))) (v p lt dead)
 
 pub vacated_left : (life life' : List process-Life) (s s' : sync-Sync) (me : ℕ) (home : List ℕ) → life' ≡ set life me Zombie → Ended 128 s s' me home → me < 64 →
-    length s.locks ≡ 64 → length s.sems ≡ 64 → length s.conds ≡ 64 → Vacated life s → Vacated life' s'
-vacated_left life life' s s' me home e ends lm ll ls lc v p lt dead = bare_ended s s' me p home ends (omega (lm, ll)) (omega (lm, ls)) (omega (lm, lc)) (elim (same_or_not p me) [
+    length s.locks ≡ 64 → length s.sems ≡ 64 → length s.conds ≡ 64 → length s.watch ≡ 64 →
+    Vacated life s → Vacated life' s'
+vacated_left life life' s s' me home e ends lm ll ls lc lw v p lt dead = bare_ended s s' me p home ends (omega (lm, ll)) (omega (lm, ls)) (omega (lm, lc)) (omega (lm, lw)) (elim (same_or_not p me) [
   | inl q ↦ inl q
   | inr ne ↦ inr (v p lt (λ a. dead (grind (e, at_set_other life me p Zombie ne, a)))) ])
 
@@ -1158,6 +1167,31 @@ picked_runs s n p lives man =
 -- The memory that waits to be freed is that of no process that lives.
 pub unburied : (s : sched-Sched) (j : ℕ) → Reapable s → get_elem? s.status j ≢ Some Exited → s.reaping ≢ Some j
 unburied s j r alive e = alive (rw (e) at r).1
+
+-- reap: so the glue may run what the trap named, once that memory is free.
+pub reaped_resumable : (old new : sched-Sched) (next : sched-Next) → Reaped old new → Picked old next → LiveUnlessExited old → Reapable old → Swept old → Paced old →
+    Manned old → Resumable new next
+reaped_resumable old new next r p lives reapable swept paced man = go next (picked_reaped old new next r p)
+  where
+    alive : LiveUnlessExited new
+    alive i li up = let up' : get_elem? old.status i ≢ Some Exited = λ e. up (rw (r.0) e) in reaped_live old new i r (unburied old i reapable up') (lives i li up')
+    clean : Swept new
+    clean i li gone live = absurd (go old.reaping refl r.3)
+      where
+        go : (g : Option ℕ) → old.reaping ≡ g → elim g [ | Some gone ↦ new.live ≡ set old.live gone false | None ↦ new.live ≡ old.live ] → ⊥
+        go None e same = absurd (grind (e, swept i li (rw (← r.0) gone) (rw (← same) live)))
+        go (Some g) e same = elim (at_set old.live g i false (rw (← same) live)) [
+          | inl a ↦ absurd (grind (a.1))
+          | inr a ↦ a.0 (grind (e, swept i li (rw (← r.0) gone) a.1)) ]
+    pace : Paced new
+    pace = rw (r.0, r.4, r.5, r.6) paced
+    mans : Manned new
+    mans = rw (r.0, r.8) man
+    go : (n : sched-Next) → Picked new n → Resumable new n
+    go (Run n) q = ((q.1, alive, r.2, clean, q.2, pace, mans), q.0)
+    go Wait q = (q.0, alive, r.2, clean, q.1, pace, mans)
+    go Stuck q = (q.0, alive, r.2, clean, q.1, pace, mans)
+    go Shutdown q = q
 
 -- An entry of the process table without a process is one of the scheduler without a thread.
 pub free_exited : (life : List process-Life) (st : List sched-Status) (i : ℕ) → Matched life st → i < 64 → get_elem? life i ≡ Some Free → get_elem? st i ≡ Some Exited

@@ -1,0 +1,243 @@
+-- enable_deadlock_detect (469): while it is on for a process, a mutex_lock or semaphore_down by which the caller would wait for ever answers
+-- -0xdead instead, and changes nothing. What "for ever" means is `Jammed`. It is what the banker's algorithm finds when each thread asks for
+-- one thing at a time: the threads that it cannot finish are the largest such set.
+--
+-- A permit has no owner by whom alone it can be given back, so of a semaphore this is a guess, as in the course's exercise: it takes for granted
+-- that a thread gives back what it has got, and that no other does. An empty semaphore from which nobody has permits is taken for one that stays
+-- empty.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], eqb, false, length, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌, ◌||◌
+from native.List use get_elem?, get_or, get_or-eq_default, get_or-set-ne, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌∙◌
+from Rattle.kernel.specs.Stride use Of
+from Rattle.kernel.specs.Waiting use
+    Awaits, Cause, Holds, Known, Locks, Lowers, MakesCond, MakesLock, MakesSem, Move, Raises, Runs, Signals, Sleeps, Sound, Ticks, Unlocks, Watches, Within, kept, made, queued, share, sound_kept, sound_queued, woken
+from Rattle.kernel.types use sync-Sync, sync-Wait, No, Lock, Cond, Sem, Until
+
+-- What w names stays taken for as long as no thread of the set U goes on: its holder is one of them or has exited, or all permits are out and
+-- whoever has one is of them. A thread that waits for a time or a signal, or for nothing, may go on.
+abbrev pub Shut : sync-Sync → List ℕ → (ℕ → Type 0) → sync-Wait → Type 0
+Shut s home U No = ⊥
+Shut s home U (Lock m) = (h : ℕ) × Holds s h m × (U h ⊎ (h ≡ 128))
+Shut s home U (Cond c m) = ⊥
+Shut s home U (Sem q) = (get_elem? s.count q ≡ Some 0) × ((t : ℕ) → Of home t (q / 8) → share s t q ≢ 0 → U t)
+Shut s home U (Until t) = ⊥
+
+abbrev pub In : (ℕ → Bool) → ℕ → Type 0
+In U t = U t ≡ true
+
+-- If `me` waited for w, it and the others of the set U would all wait for what is taken for as long as none of them goes on.
+abbrev pub Closed : sync-Sync → List ℕ → ℕ → sync-Wait → (ℕ → Type 0) → Type 0
+Closed s home me w U = (U me → Shut s home U w) × ((t : ℕ) → U t → t ≢ me → (v : sync-Wait) × (get_elem? s.wait t ≡ Some v) × Shut s home U v)
+
+-- And there is such a set.
+abbrev pub Jammed : sync-Sync → List ℕ → ℕ → sync-Wait → Type 0
+Jammed s home me w = (U : ℕ → Bool) × In U me × Closed s home me w (In U)
+
+-- What the call id with the argument a0 would have the caller wait for: a mutex or semaphore that its process p has created.
+abbrev pub Wants : sync-Sync → ℕ → ℕ → ℕ → sync-Wait → Type 0
+Wants s p id a0 w = (a0 < 8) × Known s w × (((id ≡ 464) × (w ≡ Lock (p * 8 + a0))) ⊎ ((id ≡ 470) × (w ≡ Sem (p * 8 + a0))))
+
+-- The answer to mutex_lock or semaphore_down: -0xdead exactly if the process has asked for it and the caller would be jammed.
+abbrev pub Detects : sync-Sync → List ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ → Type 0
+Detects s home me p id a0 got = (id ≡ 464) ⊎ (id ≡ 470) →
+  (got ≡ Some 18446744073709494611 → (get_elem? s.watch p ≡ Some true) × (w : sync-Wait) × Wants s p id a0 w × Jammed s home me w)
+  × (get_elem? s.watch p ≡ Some true → (w : sync-Wait) → Wants s p id a0 w → Jammed s home me w → got ≡ Some 18446744073709494611)
+
+-- A larger set shuts more.
+pub shut_more : (s : sync-Sync) (home : List ℕ) (U V : ℕ → Type 0) (w : sync-Wait) → ((t : ℕ) → U t → V t) → Shut s home U w → Shut s home V w
+shut_more s home U V No more x = x
+shut_more s home U V (Lock m) more x = (x.0, x.1, elim x.2 [ | inl u ↦ inl (more x.0 u) | inr gone ↦ inr gone ])
+shut_more s home U V (Cond c m) more x = x
+shut_more s home U V (Sem q) more x = (x.0, λ t of some. more t (x.1 t of some))
+shut_more s home U V (Until t) more x = x
+
+eq_true : (a b : ℕ) → a ≡ b → eqb a b ≡ true
+eq_true a b e = grind (e)
+true_eq : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+true_eq a b e = grind (e)
+eq_false : (a b : ℕ) → a ≢ b → eqb a b ≡ false
+eq_false a b e = grind (e)
+
+-- A thread that asks for a mutex that it has is jammed by itself (ch8_deadlock_mutex1), and one that asks for a free one is not.
+pub jammed_self : (s : sync-Sync) (home : List ℕ) (me m : ℕ) → Holds s me m → Jammed s home me (Lock m)
+jammed_self s home me m held =
+  (eqb me, eq_true me me refl, (λ _. (me, held, inl (eq_true me me refl)), λ t u ne. absurd (ne (sym (true_eq me t u)))))
+
+pub free_not_jammed : (s : sync-Sync) (home : List ℕ) (me m : ℕ) → get_elem? s.holder m ≡ Some None → Jammed s home me (Lock m) → ⊥
+free_not_jammed s home me m free j = let x = j.2.0 j.1 in absurd (grind (free, x.1))
+
+-- Every thread of a closed set is an entry of the table.
+pub closed_small : (s : sync-Sync) (home : List ℕ) (me : ℕ) (w : sync-Wait) (U : ℕ → Type 0) → me < 128 → length s.wait ≡ 128 → Closed s home me w U →
+    (t : ℕ) → U t → t < 128
+closed_small s home me w U lm len closed t u = elim (same_or_not t me) [
+  | inl e ↦ omega (e, lm)
+  | inr ne ↦ omega (at_bound s.wait t (closed.1 t u ne).1, len) ]
+
+-- `Jammed` speaks of sets that a test decides. Any other set would do: if there is one, there cannot fail to be one with a test.
+pub jammed_any : (s : sync-Sync) (home : List ℕ) (me : ℕ) (w : sync-Wait) (U : ℕ → Type 0) → me < 128 → length s.wait ≡ 128 → U me → Closed s home me w U →
+    (Jammed s home me w → ⊥) → ⊥
+jammed_any s home me w U lm len u closed no_ =
+  tested U 128 (λ B same out.
+    let small = closed_small s home me w U lm len closed in
+    let to : (t : ℕ) → U t → In B t = λ t x. (same t (small t x)).1 x in
+    let from_ : (t : ℕ) → In B t → U t = λ t x. elim (below t 128) [
+      | inl lt ↦ (same t lt).0 x
+      | inr ge ↦ absurd (grind (x, out t ge)) ] in
+    no_ ( B, to me u
+        , ( λ x. shut_more s home U (In B) w to (closed.0 (from_ me x))
+          , λ t x ne. let c = closed.1 t (from_ t x) ne in (c.0, c.1, shut_more s home U (In B) c.0 to c.2) ) ))
+  where
+    below : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    below a b = omega
+    tested : (U : ℕ → Type 0) (n : ℕ) →
+      ((B : ℕ → Bool) → ((t : ℕ) → t < n → (In B t → U t) × (U t → In B t)) → ((t : ℕ) → n ≤ t → B t ≡ false) → ⊥) → ⊥
+    tested U zero k = k (λ _. false) (λ t lt. absurd (omega (lt))) (λ t _. refl)
+    tested U (suc n) k = tested U n (λ B same out.
+      let bn : B n ≡ false = out n omega in
+      let not_u : U n → ⊥ = λ u. k (λ t. eqb t n || B t)
+        (λ t lt. elim (same_or_not t n) [
+          | inl e ↦ (λ _. rw (e) u, λ _. grind (eq_true t n e))
+          | inr ne ↦ let lt' : t < n = omega (lt, ne) in
+              (λ x. (same t lt').0 (grind (x, eq_false t n ne)), λ x. let y = (same t lt').1 x in grind (y)) ])
+        (λ t ge. grind (out t (omega (ge)), eq_false t n (λ e. absurd (omega (e, ge))))) in
+      k B
+        (λ t lt. elim (same_or_not t n) [
+          | inl e ↦ (λ x. absurd (grind (x, e, bn)), λ x. absurd (not_u (rw (← e) x)))
+          | inr ne ↦ same t (omega (lt, ne)) ])
+        (λ t ge. out t (omega (ge))))
+
+-- Of mutexes "for ever" is no guess. If a caller that would be jammed waited all the same, and no thread waited for a semaphore, it would never
+-- run again, whatever calls the threads that run make and however far the clock goes.
+abbrev pub Caught : sync-Sync → (ℕ → Type 0) → Type 0
+Caught s U = (t : ℕ) → U t → (m : ℕ) × (get_elem? s.wait t ≡ Some (Lock m)) × Within s.locks m × ((h : ℕ) × Holds s h m × (U h ⊎ (h ≡ 128)))
+
+pub data Moves (s0 : sync-Sync) : sync-Sync → Type 0 where
+  Start : Moves s0 s0
+  Next : (s s' : sync-Sync) (who : ℕ) → Moves s0 s → Runs s who → Move s s' who → Moves s0 s'
+
+-- Who has the mutex does not move, so nobody frees the thread that waits for it.
+pub not_freed : (s s' : sync-Sync) (who t m h : ℕ) (y : Move s s' who) → Cause y (Lock m) → Runs s' t → get_elem? s.wait t ≡ Some (Lock m) → Holds s h m → h ≢ who → ⊥
+unfolding Cause
+not_freed s s' who t m h (Unlocks n true b g) cause up at holds other = other (grind (cause, holds, (g.0 refl).0))
+not_freed s s' who t m h (Unlocks n false b g) cause up at holds other = absurd (grind (up, at, (g.1 refl).1))
+not_freed s s' who t m h (Awaits c n true b g) cause up at holds other = other (grind (cause, holds, (g.0 refl).0))
+not_freed s s' who t m h (Awaits c n false b g) cause up at holds other = absurd (grind (up, at, (g.1 refl).1))
+not_freed s s' who t m h (Signals c g) cause up at holds other = absurd (grind (cause.1))
+not_freed s s' who t m h (Raises q ok b g) cause up at holds other = absurd (grind (cause))
+not_freed s s' who t m h (Ticks now g) cause up at holds other = absurd (grind (cause.1))
+not_freed s s' who t m h (Locks n k b g) cause up at holds other = cause
+not_freed s s' who t m h (Lowers q k b g) cause up at holds other = cause
+not_freed s s' who t m h (Sleeps u ok g) cause up at holds other = cause
+not_freed s s' who t m h (MakesLock p r g) cause up at holds other = cause
+not_freed s s' who t m h (MakesSem p v r g) cause up at holds other = cause
+not_freed s s' who t m h (MakesCond p r g) cause up at holds other = cause
+not_freed s s' who t m h (Watches p on g) cause up at holds other = cause
+
+pub caught_on : (s s' : sync-Sync) (who : ℕ) (U : ℕ → Type 0) → Sound s → Caught s U → Runs s who → Move s s' who → Caught s' U
+caught_on s s' who U sound caught runs y t u =
+  let c = caught t u in
+  let far : (i : ℕ) → U i → i ≢ who = λ i x e. let w = (caught i x).1 in absurd (grind (w, runs, e)) in
+  let small : who < 128 = omega (at_bound s.wait who runs, sound.4) in
+  let holds = c.3.1 in
+  let other : c.3.0 ≢ who = elim c.3.2 [ | inl x ↦ far c.3.0 x | inr gone ↦ λ e. absurd (omega (e, gone, small)) ] in
+  ( c.0
+  , elim (woken s s' who t (Lock c.0) y (far t u) c.1) [
+      | inl stay ↦ stay.0
+      | inr up ↦ absurd (not_freed s s' who t c.0 c.3.0 y up.0 up.1.0 c.1 holds other) ]
+  , (made s s' who y).0 c.0 c.2
+  , (c.3.0, kept s s' who c.3.0 c.0 y other c.2 holds, c.3.2) )
+
+pub caught_after : (s0 s : sync-Sync) (U : ℕ → Type 0) → Sound s0 → Caught s0 U → Moves s0 s → Sound s × Caught s U
+caught_after s0 _ U sound caught Start = (sound, caught)
+caught_after s0 _ U sound caught (Next s s' who before runs y) =
+  let so = caught_after s0 s U sound caught before in
+  (sound_kept s s' who y runs so.0, caught_on s s' who U so.0 so.1 runs y)
+
+pub jammed_for_good : (s s' : sync-Sync) (home : List ℕ) (me m : ℕ) → Sound s → Runs s me → Within s.locks m → ((i q : ℕ) → get_elem? s.wait i ≢ Some (Sem q)) →
+    Jammed s home me (Lock m) → Moves (queued s me (Lock m)) s' → (Runs s' me → ⊥)
+jammed_for_good s s' home me m sound runs known no_sem (U, mine, closed) moves =
+  let first = closed.0 mine in
+  let here : me < length s.wait = at_bound s.wait me runs in
+  let queue = queued s me (Lock m) in
+  let caught : Caught queue (In U) = λ t u. elim (same_or_not t me) [
+    | inl e ↦ (m, rw (e) (at_set_same s.wait me (Lock m) here), known, first)
+    | inr ne ↦ let c = closed.1 t u ne in go t ne c.0 c.1 c.2 ] in
+  let start : Sound queue = sound_queued s me (Lock m) sound (omega (here, sound.4)) (λ k e. (first.0, grind (e, first.1))) (λ q e. absurd (grind (e))) known in
+  let end = (caught_after queue s' (In U) start caught moves).1 me mine in
+  λ again. absurd (grind (again, end.1))
+  where
+    go : (t : ℕ) → t ≢ me → (v : sync-Wait) → get_elem? s.wait t ≡ Some v → Shut s home (In U) v →
+      (k : ℕ) × (get_elem? (set s.wait me (Lock m)) t ≡ Some (Lock k)) × Within s.locks k × ((h : ℕ) × Holds s h k × (In U h ⊎ (h ≡ 128)))
+    go t ne (Lock k) at x = (k, at_set_other s.wait me t (Lock m) ne ∙ at, sound.6 t (Lock k) at, x)
+    go t ne (Sem q) at x = absurd (no_sem t q at)
+    go t ne No at x = absurd x
+    go t ne (Cond c k) at x = absurd x
+    go t ne (Until u) at x = absurd x
+
+-- The threads that the search (src/deadlock.rt) has not crossed out: entry t of the list is thread t's.
+abbrev pub Left : List Bool → ℕ → Type 0
+Left left t = In (λ i. get_or left i false) t
+
+pub size : List Bool → ℕ
+size [] = 0
+size (true ∷ l) = suc (size l)
+size (false ∷ l) = size l
+
+pub size_less : (l : List Bool) (t : ℕ) → Left l t → size (set l t false) < size l
+unfolding size
+size_less [] t x = absurd (grind (x))
+size_less (true ∷ l) zero x = omega
+size_less (false ∷ l) zero x = absurd (grind (x))
+size_less (true ∷ l) (suc t) x = let r = size_less l t x in omega (r)
+size_less (false ∷ l) (suc t) x = size_less l t x
+
+-- Thread t does not go on, if `me` waited for w and none of the set U went on.
+abbrev pub Halts : sync-Sync → List ℕ → ℕ → sync-Wait → (ℕ → Type 0) → ℕ → Type 0
+Halts s home me w U t = (t ≡ me → Shut s home U w) × (t ≢ me → (v : sync-Wait) × (get_elem? s.wait t ≡ Some v) × Shut s home U v)
+
+-- One pass over the threads below k has made `new` of `old`: it has crossed out no thread of a closed set, and if it has crossed out none at
+-- all, those that are left are such a set.
+abbrev pub Finds : ℕ → sync-Sync → List ℕ → ℕ → sync-Wait → List Bool → List Bool → Bool → Type 0
+Finds k s home me w old new any =
+  ((U : ℕ → Bool) → Closed s home me w (In U) → ((t : ℕ) → In U t → Left old t) → (t : ℕ) → In U t → Left new t)
+  × (any ≡ true → size new < size old)
+  × (any ≡ false → (new ≡ old) × ((t : ℕ) → t < k → Left new t → Halts s home me w (Left new) t))
+
+pub finds_stays : (k : ℕ) (s : sync-Sync) (home : List ℕ) (me : ℕ) (w : sync-Wait) (old new : List Bool) (any : Bool) → Finds k s home me w old new any →
+    (Left new k → Halts s home me w (Left new) k) → Finds (k + 1) s home me w old new any
+finds_stays k s home me w old new any f here =
+  ( f.0, f.1
+  , λ e. let g = f.2 e in (g.0, λ t lt left. elim (same_or_not t k) [
+      | inl is ↦ rw (is) (here (rw (is) at left))
+      | inr ne ↦ g.1 t (omega (lt, ne)) left ]) )
+
+pub finds_goes : (k : ℕ) (s : sync-Sync) (home : List ℕ) (me : ℕ) (w : sync-Wait) (old new : List Bool) (any : Bool) → Finds k s home me w old new any →
+    Left new k → (Halts s home me w (Left new) k → ⊥) → Finds (k + 1) s home me w old (set new k false) true
+finds_goes k s home me w old new any f left goes =
+  ( λ U closed sub t u.
+      let sub' : (i : ℕ) → In U i → Left new i = f.0 U closed sub in
+      let ne : t ≢ k = λ e. goes
+        ( λ is. shut_more s home (In U) (Left new) w sub' (closed.0 (rw (← is, ← e) u))
+        , λ other. let c = closed.1 k (rw (← e) u) other in (c.0, c.1, shut_more s home (In U) (Left new) c.0 sub' c.2) ) in
+      get_or-set-ne new k t false false (λ e. ne (sym e)) ∙ sub' t u
+  , λ _. let less = size_less new k left in go any refl less
+  , λ e. absurd (grind (e)) )
+  where
+    go : (b : Bool) → any ≡ b → size (set new k false) < size new → size (set new k false) < size old
+    go true e less = let r = f.1 e in omega (less, r)
+    go false e less = let r = (f.2 e).0 in rw (← r) less
+
+-- When a pass crosses out nobody, those that are left are a closed set.
+pub left_closed : (s : sync-Sync) (home : List ℕ) (me : ℕ) (w : sync-Wait) (old new : List Bool) → length new ≡ 128 → Finds 128 s home me w old new false →
+    Closed s home me w (Left new)
+left_closed s home me w old new len f =
+  let g = (f.2 refl).1 in
+  let small : (t : ℕ) → Left new t → t < 128 = λ t x. elim (order t) [ | inl lt ↦ lt | inr ge ↦ absurd (grind (x, get_or-eq_default new false {n = t} (omega (ge, len)))) ] in
+  (λ x. (g me (small me x) x).0 refl, λ t x ne. (g t (small t x) x).1 ne)
+  where
+    order : (t : ℕ) → (t < 128) ⊎ (128 ≤ t)
+    order t = omega

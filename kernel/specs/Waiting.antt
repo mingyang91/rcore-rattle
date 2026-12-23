@@ -2,12 +2,12 @@
 -- relation here, from the state before the call to the state after it, and the theorems are about any run of such steps.
 
 from Prim.Native.Nat use suc
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, length, true, ℕ, ⊤, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.List use get_elem?, length-set, set
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, length, min, true, ℕ, ⊤, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length-set, set
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym, ◌∙◌
-from Rattle.kernel.specs.Stride use Of, of_or_not
+from Rattle.kernel.specs.Stride use Of, of_one, of_or_not
 from Rattle.kernel.types use sync-Sync, sync-Wait, sync-Event, No, Lock, Cond, Sem, Until, Unlocked, Signalled, Raised, sync-Answer, Done, Waits as Later, Refused, sched-Outcome, Resume, Block, Exit, sched-Status, Exited, Ready
 
 -- A thread that waits for w waits for the event e.
@@ -78,22 +78,35 @@ Rang old new c = (who : Option ℕ) × Found 128 old (Signalled c) who × elim w
          ⊎ (((h : ℕ) × Holds old h m) × (new ≡ record old { wait = set old.wait n (Lock m) })))
   | None ↦ new ≡ old ]
 
--- semaphore_down and semaphore_up
+-- How many permits of semaphore q thread t has got by semaphore_down and not given back by semaphore_up. Semaphore q is the (q % 8)-th of its
+-- process, and a thread gets only permits of its own process's.
+abbrev pub share : sync-Sync → ℕ → ℕ → ℕ
+share s t q = get_or s.taken (t * 8 + q % 8) 0
+
+-- The counts once thread t has got one more, or given one back if it had any.
+abbrev pub got : List ℕ → ℕ → ℕ → List ℕ
+got l t q = set l (t * 8 + q % 8) (min (get_or l (t * 8 + q % 8) 0 + 1) 18446744073709551615)
+
+abbrev pub back : List ℕ → ℕ → ℕ → List ℕ
+back l t q = set l (t * 8 + q % 8) (get_or l (t * 8 + q % 8) 0 - 1)
+
+-- semaphore_down and semaphore_up. If a thread waits, the permit is its own as soon as it is given back.
 abbrev pub Lowered : sync-Sync → sync-Sync → ℕ → ℕ → sync-Answer → Type 0
-Lowered old new me q Done = (n : ℕ) × (get_elem? old.count q ≡ Some (n + 1)) × (new ≡ record old { count = set old.count q n })
+Lowered old new me q Done = (n : ℕ) × (get_elem? old.count q ≡ Some (n + 1)) × (new ≡ record old { count = set old.count q n; taken = got old.taken me q })
 Lowered old new me q Later = (get_elem? old.count q ≡ Some 0) × (new ≡ queued old me (Sem q))
 Lowered old new me q Refused = (get_elem? old.count q ≡ Some 0) × Spent old × (new ≡ old)
 
-abbrev pub Lifted : sync-Sync → sync-Sync → ℕ → Bool → Type 0
-Lifted old new q ok = (who : Option ℕ) × Found 128 old (Raised q) who × elim who [
-  | Some n ↦ (ok ≡ true) × (new ≡ record old { wait = set old.wait n No })
+abbrev pub Lifted : sync-Sync → sync-Sync → ℕ → ℕ → Bool → Type 0
+Lifted old new me q ok = (who : Option ℕ) × Found 128 old (Raised q) who × elim who [
+  | Some n ↦ (ok ≡ true) × (new ≡ record old { wait = set old.wait n No; taken = got (back old.taken me q) n q })
   | None ↦ (n : ℕ) × (get_elem? old.count q ≡ Some n)
-      × (((ok ≡ true) × (new ≡ record old { count = set old.count q (n + 1) }) × (n < 9223372036854775807)) ⊎ ((ok ≡ false) × (9223372036854775807 ≤ n) × (new ≡ old))) ]
+      × (((ok ≡ true) × (new ≡ record old { count = set old.count q (n + 1); taken = back old.taken me q }) × (n < 9223372036854775807))
+         ⊎ ((ok ≡ false) × (9223372036854775807 ≤ n) × (new ≡ old))) ]
 
-pub lift_failed : (old new : sync-Sync) (q : ℕ) (ok : Bool) → Lifted old new q ok → ok ≡ false →
+pub lift_failed : (old new : sync-Sync) (me q : ℕ) (ok : Bool) → Lifted old new me q ok → ok ≡ false →
     (new ≡ old) × ((n : ℕ) × (get_elem? old.count q ≡ Some n) × (9223372036854775807 ≤ n))
-lift_failed old new q ok (Some n, f, up) no_ = absurd (grind (up.0, no_))
-lift_failed old new q ok (None, f, (n, at, way)) no_ = elim way [ | inl up ↦ absurd (grind (up.0, no_)) | inr full ↦ (full.2, (n, at, full.1)) ]
+lift_failed old new me q ok (Some n, f, up) no_ = absurd (grind (up.0, no_))
+lift_failed old new me q ok (None, f, (n, at, way)) no_ = elim way [ | inl up ↦ absurd (grind (up.0, no_)) | inr full ↦ (full.2, (n, at, full.1)) ]
 
 -- sleep
 abbrev pub Slept : sync-Sync → sync-Sync → ℕ → ℕ → Bool → Type 0
@@ -116,20 +129,29 @@ NewCond old new p r = (n : ℕ) × (get_elem? old.conds p ≡ Some n)
   × (((n < 8) × (r ≡ n) × (new ≡ record old { conds = set old.conds p (n + 1) }))
      ⊎ ((r ≡ 18446744073709551615) × (8 ≤ n) × (new ≡ old)))
 
--- Thread t is gone and its process goes on: each mutex below k that it held stays taken, by nobody (128). Another thread may get its
--- entry, and must not find itself the holder of a mutex.
+-- The first k counts of thread t are 0, and nothing else has changed.
+abbrev pub Forgot : ℕ → List ℕ → List ℕ → ℕ → Type 0
+Forgot k old new t = (length new ≡ length old)
+  × ((i : ℕ) → ((i / 8 ≡ t) × (i % 8 < k) → get_or new i 0 ≡ 0) × ((i / 8 ≢ t) ⊎ (k ≤ i % 8) → get_or new i 0 ≡ get_or old i 0))
+
+-- Thread t is gone and its process goes on: each mutex below k that it held stays taken, by nobody (128), and so do its permits. Another
+-- thread may get its entry, and must not find itself the holder of a mutex or of permits.
 abbrev pub Abandoned : ℕ → sync-Sync → sync-Sync → ℕ → Type 0
 Abandoned k old new t =
-  (new ≡ record old { holder = new.holder }) × (length new.holder ≡ length old.holder)
+  (new ≡ record old { holder = new.holder; taken = new.taken }) × (length new.holder ≡ length old.holder)
   × ((m : ℕ) (x : Option ℕ) → get_elem? old.holder m ≡ Some x →
        ((m < k) × (x ≡ Some t) × (get_elem? new.holder m ≡ Some (Some 128))) ⊎ (((k ≤ m) ⊎ (x ≢ Some t)) × (get_elem? new.holder m ≡ Some x)))
+  × Forgot 8 old.taken new.taken t
 
--- Process p has ended: none of its threads (below k) waits, and nothing that it created is there. Nothing else changes.
+-- Process p has ended: none of its threads (below k) waits or has permits, nothing that it created is there, and it has asked for nothing.
+-- Nothing else changes.
 abbrev pub Ended : ℕ → sync-Sync → sync-Sync → ℕ → List ℕ → Type 0
 Ended k old new p home =
-  (new ≡ record old { wait = new.wait; locks = set old.locks p 0; sems = set old.sems p 0; conds = set old.conds p 0 })
+  (new ≡ record old {
+    wait = new.wait; locks = set old.locks p 0; sems = set old.sems p 0; conds = set old.conds p 0; taken = new.taken; watch = set old.watch p false })
   × (length new.wait ≡ length old.wait)
   × ((i : ℕ) → i < 128 → ((i < k) × Of home i p → get_elem? new.wait i ≡ Some No) × (((k ≤ i) ⊎ (Of home i p → ⊥)) → get_elem? new.wait i ≡ get_elem? old.wait i))
+  × ((i : ℕ) → ((i / 8 < k) × Of home (i / 8) p → get_or new.taken i 0 ≡ 0) × (((k ≤ i / 8) ⊎ (Of home (i / 8) p → ⊥)) → get_or new.taken i 0 ≡ get_or old.taken i 0))
 
 -- The clock: each thread below k whose time has come may run, and nothing else changes.
 abbrev pub Due : sync-Wait → ℕ → Type 0
@@ -179,18 +201,19 @@ pub data Move (old new : sync-Sync) (me : ℕ) : Type 0 where
   Awaits : (c m : ℕ) (ok : Bool) → Known old (Cond c m) → Awaited old new me c m ok → Move old new me
   Signals : (c : ℕ) → Rang old new c → Move old new me
   Lowers : (q : ℕ) (got : sync-Answer) → Known old (Sem q) → Lowered old new me q got → Move old new me
-  Raises : (q : ℕ) (ok : Bool) → Known old (Sem q) → Lifted old new q ok → Move old new me
+  Raises : (q : ℕ) (ok : Bool) → Known old (Sem q) → Lifted old new me q ok → Move old new me
   Sleeps : (t : ℕ) (ok : Bool) → Slept old new me t ok → Move old new me
   Ticks : (now : ℕ) → Ticked 128 old new now → Move old new me
   MakesLock : (p r : ℕ) → NewLock old new p r → Move old new me
   MakesSem : (p v r : ℕ) → NewSem old new p v r → Move old new me
   MakesCond : (p r : ℕ) → NewCond old new p r → Move old new me
+  Watches : (p : ℕ) (on : Bool) → new ≡ record old { watch = set old.watch p on } → Move old new me
 
 abbrev pub Runs : sync-Sync → ℕ → Type 0
 Runs s i = get_elem? s.wait i ≡ Some No
 
 -- What the move does that may wake a thread that waits for w.
-pub Cause : {old new : sync-Sync} {me : ℕ} → Move old new me → sync-Wait → Type 0
+unfoldable pub Cause : {old new : sync-Sync} {me : ℕ} → Move old new me → sync-Wait → Type 0
 Cause (Unlocks m ok _ _) w = w ≡ Lock m
 Cause (Awaits c m ok _ _) w = w ≡ Lock m
 Cause (Signals c _) w = (m : ℕ) × (w ≡ Cond c m)
@@ -273,6 +296,7 @@ woken old new me i w (Ticks now t) ne at = elim (t.2 i w at) [
 woken old new me i w (MakesLock p r t) ne at = elim t.2 [ | inl y ↦ rw (y.2) (inl (at, refl)) | inr n ↦ rw (n.2) (inl (at, refl)) ]
 woken old new me i w (MakesSem p v r t) ne at = elim t.2 [ | inl y ↦ rw (y.3) (inl (at, refl)) | inr n ↦ rw (n.2) (inl (at, refl)) ]
 woken old new me i w (MakesCond p r t) ne at = elim t.2 [ | inl y ↦ rw (y.2) (inl (at, refl)) | inr n ↦ rw (n.2) (inl (at, refl)) ]
+woken old new me i w (Watches p on t) ne at = rw (t) (inl (at, refl))
 
 -- What has been created stays, and a new mutex is none that has been.
 pub within_more : (made : List ℕ) (p n m : ℕ) → get_elem? made p ≡ Some n → Within made m → Within (set made p (n + 1)) m
@@ -295,8 +319,9 @@ pub made_same : (old new : sync-Sync) → new.locks ≡ old.locks → new.conds 
 made_same old new a b c = (λ m w. rw (a) w, λ m w. rw (b) w, λ m w. rw (c) w)
 
 pub handed_made : (s : sync-Sync) (m : ℕ) (who : Option ℕ) → ((handed s m who).locks ≡ s.locks) × ((handed s m who).conds ≡ s.conds) × ((handed s m who).sems ≡ s.sems)
-handed_made s m None = (refl, refl, refl)
-handed_made s m (Some n) = (refl, refl, refl)
+  × ((handed s m who).watch ≡ s.watch)
+handed_made s m None = (refl, refl, refl, refl)
+handed_made s m (Some n) = (refl, refl, refl, refl)
 
 pub made : (old new : sync-Sync) (me : ℕ) → Move old new me → Made old new
 made old new me (Locks m Done b t) = rw (t.1) (λ m w. w, λ m w. w, λ m w. w)
@@ -324,6 +349,7 @@ made old new me (MakesSem p v r t) = elim t.2 [
 made old new me (MakesCond p r t) = elim t.2 [
   | inl y ↦ rw (y.2) (λ m w. w, λ m w. within_more old.conds p t.0 m t.1 w, λ m w. w)
   | inr n ↦ rw (n.2) (λ m w. w, λ m w. w, λ m w. w) ]
+made old new me (Watches p on t) = rw (t) (λ m w. w, λ m w. w, λ m w. w)
 
 pub known_made : (old new : sync-Sync) (w : sync-Wait) → Made old new → Known old w → Known new w
 known_made old new No m k = tt
@@ -362,6 +388,7 @@ kept old new me i m (MakesLock p r t) ne w at = elim t.2 [
   | inr n ↦ rw (n.2) at ]
 kept old new me i m (MakesSem p v r t) ne w at = elim t.2 [ | inl y ↦ rw (y.3) at | inr n ↦ rw (n.2) at ]
 kept old new me i m (MakesCond p r t) ne w at = elim t.2 [ | inl y ↦ rw (y.2) at | inr n ↦ rw (n.2) at ]
+kept old new me i m (Watches p on t) ne w at = rw (t) at
 
 -- Any number of moves, none of them by thread i.
 pub data Without (i : ℕ) (s0 : sync-Sync) : sync-Sync → Type 0 where
@@ -418,79 +445,83 @@ wait_towards old new me c m runs w t =
     go None = at_bound old.wait me runs
     go (Some n) = rw (length-set old.wait n No) (at_bound old.wait me runs)
 
--- How many things process q has created stays the same.
+-- How many things process q has created stays the same, and whether deadlocks are looked for.
 abbrev pub Counts : sync-Sync → sync-Sync → ℕ → Type 0
 Counts old new q = (get_elem? new.locks q ≡ get_elem? old.locks q) × (get_elem? new.sems q ≡ get_elem? old.sems q) × (get_elem? new.conds q ≡ get_elem? old.conds q)
+  × (get_elem? new.watch q ≡ get_elem? old.watch q)
 
-pub counts_same : (old new : sync-Sync) (q : ℕ) → new.locks ≡ old.locks → new.sems ≡ old.sems → new.conds ≡ old.conds → Counts old new q
-counts_same old new q a b c = rw (a, b, c) (refl, refl, refl)
+pub counts_same : (old new : sync-Sync) (q : ℕ) → new.locks ≡ old.locks → new.sems ≡ old.sems → new.conds ≡ old.conds → new.watch ≡ old.watch → Counts old new q
+counts_same old new q a b c d = rw (a, b, c, d) (refl, refl, refl, refl)
 
--- The move y creates something for process q.
+-- The move y creates something for process q, or turns the search for deadlocks on or off.
 pub Makes : {old new : sync-Sync} {me : ℕ} → Move old new me → ℕ → Type 0
 Makes (MakesLock p r _) q = q ≡ p
 Makes (MakesSem p v r _) q = q ≡ p
 Makes (MakesCond p r _) q = q ≡ p
+Makes (Watches p on _) q = q ≡ p
 Makes _ q = ⊥
 
 pub counted : (old new : sync-Sync) (me q : ℕ) (y : Move old new me) → (Makes y q → ⊥) → Counts old new q
 unfolding Makes
-counted old new me q (Locks m Done b t) none = counts_same old new q (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl)
-counted old new me q (Locks m Later b t) none = counts_same old new q (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl)
-counted old new me q (Locks m Refused b t) none = counts_same old new q (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl)
-counted old new me q (Unlocks m false b t) none = let e = (t.1 refl).1 in counts_same old new q (rw (e) refl) (rw (e) refl) (rw (e) refl)
+counted old new me q (Locks m Done b t) none = counts_same old new q (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl)
+counted old new me q (Locks m Later b t) none = counts_same old new q (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl)
+counted old new me q (Locks m Refused b t) none = counts_same old new q (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl)
+counted old new me q (Unlocks m false b t) none = let e = (t.1 refl).1 in counts_same old new q (rw (e) refl) (rw (e) refl) (rw (e) refl) (rw (e) refl)
 counted old new me q (Unlocks m true b t) none =
   let g = (t.0 refl).1 in
   let h = handed_made old m g.0 in
-  rw (g.2) (counts_same old (handed old m g.0) q h.0 h.2 h.1)
-counted old new me q (Awaits c m false b t) none = let e = (t.1 refl).1 in counts_same old new q (rw (e) refl) (rw (e) refl) (rw (e) refl)
+  rw (g.2) (counts_same old (handed old m g.0) q h.0 h.2 h.1 h.3)
+counted old new me q (Awaits c m false b t) none = let e = (t.1 refl).1 in counts_same old new q (rw (e) refl) (rw (e) refl) (rw (e) refl) (rw (e) refl)
 counted old new me q (Awaits c m true b t) none =
   let g = (t.0 refl).1 in
   let h = handed_made old m g.0 in
-  rw (g.2) (counts_same old (queued (handed old m g.0) me (Cond c m)) q h.0 h.2 h.1)
-counted old new me q (Signals c (None, f, same)) none = counts_same old new q (rw (same) refl) (rw (same) refl) (rw (same) refl)
+  rw (g.2) (counts_same old (queued (handed old m g.0) me (Cond c m)) q h.0 h.2 h.1 h.3)
+counted old new me q (Signals c (None, f, same)) none = counts_same old new q (rw (same) refl) (rw (same) refl) (rw (same) refl) (rw (same) refl)
 counted old new me q (Signals c (Some n, f, (m, was, way))) none = elim way [
-  | inl a ↦ counts_same old new q (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl)
-  | inr a ↦ counts_same old new q (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl) ]
-counted old new me q (Lowers r Done b t) none = counts_same old new q (rw (t.2) refl) (rw (t.2) refl) (rw (t.2) refl)
-counted old new me q (Lowers r Later b t) none = counts_same old new q (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl)
-counted old new me q (Lowers r Refused b t) none = counts_same old new q (rw (t.2) refl) (rw (t.2) refl) (rw (t.2) refl)
+  | inl a ↦ counts_same old new q (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl)
+  | inr a ↦ counts_same old new q (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl) ]
+counted old new me q (Lowers r Done b t) none = counts_same old new q (rw (t.2) refl) (rw (t.2) refl) (rw (t.2) refl) (rw (t.2) refl)
+counted old new me q (Lowers r Later b t) none = counts_same old new q (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl) (rw (t.1) refl)
+counted old new me q (Lowers r Refused b t) none = counts_same old new q (rw (t.2) refl) (rw (t.2) refl) (rw (t.2) refl) (rw (t.2) refl)
 counted old new me q (Raises r ok b (None, f, (n, was, way))) none = elim way [
-  | inl a ↦ counts_same old new q (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl)
-  | inr a ↦ counts_same old new q (rw (a.2) refl) (rw (a.2) refl) (rw (a.2) refl) ]
-counted old new me q (Raises r ok b (Some n, f, same)) none = counts_same old new q (rw (same.1) refl) (rw (same.1) refl) (rw (same.1) refl)
+  | inl a ↦ counts_same old new q (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl)
+  | inr a ↦ counts_same old new q (rw (a.2) refl) (rw (a.2) refl) (rw (a.2) refl) (rw (a.2) refl) ]
+counted old new me q (Raises r ok b (Some n, f, same)) none = counts_same old new q (rw (same.1) refl) (rw (same.1) refl) (rw (same.1) refl) (rw (same.1) refl)
 counted old new me q (Sleeps t ok way) none = elim way [
-  | inl a ↦ counts_same old new q (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl)
-  | inr a ↦ counts_same old new q (rw (a.2) refl) (rw (a.2) refl) (rw (a.2) refl) ]
-counted old new me q (Ticks now t) none = counts_same old new q (grind (t.0)) (grind (t.0)) (grind (t.0))
+  | inl a ↦ counts_same old new q (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl) (rw (a.1) refl)
+  | inr a ↦ counts_same old new q (rw (a.2) refl) (rw (a.2) refl) (rw (a.2) refl) (rw (a.2) refl) ]
+counted old new me q (Ticks now t) none = counts_same old new q (grind (t.0)) (grind (t.0)) (grind (t.0)) (grind (t.0))
 counted old new me q (MakesLock p r t) none = elim t.2 [
-  | inl y ↦ rw (y.2) (at_set_other old.locks p q (t.0 + 1) none, refl, refl)
-  | inr n ↦ counts_same old new q (rw (n.2) refl) (rw (n.2) refl) (rw (n.2) refl) ]
+  | inl y ↦ rw (y.2) (at_set_other old.locks p q (t.0 + 1) none, refl, refl, refl)
+  | inr n ↦ counts_same old new q (rw (n.2) refl) (rw (n.2) refl) (rw (n.2) refl) (rw (n.2) refl) ]
 counted old new me q (MakesSem p v r t) none = elim t.2 [
-  | inl y ↦ rw (y.3) (refl, at_set_other old.sems p q (t.0 + 1) none, refl)
-  | inr n ↦ counts_same old new q (rw (n.2) refl) (rw (n.2) refl) (rw (n.2) refl) ]
+  | inl y ↦ rw (y.3) (refl, at_set_other old.sems p q (t.0 + 1) none, refl, refl)
+  | inr n ↦ counts_same old new q (rw (n.2) refl) (rw (n.2) refl) (rw (n.2) refl) (rw (n.2) refl) ]
 counted old new me q (MakesCond p r t) none = elim t.2 [
-  | inl y ↦ rw (y.2) (refl, refl, at_set_other old.conds p q (t.0 + 1) none)
-  | inr n ↦ counts_same old new q (rw (n.2) refl) (rw (n.2) refl) (rw (n.2) refl) ]
+  | inl y ↦ rw (y.2) (refl, refl, at_set_other old.conds p q (t.0 + 1) none, refl)
+  | inr n ↦ counts_same old new q (rw (n.2) refl) (rw (n.2) refl) (rw (n.2) refl) (rw (n.2) refl) ]
+counted old new me q (Watches p on t) none = rw (t) (refl, refl, refl, at_set_other old.watch p q on none)
 
--- Process q has no mutex, semaphore or condition variable.
+-- Process q has no mutex, semaphore or condition variable, and deadlocks are not looked for.
 abbrev pub Bare : sync-Sync → ℕ → Type 0
-Bare s q = (get_elem? s.locks q ≡ Some 0) × (get_elem? s.sems q ≡ Some 0) × (get_elem? s.conds q ≡ Some 0)
+Bare s q = (get_elem? s.locks q ≡ Some 0) × (get_elem? s.sems q ≡ Some 0) × (get_elem? s.conds q ≡ Some 0) × (get_elem? s.watch q ≡ Some false)
 
 pub bare_counts : (old new : sync-Sync) (q : ℕ) → Counts old new q → Bare old q → Bare new q
-bare_counts old new q c b = (c.0 ∙ b.0, c.1 ∙ b.1, c.2 ∙ b.2)
+bare_counts old new q c b = (c.0 ∙ b.0, c.1 ∙ b.1, c.2 ∙ b.2, c.3 ∙ b.3)
 
 -- When process p ends, it has none left, and the others have what they had.
-pub bare_ended : (old new : sync-Sync) (p q : ℕ) (home : List ℕ) → Ended 128 old new p home → p < length old.locks → p < length old.sems → p < length old.conds →
+pub bare_ended : (old new : sync-Sync) (p q : ℕ) (home : List ℕ) → Ended 128 old new p home → p < length old.locks → p < length old.sems → p < length old.conds → p < length old.watch →
     (q ≡ p) ⊎ Bare old q → Bare new q
-bare_ended old new p q home ends ll ls lc way =
+bare_ended old new p q home ends ll ls lc lw way =
   let locks : new.locks ≡ set old.locks p 0 = grind (ends.0) in
   let sems : new.sems ≡ set old.sems p 0 = grind (ends.0) in
   let conds : new.conds ≡ set old.conds p 0 = grind (ends.0) in
-  rw (locks, sems, conds) (elim (same_or_not q p) [
-    | inl e ↦ rw (e) (at_set_same old.locks p 0 ll, at_set_same old.sems p 0 ls, at_set_same old.conds p 0 lc)
+  let watch : new.watch ≡ set old.watch p false = grind (ends.0) in
+  rw (locks, sems, conds, watch) (elim (same_or_not q p) [
+    | inl e ↦ rw (e) (at_set_same old.locks p 0 ll, at_set_same old.sems p 0 ls, at_set_same old.conds p 0 lc, at_set_same old.watch p false lw)
     | inr ne ↦ elim way [
         | inl e ↦ absurd (ne e)
-        | inr b ↦ (at_set_other old.locks p q 0 ne ∙ b.0, at_set_other old.sems p q 0 ne ∙ b.1, at_set_other old.conds p q 0 ne ∙ b.2) ] ])
+        | inr b ↦ (at_set_other old.locks p q 0 ne ∙ b.0, at_set_other old.sems p q 0 ne ∙ b.1, at_set_other old.conds p q 0 ne ∙ b.2, at_set_other old.watch p q false ne ∙ b.3) ] ])
 
 -- The move y is one by which thread i gives up the mutex m.
 pub Gives : {old new : sync-Sync} {me : ℕ} → Move old new me → ℕ → ℕ → Type 0
@@ -528,6 +559,7 @@ kept_own old new me m (MakesLock p r t) no_give w at = elim t.2 [
   | inr n ↦ rw (n.2) at ]
 kept_own old new me m (MakesSem p v r t) no_give w at = elim t.2 [ | inl y ↦ rw (y.3) at | inr n ↦ rw (n.2) at ]
 kept_own old new me m (MakesCond p r t) no_give w at = elim t.2 [ | inl y ↦ rw (y.2) at | inr n ↦ rw (n.2) at ]
+kept_own old new me m (Watches p on t) no_give w at = rw (t) at
 
 -- Any number of moves in which thread i, whatever else it does, does not give up m.
 pub data Keeping (i m : ℕ) (s0 : sync-Sync) : sync-Sync → Type 0 where
@@ -695,7 +727,7 @@ sound_moved s n c m h sound was held =
 pub sound_signal : (old new : sync-Sync) (c : ℕ) → Rang old new c → Sound old → Sound new
 sound_signal old new c (None, f, same) s = rw (same) s
 sound_signal old new c (Some n, f, (m, was, way)) s = elim way [
-  | inl free ↦ rw (free.1) (sound_fewer old _ s (λ m w. w, λ m w. w, λ m w. w) refl refl (length-set old.wait n No) (λ i w e ne. (others_wait old.wait n i w e ne).1)
+  | inl free ↦ rw (free.1) (sound_fewer old (record old { wait = set old.wait n No; holder = set old.holder m (Some n) }) s (λ m w. w, λ m w. w, λ m w. w) refl refl (length-set old.wait n No) (λ i w e ne. (others_wait old.wait n i w e ne).1)
       (λ i k e. let h = s.0 i k (others_wait old.wait n i (Lock k) e (λ x. absurd (grind (x)))).1 in
         hold_after old m n h.0 k (Some n) h.1 (λ _. (n, refl)))
       (λ i q e. s.1 i q (others_wait old.wait n i (Sem q) e (λ x. absurd (grind (x)))).1))
@@ -703,7 +735,7 @@ sound_signal old new c (Some n, f, (m, was, way)) s = elim way [
 
 pub sound_kept : (old new : sync-Sync) (me : ℕ) → Move old new me → Runs old me → Sound old → Sound new
 sound_kept old new me (Locks m Done b t) runs s =
-  rw (t.1) (sound_fewer old _ s (λ m w. w, λ m w. w, λ m w. w) refl refl refl (λ i w e _. e)
+  rw (t.1) (sound_fewer old (record old { holder = set old.holder m (Some me) }) s (λ m w. w, λ m w. w, λ m w. w) refl refl refl (λ i w e _. e)
     (λ i k e. let h = s.0 i k e in hold_after old m me h.0 k (Some me) h.1 (λ _. (me, refl))) s.1)
 sound_kept old new me (Locks m Later b t) runs s =
   rw (t.1) (sound_queued old me (Lock m) s (omega (at_bound old.wait me runs, s.4))
@@ -720,19 +752,19 @@ sound_kept old new me (Awaits c m true b t) runs s =
     (known_made old (handed old m g.1.0) (Cond c m) (made_same old (handed old m g.1.0) h.0 h.1 h.2) b))
 sound_kept old new me (Signals c t) runs s = sound_signal old new c t s
 sound_kept old new me (Lowers q Done b t) runs s =
-  rw (t.2) (sound_fewer old _ s (λ m w. w, λ m w. w, λ m w. w) refl refl refl (λ i w e _. e) s.0
+  rw (t.2) (sound_fewer old (record old { count = set old.count q t.0; taken = got old.taken me q }) s (λ m w. w, λ m w. w, λ m w. w) refl refl refl (λ i w e _. e) s.0
     (λ i r e. let z = s.1 i r e in grind (at_set_other old.count q r t.0 (λ x. absurd (grind (x, z, t.1))), z)))
 sound_kept old new me (Lowers q Later b t) runs s =
   rw (t.1) (sound_queued old me (Sem q) s (omega (at_bound old.wait me runs, s.4)) (λ m e. absurd (grind (e))) (λ r e. grind (t.0, e)) b)
 sound_kept old new me (Lowers q Refused b t) runs s = rw (t.2) s
 sound_kept old new me (Raises q ok b (None, f, (n, was, way))) runs s = elim way [
   | inr a ↦ rw (a.2) s
-  | inl y ↦ rw (y.1) (sound_fewer old _ s (λ m w. w, λ m w. w, λ m w. w) refl refl refl (λ i w e _. e) s.0
+  | inl y ↦ rw (y.1) (sound_fewer old (record old { count = set old.count q (n + 1); taken = back old.taken me q }) s (λ m w. w, λ m w. w, λ m w. w) refl refl refl (λ i w e _. e) s.0
     (λ i r e. elim (same_or_not r q) [
       | inl a ↦ absurd (f i (omega (at_bound old.wait i e, s.4)) (Sem r, e, grind (a)))
       | inr ne ↦ grind (at_set_other old.count q r (n + 1) ne, s.1 i r e) ])) ]
 sound_kept old new me (Raises q ok b (Some n, f, same)) runs s =
-  rw (same.1) (sound_fewer old _ s (λ m w. w, λ m w. w, λ m w. w) refl refl (length-set old.wait n No) (λ i w e ne. (others_wait old.wait n i w e ne).1)
+  rw (same.1) (sound_fewer old (record old { wait = set old.wait n No; taken = got (back old.taken me q) n q }) s (λ m w. w, λ m w. w, λ m w. w) refl refl (length-set old.wait n No) (λ i w e ne. (others_wait old.wait n i w e ne).1)
     (λ i k e. s.0 i k (others_wait old.wait n i (Lock k) e (λ x. absurd (grind (x)))).1)
     (λ i q e. s.1 i q (others_wait old.wait n i (Sem q) e (λ x. absurd (grind (x)))).1))
 sound_kept old new me (Sleeps t ok way) runs s = elim way [
@@ -743,7 +775,7 @@ sound_kept old new me (MakesLock p r t) runs s =
   let more = made old new me (MakesLock p r t) in
   elim t.2 [
   | inr n ↦ rw (n.2) s
-  | inl y ↦ rw (y.2) (sound_fewer old _ s (rw (y.2) at more) refl refl refl (λ i w e _. e)
+  | inl y ↦ rw (y.2) (sound_fewer old (record old { locks = set old.locks p (t.0 + 1); holder = set old.holder (p * 8 + t.0) None }) s (rw (y.2) at more) refl refl refl (λ i w e _. e)
       (λ i k e. let h = s.0 i k e in
         (h.0, grind (at_set_other old.holder (p * 8 + t.0) k None (not_new old.locks p t.0 k t.1 y.0 (s.6 i (Lock k) e)), h.1)))
       s.1) ]
@@ -751,16 +783,18 @@ sound_kept old new me (MakesSem p v r t) runs s =
   let more = made old new me (MakesSem p v r t) in
   elim t.2 [
   | inr n ↦ rw (n.2) s
-  | inl y ↦ rw (y.3) (sound_fewer old _ s (rw (y.3) at more) refl refl refl (λ i w e _. e) s.0
+  | inl y ↦ rw (y.3) (sound_fewer old (record old { sems = set old.sems p (t.0 + 1); count = set old.count (p * 8 + t.0) v }) s (rw (y.3) at more) refl refl refl (λ i w e _. e) s.0
       (λ i q e. grind (at_set_other old.count (p * 8 + t.0) q v (not_new old.sems p t.0 q t.1 y.0 (s.6 i (Sem q) e)), s.1 i q e))) ]
 sound_kept old new me (MakesCond p r t) runs s =
   let more = made old new me (MakesCond p r t) in
   elim t.2 [
   | inr n ↦ rw (n.2) s
-  | inl y ↦ rw (y.2) (sound_fewer old _ s (rw (y.2) at more) refl refl refl (λ i w e _. e) s.0 s.1) ]
+  | inl y ↦ rw (y.2) (sound_fewer old (record old { conds = set old.conds p (t.0 + 1) }) s (rw (y.2) at more) refl refl refl (λ i w e _. e) s.0 s.1) ]
+sound_kept old new me (Watches p on t) runs s = rw (t) s
 
 -- Whose things they are. A thread waits only for what its own process created, and a mutex that has been created is held by a thread of its
--- process that has not exited, or by nobody any more. So no call of one process touches a thread of another, and a new thread holds nothing.
+-- process that has not exited, or by nobody any more. A count of permits is that of a thread that has not exited, and of a semaphore that its
+-- process has created. So no call of one process touches a thread of another, and a new thread holds nothing and has no permits.
 abbrev pub Own : List ℕ → ℕ → sync-Wait → Type 0
 Own home i No = ⊤
 Own home i (Lock m) = Of home i (m / 8)
@@ -768,10 +802,15 @@ Own home i (Cond c m) = Of home i (c / 8) × Of home i (m / 8)
 Own home i (Sem q) = Of home i (q / 8)
 Own home i (Until t) = ⊤
 
+abbrev pub Counted : List ℕ → List sched-Status → List ℕ → List ℕ → Type 0
+Counted home st counts sems = (i : ℕ) → get_or counts i 0 ≢ 0 →
+  (get_elem? st (i / 8) ≢ Some Exited) × ((p : ℕ) × Of home (i / 8) p × Within sems (p * 8 + i % 8))
+
 abbrev pub Local : List ℕ → List sched-Status → sync-Sync → Type 0
 Local home st s =
   ((i : ℕ) (w : sync-Wait) → get_elem? s.wait i ≡ Some w → Own home i w)
   × ((h m : ℕ) → Within s.locks m → Holds s h m → (h ≡ 128) ⊎ (Of home h (m / 8) × (get_elem? st h ≢ Some Exited)))
+  × Counted home st s.taken s.sems
 
 mod _ (home : List ℕ) (st : List sched-Status) where
   abbrev pub Alive : ℕ → Type 0
@@ -782,6 +821,7 @@ mod _ (home : List ℕ) (st : List sched-Status) where
   Mine (Locks m _ _ _) p = m / 8 ≡ p
   Mine (Awaits c m _ _ _) p = (c / 8 ≡ p) × (m / 8 ≡ p)
   Mine (Lowers q _ _ _) p = q / 8 ≡ p
+  Mine (Raises q _ _ _) p = q / 8 ≡ p
   Mine _ p = ⊤
 
   pub own_moved : (s : sync-Sync) (n : ℕ) (w : sync-Wait) → ((i : ℕ) (x : sync-Wait) → get_elem? s.wait i ≡ Some x → Own home i x) → Own home n w →
@@ -795,26 +835,37 @@ mod _ (home : List ℕ) (st : List sched-Status) where
     | inl a ↦ let same : h ≡ n = grind (a.1) in inr (rw (same, a.0) (of, up))
     | inr b ↦ l.1 h k w b.1 ]
 
+  -- Thread t of its process has other counts of semaphore q now.
+  pub counts_moved : (counts sems : List ℕ) (t q v : ℕ) → Counted home st counts sems → Alive t → Of home t (q / 8) → Within sems q →
+      Counted home st (set counts (t * 8 + q % 8) v) sems
+  counts_moved counts sems t q v l up of w i some = elim (same_or_not i (t * 8 + q % 8)) [
+    | inl e ↦
+        let t' : i / 8 ≡ t = omega (e) in
+        let here : q / 8 * 8 + i % 8 ≡ q = omega (e) in
+        (rw (t') up, (q / 8, rw (t') of, rw (here) w))
+    | inr ne ↦ l i (λ z. some (get_or-set-ne counts (t * 8 + q % 8) i v 0 (λ x. ne (sym x)) ∙ z)) ]
+
   pub local_handed : (s : sync-Sync) (m : ℕ) (who : Option ℕ) → Local home st s → ((i : ℕ) (w : sync-Wait) → get_elem? s.wait i ≡ Some w → w ≢ No → Alive i) →
       Found 128 s (Unlocked m) who → Local home st (handed s m who)
-  local_handed s m None l up f = (l.0, λ h k w e. elim (at_set s.holder m k None e) [ | inl a ↦ absurd (grind (a.1)) | inr b ↦ l.1 h k w b.1 ])
+  local_handed s m None l up f =
+    (l.0, λ h k w e. elim (at_set s.holder m k None e) [ | inl a ↦ absurd (grind (a.1)) | inr b ↦ l.1 h k w b.1 ], l.2)
   local_handed s m (Some n) l up f =
     let at : get_elem? s.wait n ≡ Some (Lock m) = grind (f.2.1, f.2.2) in
-    (own_moved s n No l.0 tt, hold_moved s m n l (l.0 n (Lock m) at) (up n (Lock m) at (λ e. absurd (grind (e)))))
+    (own_moved s n No l.0 tt, hold_moved s m n l (l.0 n (Lock m) at) (up n (Lock m) at (λ e. absurd (grind (e)))), l.2)
 
   pub local_ticked : (old new : sync-Sync) (now : ℕ) → Ticked 128 old new now → Local home st old → Local home st new
   local_ticked old new now t l =
-    let same : new.locks ≡ old.locks = grind (t.0) in
-    ( λ i w e. let o = has_some old.wait i (grind (at_bound new.wait i e, t.1)) in
-        elim (t.2 i o.0 o.1) [ | inl due ↦ let n : w ≡ No = grind (due.2, e) in rw (n) tt | inr not ↦ l.0 i w (grind (not.1, e, o.1)) ]
-    , λ h m w e. l.1 h m (rw (same) at w) (grind (t.0, e)) )
+    rw (t.0)
+      ( λ i w e. let o = has_some old.wait i (grind (at_bound new.wait i e, t.1)) in
+          elim (t.2 i o.0 o.1) [ | inl due ↦ let n : w ≡ No = grind (due.2, e) in rw (n) tt | inr not ↦ l.0 i w (grind (not.1, e, o.1)) ]
+      , l.1, l.2 )
 
   -- A call of a thread of process p, or a tick, keeps things apart.
   pub local_kept : (old new : sync-Sync) (me p : ℕ) (y : Move old new me) → Mine y p → Of home me p → Alive me →
       ((i : ℕ) (w : sync-Wait) → get_elem? old.wait i ≡ Some w → w ≢ No → Alive i) → Local home st old → Local home st new
   unfolding Mine
-  local_kept old new me p (Locks m Done b t) mine of here up l = rw (t.1) (l.0, hold_moved old m me l (rw (mine) of) here)
-  local_kept old new me p (Locks m Later b t) mine of here up l = rw (t.1) (own_moved old me (Lock m) l.0 (rw (mine) of), l.1)
+  local_kept old new me p (Locks m Done b t) mine of here up l = rw (t.1) (l.0, hold_moved old m me l (rw (mine) of) here, l.2)
+  local_kept old new me p (Locks m Later b t) mine of here up l = rw (t.1) (own_moved old me (Lock m) l.0 (rw (mine) of), l.1, l.2)
   local_kept old new me p (Locks m Refused b t) mine of here up l = rw (t.1) l
   local_kept old new me p (Unlocks m false b t) mine of here up l = rw ((t.1 refl).1) l
   local_kept old new me p (Unlocks m true b t) mine of here up l = let g = t.0 refl in rw (g.1.2) (local_handed old m g.1.0 l up g.1.1)
@@ -822,20 +873,27 @@ mod _ (home : List ℕ) (st : List sched-Status) where
   local_kept old new me p (Awaits c m true b t) mine of here up l =
     let g = t.0 refl in
     let q = local_handed old m g.1.0 l up g.1.1 in
-    rw (g.1.2) (own_moved (handed old m g.1.0) me (Cond c m) q.0 (rw (mine.0) of, rw (mine.1) of), q.1)
+    rw (g.1.2) (own_moved (handed old m g.1.0) me (Cond c m) q.0 (rw (mine.0) of, rw (mine.1) of), q.1, q.2)
   local_kept old new me p (Signals c (None, f, same)) mine of here up l = rw (same) l
   local_kept old new me p (Signals c (Some n, f, (m, was, way))) mine of here up l =
     let owns = (l.0 n (Cond c m) was).1 in
     elim way [
-    | inl a ↦ rw (a.1) (own_moved old n No l.0 tt, hold_moved old m n l owns (up n (Cond c m) was (λ e. absurd (grind (e)))))
-    | inr a ↦ rw (a.1) (own_moved old n (Lock m) l.0 owns, l.1) ]
-  local_kept old new me p (Lowers q Done b t) mine of here up l = rw (t.2) l
-  local_kept old new me p (Lowers q Later b t) mine of here up l = rw (t.1) (own_moved old me (Sem q) l.0 (rw (mine) of), l.1)
+    | inl a ↦ rw (a.1) (own_moved old n No l.0 tt, hold_moved old m n l owns (up n (Cond c m) was (λ e. absurd (grind (e)))), l.2)
+    | inr a ↦ rw (a.1) (own_moved old n (Lock m) l.0 owns, l.1, l.2) ]
+  local_kept old new me p (Lowers q Done b t) mine of here up l = rw (t.2) (l.0, l.1, counts_moved old.taken old.sems me q _ l.2 here (rw (mine) of) b)
+  local_kept old new me p (Lowers q Later b t) mine of here up l = rw (t.1) (own_moved old me (Sem q) l.0 (rw (mine) of), l.1, l.2)
   local_kept old new me p (Lowers q Refused b t) mine of here up l = rw (t.2) l
-  local_kept old new me p (Raises q ok b (None, f, (n, was, way))) mine of here up l = elim way [ | inl a ↦ rw (a.1) l | inr a ↦ rw (a.2) l ]
-  local_kept old new me p (Raises q ok b (Some n, f, same)) mine of here up l = rw (same.1) (own_moved old n No l.0 tt, l.1)
+  local_kept old new me p (Raises q ok b (None, f, (n, was, way))) mine of here up l = elim way [
+    | inl a ↦ rw (a.1) (l.0, l.1, counts_moved old.taken old.sems me q _ l.2 here (rw (mine) of) b)
+    | inr a ↦ rw (a.2) l ]
+  local_kept old new me p (Raises q ok b (Some n, f, same)) mine of here up l =
+    let at : get_elem? old.wait n ≡ Some (Sem q) = grind (f.2.1, f.2.2) in
+    rw (same.1)
+      ( own_moved old n No l.0 tt, l.1
+      , counts_moved (back old.taken me q) old.sems n q _ (counts_moved old.taken old.sems me q _ l.2 here (rw (mine) of) b)
+          (up n (Sem q) at (λ e. absurd (grind (e)))) (l.0 n (Sem q) at) b )
   local_kept old new me p (Sleeps t ok way) mine of here up l = elim way [
-    | inl a ↦ rw (a.1) (own_moved old me (Until t) l.0 tt, l.1)
+    | inl a ↦ rw (a.1) (own_moved old me (Until t) l.0 tt, l.1, l.2)
     | inr a ↦ rw (a.2) l ]
   local_kept old new me p (Ticks now t) mine of here up l = local_ticked old new now t l
   local_kept old new me p (MakesLock q r t) mine of here up l = elim t.2 [
@@ -844,19 +902,27 @@ mod _ (home : List ℕ) (st : List sched-Status) where
         ( l.0
         , λ h m w e. elim (at_set old.holder (q * 8 + t.0) m None e) [
             | inl a ↦ absurd (grind (a.1))
-            | inr b ↦ l.1 h m (before m w b.0) b.1 ] ) ]
+            | inr b ↦ l.1 h m (before m w b.0) b.1 ]
+        , l.2 ) ]
     where
       -- A mutex that there is now and is not the new one was there.
       before : (m : ℕ) → Within (set old.locks q (t.0 + 1)) m → m ≢ q * 8 + t.0 → Within old.locks m
       before m w ne = elim (at_set old.locks q (m / 8) (t.0 + 1) w.1) [
         | inl a ↦ (t.0, grind (a.0, t.1), omega (a.0, a.1, w.2, ne))
         | inr b ↦ (w.0, b.1, w.2) ]
-  local_kept old new me p (MakesSem q v r t) mine of here up l = elim t.2 [ | inl y ↦ rw (y.3) l | inr n ↦ rw (n.2) l ]
-  local_kept old new me p (MakesCond q r t) mine of here up l = elim t.2 [ | inl y ↦ rw (y.2) l | inr n ↦ rw (n.2) l ]
+  local_kept old new me p (MakesSem q v r t) mine of here up l = elim t.2 [
+    | inr n ↦ rw (n.2) l
+    | inl y ↦ rw (y.3)
+        ( l.0, l.1
+        , λ i some. let c = l.2 i some in (c.0, (c.1.0, c.1.1, within_more old.sems q t.0 (c.1.0 * 8 + i % 8) t.1 c.1.2)) ) ]
+  local_kept old new me p (MakesCond q r t) mine of here up l = elim t.2 [
+    | inr n ↦ rw (n.2) l
+    | inl y ↦ rw (y.2) l ]
+  local_kept old new me p (Watches q on t) mine of here up l = rw (t) l
 
 -- Process p ends. The threads of the others wait on, for what is still there; nobody waits for anything of p's.
 pub ended_keeps : (old new : sync-Sync) (p : ℕ) (home : List ℕ) (st st' : List sched-Status) → Ended 128 old new p home → Sound old → Local home st old → p < 64 →
-    ((h q : ℕ) → q ≢ p → Of home h q → get_elem? st h ≢ Some Exited → get_elem? st' h ≢ Some Exited) → Sound new × Local home st' new
+    ((h q : ℕ) → q ≢ p → Of home h q → get_elem? st' h ≡ Some Exited → get_elem? st h ≡ Some Exited) → Sound new × Local home st' new
 ended_keeps old new p home st st' ends sound local lp still =
   let locks : new.locks ≡ set old.locks p 0 = grind (ends.0) in
   let sems : new.sems ≡ set old.sems p 0 = grind (ends.0) in
@@ -890,8 +956,19 @@ ended_keeps old new p home st st' ends sound local lp still =
           | inr b ↦ b ] in
         elim (local.1 h m (w'.0, other.1, w'.2) (grind (e, holder))) [
         | inl gone ↦ inl gone
-        | inr o ↦ inr (o.0, still h (m / 8) other.0 o.0 o.1) ] ) )
+        | inr o ↦ inr (o.0, λ x. o.1 (still h (m / 8) other.0 o.0 x)) ]
+    , λ i some. elim (of_or_not home (i / 8) p) [
+        | inl mine ↦ absurd (some ((ends.3 i).0 (small (i / 8) mine, mine)))
+        | inr not_p ↦
+            let c = local.2 i (λ z. some ((ends.3 i).1 (inr not_p) ∙ z)) in
+            let q = c.1.0 in
+            let ne : q ≢ p = λ e. not_p (rw (e) at c.1.1) in
+            let w = c.1.2 in
+            ( λ x. c.0 (still (i / 8) q ne c.1.1 x)
+            , (q, c.1.1, (w.0, rw (sems) (at_set_other old.sems p ((q * 8 + i % 8) / 8) 0 (λ e. let same : q ≡ p = omega (e) in ne same) ∙ w.1), w.2)) ) ] ) )
   where
+    small : (i : ℕ) → Of home i p → i < 128
+    small i o = elim o.1 [ | inl a ↦ omega (a.0) | inr a ↦ a.1 ]
     go : new.locks ≡ set old.locks p 0 → new.sems ≡ set old.sems p 0 → new.conds ≡ set old.conds p 0 →
       (i : ℕ) (w : sync-Wait) → Known old w → Own home i w → (Of home i p → ⊥) → Known new w
     go l s c i No k o n = tt
@@ -931,11 +1008,12 @@ towards_abandoned old new t i m ab ne at =
 
 -- Thread t exits alone. No mutex names it any more, so its entry can go to another thread.
 pub abandoned_keeps : (old new : sync-Sync) (t : ℕ) (home : List ℕ) (st st' : List sched-Status) → Abandoned 512 old new t → length old.holder ≡ 512 → t < 128 →
-    ((h : ℕ) → h ≢ t → get_elem? st h ≢ Some Exited → get_elem? st' h ≢ Some Exited) → Sound old → Local home st old →
-    Sound new × Local home st' new × ((m : ℕ) → Holds new t m → ⊥)
+    ((h : ℕ) → h ≢ t → get_elem? st' h ≡ Some Exited → get_elem? st h ≡ Some Exited) → Sound old → Local home st old →
+    Sound new × Local home st' new × ((m : ℕ) → Holds new t m → ⊥) × ((q : ℕ) → share new t q ≡ 0)
 abandoned_keeps old new t home st st' ab len small still sound local =
   let wait : new.wait ≡ old.wait = grind (ab.0) in
   let locks : new.locks ≡ old.locks = grind (ab.0) in
+  let sems : new.sems ≡ old.sems = grind (ab.0) in
   let was : (m : ℕ) (x : Option ℕ) → get_elem? new.holder m ≡ Some x → (x ≡ Some 128) ⊎ ((get_elem? old.holder m ≡ Some x) × (x ≢ Some t)) = λ m x e.
     let o = has_some old.holder m (grind (at_bound new.holder m e, ab.1)) in
     elim (ab.2 m o.0 o.1) [
@@ -947,8 +1025,14 @@ abandoned_keeps old new t home st st' ab len small still sound local =
   , ( λ i w e. local.0 i w (grind (e, wait))
     , λ h m w e. elim (was m (Some h) e) [
         | inl gone ↦ inl (grind (gone))
-        | inr o ↦ elim (local.1 h m (rw (locks) at w) o.0) [ | inl gone ↦ inl gone | inr own ↦ inr (own.0, still h (λ y. o.1 (rw (y) refl)) own.1) ] ] )
-  , λ m e. elim (was m (Some t) e) [ | inl gone ↦ absurd (grind (gone, small)) | inr o ↦ o.1 refl ] )
+        | inr o ↦ elim (local.1 h m (rw (locks) at w) o.0) [ | inl gone ↦ inl gone | inr own ↦ inr (own.0, λ x. own.1 (still h (λ y. o.1 (rw (y) refl)) x)) ] ]
+    , λ i some. elim (same_or_not (i / 8) t) [
+        | inl mine ↦ absurd (some ((ab.3.1 i).0 (mine, omega)))
+        | inr ne ↦
+            let c = local.2 i (λ z. some ((ab.3.1 i).1 (inl ne) ∙ z)) in
+            (λ x. c.0 (still (i / 8) ne x), rw (sems) c.1) ] )
+  , λ m e. elim (was m (Some t) e) [ | inl gone ↦ absurd (grind (gone, small)) | inr o ↦ o.1 refl ]
+  , λ q. (ab.3.1 (t * 8 + q % 8)).0 (omega, omega) )
 
 -- The permits of semaphore q, which has been created: how many the move adds, and how many it gives to a thread.
 abbrev pub one : (a b : ℕ) → ℕ
@@ -1004,16 +1088,17 @@ permits old new me q a b (Sleeps t ok way) w ea eb = elim way [ | inl y ↦ grin
 permits old new me q a b (Ticks now t) w ea eb = grind (t.0, ea, eb)
 permits old new me q a b (MakesLock p r t) w ea eb = elim t.2 [ | inl y ↦ grind (y.2, ea, eb) | inr n ↦ grind (n.2, ea, eb) ]
 permits old new me q a b (MakesCond p r t) w ea eb = elim t.2 [ | inl y ↦ grind (y.2, ea, eb) | inr n ↦ grind (n.2, ea, eb) ]
+permits old new me q a b (Watches p on t) w ea eb = grind (t, ea, eb)
 permits old new me q a b (MakesSem p v r t) w ea eb = elim t.2 [
   | inl y ↦ let ne = not_new old.sems p t.0 q t.1 y.0 w in grind (y.3, ea, eb, at_set_other old.count (p * 8 + t.0) q v ne)
   | inr n ↦ grind (n.2, ea, eb) ]
 
 -- The system calls that work on this state: sleep; mutex_create, mutex_lock and mutex_unlock; semaphore_create, semaphore_up and
--- semaphore_down; condvar_create, condvar_signal and condvar_wait. 465 is no call, and 469 is enable_deadlock_detect.
+-- semaphore_down; enable_deadlock_detect; condvar_create, condvar_signal and condvar_wait. 465 is no call.
 abbrev pub Syncing : ℕ → Type 0
-Syncing id = (id ≡ 101) ⊎ ((463 ≤ id) × (id ≤ 473) × (id ≢ 465) × (id ≢ 469))
+Syncing id = (id ≡ 101) ⊎ ((463 ≤ id) × (id ≤ 473) × (id ≢ 465))
 
-pub syncing_one : (id : ℕ) → (id ≡ 101) ⊎ ((id ≡ 463) ⊎ ((id ≡ 464) ⊎ ((id ≡ 466) ⊎ ((id ≡ 467) ⊎ ((id ≡ 468) ⊎ ((id ≡ 470) ⊎ ((id ≡ 471) ⊎ ((id ≡ 472) ⊎ (id ≡ 473))))))))) →
+pub syncing_one : (id : ℕ) → (id ≡ 101) ⊎ ((id ≡ 463) ⊎ ((id ≡ 464) ⊎ ((id ≡ 466) ⊎ ((id ≡ 467) ⊎ ((id ≡ 468) ⊎ ((id ≡ 469) ⊎ ((id ≡ 470) ⊎ ((id ≡ 471) ⊎ ((id ≡ 472) ⊎ (id ≡ 473)))))))))) →
     Syncing id
 syncing_one id way = omega (way)
 
@@ -1030,9 +1115,11 @@ Asks (Ticks now _) p id a0 a1 clock got = ⊥
 Asks (MakesLock q r _) p id a0 a1 clock got = (id ≡ 463) × (q ≡ p) × (got ≡ Some r)
 Asks (MakesSem q v r _) p id a0 a1 clock got = (id ≡ 467) × (q ≡ p) × (v ≡ a0) × (got ≡ Some r)
 Asks (MakesCond q r _) p id a0 a1 clock got = (id ≡ 471) × (q ≡ p) × (got ≡ Some r)
+Asks (Watches q on _) p id a0 a1 clock got = (id ≡ 469) × (q ≡ p) × (((a0 ≡ 0) × (on ≡ false)) ⊎ ((a0 ≡ 1) × (on ≡ true))) × (got ≡ Some 0)
 
 -- Why such a call fails, which changes nothing: a sleep of 2^40 ms or more; an object that the process has not created; a mutex that the caller
--- does not hold, or, for mutex_lock, one that it does; a semaphore with 2^63 - 1 permits; or no ticket is left for a wait.
+-- does not hold, or, for mutex_lock, one that it does; a semaphore with 2^63 - 1 permits; an argument of
+-- enable_deadlock_detect other than 0 and 1; or no ticket is left for a wait.
 abbrev pub Absent : List ℕ → ℕ → ℕ → Type 0
 Absent made p a = a < 8 → Within made (p * 8 + a) → ⊥
 
@@ -1044,24 +1131,25 @@ Misused s me p id a0 a1 =
   ⊎ (((id ≡ 468) × (Absent s.sems p a0 ⊎ ((n : ℕ) × (get_elem? s.count (p * 8 + a0) ≡ Some n) × (9223372036854775807 ≤ n))))
   ⊎ (((id ≡ 470) × (Absent s.sems p a0 ⊎ ((get_elem? s.count (p * 8 + a0) ≡ Some 0) × Spent s)))
   ⊎ (((id ≡ 472) × Absent s.conds p a0)
-  ⊎ ((id ≡ 473) × (Absent s.conds p a0 ⊎ (Absent s.locks p a1 ⊎ ((Holds s me (p * 8 + a1) → ⊥) ⊎ Spent s)))))))))
+  ⊎ (((id ≡ 473) × (Absent s.conds p a0 ⊎ (Absent s.locks p a1 ⊎ ((Holds s me (p * 8 + a1) → ⊥) ⊎ Spent s))))
+  ⊎ ((id ≡ 469) × (2 ≤ a0))))))))
 
--- What the call id by the thread `me` of process p does.
+-- What the call id by the thread `me` of process p does. A mutex_lock or semaphore_down may also answer -0xdead, which changes nothing;
+-- when it does, and when it does not, is what `Detects` says (Deadlock.antt).
 abbrev pub Called : sync-Sync → sync-Sync → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ → Type 0
 Called old new me p id a0 a1 clock got =
   ((got ≡ Some 18446744073709551615) × (new ≡ old) × Misused old me p id a0 a1)
-  ⊎ ((y : Move old new me) × Asks y p id a0 a1 clock got)
+  ⊎ (((got ≡ Some 18446744073709494611) × (new ≡ old) × ((id ≡ 464) ⊎ (id ≡ 470)))
+  ⊎ ((y : Move old new me) × Asks y p id a0 a1 clock got))
 
 pub syncing_or_not : (id : ℕ) → Syncing id ⊎ (Syncing id → ⊥)
 syncing_or_not id = elim (same_or_not id 101) [
   | inl a ↦ inl (inl a)
   | inr n1 ↦ elim (same_or_not id 465) [
       | inl a ↦ inr (λ s. elim s [ | inl b ↦ n1 b | inr b ↦ b.2 a ])
-      | inr n2 ↦ elim (same_or_not id 469) [
-          | inl a ↦ inr (λ s. elim s [ | inl b ↦ n1 b | inr b ↦ b.3 a ])
-          | inr n3 ↦ elim (range id) [
-              | inl r ↦ inl (inr (r.0, r.1, n2, n3))
-              | inr o ↦ inr (λ s. elim s [ | inl b ↦ n1 b | inr b ↦ absurd (omega (o, b.0, b.1)) ]) ] ] ] ]
+      | inr n2 ↦ elim (range id) [
+          | inl r ↦ inl (inr (r.0, r.1, n2))
+          | inr o ↦ inr (λ s. elim s [ | inl b ↦ n1 b | inr b ↦ absurd (omega (o, b.0, b.1)) ]) ] ] ]
   where
     range : (id : ℕ) → ((463 ≤ id) × (id ≤ 473)) ⊎ ((id < 463) ⊎ (473 < id))
     range id = omega
@@ -1074,18 +1162,20 @@ others_run old new me i y ne runs = elim (woken old new me i No y ne runs) [ | i
 pub wait_called : (old new : sync-Sync) (me p c m clock : ℕ) (got : Option ℕ) → Runs old me → Called old new me p 473 c m clock got →
     got ≢ Some 18446744073709551615 → Towards new me (p * 8 + m) × (got ≡ None)
 wait_called old new me p c m clock got runs (inl failed) ok = absurd (ok failed.0)
-wait_called old new me p c m clock got runs (inr (Awaits d l ok' b t, a)) ok =
+wait_called old new me p c m clock got runs (inr (inl halts)) ok = absurd (omega (halts.2))
+wait_called old new me p c m clock got runs (inr (inr (Awaits d l ok' b t, a))) ok =
   (rw (← a.4) (wait_towards old new me d l runs b.1 (subst (λ z. Awaited old new me d l z) a.5 t)), a.6)
-wait_called old new me p c m clock got runs (inr (Locks l ok' b t, a)) ok = absurd (omega (a.0))
-wait_called old new me p c m clock got runs (inr (Unlocks l ok' b t, a)) ok = absurd (omega (a.0))
-wait_called old new me p c m clock got runs (inr (Signals d t, a)) ok = absurd (omega (a.0))
-wait_called old new me p c m clock got runs (inr (Lowers q ok' b t, a)) ok = absurd (omega (a.0))
-wait_called old new me p c m clock got runs (inr (Raises q ok' b t, a)) ok = absurd (omega (a.0))
-wait_called old new me p c m clock got runs (inr (Sleeps u ok' t, a)) ok = absurd (omega (a.0))
-wait_called old new me p c m clock got runs (inr (Ticks now t, a)) ok = absurd a
-wait_called old new me p c m clock got runs (inr (MakesLock q r t, a)) ok = absurd (omega (a.0))
-wait_called old new me p c m clock got runs (inr (MakesSem q v r t, a)) ok = absurd (omega (a.0))
-wait_called old new me p c m clock got runs (inr (MakesCond q r t, a)) ok = absurd (omega (a.0))
+wait_called old new me p c m clock got runs (inr (inr (Locks l ok' b t, a))) ok = absurd (omega (a.0))
+wait_called old new me p c m clock got runs (inr (inr (Unlocks l ok' b t, a))) ok = absurd (omega (a.0))
+wait_called old new me p c m clock got runs (inr (inr (Signals d t, a))) ok = absurd (omega (a.0))
+wait_called old new me p c m clock got runs (inr (inr (Lowers q ok' b t, a))) ok = absurd (omega (a.0))
+wait_called old new me p c m clock got runs (inr (inr (Raises q ok' b t, a))) ok = absurd (omega (a.0))
+wait_called old new me p c m clock got runs (inr (inr (Sleeps u ok' t, a))) ok = absurd (omega (a.0))
+wait_called old new me p c m clock got runs (inr (inr (Ticks now t, a))) ok = absurd a
+wait_called old new me p c m clock got runs (inr (inr (MakesLock q r t, a))) ok = absurd (omega (a.0))
+wait_called old new me p c m clock got runs (inr (inr (MakesSem q v r t, a))) ok = absurd (omega (a.0))
+wait_called old new me p c m clock got runs (inr (inr (MakesCond q r t, a))) ok = absurd (omega (a.0))
+wait_called old new me p c m clock got runs (inr (inr (Watches q on t, a))) ok = absurd (omega (a.0))
 
 -- The clock wakes only those that wait for a time.
 pub clock_wakes : (old new : sync-Sync) (now i : ℕ) (w : sync-Wait) → Ticked 128 old new now → ((t : ℕ) → w ≢ Until t) → get_elem? old.wait i ≡ Some w →
@@ -1096,6 +1186,7 @@ clock_wakes old new now i w t never at = elim (t.2 i w at) [ | inl due ↦ absur
 -- others wait for and hold is theirs as before. Without `Abandoned` the new thread would hold what the old one had not given up.
 pub local_enlisted : (home : List ℕ) (st : List sched-Status) (s : sync-Sync) (t p : ℕ) → Local home st s → get_elem? st t ≡ Some Exited →
     get_elem? s.wait t ≡ Some No → t < length st → Local (set home t p) (set st t Ready) s × ((m : ℕ) → Within s.locks m → Holds s t m → t ≡ 128)
+      × ((q : ℕ) → share s t q ≡ 0)
 local_enlisted home st s t p l gone free lt =
   let on : (i q : ℕ) → i ≢ t → Of home i q → Of (set home t p) i q = λ i q ne o. (o.0, elim o.1 [
     | inl a ↦ inl a
@@ -1107,9 +1198,16 @@ local_enlisted home st s t p l gone free lt =
         | inl g ↦ inl g
         | inr o ↦
             let ne : h ≢ t = λ q. o.1 (rw (q) gone) in
-            inr (on h (m / 8) ne o.0, λ x. o.1 (sym (at_set_other st t h Ready ne) ∙ x)) ] )
-  , λ m w e. elim (l.1 t m w e) [ | inl g ↦ g | inr o ↦ absurd (o.1 gone) ] )
+            inr (on h (m / 8) ne o.0, λ x. o.1 (sym (at_set_other st t h Ready ne) ∙ x)) ]
+    , λ i some.
+        let c = l.2 i some in
+        let ne : i / 8 ≢ t = λ q. c.0 (rw (q) gone) in
+        (λ x. c.0 (sym (at_set_other st t (i / 8) Ready ne) ∙ x), (c.1.0, on (i / 8) c.1.0 ne c.1.1, c.1.2)) )
+  , λ m w e. elim (l.1 t m w e) [ | inl g ↦ g | inr o ↦ absurd (o.1 gone) ]
+  , λ q. none (t * 8 + q % 8) (λ some. let c = l.2 (t * 8 + q % 8) some in let mine : (t * 8 + q % 8) / 8 ≡ t = omega in c.0 (rw (mine) gone)) )
   where
+    none : (i : ℕ) → (get_or s.taken i 0 ≢ 0 → ⊥) → get_or s.taken i 0 ≡ 0
+    none i none_ = elim (same_or_not (get_or s.taken i 0) 0) [ | inl z ↦ z | inr n ↦ absurd (none_ n) ]
     go : (i : ℕ) (w : sync-Wait) → ((q : ℕ) → i ≢ t → Of home i q → Of (set home t p) i q) → i ≢ t → Own home i w → Own (set home t p) i w
     go i No on ne o = tt
     go i (Lock m) on ne o = on (m / 8) ne o
@@ -1121,7 +1219,8 @@ local_enlisted home st s t p l gone free lt =
 pub caller : (old new : sync-Sync) (me p id a0 a1 clock : ℕ) (got : Option ℕ) → Runs old me → Called old new me p id a0 a1 clock got →
     (got ≡ None → get_elem? new.wait me ≢ Some No) × ((r : ℕ) → got ≡ Some r → Runs new me)
 caller old new me p id a0 a1 clock got runs (inl failed) = rw (failed.1) (λ n. absurd (grind (n, failed.0)), λ r e. runs)
-caller old new me p id a0 a1 clock got runs (inr done) = go done.0 done.1
+caller old new me p id a0 a1 clock got runs (inr (inl halts)) = rw (halts.1) (λ n. absurd (grind (n, halts.0)), λ r e. runs)
+caller old new me p id a0 a1 clock got runs (inr (inr done)) = go done.0 done.1
   where
     here : me < length old.wait
     here = at_bound old.wait me runs
@@ -1170,6 +1269,7 @@ caller old new me p id a0 a1 clock got runs (inr done) = go done.0 done.1
     go (MakesLock q r t) a = (λ e. absurd (grind (e, a.2)), λ _ _. elim t.2 [ | inl y ↦ rw (y.2) runs | inr n ↦ rw (n.2) runs ])
     go (MakesSem q v r t) a = (λ e. absurd (grind (e, a.3)), λ _ _. elim t.2 [ | inl y ↦ rw (y.3) runs | inr n ↦ rw (n.2) runs ])
     go (MakesCond q r t) a = (λ e. absurd (grind (e, a.2)), λ _ _. elim t.2 [ | inl y ↦ rw (y.2) runs | inr n ↦ rw (n.2) runs ])
+    go (Watches q on t) a = (λ e. absurd (grind (e, a.3)), λ _ _. rw (t) runs)
 
 -- What a call works on is its own process's.
 pub asks_mine : (old new : sync-Sync) (me p id a0 a1 clock : ℕ) (got : Option ℕ) (home : List ℕ) (st : List sched-Status) (y : Move old new me) →
@@ -1180,12 +1280,13 @@ asks_mine old new me p id a0 a1 clock got home st (Unlocks m ok b t) a = tt
 asks_mine old new me p id a0 a1 clock got home st (Awaits c m ok b t) a = (omega (a.1, a.3), omega (a.2, a.4))
 asks_mine old new me p id a0 a1 clock got home st (Signals c t) a = tt
 asks_mine old new me p id a0 a1 clock got home st (Lowers q k b t) a = omega (a.1, a.2)
-asks_mine old new me p id a0 a1 clock got home st (Raises q ok b t) a = tt
+asks_mine old new me p id a0 a1 clock got home st (Raises q ok b t) a = omega (a.1, a.2)
 asks_mine old new me p id a0 a1 clock got home st (Sleeps t ok w) a = tt
 asks_mine old new me p id a0 a1 clock got home st (Ticks now t) a = tt
 asks_mine old new me p id a0 a1 clock got home st (MakesLock q r t) a = tt
 asks_mine old new me p id a0 a1 clock got home st (MakesSem q v r t) a = tt
 asks_mine old new me p id a0 a1 clock got home st (MakesCond q r t) a = tt
+asks_mine old new me p id a0 a1 clock got home st (Watches q on t) a = tt
 
 -- A call creates nothing for another process.
 pub asks_own : (old new : sync-Sync) (me p id a0 a1 clock q : ℕ) (got : Option ℕ) (y : Move old new me) → Asks y p id a0 a1 clock got → q ≢ p → Makes y q → ⊥
@@ -1193,6 +1294,7 @@ unfolding Makes
 asks_own old new me p id a0 a1 clock q got (MakesLock x r t) a ne e = ne (e ∙ a.1)
 asks_own old new me p id a0 a1 clock q got (MakesSem x v r t) a ne e = ne (e ∙ a.1)
 asks_own old new me p id a0 a1 clock q got (MakesCond x r t) a ne e = ne (e ∙ a.1)
+asks_own old new me p id a0 a1 clock q got (Watches x on t) a ne e = ne (e ∙ a.1)
 asks_own old new me p id a0 a1 clock q got (Locks m _ _ _) a ne e = elim e [ ]
 asks_own old new me p id a0 a1 clock q got (Unlocks m ok _ _) a ne e = elim e [ ]
 asks_own old new me p id a0 a1 clock q got (Awaits c m ok _ _) a ne e = elim e [ ]
@@ -1212,7 +1314,7 @@ pub kept_called : (old new : sync-Sync) (me p id a0 a1 clock : ℕ) (got : Optio
     Called old new me p id a0 a1 clock got → (((r : ℕ) × (got ≡ Some r)) × (o ≡ Resume)) ⊎ ((got ≡ None) × (o ≡ Block)) → Carries old new me o
 kept_called old new me p id a0 a1 clock got o runs called way =
   let mine = caller old new me p id a0 a1 clock got runs called in
-  ( λ i ne r. elim called [ | inl f ↦ rw (f.1) r | inr y ↦ others_run old new me i y.0 ne r ]
+  ( λ i ne r. elim called [ | inl f ↦ rw (f.1) r | inr called ↦ elim called [ | inl f ↦ rw (f.1) r | inr y ↦ others_run old new me i y.0 ne r ] ]
   , λ b. elim way [ | inl w ↦ absurd (grind (b, w.1)) | inr w ↦ mine.0 w.0 ]
   , λ nb. elim way [ | inl w ↦ mine.1 w.0.0 w.0.1 | inr w ↦ absurd (nb w.1) ] )
 
@@ -1243,13 +1345,15 @@ answered (Some r) F G to w = (to Resume w.0, w.1)
 answered None F G to w = (to Block w.0, w.1)
 
 -- Who has exited is all that `Local` asks of the scheduler, beside whose thread is whose.
-pub local_alive : (home : List ℕ) (st st' : List sched-Status) (s : sync-Sync) → ((h : ℕ) → get_elem? st h ≢ Some Exited → get_elem? st' h ≢ Some Exited) →
+pub local_alive : (home : List ℕ) (st st' : List sched-Status) (s : sync-Sync) → ((h : ℕ) → get_elem? st' h ≡ Some Exited → get_elem? st h ≡ Some Exited) →
     Local home st s → Local home st' s
-local_alive home st st' s still l = (l.0, λ h m w e. elim (l.1 h m w e) [ | inl g ↦ inl g | inr o ↦ inr (o.0, still h o.1) ])
+local_alive home st st' s still l =
+  ( l.0, λ h m w e. elim (l.1 h m w e) [ | inl g ↦ inl g | inr o ↦ inr (o.0, λ x. o.1 (still h x)) ]
+  , λ i some. let c = l.2 i some in (λ x. c.0 (still (i / 8) x), c.1) )
 
 -- A new process's main thread.
 pub local_ready : (home : List ℕ) (st st' : List sched-Status) (s : sync-Sync) (i : ℕ) → st' ≡ set st i Ready → Local home st s → Local home st' s
-local_ready home st st' s i e = local_alive home st st' s (λ h alive x. elim (at_set st i h Ready (grind (e, x))) [ | inl a ↦ absurd (grind (a.1)) | inr b ↦ alive b.1 ])
+local_ready home st st' s i e = local_alive home st st' s (λ h x. elim (at_set st i h Ready (grind (e, x))) [ | inl a ↦ absurd (grind (a.1)) | inr b ↦ b.1 ])
 
 -- Whoever waits for c after a move waited for it before, with the same ticket, or has just drawn a new one.
 abbrev pub Joined : sync-Sync → sync-Sync → ℕ → Type 0
@@ -1316,6 +1420,7 @@ joined old new me c (MakesSem p v r t) = elim t.2 [
 joined old new me c (MakesCond p r t) = elim t.2 [
   | inl y ↦ joined_same old new c (rw (y.2) refl) (rw (y.2) refl)
   | inr n ↦ joined_same old new c (rw (n.2) refl) (rw (n.2) refl) ]
+joined old new me c (Watches p on t) = joined_same old new c (rw (t) refl) (rw (t) refl)
 
 pub data Among : ℕ → List ℕ → Type 0 where
   First : (u : ℕ) (l : List ℕ) → Among u (u ∷ l)
