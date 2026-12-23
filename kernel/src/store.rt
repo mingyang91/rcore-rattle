@@ -1,8 +1,6 @@
 //! What the kernel keeps for files, and what its calls do with the files on the disk. The fs crate reads the disk through
 //! `blocks::Device`, which borrows the driver and the platform for one call. Nothing here writes to the disk.
 
-#![dialect(Rust)]
-
 use crate::blocks::{self, Device};
 use crate::disk::Driver;
 use crate::files::{self, Object, Table};
@@ -50,7 +48,7 @@ impl Store {
 
 /// Starts the disk and checks the image on it, and returns how many sectors the disk has. The kernel stops if there is no
 /// disk that it can use, or no image that is sound.
-pub fn start<H: Hal>(s: &mut Store, h: &mut H) -> u64
+pub fn start<H: Hal + Drop>(s: &mut Store, h: &mut H) -> u64
     requires { specs.virtio.Untried (H-Hal.dev h.old).disk × Unmounted s.old }
     ensures { result ≡ (H-Hal.dev h.old).disk.capacity }
     ensures mounted { Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table }
@@ -70,7 +68,7 @@ pub fn start<H: Hal>(s: &mut Store, h: &mut H) -> u64
 }
 
 /// The file with this name.
-fn find<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, name: &[u8]) -> Got<Option<u32>>
+fn find<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, name: &[u8]) -> Got<Option<u32>>
     requires { Mounted v.old c.old l.now (H-Hal.dev h.old) }
     ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
@@ -83,7 +81,7 @@ fn find<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, name: &[u8
 }
 
 /// How many bytes file `k` has.
-fn length_of<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32) -> Got<u32>
+fn length_of<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32) -> Got<u32>
     requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k }
     ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
@@ -95,7 +93,7 @@ fn length_of<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u3
 }
 
 /// Reads bytes of file `k` from `at` on, as `fs::store::read` does: up to the end of a block, of the file or of the buffer.
-fn fetch<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, at: u32, buffer: &mut [u8]) -> Got<usize>
+fn fetch<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, at: u32, buffer: &mut [u8]) -> Got<usize>
     requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k }
     ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
@@ -113,7 +111,7 @@ fn fetch<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, a
 
 /// Reads the whole program `name` to the start of `s.program`, and returns its length, or None if there is no such file, it is
 /// longer than that, or the disk refuses a block of it.
-pub fn load<H: Hal>(s: &mut Store, h: &mut H, name: &[u8]) -> Option<usize>
+pub fn load<H: Hal + Drop>(s: &mut Store, h: &mut H, name: &[u8]) -> Option<usize>
     requires { Mounted s.old.driver s.old.cache s.old.volume (H-Hal.dev h.old) }
     ensures mounted {
         Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.volume ≡ s.old.volume
@@ -154,7 +152,7 @@ pub fn load<H: Hal>(s: &mut Store, h: &mut H, name: &[u8]) -> Option<usize>
 }
 
 /// openat: a descriptor of process `p`, for reading, for the file whose name stands at user address `va`. No flag is allowed yet.
-pub fn open<H: Hal>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u64, flags: u32) -> Option<usize>
+pub fn open<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u64, flags: u32) -> Option<usize>
     requires {
         ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old) × get_elem? life p ≡ Some types.Alive) × p < 64
         × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
@@ -181,7 +179,7 @@ pub fn open<H: Hal>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u64, flag
 
 /// Reads bytes of file `k` from `at` on to user address `va`, and returns how many: up to the end of a block or of the file, but
 /// no more than `room`, which is how many bytes user mode may write there.
-fn piece<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, at: u32, root: u64, va: u64, room: u64) -> Got<usize>
+fn piece<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, at: u32, root: u64, va: u64, room: u64) -> Got<usize>
     requires {
         Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k
         × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
@@ -211,7 +209,7 @@ fn piece<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, a
 
 /// read, of `len` bytes to user address `va`, from file `k`, which the open object `j` is: None if it fails. It makes sure first
 /// that user mode may write all of the buffer, so that no byte of the file is taken in vain.
-pub fn read<H: Hal>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u64, va: u64, len: u64) -> Option<u64>
+pub fn read<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u64, va: u64, len: u64) -> Option<u64>
     requires {
         ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old))
         × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
