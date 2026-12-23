@@ -3,7 +3,8 @@
 
 Usage: python3 -I scripts/shell.py LOG QEMU [ARGUMENT]...
 
-QEMU with its arguments boots a kernel whose initial process starts the shell (ch5b_initproc). The shell
+QEMU with its arguments boots a kernel whose initial process starts the shell (ch6b_initproc), on a disk that
+has filea as scripts/run-qemu.sh makes it. The shell
 never exits, so the script stops QEMU once it has seen everything. The serial output goes to LOG.
 """
 
@@ -18,6 +19,8 @@ PROMPT = b">> "
 HELLO = b"Hello, world from user mode program!"
 # What tests/descriptors.rs writes to descriptors that are closed or for reading.
 NEVER = b"this line must not appear"
+# What is in filea.
+NUMBERS = "".join(f"[{i:04}]" for i in range(200)).encode()
 # What is typed at a prompt, and what must come before the prompts that answer it, in this order.
 STEPS = [
     (b"\n", []),
@@ -28,6 +31,9 @@ STEPS = [
     # tests/descriptors.rs: standard output is closed, and what dup made of it goes on.
     (b"descriptors\n", [b"descriptor 3 still prints", b"the child has descriptor 3", b"the parent kept it", HELLO,
                         b"the descriptors are as they should be", b"exited with code 0"]),
+    (b"ch6b_cat\n", [NUMBERS, b"exited with code 0"]),
+    # tests/files.rs: what openat, read, dup, fork and close do to files of the disk.
+    (b"files\n", [b"the files are as they should be", b"exited with code 0"]),
     # Typed at once, so most of it comes while the programs run. None of it may be lost.
     (b"ch3_sleep\n" + b"ch2b_hello_world\n" * 12, [b"exited with code 0"] + [HELLO, b"exited with code 0"] * 12),
 ]

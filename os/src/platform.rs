@@ -1,5 +1,5 @@
 //! The kernel's HAL on QEMU virt: physical memory through raw pointers, the console and timer
-//! through SBI, the `time` CSR, the disk's registers and the memory shared with it, and the applications that link_app.S places in the image.
+//! through SBI, the `time` CSR, the disk's registers and the memory shared with it.
 
 use core::arch::asm;
 use kernel::config::{DISK_REGISTERS, MEMORY_END, PAGE_SIZE};
@@ -21,10 +21,6 @@ impl Platform {
             "HAL access outside the frames"
         );
     }
-}
-
-unsafe extern "C" {
-    safe static _num_app: u64;
 }
 
 /// The DMA area of kernel/specs/Virtio.antt, in the image's BSS, which rust_main clears. The device writes to it, so no
@@ -200,28 +196,4 @@ impl Hal for Platform {
         // SAFETY: the id in an entry of the used ring, after its flags and its index.
         unsafe { area::<u32>(USED + 4 + 8 * (turn % 16)).read_volatile() }
     }
-
-    fn app_count(&self) -> usize {
-        // SAFETY: reads the first u64 of the table.
-        unsafe { table().read() as usize }
-    }
-
-    fn app(&self, index: usize) -> &'static [u8] {
-        assert!(index < self.app_count());
-        // SAFETY: link_app.S places after _num_app the start and the end of each blob, as 2 * _num_app
-        // u64 values, and the blobs themselves in .data, which nothing writes. Each application is
-        // two blobs, its name and its ELF image.
-        unsafe {
-            let start = table().add(1 + 2 * index).read();
-            let end = table().add(2 + 2 * index).read();
-            core::slice::from_raw_parts(start as *const u8, (end - start) as usize)
-        }
-    }
-}
-
-/// The table that link_app.S writes at _num_app. It is longer than the one u64 that the extern
-/// declaration names, so the pointer is made from the address, not from the declaration.
-fn table() -> *const u64 {
-    let address = (&raw const _num_app).expose_provenance();
-    core::ptr::with_exposed_provenance::<u64>(address)
 }

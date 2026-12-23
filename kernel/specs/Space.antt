@@ -11,13 +11,14 @@ from RattleGenerated.Prelude use
 from native.List use get_elem?, get_or
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
 from std.Logic use inl, inr
-from std.Path use refl, subst, sym
+from std.Path use refl, subst, sym, ◌∙◌
+from Rattle.fs.specs use octet, octet_zero
 from Rattle.kernel.types use frame-Frames, hal-Machine
 from Rattle.kernel.specs.Paging use
     taken, translate, IsTable, Good, Shape, NoEmpty, NoEmptyBut, Covered, entry, slot, index, t1, t0, walk,
     Unread, unread_by, Same, SameTables, option_split, Took, Mapped, Unmapped, Others, Tracked, SameTaken,
     fresh_ok, clear_away, not_free, Writes, Loose, store_byte, LentTab, clear_same, down, next, valid, leaf,
-    as_leaf, ppn, perm, MapCore, LentOff, byte, octet, byte_store_same, byte_store_other, octet_zero, index_below
+    as_leaf, ppn, perm, MapCore, LentOff, byte, byte_store_same, byte_store_other, index_below
 
 -- The frames that the allocator manages, whether handed out or not.
 abbrev pub InPool : frame-Frames → ℕ → Type 0
@@ -1391,6 +1392,31 @@ only_step mo m mn r va i pa x sm at small eq only = λ q miss.
   let ne : q ≢ pa = λ e. miss (va + i, omega, omega, (at.0, at.1, to, at.3, at.4, grind (e, at.5))) in
   grind (eq, byte_store_other m pa x q ne small,
          only q (λ w. miss (w.0, w.1, omega (w.2), w.3)))
+
+-- Two writes to user memory, one behind the other: n bytes at va + i after i bytes at va. The bytes of the first stay, because
+-- no two addresses are the same byte.
+mod _ (mo m mn : ℕ → ℕ) (fr : frame-Frames) (r va i n : ℕ) (sp : Space mo fr r) (first : UserWrites mo m r va i) (then : UserWrites m mn r (va + i) n) where
+  same_first : Same mo m r
+  same_first = (local_of_low mo m fr r sp (low_of_user mo m r va i first)).1
+
+  pub writes_more : UserWrites mo mn r va (i + n)
+  writes_more a nouse =
+    then a (λ w. nouse (w.0, w.1, omega (w.2), omega (w.3), grind (same_first (w.0 / 4096), w.4), w.5, w.6))
+    ∙ first a (λ w. nouse (w.0, w.1, w.2, omega (w.3), w.4, w.5, w.6))
+
+  pub only_more : OnlyBytes mo m r va i → OnlyBytes m mn r (va + i) n → OnlyBytes mo mn r va (i + n)
+  only_more a b q miss =
+    b q (λ w. miss (w.0, omega (w.1), omega (w.2), (w.3.0, w.3.1, grind (same_first (w.0 / 4096), w.3.2), w.3.3, w.3.4, w.3.5)))
+    ∙ a q (λ w. miss (w.0, w.1, omega (w.2), w.3))
+
+  pub byte_stays : (j x : ℕ) → j < i → (va + j) / 4096 < 2 ^ 26 → UserByte m r (va + j) x → OnlyBytes m mn r (va + i) n → UserByte mn r (va + j) x
+  byte_stays j x lt low old only =
+    let sn : Same mo mn r = (local_of_low mo mn fr r sp (low_of_user mo mn r va (i + n) writes_more)).1 in
+    let to : translate mo r ((va + j) / 4096) ≡ Some (old.0, old.1) = grind (same_first ((va + j) / 4096), old.2) in
+    ( old.0, old.1, grind (sn ((va + j) / 4096), to)
+    , only (old.0 * 4096 + (va + j) % 4096) (λ w.
+        let tw : translate mo r (w.0 / 4096) ≡ Some (w.3.0, w.3.1) = grind (same_first (w.0 / 4096), w.3.2) in
+        user_apart mo fr r (va + j) w.0 old.0 w.3.0 old.1 w.3.1 sp (λ e. omega (e, w.1, lt)) to tw low w.3.4 w.3.5) ∙ old.3 )
 
 -- Identity mappings. The pages [s, e) map themselves with the permissions p.
 abbrev pub IdMap : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Type 0

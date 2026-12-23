@@ -1,4 +1,4 @@
-//! The system calls of ch5, those on descriptors, and sleep. Each works on the calling process: its memory, its
+//! The system calls of ch5, those on descriptors and files, and sleep. Each works on the calling process: its memory, its
 //! TrapContext page, its records in the process table and its descriptors.
 
 #![dialect(Rust)]
@@ -12,6 +12,7 @@ use crate::page_table::PERM_W;
 use crate::process::{self, Family, Waited};
 use crate::sched::Outcome;
 use crate::space;
+use crate::store::{self, Store};
 use crate::sync::{self, Sync};
 use crate::trap::TrapContext;
 
@@ -19,12 +20,16 @@ ghost { from Rattle.kernel.types use frame-Frames as Allocator };
 ghost { from Rattle.kernel.specs.Space use Space, Lent, Step, TimeVal, OnlyBytes, UserChecked, Intact };
 ghost { from Rattle.kernel.specs.Process use Tree, Reclaimed };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Barred, Goes, Later, Past, Quiet, Sbrk, Waits };
-ghost { from Rattle.kernel.specs.Console use Prints, Reading, Shows, Takes };
-ghost { from Rattle.kernel.specs.Files use Close, Dups, Filing, Reads, Tabled, Writes };
+ghost { from Rattle.kernel.specs.Console use OnlyRead, Prints, Reading, Shows, Takes, on };
+ghost { from Rattle.kernel.types use files-Open as Entry };
+ghost { from Rattle.kernel.specs.Files use Close, Dups, Reads, Tabled, Writes };
+ghost { from Rattle.kernel.specs.Store use Filing, FromFile, Opens, ReadsFile, Stored, answer };
+ghost { from Rattle.kernel.specs.Files use Names };
 ghost { from native.List use get_elem?, set };
 ghost { from Rattle.kernel.specs.Waiting use Called, Syncing };
 
 pub const SYSCALL_DUP: u64 = 24;
+pub const SYSCALL_OPENAT: u64 = 56;
 pub const SYSCALL_CLOSE: u64 = 57;
 pub const SYSCALL_READ: u64 = 63;
 pub const SYSCALL_WRITE: u64 = 64;
@@ -74,7 +79,7 @@ pub fn dispatch<H: Hal>(
     frames: &mut Frames,
     task: &mut Task,
     family: &mut Family,
-    table: &mut Table,
+    store: &mut Store,
     sync: &mut Sync,
     me: usize,
     request: &mut Request,
@@ -83,14 +88,17 @@ pub fn dispatch<H: Hal>(
     requires {
         Space (H-Hal.mem h.old) frames.old task.old.root × Lent (H-Hal.mem h.old) frames.old task.old.root (H-Hal.lent h.old)
         × Tree family.old × task.old.heap_bottom ≤ task.old.brk × task.old.brk ≤ 2 ^ 38 × me < 64
-        × Tabled table.old family.old.life × get_elem? family.old.life me ≡ Some types.Alive
+        × Stored store.old family.old.life (H-Hal.dev h.old) × get_elem? family.old.life me ≡ Some types.Alive
     }
-    ensures store { Tabled table.new family.new.life }
+    ensures store { Stored store.new family.new.life (H-Hal.dev h.new) × store.new.volume ≡ store.old.volume }
     ensures files {
-        (id a0 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.new.x 10 ≡ Some r →
-            (id ≡ 93 → table.new ≡ table.old) × Filing table.old table.new me id a0 r
+        (id a0 a1 a2 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1
+            → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? ctx.new.x 10 ≡ Some r →
+            (id ≡ 93 → store.new ≡ store.old)
+            × Filing store.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root store.old.table store.new.table
+                (H-Hal.dev h.old) (H-Hal.dev h.new) me id a0 a1 a2 r
     }
-    ensures disk { (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
+    ensures disk { (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
     ensures task {
@@ -117,7 +125,7 @@ pub fn dispatch<H: Hal>(
             × (Later id → result ≡ types.Resume × ctx.new.x ≡ ctx.old.x)
             × (id ≢ 93 → id ≢ 124 → id ≢ 63 → (Later id → ⊥) → (Syncing id → ⊥) →
                  (r : ℕ) × Goes id a0 result × (ctx.new.x ≡ set ctx.old.x 10 r)
-                 × Answer (Writes table.old me a0 types.Stdout) (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
+                 × Answer (Writes store.old.table me a0 types.Stdout) (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
     }
     ensures sync {
         (id a0 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 →
@@ -133,7 +141,7 @@ pub fn dispatch<H: Hal>(
     ensures reads {
         (a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some 63 → get_elem? ctx.old.x 10 ≡ Some a0
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
-            Reading (λ o. result ≡ o) (Reads table.old me a0 types.Stdin) (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root
+            Reading (λ o. result ≡ o) (Reads store.old.table me a0 types.Stdin) (FromFile store.old.table me a0) (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root
                 (H-Hal.dev h.old) (H-Hal.dev h.new) a1 a2 ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
     }
     ensures context {
@@ -143,7 +151,7 @@ pub fn dispatch<H: Hal>(
     ensures dev {
         (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
-            Shows (Writes table.old me a0 types.Stdout) (H-Hal.mem h.old) task.old.root (H-Hal.dev h.old) (H-Hal.dev h.new) id a1 a2 ctx.new.x
+            Shows (Writes store.old.table me a0 types.Stdout) (H-Hal.mem h.old) task.old.root (H-Hal.dev h.old) (H-Hal.dev h.new) id a1 a2 ctx.new.x
     }
 {
     let id = ctx.x[17];
@@ -155,16 +163,20 @@ pub fn dispatch<H: Hal>(
             ctx.x[10] = 0;
             return Outcome::Yield;
         }
-        SYSCALL_DUP => dup(table, me, a0),
-        SYSCALL_CLOSE => close(table, me, a0),
-        SYSCALL_READ => match read(h, table, me, task, a0, a1, a2) {
+        SYSCALL_DUP => dup(&mut store.table, me, a0),
+        SYSCALL_OPENAT => match store::open(store, h, me, task.root, a1, a2 as u32) {
+            Some(fd) => fd as u64,
+            None => FAIL,
+        },
+        SYSCALL_CLOSE => close(&mut store.table, me, a0),
+        SYSCALL_READ => match read(h, store, me, task, a0, a1, a2) {
             Some(answer) => answer,
             None => {
                 ctx.sepc -= 4;
                 return Outcome::Yield;
             }
         },
-        SYSCALL_WRITE => write(h, table, me, task, a0, a1, a2),
+        SYSCALL_WRITE => write(h, &store.table, me, task, a0, a1, a2),
         SYSCALL_GET_TIME => get_time(h, task, a0),
         SYSCALL_MMAP => status(space::mmap(h, frames, task.root, a0, a1, a2)),
         SYSCALL_MUNMAP => status(space::munmap(h, frames, task.root, a0, a1)),
@@ -269,13 +281,50 @@ fn write<H: Hal>(h: &mut H, table: &Table, me: usize, task: &Task, fd: u64, va: 
     if space::print_user(h, task.root, va, len) { len } else { FAIL }
 }
 
-/// Reads one byte from standard input, if descriptor `fd` is that, to user address `va` and returns 1, or None if
-/// there is none yet. `len` must be 1, as in the reference kernel. It looks at the address first, so that no byte is
-/// taken in vain.
-fn read<H: Hal>(h: &mut H, table: &Table, me: usize, task: &Task, fd: u64, va: u64, len: u64) -> Option<u64>
+/// Reads up to `len` bytes to user address `va` from what descriptor `fd` names, and returns how many. From standard input it is
+/// one byte, or None if there is none yet, and `len` must be 1, as in the reference kernel.
+fn read<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, fd: u64, va: u64, len: u64) -> Option<u64>
     requires {
         ((fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old))
-        × ((life : List types.process-Life) × Tabled table.now life) × me < 64
+        × ((life : List types.process-Life) × Stored store.old life (H-Hal.dev h.old)) × me < 64
+    }
+    ensures store {
+        ((life : List types.process-Life) → Stored store.old life (H-Hal.dev h.old) → Stored store.new life (H-Hal.dev h.new))
+        × store.new.volume ≡ store.old.volume
+    }
+    ensures disk { (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
+    }
+    ensures takes {
+        (FromFile store.old.table me fd → ⊥) →
+            Takes (Reads store.old.table me fd types.Stdin) (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root (H-Hal.dev h.old) (H-Hal.dev h.new) va len result
+            × store.new ≡ store.old × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk
+    }
+    ensures file {
+        (j : ℕ) (e : Entry) (k : ℕ) → Names store.old.table me fd j e → e.object ≡ types.File k → e.read ≡ true →
+            (got : Option ℕ) × (result ≡ Some (answer got))
+            × ReadsFile store.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root store.old.table store.new.table
+                (H-Hal.dev h.old) (H-Hal.dev h.new) j e k va len got
+    }
+{
+    match files::readable(&store.table, me, fd as usize) {
+        Some((_, Object::Stdin)) => listen(h, task, va, len),
+        Some((j, Object::File(k))) => match store::read(store, h, j, k, task.root, va, len) {
+            Some(n) => Some(n),
+            None => Some(FAIL),
+        },
+        _ => Some(FAIL),
+    }
+}
+
+/// Reads one byte from standard input to user address `va` and returns 1, or None if there is none yet. It looks at the address
+/// first, so that no byte is taken in vain.
+fn listen<H: Hal>(h: &mut H, task: &Task, va: u64, len: u64) -> Option<u64>
+    requires {
+        (fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old)
     }
     ensures disk { (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
@@ -283,13 +332,8 @@ fn read<H: Hal>(h: &mut H, table: &Table, me: usize, task: &Task, fd: u64, va: u
         (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
             Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
     }
-    ensures takes {
-        Takes (Reads table.now me fd types.Stdin) (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root (H-Hal.dev h.old) (H-Hal.dev h.new) va len result
-    }
+    ensures takes { Takes ⊤ (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root (H-Hal.dev h.old) (H-Hal.dev h.new) va len result }
 {
-    let Some(Object::Stdin) = files::readable(table, me, fd as usize) else {
-        return Some(FAIL);
-    };
     if len != 1 || space::user_pa(h, task.root, va, PERM_W).is_none() {
         return Some(FAIL);
     }

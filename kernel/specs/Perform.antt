@@ -15,7 +15,10 @@ from native.List use get_elem?, set, get_elem?-eq-none
 from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
 from std.Logic use inl, inr
 from std.Path use refl, subst
+from Rattle.fs.types use volume-Volume
+from Rattle.fs.specs.Store use Absent, Finds, content, size
 from Rattle.kernel.types use kernel-Kernel, kernel-Task, syscall-Request, Fork, Exec, Spawn
+from Rattle.kernel.specs.Console use Io, Refusal
 from Rattle.kernel.specs.Paging use entry, byte, store
 from Rattle.kernel.specs.Space use UserAt
 from Rattle.kernel.specs.Isolation use Live, Untouched, Starts
@@ -25,14 +28,9 @@ from Rattle.kernel.specs.Count use free, pages, Short
 from Rattle.kernel.specs.Process use Added, Full
 from Rattle.kernel.specs.Stride use Admitted
 
--- The applications that the glue links in (Hal.apps): for each its name, then its ELF image. d is the
--- image of the first one that is called `name`; or there is none.
-abbrev pub AppAt : List (List ℕ) → List ℕ → List ℕ → Type 0
-AppAt apps name d = (i : ℕ) × (get_elem? apps (2 * i) ≡ Some name) × (get_elem? apps (2 * i + 1) ≡ Some d)
-  × ((j : ℕ) → j < i → get_elem? apps (2 * j) ≢ Some name)
-
-abbrev pub NoApp : List (List ℕ) → List ℕ → Type 0
-NoApp apps name = (j : ℕ) → 2 * j + 1 < length apps → get_elem? apps (2 * j) ≢ Some name
+-- The file with the name s holds the bytes d.
+abbrev pub FileAt : volume-Volume → (ℕ → ℕ → ℕ) → List ℕ → List ℕ → Type 0
+FileAt l v s d = (k : ℕ) × Finds l v s k × (d ≡ content l v k)
 
 -- User mode can read the byte x at address va.
 abbrev pub Reads : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
@@ -47,14 +45,26 @@ UserString m r va s =
 abbrev pub saved_reg : (ℕ → ℕ) → ℕ → ℕ → ℕ
 saved_reg m f j = m (f * 4096 + 8 * j)
 
--- The current task asked for the image d: its a0 is the address of its name.
-abbrev pub Named : List (List ℕ) → (ℕ → ℕ) → kernel-Task → List ℕ → Type 0
-Named apps m t d = (s : List ℕ) × UserString m t.root (saved_reg m t.trap_frame 10) s × (length s < 64) × AppAt apps s d
+-- The name that a call finds at user address va: a string of fewer than 64 bytes. Or there is none, because a byte cannot be read
+-- or no 0 comes in time.
+abbrev pub Path : (ℕ → ℕ) → ℕ → ℕ → List ℕ → Type 0
+Path m r va s = (length s < 64) × UserString m r va s
 
--- Or it asked for none: whatever name of fewer than 64 bytes stands at its a0, no application has it. That
--- is so too if there is no such name, because a byte cannot be read or no 0 comes in time.
-abbrev pub Unnamed : List (List ℕ) → (ℕ → ℕ) → kernel-Task → Type 0
-Unnamed apps m t = (s : List ℕ) → length s < 64 → UserString m t.root (saved_reg m t.trap_frame 10) s → NoApp apps s
+abbrev pub NoPath : (ℕ → ℕ) → ℕ → ℕ → Type 0
+NoPath m r va = (s : List ℕ) → Path m r va s → ⊥
+
+-- The task t asked for the program d: its a0 is the address of a file's name, on the disk v, and d is all that the file holds.
+abbrev pub Named : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → kernel-Task → List ℕ → Type 0
+Named l v m t d = (s : List ℕ) × Path m t.root (saved_reg m t.trap_frame 10) s × FileAt l v s d
+
+-- Or it asked for none that the kernel can read into its buffer of 2^17 bytes. old and new are the devices before the call and
+-- after it.
+abbrev pub Unnamed : volume-Volume → Io → Io → (ℕ → ℕ) → kernel-Task → Type 0
+Unnamed l old new m t =
+  NoPath m t.root (saved_reg m t.trap_frame 10)
+  ⊎ (((s : List ℕ) × Path m t.root (saved_reg m t.trap_frame 10) s
+        × (Absent l old.disk.sectors s ⊎ ((k : ℕ) × Finds l old.disk.sectors s k × (2 ^ 17 < size l old.disk.sectors k))))
+  ⊎ Refusal old new)
 
 -- The task t is about to start the program d, with the sstatus v: the image is in its memory, its
 -- registers are the program's (x2 the stack's top, the others 0), and its heap is empty.
@@ -92,40 +102,40 @@ Forks mo ko mn kn t r = (i : ℕ) × (t' : kernel-Task) × Newborn mo ko mn kn t
   × ((j : ℕ) → j < 512 → j ≢ 10 → entry mn t'.trap_frame j ≡ entry mo t.trap_frame j) × (entry mn t'.trap_frame 10 ≡ 0)
 
 -- spawn: the child starts the program that its parent named, with its parent's sstatus.
-abbrev pub Spawns : List (List ℕ) → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
-Spawns apps mo ko mn kn t r = (i : ℕ) × (t' : kernel-Task) × (d : List ℕ) × Newborn mo ko mn kn t i t' r
-  × Named apps mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256))
+abbrev pub Spawns : volume-Volume → Io → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
+Spawns l old mo ko mn kn t r = (i : ℕ) × (t' : kernel-Task) × (d : List ℕ) × Newborn mo ko mn kn t i t' r
+  × Named l old.disk.sectors mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256))
 
 -- exec: the process stays the same one, and starts the program that it named, with the sstatus it had.
-abbrev pub Execs : List (List ℕ) → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
-Execs apps mo ko mn kn t r = (t' : kernel-Task) × (d : List ℕ)
+abbrev pub Execs : volume-Volume → Io → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
+Execs l old mo ko mn kn t r = (t' : kernel-Task) × (d : List ℕ)
   × (r ≡ 0) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ set ko.tasks ko.sched.current t')
-  × Named apps mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256))
+  × Named l old.disk.sectors mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256))
 
 -- fork fails if the table has no entry for a child, or for want of frames: for a copy of each page of the
 -- caller's user memory, the TrapContext page and the trampoline's (loader::fork).
 abbrev pub ForkFails : (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
 ForkFails mo ko t = Full ko.family ⊎ Short ko.frames (pages mo t.root (2 ^ 26) + 2)
 
--- exec fails if the caller named no application, or one that cannot be loaded, which `LoadFails` (Elf.antt)
+-- exec fails if the caller named no program, or one that cannot be loaded, which `LoadFails` (Elf.antt)
 -- explains. The caller's old space is still there then, so its frames are not among the free ones.
-abbrev pub ExecFails : List (List ℕ) → (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
-ExecFails apps mo ko t = Unnamed apps mo t ⊎ ((d : List ℕ) × Named apps mo t d × LoadFails d (free ko.frames))
+abbrev pub ExecFails : volume-Volume → Io → Io → (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
+ExecFails l old new mo ko t = Unnamed l old new mo t ⊎ ((d : List ℕ) × Named l old.disk.sectors mo t d × LoadFails d (free ko.frames))
 
-abbrev pub SpawnFails : List (List ℕ) → (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
-SpawnFails apps mo ko t = Full ko.family ⊎ ExecFails apps mo ko t
+abbrev pub SpawnFails : volume-Volume → Io → Io → (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
+SpawnFails l old new mo ko t = Full ko.family ⊎ ExecFails l old new mo ko t
 
-abbrev pub Performed : List (List ℕ) → syscall-Request → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → ℕ → Type 0
-Performed apps q mo ko mn kn r =
+abbrev pub Performed : volume-Volume → Io → Io → syscall-Request → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → ℕ → Type 0
+Performed l old new q mo ko mn kn r =
   Others mo ko mn kn
   × ((t : kernel-Task) → get_elem? ko.tasks ko.sched.current ≡ Some t →
        (q ≡ Fork → Forks mo ko mn kn t r ⊎ (Refused mo ko mn kn t r × ForkFails mo ko t))
-       × (q ≡ Exec → Execs apps mo ko mn kn t r ⊎ (Refused mo ko mn kn t r × ExecFails apps mo ko t))
-       × (q ≡ Spawn → Spawns apps mo ko mn kn t r ⊎ (Refused mo ko mn kn t r × SpawnFails apps mo ko t)))
+       × (q ≡ Exec → Execs l old mo ko mn kn t r ⊎ (Refused mo ko mn kn t r × ExecFails l old new mo ko t))
+       × (q ≡ Spawn → Spawns l old mo ko mn kn t r ⊎ (Refused mo ko mn kn t r × SpawnFails l old new mo ko t)))
 
 -- What reap makes of a request: it is performed once, and then the answer goes into a0 of the current task.
-abbrev pub Answered : List (List ℕ) → syscall-Request → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → Type 0
-Answered apps q mo ko mn kn = (m : ℕ → ℕ) × (r : ℕ) × (t : kernel-Task) × Performed apps q mo ko m kn r
+abbrev pub Answered : volume-Volume → Io → Io → syscall-Request → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → Type 0
+Answered l old new q mo ko mn kn = (m : ℕ → ℕ) × (r : ℕ) × (t : kernel-Task) × Performed l old new q mo ko m kn r
   × (get_elem? kn.tasks kn.sched.current ≡ Some t) × (mn ≡ store m (t.trap_frame * 4096 + 80) r)
 
 -- Lists with the same elements are equal.
@@ -181,9 +191,3 @@ string_same m r va s t a b =
   where
     inside : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
     inside i n = omega
-
--- Follows one answer of a search into another.
-pub map_found : {D : Type 0} {P Q : D → Type 0} {P0 Q0 : Type 0} (o : Option D) → ((d : D) → P d → Q d) → (P0 → Q0) →
-    elim o [ | Some d ↦ P d | None ↦ P0 ] → elim o [ | Some d ↦ Q d | None ↦ Q0 ]
-map_found (Some d) f _ x = f d x
-map_found None _ g x = g x

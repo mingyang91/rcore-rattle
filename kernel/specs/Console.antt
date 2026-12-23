@@ -6,7 +6,7 @@ from native.List use get_elem?, set
 from native.Nat use add-suc, add-zero
 from std.List use append-nil, append_assoc, ◌++◌
 from std.Logic use inl, inr
-from std.Path use ap, refl
+from std.Path use ap, refl, ◌∙◌
 from Rattle.kernel.specs.Paging use byte, translate
 from Rattle.kernel.specs.Space use OnlyBytes, UserAt, UserByte, UserChecked
 from Rattle.kernel.specs.Virtio use Disk
@@ -34,6 +34,17 @@ due io deadline = record io { timer = deadline }
 
 abbrev pub on : Io → Disk → Io
 on io d = record io { disk = d }
+
+-- The disk was read, or left alone: nothing on it changed.
+abbrev pub OnlyRead : Io → Io → Type 0
+OnlyRead old new = (new ≡ on old new.disk) × (new.disk.sectors ≡ old.disk.sectors)
+
+-- The disk refused a request meanwhile.
+abbrev pub Refusal : Io → Io → Type 0
+Refusal old new = (b : ℕ) × (rest : List ℕ) × (new.disk.refused ≡ old.disk.refused ++ (b ∷ rest))
+
+pub only_read_trans : (a b c : Io) → OnlyRead a b → OnlyRead b c → OnlyRead a c
+only_read_trans a b c x y = (grind (x.0, y.0), y.1 ∙ x.1)
 
 -- Where the kernel may print a message of its own: at most 128 bytes more. What they say is not stated, nor that there
 -- are any, so a message may be missing, and a short one may come twice.
@@ -81,31 +92,33 @@ Takes input mo mn r old new va len got =
 
 -- What a trap makes of a read of len bytes to va: once it returns, its answer goes into a0 and the process runs
 -- on after the ecall. While it waits, the registers and sepc stay as they are and the process yields, so that its next
--- turn makes the same call again. `Goes` says what the scheduler was asked to do.
-abbrev pub Reading : (sched-Outcome → Type 0) → Type 0 → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
-Reading Goes input mo mn r old new va len x x' pc pc' =
-  (got : Option ℕ) × Takes input mo mn r old new va len got
+-- turn makes the same call again. `Goes` says what the scheduler was asked to do. `file` is that the descriptor is a file that may
+-- be read. Such a read never waits; its answer and what it did are in `ReadsFile` (Store.antt).
+abbrev pub Reading : (sched-Outcome → Type 0) → Type 0 → Type 0 → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Reading Goes input file mo mn r old new va len x x' pc pc' =
+  (got : Option ℕ) × ((file → ⊥) → Takes input mo mn r old new va len got) × (file → got ≢ None)
   × elim got [
     | Some v ↦ Goes Resume × (x' ≡ set x 10 v) × (pc' ≡ pc + 4)
     | None ↦ Goes Yield × (x' ≡ x) × (pc' ≡ pc) ]
 
-mod _ {input : Type 0} {mo mn : ℕ → ℕ} {r : ℕ} {old new : Io} {va len : ℕ} {x x' : List ℕ} {pc pc' : ℕ} where
+mod _ {input file : Type 0} {mo mn : ℕ → ℕ} {r : ℕ} {old new : Io} {va len : ℕ} {x x' : List ℕ} {pc pc' : ℕ} where
   pub reading_as : (F G : sched-Outcome → Type 0) → ((o : sched-Outcome) → F o → G o) →
-      Reading F input mo mn r old new va len x x' pc pc' → Reading G input mo mn r old new va len x x' pc pc'
-  reading_as F G to (Some v, t, w) = (Some v, t, (to Resume w.0, w.1, w.2))
-  reading_as F G to (None, t, w) = (None, t, (to Yield w.0, w.1, w.2))
+      Reading F input file mo mn r old new va len x x' pc pc' → Reading G input file mo mn r old new va len x x' pc pc'
+  reading_as F G to (Some v, t, n, w) = (Some v, t, n, (to Resume w.0, w.1, w.2))
+  reading_as F G to (None, t, n, w) = (None, t, n, (to Yield w.0, w.1, w.2))
 
-  pub reading_goes : (F : sched-Outcome → Type 0) → Reading F input mo mn r old new va len x x' pc pc' → F Resume ⊎ F Yield
-  reading_goes F (Some v, t, w) = inl w.0
-  reading_goes F (None, t, w) = inr w.0
+  pub reading_goes : (F : sched-Outcome → Type 0) → Reading F input file mo mn r old new va len x x' pc pc' → F Resume ⊎ F Yield
+  reading_goes F (Some v, t, n, w) = inl w.0
+  reading_goes F (None, t, n, w) = inr w.0
 
 -- What system call id does to the devices. `output` is that its descriptor is standard output (`Writes`, Files.antt). Then
--- write prints, and succeeds if a0 then holds the length. What read does is in `Takes`. No other call does anything.
+-- write prints, and succeeds if a0 then holds the length. What read does is in `Takes`. No other call does anything to the timer
+-- or the console; what becomes of the disk is in `Filing` (Store.antt).
 abbrev pub Shows : Type 0 → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → List ℕ → Type 0
 Shows output m r old new id a1 a2 x' =
   (id ≡ 64 → output → (ok : Bool) × Prints m r a1 a2 old new ok
      × (get_elem? x' 10 ≡ Some (elim ok [ | true ↦ a2 | false ↦ 18446744073709551615 ])))
-  × ((id ≢ 64) ⊎ (output → ⊥) → id ≢ 63 → new ≡ old)
+  × ((id ≢ 64) ⊎ (output → ⊥) → id ≢ 63 → new ≡ on old new.disk)
 
 -- One piece more: n bytes that lie in a row from physical address pa, on the page of va + k.
 pub user_span_piece : (m : ℕ → ℕ) (r va k pa n : ℕ) → UserAt m r (va + k) 1 pa → n ≤ 4096 - (va + k) % 4096 →

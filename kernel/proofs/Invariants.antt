@@ -10,14 +10,17 @@ from native.List use set
 from Rattle.kernel.crate.given use
     fmt-push_hex-given, fmt-push_bytes-given, frame-impl-Frames-alloc-given, frame-impl-Frames-in_use-given,
     syscall-get_time-given, elf-le-given, page_table-is_empty-given, page_table-map-given, page_table-map_top-given,
-    page_table-map_mid-given, page_table-map_leaf-given, page_table-unmap_leaf-given, page_table-prune-given, page_table-destroy-given, space-print_user-given, space-write_user-given, space-map_fresh-given, space-unmap_fresh-given, space-munmap-given, space-identity-given, loader-map_segments-given, loader-copy_segment-given, loader-same-given, loader-find-given,
-    sched-rouse-given, sync-tick-given, sched-pick-given, sched-lowest-given, process-room-given, process-disown-given, process-look-given, space-copy_page-given, space-copy_user-given, space-read_name-given,
+    page_table-map_mid-given, page_table-map_leaf-given, page_table-unmap_leaf-given, page_table-prune-given, page_table-destroy-given, space-print_user-given, space-write_user-given, space-map_fresh-given, space-unmap_fresh-given, space-munmap-given, space-identity-given, loader-map_segments-given, loader-copy_segment-given,
+    sched-rouse-given, sync-tick-given, sched-pick-given, sched-lowest-given, process-room-given, process-disown-given, process-look-given, space-copy_page-given, space-copy_user-given, space-read_name-given, space-check_user-given, store-load-given, store-read-given,
     files-vacant-given, files-open-given, files-copy-given, files-vacate-given
 from Rattle.kernel.specs use hex_digit
-from Rattle.kernel.specs.Console use say, user_span
+from Rattle.kernel.specs.Console use Io, OnlyRead, say, user_span
 from Rattle.kernel.specs.Paging use entry, index, valid, t1, t0
 from Rattle.kernel.specs.Space use IdMap, Keeps, AllTables, OnlyBytes, Grows, Zeroed, Outwith, Copied, Wrote, High, FreedOwned, TopGone, MidGone, LeavesGone, UserChecked, WriteInv, LentHigh, MapFreshInv, UnmapFreshInv, Still, UserMapped, Local, LowWrites
-from Rattle.kernel.specs.Paging use Good, octet, translate
+from Rattle.fs.specs use octet
+from Rattle.fs.specs.Store use byte as file_byte, size
+from Rattle.kernel.specs.Store use Mounted, Placed
+from Rattle.kernel.specs.Paging use Good, translate
 from Rattle.kernel.specs.Elf use le as specs-le, SegmentAt, Loaded, Highest, InSegment, Pages
 from Rattle.kernel.types use elf-Segment
 from native.List use length
@@ -340,20 +343,10 @@ process-look = record {
 abbrev pub space-read_name {𝓁} : (generics : _) → space-read_name-given {𝓁, _} generics
 space-read_name gen = record {
   loop-i = λ now.
-    (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ None) × (now.i ≤ 64) × (length now.name.old ≡ 64)
+    (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (now.i ≤ 64) × (length now.name.old ≡ 64)
     × Text (gen.H-Hal.mem now.args.h.old) now.root now.va now.name.old now.i
     × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old);
 }
-
-abbrev pub loader-same {𝓁} : loader-same-given {𝓁, _}
-loader-same = record {
-  loop-i = λ now.
-    (length now.a.now ≡ length now.b.now) × ((j : ℕ) → j < now.i → get_elem? now.a.now j ≡ get_elem? now.b.now j);
-}
-
--- find: none of the applications before i has the name.
-abbrev pub loader-find {𝓁} : (generics : _) → loader-find-given {𝓁, _} generics
-loader-find gen = record { loop-i = λ now. (j : ℕ) → j < now.i → get_elem? gen.H-Hal.apps (2 * j) ≢ Some now.name.now; }
 
 abbrev pub disk-claimed {𝓁} : disk-claimed-given {𝓁, _}
 disk-claimed = record {
@@ -440,4 +433,41 @@ files-vacate = record {
     ((life : List process-Life) → Tabled now.args.t.old life → Tabled now.t.old life)
     × ((row : List (Option ℕ)) × Became now.args.t.old now.t.old now.p row × ((i : ℕ) → i < now.fd → get_elem? row i ≡ Some None));
   loop-fd-measure = λ now. 16 - now.fd;
+}
+
+-- check_user: the bytes from va up to at are user memory, and at is the start of a page or va.
+abbrev pub space-check_user {𝓁} : (generics : _) → space-check_user-given {𝓁, _} generics
+space-check_user gen = record {
+  loop-at = λ now.
+    (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old) × (now.va ≤ now.at)
+    × UserChecked (gen.H-Hal.mem now.args.h.old) now.root now.va (now.at - now.va) now.need;
+}
+
+-- The disk was read, and refused nothing.
+abbrev pub Served : Io → Io → Type 0
+Served old new = OnlyRead old new × (new.disk.refused ≡ old.disk.refused)
+
+-- load: the first bytes of the program are there; in the inner loop, those of one more piece.
+abbrev pub store-load {𝓁} : (generics : _) → store-load-given {𝓁, _} generics
+store-load gen = record {
+  loop-done = λ now.
+    Mounted now.s.old.driver now.s.old.cache now.s.old.volume (gen.H-Hal.dev now.h.old)
+    × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × Served (gen.H-Hal.dev now.args.h.old) (gen.H-Hal.dev now.h.old) × (now.done ≤ now.size)
+    × ((i : ℕ) → i < now.done → get_elem? now.s.old.program i ≡ Some (file_byte now.args.s.old.volume (gen.H-Hal.dev now.args.h.old).disk.sectors now.k i));
+  loop-i = λ now.
+    (now.i ≤ now.n) × (now.done + now.n ≤ now.size)
+    × ((i : ℕ) → i < now.done + now.i → get_elem? now.s.old.program i ≡ Some (file_byte now.args.s.old.volume (gen.H-Hal.dev now.args.h.old).disk.sectors now.k i));
+}
+
+-- read: the first `done` bytes from the entry's place on are at va.
+abbrev pub store-read {𝓁} : (generics : _) → store-read-given {𝓁, _} generics
+store-read gen = record {
+  loop-done = λ now.
+    let v = (gen.H-Hal.dev now.args.h.old).disk.sectors in
+    Mounted now.s.old.driver now.s.old.cache now.s.old.volume (gen.H-Hal.dev now.h.old)
+    × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × Served (gen.H-Hal.dev now.args.h.old) (gen.H-Hal.dev now.h.old)
+    × (now.done ≤ now.len) × (now.done ≤ size now.args.s.old.volume v now.k - now.start)
+    × Placed now.args.s.old.volume v now.k now.start (gen.H-Hal.mem now.args.h.old) (gen.H-Hal.mem now.h.old) now.root now.va now.done;
 }

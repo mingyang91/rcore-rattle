@@ -1,9 +1,10 @@
 //! A bitmap of easy-fs: bit `i` is in word `i / 64 % 64` of block `start + i / 4096`.
 
 use crate::cache::{self, Cache};
-use crate::device::BlockDevice;
+use crate::device::{BlockDevice, Got};
 
-ghost { from Rattle.fs.specs use Good, Holds, bit, flip };
+ghost { from Rattle.fs.specs use Clean, Good, Holds, bit, flip };
+ghost { from Rattle.fs.specs.Store use Reports };
 
 /// The lowest clear bit of `word`, if it has one.
 #[total]
@@ -18,6 +19,25 @@ fn lowest(word: u64) -> Option<u32>
         k += 1;
     }
     None
+}
+
+/// Whether bit `i` is set, in a bitmap that starts at block `start`.
+pub fn test<D: BlockDevice>(d: &mut D, c: &mut Cache, start: u32, i: u32) -> Got<bool>
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old)
+        × start + i / 4096 < D-BlockDevice.capacity d.old × start + i / 4096 < 2 ^ 32
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures bit { (b : Bool) → result ≡ types.Here b → b ≡ eqb (bit (D-BlockDevice.disk d.old) start i) 1 }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    match cache::read(d, c, start + i / 4096, (i / 64 % 64) as usize) {
+        Got::Here(word) => Got::Here((word >> (i % 64)) % 2 == 1),
+        Got::Refused(b) => Got::Refused(b),
+    }
 }
 
 /// Takes a clear bit of the bitmap in the `blocks` blocks from `start` on, and sets it.

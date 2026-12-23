@@ -1,0 +1,972 @@
+-- The files on the disk (src/store.rt), and what the kernel's calls do with them.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Store ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, None, Option, Some, length, min, true, false, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, length-replicate, length-take, replicate, set, take
+from std.Logic use inl, inr
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, at_take, has_some, same_or_not
+from Rattle.fs.types use Here, volume-Volume
+from Rattle.fs.specs.Store use Finds, Live as LiveFile, Sound, byte as file_byte, bytes_taken, size, told
+from Rattle.kernel.types use Alive, Exit, File, Stdin, Stdout, files-Object, files-Open, files-Table, process-Life, store-Store, Zombie
+from Rattle.kernel.specs.Console use OnlyRead, Refusal, only_read_trans
+from Rattle.kernel.specs.Blocks use resting_idle
+from Rattle.kernel.specs.Files use NamedBefore, Names, Reads, Recounted, Vacated, before_copied, before_points, before_same, before_standard, before_vacated, closes_recounted, given_recounted, held, names_one, reads_one, tabled_gone, tabled_reclaimed, vacated_none
+from Rattle.kernel.specs.Space use Lent, Space, UserChecked, bool_split, lent_high, lent_off, local_of_low, low_of_user, read_step, step_refl, step_user
+from Rattle.kernel.specs.Store use Filing, FromFile, Mounted, Stated, Placed, Stored, filing_other, found_live, placed_more, refusal_from, stored_first, stored_moved, stored_on, stored_read, stored_table
+from Rattle.kernel.crate.proofs use exits_only, is_some, whole
+from Rattle.kernel.crate.needs use
+    blocks-start-returns-clause-driven-goal, kernel-boot-returns-clause-store-goal, store-start-returns-clause-mounted-goal, kernel-trap-vacate-requires-goal, kernel-trap-returns-clause-store-goal,
+    kernel-trap-returns-clause-files-goal, kernel-fork-returns-clause-store-goal, kernel-spawn-standard-requires-goal, kernel-spawn-returns-clause-store-goal,
+    syscall-read-at-returns-clause-file, syscall-read-read-requires-goal, syscall-read-returns-clause-store-goal, syscall-read-returns-clause-step-goal, syscall-read-returns-clause-disk-goal,
+    syscall-read-returns-clause-takes-goal, syscall-read-returns-clause-file-goal,
+    syscall-dispatch-dup-result-requires-goal, syscall-dispatch-close-result-requires-goal, syscall-dispatch-open-requires-goal, syscall-dispatch-read-requires-goal,
+    syscall-dispatch-write-result-requires-goal, syscall-dispatch-returns-clause-store-goal, syscall-dispatch-returns-clause-disk-goal, syscall-dispatch-returns-in-None-clause-disk-goal,
+    syscall-dispatch-returns-in-None-clause-step-goal, syscall-dispatch-at-returns-in-None-clause-disk, syscall-dispatch-returns-in-None-clause-files-goal,
+    syscall-dispatch-returns-in-None-clause-reads-goal, syscall-dispatch-returns-clause-reads-goal, syscall-dispatch-returns-clause-dev-goal, syscall-dispatch-returns-clause-files-goal,
+    space-check_user-user_pa-requires-goal, space-check_user-returns-then-is_none-clause-reason-goal, space-check_user-loop-at-preserved-goal,
+    space-check_user-returns-clause-checked-goal,
+    store-load-returns-else-find-clause-none-goal, store-load-length_of-size-requires-goal, store-load-returns-else-length_of-clause-none-goal,
+    store-load-returns-then-truncating_cast-gt131072-clause-none-goal, store-load-fetch-n-requires-goal, store-load-returns-else-fetch-clause-same-goal,
+    store-load-returns-else-fetch-clause-none-goal, store-load-loop-i-preserved-goal, store-load-loop-i-init-goal, store-load-loop-done-preserved-goal, store-load-returns-clause-some-goal,
+    store-open-read_name-length-requires-goal, store-open-returns-else-find-clause-opens-goal, store-open-returns-clause-stored-goal,
+    store-open-returns-clause-opens-goal,
+    store-piece-returns-clause-some-goal,
+    store-read-loop-done-init-goal, store-read-piece-requires-goal, store-read-at-piece-requires, store-read-loop-done-preserved-goal,
+    store-read-returns-then-done-eq0-clause-stored-goal, store-read-returns-then-done-eq0-clause-step-goal, store-read-at-returns-then-done-eq0-clause-step, store-read-returns-then-done-eq0-clause-reads-goal,
+    store-read-returns-clause-stored-goal, store-read-returns-clause-step-goal, store-read-returns-clause-reads-goal, store-read-at-returns-clause-stored
+
+is_none : (o : Option ℕ) → (elim o [ | Some _ ↦ false | None ↦ true ]) ≡ true → o ≡ None
+is_none (Some a) e = absurd (grind (e))
+is_none None e = refl
+
+-- check_user: one look at a page is enough for all of it.
+pub space-check_user-user_pa-requires {𝓁} : space-check_user-user_pa-requires-goal {𝓁}
+space-check_user-user_pa-requires gen known =
+  let inv = known.loop-at.invariant in rw (inv.0, inv.1) known.requires
+
+pub space-check_user-loop-at-preserved {𝓁} : space-check_user-loop-at-preserved-goal {𝓁}
+space-check_user-loop-at-preserved gen known =
+  let inv = known.loop-at.invariant in
+  let um = known.user_pa.ensures.memory in
+  let pa = is_some known.user_pa.result (sym known.is_none.ensures.value ∙ known.if-is_none.is) in
+  let ua = rw (inv.0) at (known.user_pa.ensures.found pa.0 pa.1) in
+  ( um.0 ∙ inv.0, um.1 ∙ inv.1, known.user_pa.ensures.dev ∙ inv.2, omega (known.at.is, inv.3)
+  , rw (known.at.is) (read_step (gen.H-Hal.mem known.args.h.old) known.args.root known.args.va known.loop-at.at (4096 - known.loop-at.at % 4096) known.args.need pa.0
+      inv.4 ua inv.3 omega) )
+
+pub space-check_user-returns-then-is_none-clause-reason {𝓁} : space-check_user-returns-then-is_none-clause-reason-goal {𝓁}
+space-check_user-returns-then-is_none-clause-reason gen known _ =
+  let inv = known.loop-at.invariant in
+  let none = is_none known.user_pa.result (sym known.is_none.ensures.value ∙ known.if-is_none.is) in
+  inr (known.loop-at.at, inv.3, rw (← known.end.is) known.loop-at-test.is, rw (inv.0) at (known.user_pa.ensures.none none))
+
+pub space-check_user-returns-clause-checked {𝓁} : space-check_user-returns-clause-checked-goal {𝓁}
+space-check_user-returns-clause-checked gen known _ =
+  ( known.if-va-ge274877906944.is, known.if-len-ge274877906944.is
+  , λ x a b. known.loop-at.invariant.4 x a (omega (b, a, known.loop-at-test.is, known.end.is, known.loop-at.invariant.3)) )
+
+-- load.
+pub store-load-returns-else-find-clause-none {𝓁} : store-load-returns-else-find-clause-none-goal {𝓁}
+store-load-returns-else-find-clause-none gen known _ = elim known.not-in-Here.branch [
+  | inl w ↦ inr (inr (rw (known.end-h)
+      (refusal_from known.find-k.result w.in-Refused.field-0 (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.borrow-find-3.new)
+        w.in-Refused.is known.find-k.ensures.refused refl)))
+  | inr w ↦ inl (known.find-k.ensures.none (w.in-Here.is ∙ (rw (w.in-None.is) refl))) ]
+
+pub store-load-length_of-size-requires {𝓁} : store-load-length_of-size-requires-goal {𝓁}
+store-load-length_of-size-requires gen known =
+  let found = known.find-k.ensures.found known.in-Some.field-0 (known.in-Here.is ∙ (rw (known.in-Some.is) refl)) in
+  let disk = known.find-k.ensures.same.2.1 in
+  ( known.find-k.ensures.mounted
+  , rw (disk) (found_live known.args.s.old.volume (gen.H-Hal.dev known.args.h.old).disk.sectors known.args.name.now known.in-Some.field-0 (known.requires.2) found).0 )
+
+pub store-load-returns-else-length_of-clause-none {𝓁} : store-load-returns-else-length_of-clause-none-goal {𝓁}
+store-load-returns-else-length_of-clause-none gen known _ =
+  inr (inr (rw (known.end-h)
+    (refusal_from known.length_of-size.result known.in-Refused-length_of.field-0 (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.borrow-find-3.new)
+      (gen.H-Hal.dev known.borrow-length_of-3.new) known.in-Refused-length_of.is known.length_of-size.ensures.refused
+      (told known.find-k.result known.in-Here.field-0 _ _ known.in-Here.is known.find-k.ensures.refused))))
+
+pub store-load-returns-then-truncating_cast-gt131072-clause-none {𝓁} : store-load-returns-then-truncating_cast-gt131072-clause-none-goal {𝓁}
+store-load-returns-then-truncating_cast-gt131072-clause-none gen known _ =
+  let found = known.find-k.ensures.found known.in-Some.field-0 (known.in-Here.is ∙ (rw (known.in-Some.is) refl)) in
+  let long = rw (known.find-k.ensures.same.2.1) at (known.length_of-size.ensures.size known.in-Here-length_of.field-0 known.in-Here-length_of.is) in
+  inr (inl (known.in-Some.field-0, found, rw (← long) known.if-truncating_cast-gt131072.is))
+
+pub store-load-fetch-n-requires {𝓁} : store-load-fetch-n-requires-goal {𝓁}
+store-load-fetch-n-requires gen known =
+  let found = known.find-k.ensures.found known.in-Some.field-0 (known.in-Here.is ∙ (rw (known.in-Some.is) refl)) in
+  let inv = known.loop-done.invariant in
+  ( inv.0
+  , rw (inv.3.0.1) (found_live known.args.s.old.volume (gen.H-Hal.dev known.args.h.old).disk.sectors known.args.name.now known.in-Some.field-0 (known.requires.2) found).0 )
+
+pub store-load-returns-else-fetch-clause-same {𝓁} : store-load-returns-else-fetch-clause-same-goal {𝓁}
+store-load-returns-else-fetch-clause-same gen known =
+  let inv = known.loop-done.invariant in
+  let y = known.fetch-n.ensures.same in
+  rw (known.end-h) (y.0 ∙ inv.1, y.1 ∙ inv.2, only_read_trans (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.loop-done.h) (gen.H-Hal.dev known.borrow-fetch-4.new) inv.3.0 y.2)
+
+pub store-load-returns-else-fetch-clause-none {𝓁} : store-load-returns-else-fetch-clause-none-goal {𝓁}
+store-load-returns-else-fetch-clause-none gen known _ =
+  inr (inr (rw (known.end-h)
+    (refusal_from known.fetch-n.result known.in-Refused-fetch.field-0 (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.loop-done.h)
+      (gen.H-Hal.dev known.borrow-fetch-4.new) known.in-Refused-fetch.is known.fetch-n.ensures.refused known.loop-done.invariant.3.1)))
+
+pub store-load-loop-i-init {𝓁} : store-load-loop-i-init-goal {𝓁}
+store-load-loop-i-init gen known =
+  let inv = known.loop-done.invariant in
+  let long = rw (known.find-k.ensures.same.2.1) at (known.length_of-size.ensures.size known.in-Here-length_of.field-0 known.in-Here-length_of.is) in
+  let count = rw (inv.3.0.1) at (known.fetch-n.ensures.count known.in-Here-fetch.field-0 known.in-Here-fetch.is) in
+  ( omega, omega (count, long, inv.4, known.loop-done-test.is, known.if-truncating_cast-gt131072.is), λ i lt. inv.5 i (omega (lt)) )
+
+pub store-load-loop-i-preserved {𝓁} : store-load-loop-i-preserved-goal {𝓁}
+store-load-loop-i-preserved gen known =
+  let inv = known.loop-i.invariant in
+  let all = known.loop-done.invariant in
+  let done = known.loop-done.done in
+  let i = known.loop-i.i in
+  let v = (gen.H-Hal.dev known.args.h.old).disk.sectors in
+  let word : done % 2 ^ 32 ≡ done = omega (known.loop-done-test.is, known.if-truncating_cast-gt131072.is) in
+  let is = rw (all.3.0.1, word) at (known.fetch-n.ensures.bytes known.in-Here-fetch.field-0 known.in-Here-fetch.is i known.loop-i-test.is) in
+  let got : known.element-piece.value ≡ file_byte known.args.s.old.volume v known.in-Some.field-0 (done + i) = grind only (is, known.element-piece.is) in
+  ( omega (known.i.is, known.loop-i-test.is), inv.1
+  , λ x lt. elim (same_or_not x (done + i)) [
+      | inl e ↦ rw (e) (at_set_same known.loop-i.s-program (done + i) known.element-piece.value (at_bound known.loop-i.s-program (done + i) known.element-s-program.is) ∙ (rw (got) refl))
+      | inr ne ↦ at_set_other known.loop-i.s-program (done + i) x known.element-piece.value ne ∙ inv.2 x (omega (lt, known.i.is, ne)) ] )
+
+pub store-load-loop-done-preserved {𝓁} : store-load-loop-done-preserved-goal {𝓁}
+store-load-loop-done-preserved gen known =
+  let inv = known.loop-done.invariant in
+  let y = known.fetch-n.ensures in
+  let end : known.loop-i.i ≡ known.in-Here-fetch.field-0 = omega (known.loop-i.invariant.0, known.loop-i-test.is) in
+  ( y.mounted, y.same.0 ∙ inv.1, y.same.1 ∙ inv.2
+  , ( only_read_trans (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.loop-done.h) (gen.H-Hal.dev known.borrow-fetch-4.new) inv.3.0 y.same.2
+    , told known.fetch-n.result known.in-Here-fetch.field-0 _ _ known.in-Here-fetch.is y.refused ∙ inv.3.1 )
+  , omega (known.done.is, known.loop-i.invariant.1), λ i lt. known.loop-i.invariant.2 i (omega (lt, known.done.is, end)) )
+
+pub store-load-returns-clause-some {𝓁} : store-load-returns-clause-some-goal {𝓁}
+store-load-returns-clause-some gen known n e =
+  let inv = known.loop-done.invariant in
+  let v = (gen.H-Hal.dev known.args.h.old).disk.sectors in
+  let l = known.args.s.old.volume in
+  let k = known.in-Some.field-0 in
+  let same : n ≡ known.loop-done.done = grind only (e) in
+  let found = known.find-k.ensures.found k (known.in-Here.is ∙ (rw (known.in-Some.is) refl)) in
+  let long : known.in-Here-length_of.field-0 ≡ size l v k = rw (known.find-k.ensures.same.2.1) at (known.length_of-size.ensures.size known.in-Here-length_of.field-0 known.in-Here-length_of.is) in
+  let all : known.loop-done.done ≡ size l v k = omega (long, inv.4, known.loop-done-test.is) in
+  rw (known.end-s, same)
+    ( omega (inv.4, known.if-truncating_cast-gt131072.is)
+    , (k, found, bytes_taken l v k known.loop-done.done known.loop-done.s-program inv.5 ∙ (rw (all) refl)) )
+
+some_one : (i j : ℕ) → ◌≡◌ {A = Option ℕ} (Some i) (Some j) → i ≡ j
+some_one i j e = grind (e)
+
+option_cases : (o : Option ℕ) → (o ≡ None) ⊎ ((n : ℕ) × (o ≡ Some n))
+option_cases None = inl refl
+option_cases (Some n) = inr (n, refl)
+
+-- openat.
+pub store-open-read_name-length-requires {𝓁} : store-open-read_name-length-requires-goal {𝓁}
+store-open-read_name-length-requires gen known =
+  let w = known.requires.2 in
+  let m = gen.H-Hal.mem known.args.h.old in
+  (w.1.0.0.0, lent_off m w.0 known.args.root _ w.2, lent_high m w.0 known.args.root _ w.2)
+
+pub store-open-returns-else-find-clause-opens {𝓁} : store-open-returns-else-find-clause-opens-goal {𝓁}
+store-open-returns-else-find-clause-opens gen known =
+  let n = known.in_ok-length.field-0 in
+  let name = take n known.borrow-read_name.new in
+  let read = known.read_name-length.ensures in
+  let str = read.found n known.in_ok-length.is in
+  let short : length name < 64 = omega (length-take n known.borrow-read_name.new, str.0) in
+  let picked : known.checked_subslice.result.now ≡ name = known.checked_subslice.ensures.picks in
+  rw (known.end-s) (inr (refl, refl, elim known.not-in-Here.branch [
+    | inl w ↦ inr (inr (inr (inr (inr
+        (refusal_from known.find-k.result w.in-Refused.field-0 (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.borrow-read_name-2.new) (gen.H-Hal.dev known.args.h.new)
+          w.in-Refused.is known.find-k.ensures.refused (rw (read.dev) refl))))))
+    | inr w ↦ inr (inr (inl (name, (short, str.1), rw (read.dev, picked) at (known.find-k.ensures.none (w.in-Here.is ∙ (rw (w.in-None.is) refl)))))) ]))
+
+pub store-open-returns-clause-stored {𝓁} : store-open-returns-clause-stored-goal {𝓁}
+store-open-returns-clause-stored gen known =
+  let old = gen.H-Hal.dev known.args.h.old in
+  let read = known.read_name-length.ensures in
+  let l = known.args.s.old.volume in
+  let k = known.in-Some.field-0 in
+  let sectors = rw (read.dev) at known.find-k.ensures.same.2.1 in
+  let found = known.find-k.ensures.found k (known.in-Here.is ∙ (rw (known.in-Some.is) refl)) in
+  let mounted = known.requires.0.1.ready in
+  let file = found_live l old.disk.sectors known.checked_subslice.result.now k mounted.2 (rw (read.dev) at found) in
+  let old_one : (life : List process-Life) → Stored known.args.s.old life old → (i : ℕ) (e : files-Open) (f : ℕ) → get_elem? known.args.s.old.table.opens i ≡ Some e →
+      1 ≤ e.refs → e.object ≡ File f → LiveFile l (gen.H-Hal.dev known.args.h.new).disk.sectors f × (f ≢ 0) = λ life was i e f at some is. rw (sectors) (was.held i e f at some is) in
+  let held : (o : Option ℕ) → known.«open».result ≡ o → (life : List process-Life) → Stored known.args.s.old life old → (i : ℕ) (e : files-Open) (f : ℕ) →
+      get_elem? known.borrow-open.new.opens i ≡ Some e → 1 ≤ e.refs → e.object ≡ File f → LiveFile l (gen.H-Hal.dev known.args.h.new).disk.sectors f × (f ≢ 0) =
+    λ o eo life was i e f at one is. elim (option_cases o) [
+    | inl none ↦ old_one life was i e f (rw ((known.«open».ensures.none (eo ∙ none)).0) at at) one is
+    | inr some ↦
+        let fresh = (known.«open».ensures.some some.0 (eo ∙ some.1)).1 in
+        elim (at_set known.args.s.old.table.opens fresh.0 i _ (rw (fresh.1.2) at at)) [
+        | inl here ↦ let same : f ≡ k = grind only (here.1, is) in rw (same, sectors) file
+        | inr other ↦ old_one life was i e f other.1 one is ] ] in
+  rw (known.end-s)
+    ( λ life was alive. record {
+        table = known.«open».ensures.table life was.table alive; ready = known.find-k.ensures.mounted; held = held known.«open».result refl life was }
+    , refl )
+
+pub store-open-returns-clause-opens {𝓁} : store-open-returns-clause-opens-goal {𝓁}
+store-open-returns-clause-opens gen known =
+  let old = gen.H-Hal.dev known.args.h.old in
+  let n = known.in_ok-length.field-0 in
+  let name = take n known.borrow-read_name.new in
+  let read = known.read_name-length.ensures in
+  let str = read.found n known.in_ok-length.is in
+  let short : length name < 64 = omega (length-take n known.borrow-read_name.new, str.0) in
+  let picked : known.checked_subslice.result.now ≡ name = known.checked_subslice.ensures.picks in
+  let k = known.in-Some.field-0 in
+  let found = rw (read.dev, picked) at (known.find-k.ensures.found k (known.in-Here.is ∙ (rw (known.in-Some.is) refl))) in
+  rw (known.end-s) (elim (option_cases known.«open».result) [
+    | inl none ↦
+        let y = known.«open».ensures.none none in
+        inr (none, y.0, elim y.1 [ | inl full ↦ inr (inr (inr (inl full))) | inr full ↦ inr (inr (inr (inr (inl full)))) ])
+    | inr some ↦
+        let y = known.«open».ensures.some some.0 some.1 in
+        inl (name, k, some.0, y.1.0, some.1, known.if-flags-ne0.is, (short, str.1), found, y.0, y.1.1) ])
+
+-- read.
+pub store-piece-returns-clause-some {𝓁} : store-piece-returns-clause-some-goal {𝓁}
+store-piece-returns-clause-some gen known n e =
+  let w = known.requires in
+  let v = (gen.H-Hal.dev known.args.h.old).disk.sectors in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let n0 = known.in-Here.field-0 in
+  let m = known.if-room-truncating_cast.n in
+  let same : n ≡ m = grind only (e) in
+  let count = known.fetch.ensures.count n0 known.in-Here.is in
+  let wide = known.wide_words.address_space in
+  let least : (m ≡ min known.args.room n0) = elim known.if-room-truncating_cast.branch [
+    | inl y ↦ omega (y.n-is, rw (wide) at y.n.is, y.if-room-truncating_cast.is, known.ranges.room)
+    | inr y ↦ omega (y.n-is, y.if-room-truncating_cast.is) ] in
+  let picked : known.checked_subslice.result.now ≡ take m known.borrow-fetch.new = known.checked_subslice.ensures.picks in
+  let len : length known.checked_subslice.result.now ≡ m = rw (picked) (length-take m known.borrow-fetch.new ∙ omega (least, count, length-replicate {A = ℕ} 512 0, known.ranges-returned-bytes.bytes-length)) in
+  let wu = rw (known.fetch.ensures.same.0, len) at known.write_user.ensures in
+  let below : (x : ℕ) → known.args.va ≤ x → x < known.args.va + known.args.room → x < 2 ^ 38 = λ x a b. let c = w.4 x a b in omega (c.4) in
+  let ok : known.write_user.result ≡ true = elim (bool_split known.write_user.result) [
+    | inl done ↦ done
+    | inr failed ↦ absurd (elim (wu.reason failed) [
+        | inl past ↦
+            let first = below known.args.va omega (omega (w.3)) in
+            let last = below (known.args.va + known.args.room - 1) (omega (w.3)) (omega (w.3)) in
+            elim past [
+            | inl a ↦ omega (a, first)
+            | inr r ↦ elim r [ | inl a ↦ omega (a, least, last) | inr a ↦ omega (a, least, last) ] ]
+        | inr barred ↦ let c = w.4 barred.0 barred.1 (omega (barred.2, least)) in barred.3 _ (c.0, c.1, c.2, c.3, c.4, refl) ]) ] in
+  rw (same)
+    ( omega (least, count, length-replicate {A = ℕ} 512 0, known.ranges-returned-bytes.bytes-length)
+    , ( λ i lt. wu.wrote ok i (file_byte known.args.l.now v known.args.k (known.args.at + i))
+          (rw (picked) (at_take known.borrow-fetch.new m i lt ∙ known.fetch.ensures.bytes n0 known.in-Here.is i (omega (lt, least))))
+      , wu.only, wu.writes ) )
+
+pub store-read-loop-done-init {𝓁} : store-read-loop-done-init-goal {𝓁}
+store-read-loop-done-init gen known =
+  let w = known.requires in
+  let cu = known.check_user.ensures in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  ( rw (cu.dev) w.0.1.ready, cu.memory.1, (rw (cu.dev) (refl, refl), rw (cu.dev) refl), omega, omega
+  , (λ i lt. absurd (omega (lt)), λ q miss. rw (cu.memory.0) refl, λ a nouse. rw (cu.memory.0) refl) )
+
+pub store-read-piece-requires {𝓁} : store-read-piece-requires-goal {𝓁}
+store-read-piece-requires gen known =
+  let w = known.requires in
+  let inv = known.loop-done.invariant in
+  let checked = (known.check_user.ensures.checked known.if-not-check_user.is).2 in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let mh = gen.H-Hal.mem known.loop-done.h in
+  let step = step_user mo mh w.1.0 known.args.root known.args.va known.loop-done.done (gen.H-Hal.lent known.args.h.old) w.1.1 w.1.2 inv.5.2 in
+  let same = (local_of_low mo mh w.1.0 known.args.root w.1.1 (low_of_user mo mh known.args.root known.args.va known.loop-done.done inv.5.2)).1 in
+  ( inv.0, rw (inv.2.0.1) (w.0.1.held known.args.j w.2.0 known.args.k w.2.1 w.2.2 w.2.3).0, (w.1.0, step.0.5, rw (inv.1) step.1), omega (known.loop-done-test.is)
+  , λ x a b. let c = checked x (omega (a)) (omega (a, b, known.loop-done-test.is)) in (c.0, c.1, same (x / 4096) ∙ c.2, c.3, c.4) )
+
+pub store-read-loop-done-preserved {𝓁} : store-read-loop-done-preserved-goal {𝓁}
+store-read-loop-done-preserved gen known =
+  let w = known.requires in
+  let inv = known.loop-done.invariant in
+  let checked = (known.check_user.ensures.checked known.if-not-check_user.is).2 in
+  let old = gen.H-Hal.dev known.args.h.old in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let mh = gen.H-Hal.mem known.loop-done.h in
+  let l = known.args.s.old.volume in
+  let done = known.loop-done.done in
+  let start = known.element-s-table-opens.value.offset in
+  let file = w.0.1.held known.args.j w.2.0 known.args.k w.2.1 w.2.2 w.2.3 in
+  let word : done % 2 ^ 32 ≡ done = omega (inv.4, w.0.1.ready.2.room known.args.k file.0.0) in
+  let y = known.piece.ensures in
+  let n = known.in-Here.field-0 in
+  let some = rw (inv.2.0.1, word) at (y.some n known.in-Here.is) in
+  rw (known.done.is)
+    ( y.mounted, y.same.0 ∙ inv.1
+    , ( only_read_trans old (gen.H-Hal.dev known.loop-done.h) (gen.H-Hal.dev known.borrow-piece-3.new) inv.2.0 y.same.1
+      , told known.piece.result n _ _ known.in-Here.is y.refused.1 ∙ inv.2.1 )
+    , omega (some.0, inv.3), omega (some.0, inv.4)
+    , placed_more l old.disk.sectors known.args.k start mo mh (gen.H-Hal.mem known.borrow-piece-3.new) w.1.0 known.args.root known.args.va done n w.1.1
+        (λ x a b. (checked x a (omega (b, inv.3))).4) inv.5 some.1 )
+
+pub store-read-returns-then-done-eq0-clause-stored {𝓁} : store-read-returns-then-done-eq0-clause-stored-goal {𝓁}
+store-read-returns-then-done-eq0-clause-stored gen known =
+  let inv = known.loop-done.invariant in
+  let y = known.piece.ensures in
+  rw (known.end-s, known.end-h)
+    ( λ life was. stored_read known.args.s.old _ life (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.borrow-piece-3.new) was y.mounted (refl, refl) (y.same.1.1 ∙ inv.2.0.1)
+    , refl )
+
+-- Nothing was read, so nothing is written: placing no bytes leaves each word as it was.
+still_none {𝓁} : (gen : _) (known : store-read-at-returns-then-done-eq0-clause-step {𝓁} gen) → (a : ℕ) →
+    gen.H-Hal.mem known.borrow-piece-3.new a ≡ gen.H-Hal.mem known.args.h.old a
+still_none gen known a =
+  let none = known.loop-done.invariant.5.2 a (λ x. absurd (omega (x.2, x.3, known.if-done-eq0.is))) in
+  rw (known.piece.ensures.refused.0 known.in-Refused.field-0 known.in-Refused.is) none
+
+pub store-read-returns-then-done-eq0-clause-step {𝓁} : store-read-returns-then-done-eq0-clause-step-goal {𝓁}
+store-read-returns-then-done-eq0-clause-step gen known fr sp le =
+  let y = known.piece.ensures in
+  step_user (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) fr known.args.root known.args.va 0 (gen.H-Hal.lent known.args.h.old) sp le
+    (λ a _. rw (known.end-h) (still_none gen known a))
+
+pub store-read-returns-then-done-eq0-clause-reads {𝓁} : store-read-returns-then-done-eq0-clause-reads-goal {𝓁}
+store-read-returns-then-done-eq0-clause-reads gen known e at =
+  let inv = known.loop-done.invariant in
+  let y = known.piece.ensures in
+  rw (known.end-s)
+    ( rw (known.end-h) (only_read_trans (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.loop-done.h) (gen.H-Hal.dev known.borrow-piece-3.new) inv.2.0 y.same.1)
+    , inr ( refl, rw (known.end-h) (fun_ext (still_none gen known)), refl
+          , inr (inr (rw (known.end-h) (refusal_from known.piece.result known.in-Refused.field-0 (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.loop-done.h)
+              (gen.H-Hal.dev known.borrow-piece-3.new) known.in-Refused.is y.refused.1 inv.2.1))) ) )
+
+-- What the loop leaves, however it ended.
+read_end {𝓁} : (gen : _) (known : store-read-at-returns-clause-stored {𝓁} gen) →
+    let v = (gen.H-Hal.dev known.args.h.old).disk.sectors in
+    let l = known.args.s.old.volume in
+    let start = known.element-s-table-opens.value.offset in
+    let done = known.loop-done.done in
+    let h = known.after-loop-done.h in
+    (done % 2 ^ 32 ≡ done)
+    × Mounted known.after-loop-done.s-driver known.after-loop-done.s-cache l (gen.H-Hal.dev h) × OnlyRead (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev h)
+    × ((done ≡ min known.args.len (size l v known.args.k - start)) ⊎ ((1 ≤ done) × Refusal (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev h)))
+    × Placed l v known.args.k start (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem h) known.args.root known.args.va done
+read_end gen known =
+  let w = known.requires in
+  let inv = known.loop-done.invariant in
+  let checked = (known.check_user.ensures.checked known.if-not-check_user.is).2 in
+  let old = gen.H-Hal.dev known.args.h.old in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let mh = gen.H-Hal.mem known.loop-done.h in
+  let l = known.args.s.old.volume in
+  let done = known.loop-done.done in
+  let start = known.element-s-table-opens.value.offset in
+  let file = w.0.1.held known.args.j w.2.0 known.args.k w.2.1 w.2.2 w.2.3 in
+  let word : done % 2 ^ 32 ≡ done = omega (inv.4, w.0.1.ready.2.room known.args.k file.0.0) in
+  elim known.after-loop-done.branch [
+  | inl x ↦
+      let y = x.piece.ensures in
+      let n = x.in-Here.field-0 in
+      let some = rw (inv.2.0.1, word) at (y.some n x.in-Here.is) in
+      let none : done + n ≡ done = omega (x.in_0.is) in
+      let below = x.loop-done-test.is in
+      rw (x.h-is, x.s-driver-is, x.s-cache-is)
+        ( word, y.mounted, only_read_trans old (gen.H-Hal.dev known.loop-done.h) (gen.H-Hal.dev x.borrow-piece-3.new) inv.2.0 y.same.1
+        , inl (omega (some.0, x.in_0.is, below, inv.4))
+        , rw (none) at (placed_more l old.disk.sectors known.args.k start mo mh (gen.H-Hal.mem x.borrow-piece-3.new) w.1.0 known.args.root known.args.va done n w.1.1
+            (λ a lo hi. (checked a lo (omega (hi, inv.3))).4) inv.5 some.1) )
+  | inr r ↦ elim r [
+    | inl x ↦
+        let y = x.piece.ensures in
+        rw (x.h-is, x.s-driver-is, x.s-cache-is)
+          ( word, y.mounted, only_read_trans old (gen.H-Hal.dev known.loop-done.h) (gen.H-Hal.dev x.borrow-piece-3.new) inv.2.0 y.same.1
+          , inr (omega (x.if-done-eq0.is), refusal_from x.piece.result x.in-Refused.field-0 old (gen.H-Hal.dev known.loop-done.h) (gen.H-Hal.dev x.borrow-piece-3.new)
+              x.in-Refused.is y.refused.1 inv.2.1)
+          , rw (y.refused.0 x.in-Refused.field-0 x.in-Refused.is) inv.5 )
+    | inr x ↦ rw (x.h-is, x.s-driver-is, x.s-cache-is) (word, inv.0, inv.2.0, inl (omega (inv.3, inv.4, x.loop-done-test.is)), inv.5) ] ]
+
+pub store-read-returns-clause-stored {𝓁} : store-read-returns-clause-stored-goal {𝓁}
+store-read-returns-clause-stored gen known =
+  let end = read_end gen known in
+  let old = gen.H-Hal.dev known.args.h.old in
+  let new = gen.H-Hal.dev known.after-loop-done.h in
+  let s1 : store-Store = record known.args.s.old { cache = known.after-loop-done.s-cache; driver = known.after-loop-done.s-driver } in
+  let value = known.element-s-table-opens.value in
+  rw (known.end-s, known.end-h)
+    ( λ life was. stored_moved s1 _ life new known.args.j (value.offset + known.loop-done.done % 2 ^ 32) value
+        (stored_read known.args.s.old s1 life old new was end.1 (refl, refl) end.2.1) known.element-s-table-opens.is (refl, refl) (refl, refl, refl)
+    , refl )
+
+pub store-read-returns-clause-step {𝓁} : store-read-returns-clause-step-goal {𝓁}
+store-read-returns-clause-step gen known fr sp le =
+  step_user (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) fr known.args.root known.args.va known.loop-done.done (gen.H-Hal.lent known.args.h.old) sp le
+    (rw (known.end-h) (read_end gen known).4.2)
+
+pub store-read-returns-clause-reads {𝓁} : store-read-returns-clause-reads-goal {𝓁}
+store-read-returns-clause-reads gen known e at =
+  let end = read_end gen known in
+  let inv = known.loop-done.invariant in
+  let same : known.element-s-table-opens.value ≡ e = grind only (known.element-s-table-opens.is, at) in
+  rw (known.end-s, known.end-h, end.0, ← same)
+    ( end.2
+    , inl ( known.loop-done.done, refl, inv.3, inv.4, end.3, end.4.0, end.4.1, (refl, refl)
+          , (known.check_user.ensures.checked known.if-not-check_user.is).2 ) )
+
+-- read, of whatever the descriptor stands for. A register names a descriptor as it is: `usize` has 64 bits.
+readable_file {𝓁} : (gen : _) (known : syscall-read-at-returns-clause-file {𝓁} gen) → (j : ℕ) (x : files-Object) → known.readable.result ≡ Some (j, x) →
+    (e : files-Open) × Names known.args.store.old.table known.args.me known.args.fd j e × (e.object ≡ x) × (e.read ≡ true)
+readable_file gen known j x is =
+  rw (whole known.target known.args.fd known.wide_words.address_space known.ranges.fd) at (known.readable.ensures.some j x is)
+
+as_read : {t : files-Table} {p fd j : ℕ} {x : files-Object} → (e : files-Open) × Names t p fd j e × (e.object ≡ x) × (e.read ≡ true) → Reads t p fd x
+as_read {j} y = (j, y.0, y.1, y.2, y.3)
+
+pub syscall-read-read-requires {𝓁} : syscall-read-read-requires-goal {𝓁}
+syscall-read-read-requires gen known =
+  let t = known.args.store.old.table in
+  let stored = known.requires.1 in
+  let j = known.in-Some.field-0.0 in
+  let y = rw (whole known.target known.args.fd known.wide_words.address_space known.ranges.fd) at
+    (known.readable.ensures.some j (File known.in-File.field-0) (known.in-Some.is ∙ (rw (← known.in-File.is) refl))) in
+  ( stored, known.requires.0
+  , (y.0, y.1.1, held t stored.0 known.args.me known.args.fd j y.0 stored.1.table known.requires.2 known.ranges.store-table-slots-length
+      (known.ranges.store-table-slots-items-length known.args.me) y.1.0 y.1.1, y.2) )
+
+pub syscall-read-returns-clause-store {𝓁} : syscall-read-returns-clause-store-goal {𝓁}
+syscall-read-returns-clause-store gen known = elim known.after-match-readable.branch [
+  | inl way ↦ rw (way.end-store)
+      (λ life was. stored_on known.args.store.old life (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.new) was way.listen.ensures.disk, refl)
+  | inr r ↦ elim r [
+    | inl way ↦ way.read.ensures.stored
+    | inr way ↦ rw (way.end-store, way.end-h) (λ life was. was, refl) ] ]
+
+pub syscall-read-returns-clause-step {𝓁} : syscall-read-returns-clause-step-goal {𝓁}
+syscall-read-returns-clause-step gen known fr sp le = elim known.after-match-readable.branch [
+  | inl way ↦ way.listen.ensures.step fr sp le
+  | inr r ↦ elim r [
+    | inl way ↦ way.read.ensures.step fr sp le
+    | inr way ↦ rw (way.end-h) (step_refl (gen.H-Hal.mem known.args.h.old) fr known.args.task.now.root (gen.H-Hal.lent known.args.h.old) sp le) ] ]
+
+pub syscall-read-returns-clause-disk {𝓁} : syscall-read-returns-clause-disk-goal {𝓁}
+syscall-read-returns-clause-disk gen known = elim known.after-match-readable.branch [
+  | inl way ↦ rw (way.listen.ensures.disk) refl
+  | inr r ↦ elim r [
+    | inl way ↦
+        let y = readable_file gen known way.in-Some.field-0.0 (File way.in-File.field-0) (way.in-Some.is ∙ (rw (← way.in-File.is) refl)) in
+        (way.read.ensures.reads y.0 y.1.1).0.1
+    | inr way ↦ rw (way.end-h) refl ] ]
+
+-- If the descriptor is no file, it is standard input, or the call fails.
+pub syscall-read-returns-clause-takes {𝓁} : syscall-read-returns-clause-takes-goal {𝓁}
+syscall-read-returns-clause-takes gen known none =
+  let t = known.args.store.old.table in
+  let me = known.args.me in
+  let fd = known.args.fd in
+  elim known.after-match-readable.branch [
+  | inl way ↦
+      let y = readable_file gen known way.in-Some.field-0.0 Stdin (way.in-Some.is ∙ (rw (← way.in-Stdin.is) refl)) in
+      let input : Reads t me fd Stdin = as_read {t = t} {p = me} {fd = fd} y in
+      let takes = way.listen.ensures.takes in
+      ( rw (way.value-is) (elim takes [
+          | inl no_byte ↦ inl (no_byte.0, no_byte.1, no_byte.2, elim no_byte.3 [ | inl never ↦ absurd (never tt) | inr why ↦ inr why ])
+          | inr done ↦ inr (input, done.1, done.2, done.3) ])
+      , way.end-store, way.listen.ensures.disk )
+  | inr r ↦ elim r [
+    | inl way ↦
+        let y = readable_file gen known way.in-Some.field-0.0 (File way.in-File.field-0) (way.in-Some.is ∙ (rw (← way.in-File.is) refl)) in
+        absurd (none (way.in-File.field-0, as_read {t = t} {p = me} {fd = fd} y))
+    | inr way ↦
+        ( rw (way.value-is, way.end-h) (inl (refl, refl, refl, inl (λ input. elim way.match-readable.branch [
+            | inl x ↦
+                let y = readable_file gen known x.in-Some.field-0.0 Stdout (x.in-Some.is ∙ (rw (← x.in-Stdout.is) refl)) in
+                absurd (grind only (reads_one t me fd Stdin Stdout input (as_read {t = t} {p = me} {fd = fd} y)))
+            | inr x ↦ rw (whole known.target fd known.wide_words.address_space known.ranges.fd) at (known.readable.ensures.none x.in-None-readable.is) Stdin input ])))
+        , way.end-store, rw (way.end-h) refl ) ] ]
+
+pub syscall-read-returns-clause-file {𝓁} : syscall-read-returns-clause-file-goal {𝓁}
+syscall-read-returns-clause-file gen known j e k names file may =
+  let t = known.args.store.old.table in
+  let me = known.args.me in
+  let fd = known.args.fd in
+  let mine : Reads t me fd (File k) = (j, e, names, file, may) in
+  elim known.after-match-readable.branch [
+  | inl way ↦
+      let y = readable_file gen known way.in-Some.field-0.0 Stdin (way.in-Some.is ∙ (rw (← way.in-Stdin.is) refl)) in
+      absurd (grind only (reads_one t me fd Stdin (File k) (as_read {t = t} {p = me} {fd = fd} y) mine))
+  | inr r ↦ elim r [
+    | inl way ↦
+        let y = readable_file gen known way.in-Some.field-0.0 (File way.in-File.field-0) (way.in-Some.is ∙ (rw (← way.in-File.is) refl)) in
+        let same = names_one t me fd j way.in-Some.field-0.0 e y.0 names y.1 in
+        let same_file : k ≡ way.in-File.field-0 = grind only (same.1, y.2, file) in
+        ( way.read.result
+        , way.value-is ∙ (elim way.match-read.branch [ | inl x ↦ rw (x.in-Some-read.is) x.value-is | inr x ↦ rw (x.in-None.is) x.value-is ])
+        , rw (same.0, same.1, same_file) (way.read.ensures.reads y.0 y.1.1) )
+    | inr way ↦ absurd (elim way.match-readable.branch [
+        | inl x ↦
+            let y = readable_file gen known x.in-Some.field-0.0 Stdout (x.in-Some.is ∙ (rw (← x.in-Stdout.is) refl)) in
+            grind only (reads_one t me fd (File k) Stdout mine (as_read {t = t} {p = me} {fd = fd} y))
+        | inr x ↦ rw (whole known.target fd known.wide_words.address_space known.ranges.fd) at (known.readable.ensures.none x.in-None-readable.is) (File k) mine ]) ] ]
+
+-- dispatch.
+pub syscall-dispatch-dup-result-requires {𝓁} : syscall-dispatch-dup-result-requires-goal {𝓁}
+syscall-dispatch-dup-result-requires gen known = ((known.args.family.old.life, known.requires.6.table), known.requires.5)
+
+pub syscall-dispatch-close-result-requires {𝓁} : syscall-dispatch-close-result-requires-goal {𝓁}
+syscall-dispatch-close-result-requires gen known = ((known.args.family.old.life, known.requires.6.table), known.requires.5)
+
+pub syscall-dispatch-open-requires {𝓁} : syscall-dispatch-open-requires-goal {𝓁}
+syscall-dispatch-open-requires gen known =
+  ((known.args.family.old.life, known.requires.6, known.requires.7), known.requires.5, (known.args.frames.old, known.requires.0, known.requires.1))
+
+pub syscall-dispatch-read-requires {𝓁} : syscall-dispatch-read-requires-goal {𝓁}
+syscall-dispatch-read-requires gen known =
+  ((known.args.frames.old, known.requires.0, known.requires.1), (known.args.family.old.life, known.requires.6), known.requires.5)
+
+pub syscall-dispatch-write-result-requires {𝓁} : syscall-dispatch-write-result-requires-goal {𝓁}
+syscall-dispatch-write-result-requires gen known =
+  ((known.args.frames.old, known.requires.0, known.requires.1), (known.args.family.old.life, known.requires.6.table), known.requires.5)
+
+-- The calls are taken one by one, in the order of the match.
+pub syscall-dispatch-returns-clause-store {𝓁} : syscall-dispatch-returns-clause-store-goal {𝓁}
+syscall-dispatch-returns-clause-store gen known =
+  let s = known.args.store.old in
+  let life = known.args.family.old.life in
+  let old = gen.H-Hal.dev known.args.h.old in
+  let new = gen.H-Hal.dev known.args.h.new in
+  let was = known.requires.6 in
+  let len = known.ranges.store-table-slots-length in
+  let rows = known.ranges.store-table-slots-items-length in
+  let still : new.disk ≡ old.disk → Stored s life new = stored_on s life old new was in
+  elim known.match-id.branch [
+  | inl way ↦ 
+      let t' = way.borrow-dup.new in
+      let made : Recounted s.table t' × NamedBefore s.table t' = elim way.dup-result.ensures.dups [
+        | inl y ↦ (given_recounted s.table t' known.args.me way.dup-result.result y.0 y.3
+                  , before_points s.table t' known.args.me way.dup-result.result (Some y.0) y.3.0 (λ i e. (known.element-ctx-x-2.value, rw (some_one y.0 i e) at y.1)))
+        | inr y ↦ rw (y.1) (λ i e is. (e, is, refl), before_same s.table s.table refl) ] in
+      rw (way.end-family, way.end-h, way.end-store)
+        (stored_table s _ life life old was (way.dup-result.ensures.table life was.table known.requires.7) (refl, refl, refl) len rows made.0 made.1, refl)
+  | inr r0 ↦ elim r0 [
+  | inl way ↦ rw (way.end-family) (way.«open».ensures.stored.0 life was known.requires.7, way.«open».ensures.stored.1)
+  | inr r1 ↦ elim r1 [
+  | inl way ↦ 
+      let t' = way.borrow-close.new in
+      let made : Recounted s.table t' × NamedBefore s.table t' = elim way.close-result.ensures.closed [
+        | inl y ↦ (closes_recounted s.table t' known.args.me known.element-ctx-x-2.value y.1.0 y.1.1 y.1.2
+                  , before_points s.table t' known.args.me known.element-ctx-x-2.value None y.1.2.1 (λ i e. absurd (grind (e))))
+        | inr y ↦ rw (y.1) (λ i e is. (e, is, refl), before_same s.table s.table refl) ] in
+      rw (way.end-family, way.end-h, way.end-store)
+        (stored_table s _ life life old was (way.close-result.ensures.table life was.table) (refl, refl, refl) len rows made.0 made.1, refl)
+  | inr r2 ↦ elim r2 [
+  | inl way ↦ rw (way.end-family) (way.read.ensures.store.0 life was, way.read.ensures.store.1)
+  | inr r3 ↦ elim r3 [
+  | inl way ↦ rw (way.end-family, way.end-store) (still way.write-result.ensures.disk, refl)
+  | inr r4 ↦ elim r4 [
+  | inl way ↦ rw (way.end-family, way.end-store) (still (rw (way.get_time-result.ensures.dev) refl), refl)
+  | inr r5 ↦ elim r5 [
+  | inl way ↦ rw (way.end-family, way.end-store) (still (rw (way.mmap.ensures.dev) refl), refl)
+  | inr r6 ↦ elim r6 [
+  | inl way ↦ rw (way.end-family, way.end-store) (still (rw (way.munmap.ensures.dev) refl), refl)
+  | inr r7 ↦ elim r7 [
+  | inl way ↦ rw (way.end-family, way.end-store) (still (rw (way.sbrk-result.ensures.dev) refl), refl)
+  | inr r8 ↦ elim r8 [
+  | inl way ↦ 
+      let now = still (rw (way.waitpid-result.ensures.dev) refl) in
+      rw (way.end-store)
+        ( record { table = tabled_reclaimed s.table known.args.family.old known.args.family.new was.table way.waitpid-result.ensures.family
+                 ; ready = now.ready; held = now.held }
+        , refl )
+  | inr r9 ↦ elim r9 [
+  | inl way ↦ rw (way.end-family, way.end-store, way.end-h) (was, refl)
+  | inr r10 ↦ elim r10 [
+  | inl way ↦ rw (way.end-family, way.end-store, way.end-h) (was, refl)
+  | inr r11 ↦ elim r11 [
+  | inl way ↦ rw (way.end-family, way.end-store) (still (rw (way.sleep.ensures.still.2) refl), refl)
+  | inr way ↦ rw (way.end-family, way.end-store, way.end-h) (was, refl) ] ] ] ] ] ] ] ] ] ] ] ] ]
+
+pub syscall-dispatch-returns-clause-disk {𝓁} : syscall-dispatch-returns-clause-disk-goal {𝓁}
+syscall-dispatch-returns-clause-disk gen known = elim known.match-id.branch [
+  | inl way ↦ rw (way.end-h) refl
+  | inr r0 ↦ elim r0 [
+  | inl way ↦ way.«open».ensures.same.2.1
+  | inr r1 ↦ elim r1 [
+  | inl way ↦ rw (way.end-h) refl
+  | inr r2 ↦ elim r2 [
+  | inl way ↦ way.read.ensures.disk
+  | inr r3 ↦ elim r3 [
+  | inl way ↦ rw (way.write-result.ensures.disk) refl
+  | inr r4 ↦ elim r4 [
+  | inl way ↦ rw (way.get_time-result.ensures.dev) refl
+  | inr r5 ↦ elim r5 [
+  | inl way ↦ rw (way.mmap.ensures.dev) refl
+  | inr r6 ↦ elim r6 [
+  | inl way ↦ rw (way.munmap.ensures.dev) refl
+  | inr r7 ↦ elim r7 [
+  | inl way ↦ rw (way.sbrk-result.ensures.dev) refl
+  | inr r8 ↦ elim r8 [
+  | inl way ↦ rw (way.waitpid-result.ensures.dev) refl
+  | inr r9 ↦ elim r9 [
+  | inl way ↦ rw (way.end-h) refl
+  | inr r10 ↦ elim r10 [
+  | inl way ↦ rw (way.end-h) refl
+  | inr r11 ↦ elim r11 [
+  | inl way ↦ rw (way.sleep.ensures.still.2) refl
+  | inr way ↦ rw (way.end-h) refl ] ] ] ] ] ] ] ] ] ] ] ] ]
+
+pub syscall-dispatch-returns-in-None-clause-disk {𝓁} : syscall-dispatch-returns-in-None-clause-disk-goal {𝓁}
+syscall-dispatch-returns-in-None-clause-disk gen known = known.read.ensures.disk
+
+pub syscall-dispatch-returns-in-None-clause-step {𝓁} : syscall-dispatch-returns-in-None-clause-step-goal {𝓁}
+syscall-dispatch-returns-in-None-clause-step gen known =
+  rw (known.end-frames) (known.read.ensures.step known.args.frames.old known.requires.0 known.requires.1)
+
+-- A read that waits is not of a file.
+no_file {𝓁} : (gen : _) (known : syscall-dispatch-at-returns-in-None-clause-disk {𝓁} gen) →
+    (j : ℕ) (e : files-Open) (k : ℕ) → Names known.args.store.old.table known.args.me known.element-ctx-x-2.value j e → e.object ≡ File k → e.read ≡ true → ⊥
+no_file gen known j e k names file may =
+  let y = known.read.ensures.file j e k names file may in absurd (grind only (y.1, known.in-None-read.is))
+
+pub syscall-dispatch-returns-in-None-clause-files {𝓁} : syscall-dispatch-returns-in-None-clause-files-goal {𝓁}
+syscall-dispatch-returns-in-None-clause-files gen known id a0 a1 a2 r e17 e10 e11 e12 er =
+  let ev : id ≡ 63 = grind only (e17, known.element-ctx-x.is, known.in_63.is) in
+  let e0 : known.element-ctx-x-2.value ≡ a0 = grind only (e10, known.element-ctx-x-2.is) in
+  let none : FromFile known.args.store.old.table known.args.me known.element-ctx-x-2.value → ⊥ = λ f. no_file gen known f.1.0 f.1.1 f.0 f.1.2 f.1.3 f.1.4 in
+  let takes = known.read.ensures.takes none in
+  ( λ e. absurd (omega (e, ev))
+  , ( λ e. absurd (omega (e, ev)), λ e. absurd (omega (e, ev)), λ e. absurd (omega (e, ev))
+    , λ _ j e k names file may. absurd (no_file gen known j e k (rw (e0) names) file may)
+    , λ _ _ _. rw (takes.1) refl, λ _ _. takes.2 ) )
+
+pub syscall-dispatch-returns-in-None-clause-reads {𝓁} : syscall-dispatch-returns-in-None-clause-reads-goal {𝓁}
+syscall-dispatch-returns-in-None-clause-reads gen known a0 a1 a2 e17 e10 e11 e12 =
+  let e0 : a0 ≡ known.element-ctx-x-2.value = grind only (e10, known.element-ctx-x-2.is) in
+  let e1 : a1 ≡ known.element-ctx-x-3.value = grind only (e11, known.element-ctx-x-3.is) in
+  let e2 : a2 ≡ known.element-ctx-x-4.value = grind only (e12, known.element-ctx-x-4.is) in
+  rw (e0, e1, e2, known.end-ctx)
+    ( None, λ none. rw (known.in-None-read.is) at (known.read.ensures.takes none).0
+    , λ f. absurd (no_file gen known f.1.0 f.1.1 f.0 f.1.2 f.1.3 f.1.4), (refl, refl, omega) )
+
+pub syscall-dispatch-returns-clause-reads {𝓁} : syscall-dispatch-returns-clause-reads-goal {𝓁}
+syscall-dispatch-returns-clause-reads gen known a0 a1 a2 e17 e10 e11 e12 =
+  let ev : known.element-ctx-x.value ≡ 63 = grind only (e17, known.element-ctx-x.is) in
+  let e0 : a0 ≡ known.element-ctx-x-2.value = grind only (e10, known.element-ctx-x-2.is) in
+  let e1 : a1 ≡ known.element-ctx-x-3.value = grind only (e11, known.element-ctx-x-3.is) in
+  let e2 : a2 ≡ known.element-ctx-x-4.value = grind only (e12, known.element-ctx-x-4.is) in
+  elim known.match-id.branch [
+  | inl way ↦ absurd (omega (ev, way.in_24.is))
+  | inr r0 ↦ elim r0 [
+  | inl way ↦ absurd (omega (ev, way.in_56.is))
+  | inr r1 ↦ elim r1 [
+  | inl way ↦ absurd (omega (ev, way.in_57.is))
+  | inr r2 ↦ elim r2 [
+  | inl way ↦ 
+      rw (e0, e1, e2, known.end-ctx, way.result-is)
+        ( Some way.in-Some-read.field-0, λ none. rw (way.in-Some-read.is) at (way.read.ensures.takes none).0
+        , λ _ e. absurd (grind (e)), (refl, refl, refl) )
+  | inr r3 ↦ elim r3 [
+  | inl way ↦ absurd (omega (ev, way.in_64.is))
+  | inr r4 ↦ elim r4 [
+  | inl way ↦ absurd (omega (ev, way.in_169.is))
+  | inr r5 ↦ elim r5 [
+  | inl way ↦ absurd (omega (ev, way.in_222.is))
+  | inr r6 ↦ elim r6 [
+  | inl way ↦ absurd (omega (ev, way.in_215.is))
+  | inr r7 ↦ elim r7 [
+  | inl way ↦ absurd (omega (ev, way.in_214.is))
+  | inr r8 ↦ elim r8 [
+  | inl way ↦ absurd (omega (ev, way.in_260.is))
+  | inr r9 ↦ elim r9 [
+  | inl way ↦ absurd (omega (ev, way.in_172.is))
+  | inr r10 ↦ elim r10 [
+  | inl way ↦ absurd (omega (ev, way.in_140.is))
+  | inr r11 ↦ elim r11 [
+  | inl way ↦ absurd (omega (ev, way.in_101.is))
+  | inr way ↦ absurd (grind (ev, way.in_default.is)) ] ] ] ] ] ] ] ] ] ] ] ] ]
+
+pub syscall-dispatch-returns-clause-dev {𝓁} : syscall-dispatch-returns-clause-dev-goal {𝓁}
+syscall-dispatch-returns-clause-dev gen known id a0 a1 a2 e17 e10 e11 e12 =
+  let ev : id ≡ known.element-ctx-x.value = grind only (e17, known.element-ctx-x.is) in
+  let e0 : a0 ≡ known.element-ctx-x-2.value = grind only (e10, known.element-ctx-x-2.is) in
+  let e1 : a1 ≡ known.element-ctx-x-3.value = grind only (e11, known.element-ctx-x-3.is) in
+  let e2 : a2 ≡ known.element-ctx-x-4.value = grind only (e12, known.element-ctx-x-4.is) in
+  elim known.match-id.branch [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_24.is)), λ _ _. rw (way.end-h) refl)
+  | inr r0 ↦ elim r0 [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_56.is)), λ _ _. way.«open».ensures.same.2.0)
+  | inr r1 ↦ elim r1 [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_57.is)), λ _ _. rw (way.end-h) refl)
+  | inr r2 ↦ elim r2 [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_63.is)), λ _ ne. absurd (ne (ev ∙ way.in_63.is)))
+  | inr r3 ↦ elim r3 [
+  | inl way ↦ 
+      let w = way.write-result.ensures in
+      ( λ _ output.
+          let y = w.prints (rw (e0) at output) in
+          (y.0, rw (e1, e2) y.1, rw (known.end-ctx, way.result-is, e2) (at_set_same known.args.ctx.old.x 10 way.write-result.result (grind only (known.ranges.ctx-x-length)) ∙ (rw (y.2) refl)))
+      , λ no_output _. elim no_output [ | inl ne ↦ absurd (ne (ev ∙ way.in_64.is)) | inr ne ↦ rw ((w.none (λ o. ne (rw (e0) o))).0) refl ] )
+  | inr r4 ↦ elim r4 [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_169.is)), λ _ _. rw (way.get_time-result.ensures.dev) refl)
+  | inr r5 ↦ elim r5 [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_222.is)), λ _ _. rw (way.mmap.ensures.dev) refl)
+  | inr r6 ↦ elim r6 [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_215.is)), λ _ _. rw (way.munmap.ensures.dev) refl)
+  | inr r7 ↦ elim r7 [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_214.is)), λ _ _. rw (way.sbrk-result.ensures.dev) refl)
+  | inr r8 ↦ elim r8 [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_260.is)), λ _ _. rw (way.waitpid-result.ensures.dev) refl)
+  | inr r9 ↦ elim r9 [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_172.is)), λ _ _. rw (way.end-h) refl)
+  | inr r10 ↦ elim r10 [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_140.is)), λ _ _. rw (way.end-h) refl)
+  | inr r11 ↦ elim r11 [
+  | inl way ↦ (λ e. absurd (omega (e, ev, way.in_101.is)), λ _ _. rw (way.sleep.ensures.still.2) refl)
+  | inr way ↦ (λ e. absurd (grind (e, ev, way.in_default.is)), λ _ _. rw (way.end-h) refl) ] ] ] ] ] ] ] ] ] ] ] ] ]
+
+pub syscall-dispatch-returns-clause-files {𝓁} : syscall-dispatch-returns-clause-files-goal {𝓁}
+syscall-dispatch-returns-clause-files gen known id a0 a1 a2 r e17 e10 e11 e12 er =
+  let ev : id ≡ known.element-ctx-x.value = grind only (e17, known.element-ctx-x.is) in
+  let e0 : a0 ≡ known.element-ctx-x-2.value = grind only (e10, known.element-ctx-x-2.is) in
+  let e1 : a1 ≡ known.element-ctx-x-3.value = grind only (e11, known.element-ctx-x-3.is) in
+  let e2 : a2 ≡ known.element-ctx-x-4.value = grind only (e12, known.element-ctx-x-4.is) in
+  let ex : r ≡ known.match-id.result =
+    grind only (rw (known.end-ctx) at er, at_set_same known.args.ctx.old.x 10 known.match-id.result (grind only (known.ranges.ctx-x-length))) in
+  let s = known.args.store.old in
+  let t = s.table in
+  let old = gen.H-Hal.dev known.args.h.old in
+  let new = gen.H-Hal.dev known.args.h.new in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let mn = gen.H-Hal.mem known.args.h.new in
+  let root = known.args.task.old.root in
+  -- What has nothing to do with files.
+  let other : (n : ℕ) → id ≡ n → n ≢ 24 → n ≢ 57 → n ≢ 56 → n ≢ 63 → n ≢ 93 → known.args.store.new ≡ s → new.disk ≡ old.disk →
+      (id ≡ 93 → known.args.store.new ≡ s) × Filing s.volume mo mn root t known.args.store.new.table old new known.args.me id a0 a1 a2 r =
+    λ n is a b c d x same disk.
+      ( λ e. same
+      , filing_other s.volume mo mn root t known.args.store.new.table old new known.args.me id a0 a1 a2 r (λ e. a (sym is ∙ e)) (λ e. b (sym is ∙ e)) (λ e. c (sym is ∙ e))
+          (λ e. d (sym is ∙ e)) (rw (same) refl) disk ) in
+  elim known.match-id.branch [
+  | inl way ↦ 
+      let is : id ≡ 24 = ev ∙ way.in_24.is in
+      ( λ e. absurd (omega (e, is))
+      , ( λ _. rw (ex, way.result-is, e0, way.end-store) way.dup-result.ensures.dups, λ e. absurd (omega (e, is)), λ e. absurd (omega (e, is)), λ e. absurd (omega (e, is))
+        , λ off. absurd (off (inl is)), λ _ _. rw (way.end-h) refl ) )
+  | inr r0 ↦ elim r0 [
+  | inl way ↦ 
+      let is : id ≡ 56 = ev ∙ way.in_56.is in
+      ( λ e. absurd (omega (e, is))
+      , ( λ e. absurd (omega (e, is)), λ e. absurd (omega (e, is))
+        , λ _.
+            ( way.«open».result
+            , ex ∙ (way.result-is ∙ (elim way.match-open.branch [
+                | inl x ↦ rw (x.in-Some.is) (x.result-is ∙ x.result.is)
+                | inr x ↦ rw (x.in-None.is) x.result-is ]))
+            , rw (e1, e2) way.«open».ensures.opens, way.«open».ensures.same.2 )
+        , λ e. absurd (omega (e, is)), λ off. absurd (off (inr (inl is))), λ ne. absurd (ne is) ) )
+  | inr r1 ↦ elim r1 [
+  | inl way ↦ 
+      let is : id ≡ 57 = ev ∙ way.in_57.is in
+      ( λ e. absurd (omega (e, is))
+      , ( λ e. absurd (omega (e, is)), λ _. rw (ex, way.result-is, e0, way.end-store) way.close-result.ensures.closed, λ e. absurd (omega (e, is)), λ e. absurd (omega (e, is))
+        , λ off. absurd (off (inr (inr is))), λ _ _. rw (way.end-h) refl ) )
+  | inr r2 ↦ elim r2 [
+  | inl way ↦ 
+      let is : id ≡ 63 = ev ∙ way.in_63.is in
+      ( λ e. absurd (omega (e, is))
+      , ( λ e. absurd (omega (e, is)), λ e. absurd (omega (e, is)), λ e. absurd (omega (e, is))
+        , λ _ j e k names file may.
+            let y = way.read.ensures.file j e k (rw (e0) at names) file may in
+            (y.0, ex ∙ (way.result-is ∙ grind only (y.1, way.in-Some-read.is)), rw (e1, e2) y.2)
+        , λ _ _ none. rw ((way.read.ensures.takes (λ f. none is (rw (e0) f))).1) refl
+        , λ _ none. (way.read.ensures.takes (λ f. none is (rw (e0) f))).2 ) )
+  | inr r3 ↦ elim r3 [
+  | inl way ↦ other 64 (ev ∙ way.in_64.is) omega omega omega omega omega way.end-store (way.write-result.ensures.disk)
+  | inr r4 ↦ elim r4 [
+  | inl way ↦ other 169 (ev ∙ way.in_169.is) omega omega omega omega omega way.end-store (rw (way.get_time-result.ensures.dev) refl)
+  | inr r5 ↦ elim r5 [
+  | inl way ↦ other 222 (ev ∙ way.in_222.is) omega omega omega omega omega way.end-store (rw (way.mmap.ensures.dev) refl)
+  | inr r6 ↦ elim r6 [
+  | inl way ↦ other 215 (ev ∙ way.in_215.is) omega omega omega omega omega way.end-store (rw (way.munmap.ensures.dev) refl)
+  | inr r7 ↦ elim r7 [
+  | inl way ↦ other 214 (ev ∙ way.in_214.is) omega omega omega omega omega way.end-store (rw (way.sbrk-result.ensures.dev) refl)
+  | inr r8 ↦ elim r8 [
+  | inl way ↦ other 260 (ev ∙ way.in_260.is) omega omega omega omega omega way.end-store (rw (way.waitpid-result.ensures.dev) refl)
+  | inr r9 ↦ elim r9 [
+  | inl way ↦ other 172 (ev ∙ way.in_172.is) omega omega omega omega omega way.end-store (rw (way.end-h) refl)
+  | inr r10 ↦ elim r10 [
+  | inl way ↦ other 140 (ev ∙ way.in_140.is) omega omega omega omega omega way.end-store (rw (way.end-h) refl)
+  | inr r11 ↦ elim r11 [
+  | inl way ↦ other 101 (ev ∙ way.in_101.is) omega omega omega omega omega way.end-store (rw (way.sleep.ensures.still.2) refl)
+  | inr way ↦ other known.element-ctx-x.value ev (grind (way.in_default.is)) (grind (way.in_default.is)) (grind (way.in_default.is)) (grind (way.in_default.is)) (grind (way.in_default.is)) way.end-store
+      (rw (way.end-h) refl) ] ] ] ] ] ] ] ] ] ] ] ] ]
+
+-- boot, trap and reap.
+pub blocks-start-returns-clause-driven {𝓁} : blocks-start-returns-clause-driven-goal {𝓁}
+blocks-start-returns-clause-driven gen known =
+  let live = known.assert!start.ensures.live known.assert!if-start.is in
+  rw (known.disk_capacity.ensures.value.3) (live.1, resting_idle, live.0)
+
+-- What `mount` found is what the kernel keeps: the file system left the disk as it was, and its two borrows end where the call does.
+pub store-start-returns-clause-mounted {𝓁} : store-start-returns-clause-mounted-goal {𝓁}
+unfolding Stated
+store-start-returns-clause-mounted gen known =
+  let y = known.mount.ensures in
+  let image = y.some known.in-Some.field-0 known.in-Some.is in
+  let eh : known.args.h.new ≡ known.borrow-mount.new.h.old = ap (λ z. z.platform) (sym y.kept.1) ∙ known.end-d.0 in
+  let ev : known.borrow-driver.new ≡ known.borrow-mount.new.v.old = ap (λ z. z.driver) (sym y.kept.1) ∙ known.end-d.1.0 in
+  rw (known.end-s, eh, ev)
+    ( ( y.kept.0, y.kept.4, rw (y.kept.3) image.1, rw (y.kept.2) (omega (image.0.7, image.0.8)), rw (y.kept.3, y.kept.2) image.0 )
+    , refl )
+
+pub kernel-boot-returns-clause-store {𝓁} : kernel-boot-returns-clause-store-goal {𝓁}
+kernel-boot-returns-clause-store gen known =
+  let life = known.args.k.old.family.life in
+  let lo = known.load_task.ensures.sched in
+  let ready = known.load-length.ensures.mounted in
+  let s1 = known.borrow-load.new in
+  let io = gen.H-Hal.dev known.borrow-load-2.new in
+  let new = gen.H-Hal.dev known.args.h.new in
+  let table : s1.table ≡ known.args.k.old.store.table = ready.1 ∙ known.start-sectors.ensures.mounted.1 in
+  let first = stored_first s1 life io (rw (table) known.requires.8) (rw (table) known.requires.9) ready.0 in
+  let made = rw (lo.5) at known.standard.ensures in
+  let t' = made.table life (rw (table) known.requires.8) (λ e. absurd (grind only (e, known.requires.4 0 Alive))) known.ranges.k-family-life-length in
+  let next = stored_table s1 (record s1 { table = known.borrow-standard.new }) life (set life 0 Alive) io first t' (refl, refl, refl) (rw (table) known.ranges.k-store-table-slots-length)
+    (rw (table) known.ranges.k-store-table-slots-items-length) made.standard.1 (before_standard s1.table known.borrow-standard.new 0 made.standard) in
+  let lives : known.borrow-plant.new.life ≡ set life 0 Alive = rw (lo.2) at known.plant.ensures.value.1.0 in
+  rw (known.end-k, lives, lo.5)
+    (stored_on (record s1 { table = known.borrow-standard.new }) (set life 0 Alive) io new next (rw (known.arm_timer.ensures.dev, known.load_task.ensures.dev) refl))
+
+pub kernel-trap-vacate-requires {𝓁} : kernel-trap-vacate-requires-goal {𝓁}
+kernel-trap-vacate-requires gen known =
+  let old = known.requires.8.table in
+  ( ( known.match-cause.k-family.life
+    , elim known.match-cause.branch [
+      | inl way ↦ rw (way.k-store-is, way.k-family-is) way.dispatch-outcome.ensures.store.0.table
+      | inr r1 ↦ elim r1 [
+      | inl way ↦ rw (way.k-store-is, way.k-family-is) old
+      | inr r2 ↦ elim r2 [
+      | inl way ↦ rw (way.k-store-is, way.k-family-is) old
+      | inr r3 ↦ elim r3 [
+      | inl way ↦ rw (way.k-store-is, way.k-family-is) old
+      | inr way ↦ rw (way.k-store-is, way.k-family-is) old ] ] ] ] )
+  , known.requires.0.0 )
+
+pub kernel-trap-returns-clause-store {𝓁} : kernel-trap-returns-clause-store-goal {𝓁}
+kernel-trap-returns-clause-store gen known =
+  let k = known.args.k.old in
+  let c = k.sched.current in
+  let old = known.requires.8 in
+  let io = gen.H-Hal.dev known.args.h.new in
+  let f1 = known.match-cause.k-family in
+  let s1 = known.match-cause.k-store in
+  let same : io.disk ≡ (gen.H-Hal.dev known.args.h.old).disk → Stored k.store k.family.life io × (k.store.volume ≡ k.store.volume) =
+    λ e. (stored_on k.store k.family.life (gen.H-Hal.dev known.args.h.old) io old e, refl) in
+  let mid : Stored s1 f1.life io × (s1.volume ≡ k.store.volume) = elim known.match-cause.branch [
+    | inl way ↦ rw (way.k-store-is, way.k-family-is) way.dispatch-outcome.ensures.store
+    | inr r1 ↦ elim r1 [
+    | inl way ↦ rw (way.k-store-is, way.k-family-is) (same (rw (way.arm_timer-now.ensures.dev) refl))
+    | inr r2 ↦ elim r2 [
+    | inl way ↦ rw (way.k-store-is, way.k-family-is) (same (rw (way.send.ensures.dev.2) refl))
+    | inr r3 ↦ elim r3 [
+    | inl way ↦ rw (way.k-store-is, way.k-family-is) (same (rw (way.send-in-IllegalInstruction.ensures.dev.2) refl))
+    | inr way ↦ rw (way.k-store-is, way.k-family-is) (same (rw (way.send-in-Other.ensures.dev.2) refl)) ] ] ] ] in
+  rw (known.end-k) (elim known.after-match-outcome.branch [
+  | inl way ↦
+      let t2 = way.borrow-vacate.new in
+      let gone = way.vacate.ensures.vacated in
+      let left = way.leave.ensures.left in
+      let table = tabled_gone t2 f1.life way.borrow-leave.new.life c (way.vacate.ensures.table f1.life mid.0.table) (vacated_none s1.table t2 c gone)
+        (λ p ne. rw (left.0) (at_set_other f1.life c p Zombie ne)) in
+      rw (way.k-store-table-is, way.k-family-is)
+        ( stored_table s1 (record s1 { table = t2 }) f1.life way.borrow-leave.new.life io mid.0 table (refl, refl, refl) known.ranges-match-cause.k-store-table-slots-length
+            known.ranges-match-cause.k-store-table-slots-items-length gone.1 (before_vacated s1.table t2 c gone)
+        , mid.1 )
+  | inr way ↦ rw (way.k-store-table-is, way.k-family-is) mid ])
+
+pub kernel-trap-returns-clause-files {𝓁} : kernel-trap-returns-clause-files-goal {𝓁}
+kernel-trap-returns-clause-files gen known =
+  let k = known.args.k.old in
+  let new = known.args.k.new.store.table in
+  let c = k.sched.current in
+  let s1 = known.match-cause.k-store in
+  let leaves : known.match-cause.outcome ≡ Exit → s1 ≡ k.store → Vacated k.store.table new c = λ e same.
+    rw (known.end-k) (elim known.after-match-outcome.branch [
+    | inl way ↦ rw (way.k-store-table-is, ← same) way.vacate.ensures.vacated
+    | inr way ↦ absurd (elim way.in_default.is [
+        | inl x ↦ grind (e, x.is)
+        | inr y ↦ elim y [ | inl z ↦ grind (e, z.is) | inr w ↦ elim w [ | inl z ↦ grind (e, z.is) | inr z ↦ grind (e, z.is) ] ] ]) ]) in
+  let stays : known.match-cause.outcome ≢ Exit → new ≡ s1.table = λ ne.
+    rw (known.end-k) (elim known.after-match-outcome.branch [
+    | inl way ↦ absurd (ne way.in-Exit.is)
+    | inr way ↦ way.k-store-table-is ]) in
+  elim known.match-cause.branch [
+  | inl way ↦
+      let de = way.dispatch-outcome.ensures in
+      ( λ e. absurd (grind (e, way.in-UserEcall.is)), λ _ ne. absurd (ne way.in-UserEcall.is)
+      , λ ue t tc id a0 a1 a2 r e17 e10 e11 e12 er.
+          let tt : way.element-k-tasks.value ≡ t = grind only (way.element-k-tasks.is, tc) in
+          let did = de.files id a0 a1 a2 r e17 e10 e11 e12 er in
+          elim (same_or_not id 93) [
+          | inl exit ↦
+              let p = has_some k.family.pid c (grind (known.requires.0.0, known.ranges.k-family-pid-length)) in
+              let out = (de.answer id a0 a1 a2 p.0 e17 e10 e11 e12 p.1).0 exit in
+              ( λ _. leaves (way.outcome-is ∙ out) (way.k-store-is ∙ did.0 exit)
+              , ( λ e. absurd (omega (e, exit)), λ e. absurd (omega (e, exit)), λ e. absurd (omega (e, exit)), λ e. absurd (omega (e, exit))
+                , λ _ ne. absurd (ne exit), did.1.5 ) )
+          | inr on ↦
+              ( λ exit. absurd (on exit)
+              , rw (stays (exits_only gen known id ue e17 on), way.k-store-is, ← tt) did.1 ) ] )
+  | inr r1 ↦ elim r1 [
+  | inl way ↦
+      ( λ _. rw (known.end-k) (elim known.after-match-outcome.branch [
+          | inl x ↦ absurd (grind (x.in-Exit.is, way.outcome-is))
+          | inr x ↦ rw (x.k-store-table-is, way.k-store-is) refl ])
+      , λ ne. absurd (ne way.in-Timer.is), λ ue. absurd (grind (ue, way.in-Timer.is)) )
+  | inr r2 ↦ elim r2 [
+  | inl way ↦ (λ e. absurd (grind (e, way.in-PageFault.is)), λ _ _. leaves way.outcome-is way.k-store-is, λ ue. absurd (grind (ue, way.in-PageFault.is)))
+  | inr r3 ↦ elim r3 [
+  | inl way ↦ (λ e. absurd (grind (e, way.in-IllegalInstruction.is)), λ _ _. leaves way.outcome-is way.k-store-is, λ ue. absurd (grind (ue, way.in-IllegalInstruction.is)))
+  | inr way ↦ (λ e. absurd (grind (e, way.in-Other.is)), λ _ _. leaves way.outcome-is way.k-store-is, λ ue. absurd (grind (ue, way.in-Other.is))) ] ] ] ]
+
+pub kernel-fork-returns-clause-store {𝓁} : kernel-fork-returns-clause-store-goal {𝓁}
+kernel-fork-returns-clause-store gen known =
+  let k = known.args.k.old in
+  let old = known.requires.3 in
+  let new = known.add-2.ensures.added.0 in
+  let io = gen.H-Hal.dev known.args.h.old in
+  let i = known.in-Some.field-0 in
+  let long = known.ranges.k-family-life-length in
+  let table = known.copy.ensures.table k.family.life old.table (λ e. absurd (grind only (e, new.0))) long in
+  let s2 : store-Store = record k.store { table = known.borrow-copy.new } in
+  rw (known.end-k, new.1, known.write_u64.ensures.value.2, known.fork-root.ensures.dev)
+    ( stored_table k.store s2 k.family.life (set k.family.life i Alive) io old table (refl, refl, refl) known.ranges.k-store-table-slots-length
+        known.ranges.k-store-table-slots-items-length known.copy.ensures.copied.3 (before_copied k.store.table known.borrow-copy.new k.sched.current i known.copy.ensures.copied)
+    , refl )
+
+pub kernel-spawn-standard-requires {𝓁} : kernel-spawn-standard-requires-goal {𝓁}
+kernel-spawn-standard-requires gen known =
+  let f = known.args.k.old.family in
+  let i = known.in-Some.field-0 in
+  let free = (known.room-i.ensures.some i known.in-Some.is).0 in
+  ( ( f.life, rw (known.load_task.ensures.sched.5, known.named-length.ensures.mounted.1) known.requires.3.table, λ e. absurd (grind only (e, free)), known.ranges.k-family-life-length )
+  , rw (known.ranges.k-family-life-length) at (at_bound f.life i free) )
+
+pub kernel-spawn-returns-clause-store {𝓁} : kernel-spawn-returns-clause-store-goal {𝓁}
+kernel-spawn-returns-clause-store gen known =
+  let k = known.args.k.old in
+  let lo = known.load_task.ensures.sched in
+  let i = known.in-Some.field-0 in
+  let new = rw (lo.2) at known.add-2.ensures.added.0 in
+  let named = known.named-length.ensures in
+  let s1 = known.borrow-named.new in
+  let io = gen.H-Hal.dev known.borrow-named-2.new in
+  let first = stored_read k.store s1 k.family.life (gen.H-Hal.dev known.args.h.old) io known.requires.3 named.mounted.0 (named.mounted.1, named.mounted.2) named.value.2.1 in
+  let made = rw (lo.5) at known.standard.ensures in
+  let table = made.table k.family.life first.table (λ e. absurd (grind only (e, new.0))) known.ranges.k-family-life-length in
+  rw (known.end-k, new.1, lo.5, known.load_task.ensures.dev, known.read_u64-sstatus.ensures.value.3)
+    ( stored_table s1 (record s1 { table = known.borrow-standard.new }) k.family.life (set k.family.life i Alive) io first table (refl, refl, refl)
+        (rw (named.mounted.1) known.ranges.k-store-table-slots-length) (rw (named.mounted.1) known.ranges.k-store-table-slots-items-length) made.standard.1
+        (before_standard s1.table known.borrow-standard.new i made.standard)
+    , named.mounted.2 )

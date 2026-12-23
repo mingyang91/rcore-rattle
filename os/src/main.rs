@@ -21,7 +21,6 @@ use platform::Platform;
 global_asm!(include_str!("entry.S"));
 // The trampoline, which tools/trampoline-asm prints from the tables in kernel/src/trampoline.rt.
 global_asm!(include_str!(env!("RCORE_TRAMPOLINE")));
-global_asm!(include_str!(env!("RCORE_LINK_APP")));
 
 /// The kernel object and the platform: one instance each, reached only from rust_main and
 /// trap_handler, which never run at the same time: traps do not nest (TRUST.md A1, A2) and only the

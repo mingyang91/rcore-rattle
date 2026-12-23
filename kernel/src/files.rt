@@ -1,21 +1,21 @@
 //! What the descriptors of the processes stand for. A descriptor is a number below 16 that names an open object, and an open
-//! object is an entry of one table: standard input or standard output. Descriptors that came from one another by dup or fork
-//! share the entry. An entry counts the descriptors that name it, and is free when none does (`specs.files.Tabled`).
-
-use crate::disk::Driver;
+//! object is an entry of one table: standard input, standard output, or a file with the place where the next read starts.
+//! Descriptors that came from one another by dup or fork share the entry, so they share that place. An entry counts the descriptors that name it, and is free when none does (`specs.files.Tabled`).
 
 ghost { from native.List use get_elem?, set };
 ghost { from Rattle.kernel.types use files-Open as Entry };
-ghost { from Rattle.kernel.specs.Files use At, Closes, Copied, Free, Fresh, Given, Least, Reads, Standard, Tabled, Vacant, Vacated, Writes };
+ghost { from Rattle.kernel.specs.Files use At, Closes, Copied, Free, Fresh, Given, Least, Names, Reads, Standard, Tabled, Vacant, Vacated, Writes };
 
 const DESCRIPTORS: usize = 16;
 const OPENS: usize = 128;
 
-/// Files, pipes, the keyboard and the screen will be cases of this.
+/// Pipes, the keyboard and the screen will be cases of this.
 #[derive(Clone, Copy)]
 pub enum Object {
     Stdin,
     Stdout,
+    /// The file with this inode.
+    File(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -23,6 +23,8 @@ pub struct Open {
     pub object: Object,
     /// How many descriptors name this entry. Entries 0 and 1, standard input and output, count one more, and stay.
     pub refs: u32,
+    /// Where the next read of a file starts.
+    pub offset: u32,
     pub read: bool,
     pub write: bool,
 }
@@ -32,13 +34,6 @@ pub struct Table {
     /// The descriptors of each process.
     pub slots: [[Option<usize>; 16]; 64],
     pub opens: [Open; 128],
-}
-
-/// All that the kernel keeps for files: one field of `Kernel`.
-#[derive(Drop)]
-pub struct Store {
-    pub table: Table,
-    pub driver: Driver,
 }
 
 /// What `close` leaves of an open object.
@@ -56,14 +51,14 @@ pub enum Closed {
 const STDIN: usize = 0;
 const STDOUT: usize = 1;
 
-const FREE: Open = Open { object: Object::Stdin, refs: 0, read: false, write: false };
+const FREE: Open = Open { object: Object::Stdin, refs: 0, offset: 0, read: false, write: false };
 
 impl Table {
     /// Nobody has a descriptor.
     pub const EMPTY: Table = {
         let mut opens = [FREE; 128];
-        opens[STDIN] = Open { object: Object::Stdin, refs: 1, read: true, write: false };
-        opens[STDOUT] = Open { object: Object::Stdout, refs: 1, read: false, write: true };
+        opens[STDIN] = Open { object: Object::Stdin, refs: 1, offset: 0, read: true, write: false };
+        opens[STDOUT] = Open { object: Object::Stdout, refs: 1, offset: 0, read: false, write: true };
         Table { slots: [[None; 16]; 64], opens }
     };
 }
@@ -78,15 +73,16 @@ pub fn named(t: &Table, p: usize, fd: usize) -> Option<usize>
     if fd < DESCRIPTORS { t.slots[p][fd] } else { None }
 }
 
-/// What process `p` may read through descriptor `fd`.
+/// What process `p` may read through descriptor `fd`: the number of the open object, and what it is.
 #[total]
-pub fn readable(t: &Table, p: usize, fd: usize) -> Option<Object>
+pub fn readable(t: &Table, p: usize, fd: usize) -> Option<(usize, Object)>
     requires { ((life : List types.process-Life) × Tabled t.now life) × p < 64 }
-    ensures some { (x : types.files-Object) → result ≡ Some x → Reads t.now p fd x }
+    ensures some { (j : ℕ) (x : types.files-Object) → result ≡ Some (j, x) → (e : Entry) × Names t.now p fd j e × e.object ≡ x × e.read ≡ true }
     ensures none { result ≡ None → (x : types.files-Object) → Reads t.now p fd x → ⊥ }
 {
-    let entry = t.opens[named(t, p, fd)?];
-    if entry.read { Some(entry.object) } else { None }
+    let j = named(t, p, fd)?;
+    let entry = t.opens[j];
+    if entry.read { Some((j, entry.object)) } else { None }
 }
 
 /// What process `p` may write through descriptor `fd`.
@@ -148,7 +144,7 @@ pub fn open(t: &mut Table, p: usize, object: Object, read: bool, write: bool) ->
     ensures table { (life : List types.process-Life) → Tabled t.old life → get_elem? life p ≡ Some types.Alive → Tabled t.new life }
     ensures some {
         (fd : ℕ) → result ≡ Some fd → Least t.old p fd
-            × ((j : ℕ) × Fresh t.old t.new p fd j (record { object = object; refs = 1; read = read; write = write }))
+            × ((j : ℕ) × Fresh t.old t.new p fd j (record { object = object; refs = 1; offset = 0; read = read; write = write }))
     }
     ensures none {
         result ≡ None → t.new ≡ t.old
@@ -160,7 +156,7 @@ pub fn open(t: &mut Table, p: usize, object: Object, read: bool, write: bool) ->
     while j < OPENS {
         if t.opens[j].refs == 0 {
             t.slots[p][fd] = Some(j);
-            t.opens[j] = Open { object, refs: 1, read, write };
+            t.opens[j] = Open { object, refs: 1, offset: 0, read, write };
             return Some(fd);
         }
         j += 1;

@@ -1,0 +1,252 @@
+//! What the kernel keeps for files, and what its calls do with the files on the disk. The fs crate reads the disk through
+//! `blocks::Device`, which borrows the driver and the platform for one call. Nothing here writes to the disk.
+
+#![dialect(Rust)]
+
+use crate::blocks::{self, Device};
+use crate::disk::Driver;
+use crate::files::{self, Object, Table};
+use crate::hal::Hal;
+use crate::page_table::PERM_W;
+use crate::space;
+use fs::cache::Cache;
+use fs::check;
+use fs::device::Got;
+use fs::store;
+use fs::volume::Volume;
+
+ghost { from native.List use get_elem?, take };
+ghost { from Rattle.fs.types use Here, Refused };
+ghost { from Rattle.fs.specs.Store use Absent, Finds, Live, Reports, byte as byte_of, size };
+ghost { from Rattle.kernel.types use files-Open as Entry, frame-Frames as Allocator };
+ghost { from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal, on };
+ghost { from Rattle.kernel.specs.Perform use FileAt };
+ghost { from Rattle.kernel.specs.Space use Lent, Space, Step, UserChecked };
+ghost { from Rattle.kernel.specs.Store use Mounted, Opens, Placed, ReadsFile, Stored, Unmounted };
+
+/// The longest program: exec reads it whole before it lets go of the old one.
+pub const PROGRAM: usize = 1 << 17;
+const BLOCK: usize = 512;
+
+/// One field of `Kernel`.
+#[derive(Drop)]
+pub struct Store {
+    pub table: Table,
+    pub volume: Volume,
+    pub cache: Cache,
+    pub driver: Driver,
+    /// The program that exec, spawn or boot reads. While the image is checked, the marks of its blocks are here.
+    pub program: [u8; 131072],
+}
+
+/// Named here, so that proofs/Rounds.antt can speak of its value.
+const NO_BLOCKS: Cache = Cache::EMPTY;
+
+impl Store {
+    /// Before the disk is started.
+    pub const EMPTY: Store =
+        Store { table: Table::EMPTY, volume: Volume::NONE, cache: NO_BLOCKS, driver: Driver::RESTING, program: [0; 131072] };
+}
+
+/// Starts the disk and checks the image on it, and returns how many sectors the disk has. The kernel stops if there is no
+/// disk that it can use, or no image that is sound.
+pub fn start<H: Hal>(s: &mut Store, h: &mut H) -> u64
+    requires { specs.virtio.Untried (H-Hal.dev h.old).disk × Unmounted s.old }
+    ensures { result ≡ (H-Hal.dev h.old).disk.capacity }
+    ensures mounted { Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures dev {
+        H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+        × (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors
+    }
+{
+    let sectors = blocks::start(h);
+    let mut d = Device { h, v: &mut s.driver };
+    match check::mount(&mut d, &mut s.cache, sectors, &mut s.program) {
+        Some(volume) => s.volume = volume,
+        None => panic!("the disk has no easy-fs image that is sound"),
+    }
+    sectors
+}
+
+/// The file with this name.
+fn find<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, name: &[u8]) -> Got<Option<u32>>
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures found { (k : ℕ) → result ≡ Here (Some k) → Finds l.now (H-Hal.dev h.old).disk.sectors name.now k }
+    ensures none { result ≡ Here None → Absent l.now (H-Hal.dev h.old).disk.sectors name.now }
+    ensures refused { Reports result (H-Hal.dev h.old).disk.refused (H-Hal.dev h.new).disk.refused }
+{
+    let mut d = Device { h, v };
+    store::find(&mut d, c, l, name)
+}
+
+/// How many bytes file `k` has.
+fn length_of<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32) -> Got<u32>
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures size { (n : ℕ) → result ≡ Here n → n ≡ size l.now (H-Hal.dev h.old).disk.sectors k }
+    ensures refused { Reports result (H-Hal.dev h.old).disk.refused (H-Hal.dev h.new).disk.refused }
+{
+    let mut d = Device { h, v };
+    store::length_of(&mut d, c, l, k)
+}
+
+/// Reads bytes of file `k` from `at` on, as `fs::store::read` does: up to the end of a block, of the file or of the buffer.
+fn fetch<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, at: u32, buffer: &mut [u8]) -> Got<usize>
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures count {
+        (n : ℕ) → result ≡ Here n → n ≡ min (min (length buffer.old) (size l.now (H-Hal.dev h.old).disk.sectors k - at)) (512 - at % 512)
+    }
+    ensures bytes {
+        (n : ℕ) → result ≡ Here n → (i : ℕ) → i < n → get_elem? buffer.new i ≡ Some (byte_of l.now (H-Hal.dev h.old).disk.sectors k (at + i))
+    }
+    ensures refused { Reports result (H-Hal.dev h.old).disk.refused (H-Hal.dev h.new).disk.refused }
+{
+    let mut d = Device { h, v };
+    store::read(&mut d, c, l, k, at, buffer)
+}
+
+/// Reads the whole program `name` to the start of `s.program`, and returns its length, or None if there is no such file, it is
+/// longer than that, or the disk refuses a block of it.
+pub fn load<H: Hal>(s: &mut Store, h: &mut H, name: &[u8]) -> Option<usize>
+    requires { Mounted s.old.driver s.old.cache s.old.volume (H-Hal.dev h.old) }
+    ensures mounted {
+        Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.volume ≡ s.old.volume
+    }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures some {
+        (n : ℕ) → result ≡ Some n → n ≤ 131072 × FileAt s.old.volume (H-Hal.dev h.old).disk.sectors name.now (take n s.new.program)
+    }
+    ensures none {
+        result ≡ None → Absent s.old.volume (H-Hal.dev h.old).disk.sectors name.now
+            ⊎ (((k : ℕ) × Finds s.old.volume (H-Hal.dev h.old).disk.sectors name.now k × (131072 < size s.old.volume (H-Hal.dev h.old).disk.sectors k))
+               ⊎ Refusal (H-Hal.dev h.old) (H-Hal.dev h.new))
+    }
+{
+    let Got::Here(Some(k)) = find(&mut s.driver, &mut s.cache, &s.volume, h, name) else {
+        return None;
+    };
+    let Got::Here(size) = length_of(&mut s.driver, &mut s.cache, &s.volume, h, k) else {
+        return None;
+    };
+    if size as usize > PROGRAM {
+        return None;
+    }
+    let mut done: usize = 0;
+    while done < size as usize {
+        let mut piece = [0u8; BLOCK];
+        let Got::Here(n) = fetch(&mut s.driver, &mut s.cache, &s.volume, h, k, done as u32, &mut piece) else {
+            return None;
+        };
+        let mut i: usize = 0;
+        while i < n {
+            s.program[done + i] = piece[i];
+            i += 1;
+        }
+        done += n;
+    }
+    Some(done)
+}
+
+/// openat: a descriptor of process `p`, for reading, for the file whose name stands at user address `va`. No flag is allowed yet.
+pub fn open<H: Hal>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u64, flags: u32) -> Option<usize>
+    requires {
+        ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old) × get_elem? life p ≡ Some types.Alive) × p < 64
+        × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+    }
+    ensures stored {
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → get_elem? life p ≡ Some types.Alive → Stored s.new life (H-Hal.dev h.new))
+        × s.new.volume ≡ s.old.volume
+    }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures opens {
+        Opens s.old.volume (H-Hal.mem h.old) root s.old.table s.new.table (H-Hal.dev h.old) (H-Hal.dev h.new) p va flags result
+    }
+{
+    if flags != 0 {
+        return None;
+    }
+    let mut name = [0u8; 64];
+    let length = space::read_name(h, root, va, &mut name)?;
+    let Got::Here(Some(k)) = find(&mut s.driver, &mut s.cache, &s.volume, h, &name[..length]) else {
+        return None;
+    };
+    files::open(&mut s.table, p, Object::File(k), true, false)
+}
+
+/// Reads bytes of file `k` from `at` on to user address `va`, and returns how many: up to the end of a block or of the file, but
+/// no more than `room`, which is how many bytes user mode may write there.
+fn piece<H: Hal>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, at: u32, root: u64, va: u64, room: u64) -> Got<usize>
+    requires {
+        Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k
+        × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+        × 1 ≤ room × UserChecked (H-Hal.mem h.old) root va room 2
+    }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same { H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures some {
+        (n : ℕ) → result ≡ Here n →
+            n ≡ min room (min (size l.now (H-Hal.dev h.old).disk.sectors k - at) (512 - at % 512))
+            × Placed l.now (H-Hal.dev h.old).disk.sectors k at (H-Hal.mem h.old) (H-Hal.mem h.new) root va n
+    }
+    ensures refused {
+        ((b : ℕ) → result ≡ Refused b → H-Hal.mem h.new ≡ H-Hal.mem h.old)
+        × Reports result (H-Hal.dev h.old).disk.refused (H-Hal.dev h.new).disk.refused
+    }
+{
+    let mut bytes = [0u8; BLOCK];
+    let n = match fetch(v, c, l, h, k, at, &mut bytes) {
+        Got::Here(n) => n,
+        Got::Refused(b) => return Got::Refused(b),
+    };
+    let n = if room < n as u64 { room as usize } else { n };
+    space::write_user(h, root, va, &bytes[..n]);
+    Got::Here(n)
+}
+
+/// read, of `len` bytes to user address `va`, from file `k`, which the open object `j` is: None if it fails. It makes sure first
+/// that user mode may write all of the buffer, so that no byte of the file is taken in vain.
+pub fn read<H: Hal>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u64, va: u64, len: u64) -> Option<u64>
+    requires {
+        ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old))
+        × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+        × ((e : Entry) × (get_elem? s.old.table.opens j ≡ Some e) × (1 ≤ e.refs) × (e.object ≡ types.File k))
+    }
+    ensures stored {
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume
+    }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr root → Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr root (H-Hal.lent h.old)
+    }
+    ensures reads {
+        (e : Entry) → get_elem? s.old.table.opens j ≡ Some e →
+            ReadsFile s.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) root s.old.table s.new.table (H-Hal.dev h.old) (H-Hal.dev h.new) j e k va len result
+    }
+{
+    if !space::check_user(h, root, va, len, PERM_W) {
+        return None;
+    }
+    let start = s.table.opens[j].offset;
+    let mut done: u64 = 0;
+    while done < len {
+        match piece(&mut s.driver, &mut s.cache, &s.volume, h, k, start + done as u32, root, va + done, len - done) {
+            Got::Here(0) => break,
+            Got::Here(n) => done += n as u64,
+            Got::Refused(_) => {
+                if done == 0 {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    s.table.opens[j].offset = start + done as u32;
+    Some(done)
+}
