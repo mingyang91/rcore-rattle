@@ -12,8 +12,8 @@
 # system call trace, which ch5 has no more. It boots with this repository's own test, tests/sleep.rs, too. Before all of these it boots with the real initial process and
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 #
-# Every boot gets a disk of 14000 sectors with the image packed anew. The kernel only reads from it, so it must
-# not change; one boot finds it write-protected. A kernel that finds no disk, or one that fails to read, or an
+# Every boot that runs programs gets a disk of 14000 sectors with the image packed anew. The kernel only reads from
+# it, so it must not change; one boot finds it write-protected. A kernel that finds no disk, or one that fails to read, or an
 # image that is broken (scripts/bad-images.py), must say so and stop.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -56,6 +56,7 @@ stops() { # <name> <what the kernel says> [<argument of QEMU>...]
 stops no-disk "no disk that the kernel can use"
 stops bad-disk "the disk refuses to read a block" -blockdev "driver=raw,node-name=disk,file.driver=blkdebug,\
 file.image.driver=file,file.image.filename=$image,file.inject-error.0.event=read_aio" "${slot[@]}"
+unchanged bad-disk
 mkdir -p "$work/bad"
 broken=$(python3 -I scripts/bad-images.py "$image" "$work/bad")
 for bad in $broken; do

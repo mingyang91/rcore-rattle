@@ -24,8 +24,9 @@ git -C "$clone" cat-file -e "$EASYFS_COMMIT^{commit}" 2>/dev/null || git -C "$cl
 git -C "$clone" checkout -q --force "$EASYFS_COMMIT"
 [ "$(git -C "$clone" rev-parse HEAD)" = "$EASYFS_COMMIT" ]
 
-# A copy of what the packer is built from, so that cargo runs outside the clones.
-pack=$work/pack
+# A copy of what the packer is built from, so that cargo runs outside the clones. Its name has the two commits,
+# so no file of another commit is in it.
+pack=$work/pack-${EASYFS_COMMIT:0:12}-$(git -C "$work/checker" rev-parse --short=12 HEAD)
 mkdir -p "$pack/easy-fs" "$pack/easy-fs-fuse/src" "$pack/easy-fs-fuse/.cargo" "$pack/easy-fs-fuse/vendor"
 cp -r "$clone/easy-fs/Cargo.toml" "$clone/easy-fs/src" "$pack/easy-fs/"
 cp "$clone/easy-fs-fuse/Cargo.toml" "$pack/easy-fs-fuse/"
