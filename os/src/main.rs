@@ -88,7 +88,8 @@ struct Console;
 impl Write for Console {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         // Kernel memory is mapped to itself, so the address of the text is its physical address.
-        sbi::console_write(text.as_ptr() as usize, text.len());
+        // A report that cannot be written is lost: to panic here would come back here.
+        let _ = sbi::console_write(text.as_ptr() as usize, text.len());
         Ok(())
     }
 }

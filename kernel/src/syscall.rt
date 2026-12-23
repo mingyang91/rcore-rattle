@@ -1,5 +1,5 @@
-//! The system calls of ch5. Each works on the calling process: its memory, its TrapContext page and its
-//! records in the process table.
+//! The system calls of ch5, and read from standard input. Each works on the calling process: its memory,
+//! its TrapContext page and its records in the process table.
 
 #![dialect(Rust)]
 
@@ -7,6 +7,7 @@ use crate::config::CLOCK_FREQ;
 use crate::frame::Frames;
 use crate::hal::Hal;
 use crate::kernel::Task;
+use crate::page_table::PERM_W;
 use crate::process::{self, Family, Waited};
 use crate::sched::Outcome;
 use crate::space;
@@ -16,8 +17,10 @@ ghost { from Rattle.kernel.types use frame-Frames as Allocator };
 ghost { from Rattle.kernel.specs.Space use Space, Lent, Step, TimeVal, OnlyBytes, UserChecked, Intact };
 ghost { from Rattle.kernel.specs.Process use Tree, Reclaimed };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Barred, Goes, Later, Quiet, Sbrk, Waits };
+ghost { from Rattle.kernel.specs.Console use Reading, Shows, Takes };
 ghost { from native.List use get_elem?, set };
 
+pub const SYSCALL_READ: u64 = 63;
 pub const SYSCALL_WRITE: u64 = 64;
 pub const SYSCALL_EXIT: u64 = 93;
 pub const SYSCALL_YIELD: u64 = 124;
@@ -32,6 +35,7 @@ pub const SYSCALL_MMAP: u64 = 222;
 pub const SYSCALL_WAITPID: u64 = 260;
 pub const SYSCALL_SPAWN: u64 = 400;
 
+const FD_STDIN: u64 = 0;
 const FD_STDOUT: u64 = 1;
 /// -1 as a register value.
 pub const FAIL: u64 = u64::MAX;
@@ -54,9 +58,10 @@ fn status(ok: bool) -> u64
 }
 
 /// Carries out the system call in `ctx`: resumes after the `ecall`, and puts the result in a0 for the
-/// calls that return to the task. `exit` ends the task and `yield` returns 0. The calls that make a
-/// space or replace the task's own only leave a request and the registers as they are: `reap` reads the
-/// arguments there and answers once the trap has returned.
+/// calls that return to the task. `exit` ends the task and `yield` returns 0. A `read` that finds no input
+/// yields too, and leaves the registers and sepc as they are, so that the task makes the same call again.
+/// The calls that make a space or replace the task's own only leave a request and the registers as they
+/// are: `reap` reads the arguments there and answers once the trap has returned.
 /// `me` is the entry of the calling process.
 pub fn dispatch<H: Hal>(
     h: &mut H,
@@ -95,19 +100,28 @@ pub fn dispatch<H: Hal>(
             (id ≡ 93 → result ≡ types.Exit)
             × (id ≡ 124 → result ≡ types.Yield × ctx.new.x ≡ set ctx.old.x 10 0)
             × (Later id → result ≡ types.Resume × ctx.new.x ≡ ctx.old.x)
-            × (id ≢ 93 → id ≢ 124 → (Later id → ⊥) →
+            × (id ≢ 93 → id ≢ 124 → id ≢ 63 → (Later id → ⊥) →
                  (r : ℕ) × Goes id a0 result × (ctx.new.x ≡ set ctx.old.x 10 r)
                  × Answer (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
-            × (ctx.new.sepc ≡ ctx.old.sepc + 4)
     }
     ensures weighs { (p : ℕ) → result ≡ types.Weigh p → 2 ≤ p }
     ensures request { (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Asked id request.old request.new }
-    ensures resume { ctx.new.sepc ≡ ctx.old.sepc + 4 }
+    ensures resume { (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 63 → ctx.new.sepc ≡ ctx.old.sepc + 4 }
+    ensures reads {
+        (a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some 63 → get_elem? ctx.old.x 10 ≡ Some a0
+            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+            Reading (λ o. result ≡ o) (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root (H-Hal.dev h.old) (H-Hal.dev h.new)
+                a0 a1 a2 ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
+    }
     ensures context {
         ctx.new.sstatus ≡ ctx.old.sstatus × ctx.new.kernel_satp ≡ ctx.old.kernel_satp × ctx.new.kernel_sp ≡ ctx.old.kernel_sp
         × ctx.new.trap_handler ≡ ctx.old.trap_handler
     }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev {
+        (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
+            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+            Shows (H-Hal.mem h.old) task.old.root (H-Hal.dev h.old) (H-Hal.dev h.new) id a0 a1 a2 ctx.new.x
+    }
 {
     let id = ctx.x[17];
     let (a0, a1, a2) = (ctx.x[10], ctx.x[11], ctx.x[12]);
@@ -118,6 +132,13 @@ pub fn dispatch<H: Hal>(
             ctx.x[10] = 0;
             return Outcome::Yield;
         }
+        SYSCALL_READ => match read(h, task, a0, a1, a2) {
+            Some(answer) => answer,
+            None => {
+                ctx.sepc -= 4;
+                return Outcome::Yield;
+            }
+        },
         SYSCALL_WRITE => {
             if a0 == FD_STDOUT && space::print_user(h, task.root, a1, a2) { a2 } else { FAIL }
         }
@@ -152,6 +173,27 @@ pub fn dispatch<H: Hal>(
     Outcome::Resume
 }
 
+/// Reads one byte from standard input to user address `va` and returns 1, or None if there is none yet. `len`
+/// must be 1, as in the reference kernel. It looks at the address first, so that no byte is taken in vain.
+fn read<H: Hal>(h: &mut H, task: &Task, fd: u64, va: u64, len: u64) -> Option<u64>
+    requires {
+        (fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old)
+    }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
+    }
+    ensures takes { Takes (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root (H-Hal.dev h.old) (H-Hal.dev h.new) fd va len result }
+{
+    if fd != FD_STDIN || len != 1 || space::user_pa(h, task.root, va, PERM_W).is_none() {
+        return Some(FAIL);
+    }
+    let byte = h.console_read()?;
+    space::write_user(h, task.root, va, &[byte]);
+    Some(1)
+}
+
 /// Reclaims a child that has exited, the one with pid `pid` or any if that is -1: writes its exit code,
 /// an i32, at user address `code_at` and returns its pid. It returns -1 if there is no such child or
 /// the address is not writable, and -2 if there is one but none has exited; then nothing is reclaimed.
@@ -167,7 +209,7 @@ fn waitpid<H: Hal>(h: &mut H, task: &Task, family: &mut Family, me: usize, pid: 
     }
     ensures family { Reclaimed family.old family.new }
     ensures waits { Waits (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root family.old family.new me pid code_at result }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let want = if pid == FAIL { None } else { Some(pid) };
     match process::look(family, me, want) {
@@ -201,7 +243,7 @@ fn get_time<H: Hal>(h: &mut H, task: &Task, ts: u64) -> u64
         ⊎ (result ≡ 18446744073709551615 × Barred (H-Hal.mem h.old) task.now.root ts 16 2)
     }
     ensures only { OnlyBytes (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root ts 16 }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let us = h.time() / (CLOCK_FREQ / 1_000_000);
     let mut sec = us / 1_000_000;
@@ -234,7 +276,7 @@ fn sbrk<H: Hal>(h: &mut H, frames: &mut Frames, task: &mut Task, a0: u64) -> u64
     ensures breaks { task.new.heap_bottom ≤ task.new.brk × task.new.brk ≤ 2 ^ 38 }
     ensures answer { Sbrk (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) task.old task.new a0 result }
     ensures intact { Intact (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root }
-    ensures timer { H-Hal.timer h.new ≡ H-Hal.timer h.old }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let old = task.brk;
     let size = a0 % (1 << 32);

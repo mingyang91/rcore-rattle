@@ -30,12 +30,16 @@ unsafe extern "C" {
 impl Hal for Platform {
     fn console_write(&mut self, bytes: &[u8]) {
         // Kernel memory is mapped to itself, so the slice's address is its physical address.
-        crate::sbi::console_write(bytes.as_ptr() as usize, bytes.len());
+        assert!(crate::sbi::console_write(bytes.as_ptr() as usize, bytes.len()), "SBI cannot write to the console");
     }
 
     fn console_write_phys(&mut self, pa: u64, len: u64) {
         self.check(pa, len, 1);
-        crate::sbi::console_write(pa as usize, len as usize);
+        assert!(crate::sbi::console_write(pa as usize, len as usize), "SBI cannot write to the console");
+    }
+
+    fn console_read(&mut self) -> Option<u8> {
+        crate::sbi::console_read()
     }
 
     fn time(&mut self) -> u64 {

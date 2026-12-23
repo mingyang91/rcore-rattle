@@ -38,43 +38,50 @@ pub trait Hal {
     ghost lent: { Self → Option ℕ };
     /// The value of the `time` CSR when the next method is called.
     ghost clock: { Self → ℕ };
-    /// The deadline that `set_timer` was last given. Only `set_timer` changes it. The contracts say to what
-    /// value it is set, and not that an interrupt comes then: nothing relates one `clock` to the next.
-    ghost timer: { Self → ℕ };
+    /// The timer's deadline, and what was written to and read from the console. Only `set_timer` and the
+    /// three console methods change it. The contracts say what deadline is set, and not that an interrupt
+    /// comes then: nothing relates one `clock` to the next.
+    ghost dev: { Self → specs.console.Io };
 
-    /// Writes bytes of kernel memory to the console (SBI DBCN).
+    /// Writes bytes of kernel memory to the console (SBI DBCN), all of them: if the firmware cannot, the kernel stops.
     fn console_write(&mut self, bytes: &[u8])
-        ensures { mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × timer self.new ≡ timer self.old };
-    /// Writes `len` bytes of physical memory at `pa`, within one frame, to the console (SBI DBCN).
+        ensures { mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ specs.console.say (dev self.old) bytes.now };
+    /// Writes `len` bytes of physical memory at `pa`, within one frame, to the console, likewise.
     fn console_write_phys(&mut self, pa: u64, len: u64)
         requires { pa % 4096 + len ≤ 4096 × lent self.old ≢ Some (pa / 4096) }
-        ensures { mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × timer self.new ≡ timer self.old };
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ specs.console.say (dev self.old) (specs.console.span (mem self.old) pa len)
+        };
+    /// The next byte that the console has read, or None if there is none yet (SBI DBCN). It does not wait.
+    fn console_read(&mut self) -> Option<u8>
+        ensures { mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ specs.console.heard (dev self.old) result };
     /// The `time` CSR.
     fn time(&mut self) -> u64
-        ensures { result ≡ clock self.old × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × timer self.new ≡ timer self.old };
+        ensures { result ≡ clock self.old × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };
     /// Asks for a timer interrupt at `deadline` (SBI TIME).
     fn set_timer(&mut self, deadline: u64)
-        ensures { mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × timer self.new ≡ deadline };
+        ensures { mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ specs.console.due (dev self.old) deadline };
     /// Reads and writes physical memory. `pa` lies in the frames after the kernel image, which
     /// `Platform::check` enforces.
     fn read_u64(&mut self, pa: u64) -> u64
         requires { lent self.old ≢ Some (pa / 4096) }
-        ensures { result ≡ mem self.old pa × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × timer self.new ≡ timer self.old };
+        ensures { result ≡ mem self.old pa × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };
     fn write_u64(&mut self, pa: u64, value: u64)
         requires { lent self.old ≢ Some (pa / 4096) }
-        ensures { mem self.new ≡ specs.paging.store (mem self.old) pa value × lent self.new ≡ lent self.old × timer self.new ≡ timer self.old };
+        ensures { mem self.new ≡ specs.paging.store (mem self.old) pa value × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };
     fn read_u8(&mut self, pa: u64) -> u8
         requires { lent self.old ≢ Some (pa / 4096) }
         ensures {
-            result ≡ specs.paging.byte (mem self.old) pa × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × timer self.new ≡ timer self.old
+            result ≡ specs.paging.byte (mem self.old) pa × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old
         };
     fn write_u8(&mut self, pa: u64, value: u8)
         requires { lent self.old ≢ Some (pa / 4096) }
-        ensures { mem self.new ≡ specs.paging.store_byte (mem self.old) pa value × lent self.new ≡ lent self.old × timer self.new ≡ timer self.old };
+        ensures { mem self.new ≡ specs.paging.store_byte (mem self.old) pa value × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };
     /// Zeroes the frame `ppn`.
     fn zero_page(&mut self, ppn: u64)
         requires { lent self.old ≢ Some ppn }
-        ensures { mem self.new ≡ specs.paging.clear (mem self.old) ppn × lent self.new ≡ lent self.old × timer self.new ≡ timer self.old };
+        ensures { mem self.new ≡ specs.paging.clear (mem self.old) ppn × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };
     /// The TrapContext in the page at `pa`. While the result is borrowed, only that frame changes;
     /// when the borrow ends, the page holds the result's fields at their offsets (src/trampoline.rt).
     fn trap_context(&mut self, pa: u64) -> &mut TrapContext
@@ -85,7 +92,7 @@ pub trait Hal {
             × mem self.new (pa + 280) ≡ result.new.kernel_sp × mem self.new (pa + 288) ≡ result.new.trap_handler
             × mem self.new (pa + 264) ≡ result.new.sepc
             × ((j : ℕ) → j < 32 → get_elem? result.new.x j ≡ Some (mem self.new (pa + 8 * j)))
-            × timer self.new ≡ timer self.old
+            × dev self.new ≡ dev self.old
         };
     /// The blobs that the glue links into the kernel: for each application its name, and then its ELF
     /// image. They never change, so `apps` belongs to the implementation and not to its state

@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Type commands into the user shell and check what it prints.
+
+Usage: python3 -I scripts/shell.py LOG QEMU [ARGUMENT]...
+
+QEMU with its arguments boots a kernel whose initial process starts the shell (ch5b_initproc). The shell
+never exits, so the script stops QEMU once it has seen everything. The serial output goes to LOG.
+"""
+
+import pathlib
+import subprocess
+import sys
+import threading
+import time
+from typing import NoReturn
+
+PROMPT = b">> "
+HELLO = b"Hello, world from user mode program!"
+# What is typed at a prompt, and what must come before the prompts that answer it, in this order.
+STEPS = [
+    (b"\n", []),
+    (b"ch5b_exit\n", [b"exited with code 0"]),
+    # 127 takes back the letter before it.
+    (b"ch2b_hello_worlx\x7fd\n", [HELLO, b"exited with code 0"]),
+    (b"no_such_program\n", [b"Error when executing!", b"exited with code -4"]),
+    # Typed at once, so most of it comes while the programs run. None of it may be lost.
+    (b"ch3_sleep\n" + b"ch2b_hello_world\n" * 12, [b"exited with code 0"] + [HELLO, b"exited with code 0"] * 12),
+]
+
+
+def main() -> None:
+    qemu = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    seen = bytearray()
+
+    def listen() -> None:
+        while piece := qemu.stdout.read1():
+            seen.extend(piece)
+
+    listener = threading.Thread(target=listen, daemon=True)
+    listener.start()
+    at = 0
+
+    def expect(text: bytes) -> None:
+        nonlocal at
+        deadline = time.monotonic() + 60
+        while (found := seen.find(text, at)) < 0:
+            if time.monotonic() > deadline or qemu.poll() is not None:
+                fail(f"the shell did not print {text!r}")
+            time.sleep(0.01)
+        at = found + len(text)
+
+    def fail(what: str) -> NoReturn:
+        listener.join(1)
+        raise SystemExit(f"{what}; the end of its output is {bytes(seen[-500:])!r}")
+
+    try:
+        expect(PROMPT)
+        for typed, answers in STEPS:
+            try:
+                qemu.stdin.write(typed)
+                qemu.stdin.flush()
+            except BrokenPipeError:
+                fail(f"QEMU ended before {typed!r} was typed")
+            for answer in answers:
+                expect(answer)
+            expect(PROMPT)
+    finally:
+        qemu.kill()
+        qemu.wait()
+        listener.join(1)
+        pathlib.Path(sys.argv[1]).write_bytes(seen)
+    print("the shell did everything it was told")
+
+
+if __name__ == "__main__":
+    main()

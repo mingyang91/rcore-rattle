@@ -1,0 +1,117 @@
+-- The devices as the contracts see them: the timer's deadline, and the bytes that the console wrote and read.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, length, true, ℕ, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, set
+from native.Nat use add-suc, add-zero
+from std.List use append-nil, append_assoc, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl
+from Rattle.kernel.specs.Paging use byte, translate
+from Rattle.kernel.specs.Space use OnlyBytes, UserAt, UserByte, UserChecked
+from Rattle.kernel.types use sched-Outcome, Resume, Yield
+
+pub record Io : Type 0 where
+  -- The deadline that `set_timer` was last given.
+  pub timer : ℕ
+  -- What the kernel has had written, the oldest byte first.
+  pub console : List ℕ
+  -- What the console answered each time that the kernel asked for a byte, the oldest answer first: a byte, or that it
+  -- had none yet.
+  pub input : List (Option ℕ)
+
+abbrev pub say : Io → List ℕ → Io
+say io bytes = record io { console = io.console ++ bytes }
+
+abbrev pub heard : Io → Option ℕ → Io
+heard io answer = record io { input = io.input ++ (answer ∷ []) }
+
+abbrev pub due : Io → ℕ → Io
+due io deadline = record io { timer = deadline }
+
+-- Where the kernel may print a message of its own: at most 128 bytes more. What they say is not stated, nor that there
+-- are any, so a message may be missing, and a short one may come twice.
+abbrev pub Logs : Io → Io → Type 0
+Logs old new = (line : List ℕ) × (length line ≤ 128) × (new ≡ say old line)
+
+-- The n bytes of memory from physical address pa on.
+pub span : (ℕ → ℕ) → ℕ → ℕ → List ℕ
+span m pa zero = []
+span m pa (suc n) = span m pa n ++ (byte m (pa + n) ∷ [])
+
+-- The n bytes from user address va on, in the space with root r. A byte whose page is not mapped counts as 0.
+abbrev pub user_byte : (ℕ → ℕ) → ℕ → ℕ → ℕ
+user_byte m r va = elim (translate m r (va / 4096)) [ | Some t ↦ byte m (t.0 * 4096 + va % 4096) | None ↦ 0 ]
+
+pub user_span : (ℕ → ℕ) → ℕ → ℕ → ℕ → List ℕ
+user_span m r va zero = []
+user_span m r va (suc n) = user_span m r va n ++ (user_byte m r (va + n) ∷ [])
+
+-- write, on a buffer of len bytes at va: the console gets its first n bytes, in their order, and nothing else. User mode
+-- can read them all. If the address or the length alone is past user memory, the call fails and prints nothing. Otherwise
+-- they are the whole buffer if the call succeeds, and if it fails, the next byte is one that user mode cannot read.
+abbrev pub Prints : (ℕ → ℕ) → ℕ → ℕ → ℕ → Io → Io → Bool → Type 0
+Prints m r va len old new ok =
+  (n : ℕ) × (new ≡ say old (user_span m r va n)) × UserChecked m r va n 1
+  × (ok ≡ true → (n ≡ len) × (va < 2 ^ 38) × (len < 2 ^ 38))
+  × (ok ≡ false → ((va < 2 ^ 38) × (len < 2 ^ 38) × (n < len) × ((pa : ℕ) → UserAt m r (va + n) 1 pa → ⊥)) ⊎ ((n ≡ 0) × ((2 ^ 38 ≤ va) ⊎ (2 ^ 38 ≤ len))))
+
+-- read, of len bytes from descriptor fd to user address va, in memory mo. It fails if fd is not standard input, if len is
+-- not 1, or if user mode cannot write to va; then it changes nothing and does not ask the console. Otherwise it asks
+-- once. If the console gives a byte b, then b is at va afterwards, no other byte of memory changed, and the call returns
+-- 1. If it has none yet, memory stays as it is and the call does not return (None). So every byte that the console gives
+-- reaches the caller, and a read waits only because there was nothing.
+abbrev pub Takes : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → Option ℕ → Type 0
+Takes mo mn r old new fd va len got =
+  ((got ≡ Some 18446744073709551615) × (new ≡ old) × (mn ≡ mo)
+     × ((fd ≢ 0) ⊎ ((len ≢ 1) ⊎ ((pa : ℕ) → UserAt mo r va 2 pa → ⊥))))
+  ⊎ ((fd ≡ 0) × (len ≡ 1) × ((pa : ℕ) × UserAt mo r va 2 pa)
+     × (((got ≡ None) × (new ≡ heard old None) × (mn ≡ mo))
+        ⊎ ((b : ℕ) × (got ≡ Some 1) × (new ≡ heard old (Some b)) × UserByte mn r va b × OnlyBytes mo mn r va 1)))
+
+-- What a trap makes of a read with the arguments a0 to a2: once it returns, its answer goes into a0 and the process runs
+-- on after the ecall. While it waits, the registers and sepc stay as they are and the process yields, so that its next
+-- turn makes the same call again. `Goes` says what the scheduler was asked to do.
+abbrev pub Reading : (sched-Outcome → Type 0) → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Reading Goes mo mn r old new a0 a1 a2 x x' pc pc' =
+  (got : Option ℕ) × Takes mo mn r old new a0 a1 a2 got
+  × elim got [
+    | Some v ↦ Goes Resume × (x' ≡ set x 10 v) × (pc' ≡ pc + 4)
+    | None ↦ Goes Yield × (x' ≡ x) × (pc' ≡ pc) ]
+
+mod _ {mo mn : ℕ → ℕ} {r : ℕ} {old new : Io} {a0 a1 a2 : ℕ} {x x' : List ℕ} {pc pc' : ℕ} where
+  pub reading_as : (F G : sched-Outcome → Type 0) → ((o : sched-Outcome) → F o → G o) →
+      Reading F mo mn r old new a0 a1 a2 x x' pc pc' → Reading G mo mn r old new a0 a1 a2 x x' pc pc'
+  reading_as F G to (Some v, t, w) = (Some v, t, (to Resume w.0, w.1, w.2))
+  reading_as F G to (None, t, w) = (None, t, (to Yield w.0, w.1, w.2))
+
+  pub reading_goes : (F : sched-Outcome → Type 0) → Reading F mo mn r old new a0 a1 a2 x x' pc pc' → F Resume ⊎ F Yield
+  reading_goes F (Some v, t, w) = inl w.0
+  reading_goes F (None, t, w) = inr w.0
+
+-- What system call id does to the devices: write to standard output prints, and succeeds if a0 then holds the length.
+-- What read does is in `Takes`. No other call does anything.
+abbrev pub Shows : (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → ℕ → List ℕ → Type 0
+Shows m r old new id a0 a1 a2 x' =
+  (id ≡ 64 → a0 ≡ 1 → (ok : Bool) × Prints m r a1 a2 old new ok
+     × (get_elem? x' 10 ≡ Some (elim ok [ | true ↦ a2 | false ↦ 18446744073709551615 ])))
+  × ((id ≢ 64) ⊎ (a0 ≢ 1) → id ≢ 63 → new ≡ old)
+
+-- One piece more: n bytes that lie in a row from physical address pa, on the page of va + k.
+pub user_span_piece : (m : ℕ → ℕ) (r va k pa n : ℕ) → UserAt m r (va + k) 1 pa → n ≤ 4096 - (va + k) % 4096 →
+    user_span m r va (k + n) ≡ user_span m r va k ++ span m pa n
+unfolding user_span span
+user_span_piece m r va k pa zero at room = rw (add-zero k, append-nil (user_span m r va k)) refl
+user_span_piece m r va k pa (suc n) at room =
+  let page : (va + (k + n)) / 4096 ≡ (va + k) / 4096 = omega (room) in
+  let rest : (va + (k + n)) % 4096 ≡ (va + k) % 4096 + n = omega (room) in
+  let here : user_byte m r (va + (k + n)) ≡ byte m (pa + n) = rw (page, rest, at.2) (rw (at.5) (ap (byte m) omega)) in
+  rw (add-suc k n, user_span_piece m r va k pa n at (omega (room)), here)
+    (append_assoc (user_span m r va k) (span m pa n) (byte m (pa + n) ∷ []))
+
+pub say_twice : (io : Io) (a b : List ℕ) → say (say io a) b ≡ say io (a ++ b)
+say_twice io a b = rw (append_assoc io.console a b) refl
+
+pub say_none : (io : Io) (m : ℕ → ℕ) (r va : ℕ) → say io (user_span m r va 0) ≡ io
+unfolding user_span
+say_none io m r va = rw (append-nil io.console) refl

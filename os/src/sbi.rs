@@ -1,4 +1,4 @@
-//! SBI calls (SBI specification 2.0): BASE to probe, DBCN to write to the console, TIME to arm the
+//! SBI calls (SBI specification 2.0): BASE to probe, DBCN to write to and read from the console, TIME to arm the
 //! timer, SRST to shut down. No legacy extension is used.
 
 use core::arch::asm;
@@ -35,19 +35,32 @@ pub fn has_all() -> bool {
     has(EID_TIME) && has(EID_SRST) && has(EID_DBCN)
 }
 
-/// Writes `len` bytes of physical memory at `pa` to the console. DBCN may write fewer bytes than
-/// asked, so this calls it until all are written; it stops if the firmware reports an error. A
+/// Writes `len` bytes of physical memory at `pa` to the console, and returns whether it could. DBCN may
+/// write fewer bytes than asked, so this calls it until all are written or the firmware reports an error. A
 /// firmware that kept reporting success with no byte written would keep this loop going; OpenSBI
 /// writes to its UART before it returns, so it always makes progress.
-pub fn console_write(pa: usize, len: usize) {
+pub fn console_write(pa: usize, len: usize) -> bool {
     let mut done = 0;
     while done < len {
         let (error, written) = call(EID_DBCN, 0, len - done, pa + done, 0);
         if error != 0 {
-            return;
+            return false;
         }
         done += written;
     }
+    true
+}
+
+/// The next byte that the console has read, or None if there is none yet (DBCN function 1, console_read, which
+/// does not wait). Panics if the firmware reports an error.
+pub fn console_read() -> Option<u8> {
+    let mut byte = 0u8;
+    // Kernel memory is mapped to itself, so the address of `byte` is its physical address.
+    let at = (&raw mut byte).expose_provenance();
+    let (error, read) = call(EID_DBCN, 1, 1, at, 0);
+    assert!(error == 0 && read <= 1, "SBI cannot read from the console");
+    // The asm! block may write memory, so `byte` is read again after it.
+    if read == 1 { Some(byte) } else { None }
 }
 
 /// Asks for a timer interrupt when `time` reaches `deadline` (TIME function 0, set_timer).

@@ -23,7 +23,7 @@ from Rattle.kernel.specs.Paging use translate, satp, store, IsTable
 from Rattle.kernel.specs.Isolation use
     Inv, Entry, Live, Saved, UserMode, user_mode, home_lent, iso_step, iso_trap_write, saved_same, trap_entry
 from Rattle.kernel.specs.Space use bool_split, band_split, local_data, lent_none, Data, DataWrites, Owned
-from Rattle.kernel.specs.Account use NoLeak, accounted_data, accounted_page
+from Rattle.kernel.specs.Account use NoLeak, accounted_data
 from Rattle.kernel.specs.Cpu use
     Cpu, run, step, exec, reach, place, canonical, put, reg, read_csr, write_csr, sret, returned, trapped, trap, trap_undoes, Ran, Writes, WritesFor
 
@@ -860,33 +860,3 @@ round alltraps restore saves restores = λ code k i t s cur pa pr en.
       let f = saves code k i t v cur2 pa
         (vec, ran.3 ∙ r.2.2, ran.4 ∙ r.2.3, refl, ran.6 ∙ r.2.5, subst (λ z. UserMode z) (sym status) page.0) in
       (v, f.0, tv, f.1, f.2.0, f.2.2, f.2.1 ∙ status, f.2, f.3) )
-
--- The run that `Round` speaks of also keeps the accounting of frames, which `trap` requires of the memory
--- that `__alltraps` leaves.
-pub round_accounted : (alltraps restore : List trampoline-Instr) → Saves alltraps → Restores restore →
-    (code : ℕ → Option trampoline-Instr) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) (s s1 u v w : Cpu) →
-    Current s.mem k i t → Placed code k alltraps 0 → Placed code k restore (4 * length alltraps) → Enters k t (4 * length alltraps) s →
-    NoLeak s.mem k → run code (length restore) s ≡ Some s1 → Ran s1 u → trap u ≡ Some v → run code (length alltraps) v ≡ Some w →
-    NoLeak w.mem k
-round_accounted alltraps restore saves restores code k i t s s1 u v w cur pa pr en held e1 ran ev ew =
-  let r = restores code k i t (4 * length alltraps) s cur pr en in
-  let rd = round alltraps restore saves restores code k i t s cur pa pr en in
-  let same1 : r.0 ≡ s1 = grind (r.1, e1) in
-  let same0 : rd.0 ≡ s1 = grind (rd.1, e1) in
-  let end = rd.3 u (subst (λ y. Ran y u) (sym same0) ran) in
-  let mem1 : s1.mem ≡ s.mem = subst (λ y. y.mem ≡ s.mem) same1 r.2.7 in
-  let satp1 : s1.satp ≡ satp t.root = subst (λ y. y.satp ≡ satp t.root) same1 r.2.2 in
-  let small : t.root < 2 ^ 44 = (cur.0.2 i t cur.2 cur.3).0.0.0.0.0 in
-  let root : s1.satp % 2 ^ 44 ≡ t.root = rw (satp1) (satp_root t.root small) in
-  let cur1 : Current s1.mem k i t = subst (λ z. Current z k i t) (sym mem1) cur in
-  let writes : WritesFor ran.0.0 s1.mem t.root u.mem = subst (λ z. WritesFor ran.0.0 s1.mem z u.mem) root ran.0.1 in
-  let cur2 = user_runs ran.0.0 s1.mem u.mem k i t cur1 writes in
-  let held2 = user_accounted ran.0.0 s1.mem u.mem k i t cur1 writes (subst (λ z. NoLeak z k) (sym mem1) held) in
-  let vm : v.mem ≡ u.mem = grind (ev) in
-  let sv : end.0 ≡ v = grind (end.2, ev) in
-  let sw : end.1 ≡ w = grind (subst (λ y. run code (length alltraps) y ≡ Some end.1) sv end.3, ew) in
-  let only : (a : ℕ) → a / 4096 ≢ t.trap_frame → w.mem a ≡ v.mem a =
-    subst (λ y. (a : ℕ) → a / 4096 ≢ t.trap_frame → y.mem a ≡ v.mem a) sw
-      (subst (λ y. (a : ℕ) → a / 4096 ≢ t.trap_frame → end.1.mem a ≡ y.mem a) sv end.7.6) in
-  accounted_page u.mem w.mem k.frames k.kernel_root k.machine i k.sched.live k.tasks t cur2.0 cur2.2 cur2.3
-    (λ a ne. grind (only a ne, vm)) held2
