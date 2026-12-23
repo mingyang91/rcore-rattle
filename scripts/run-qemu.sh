@@ -7,7 +7,7 @@
 # process, and fails unless every pattern of the checker's ch5b and ch5 files matches. Those run neither
 # every test of the earlier chapters nor every pattern of their files, so it then boots with each test
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
-# system call trace, which ch5 has no more. Before all of these it boots with the real initial process and
+# system call trace, which ch5 has no more. It boots with this repository's own test, tests/sleep.rs, too. Before all of these it boots with the real initial process and
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -51,4 +51,8 @@ grep -q "forktest2 test passed" "$work/qemu-ch5b_forktest2.log"
 # Each of the 31 nodes of a binary tree of depth 4 prints its path once.
 boot ch5b_forktree
 [ "$(grep -oE 'pid[0-9]+: [01]*' "$work/qemu-ch5b_forktree.log" | sed 's/.*: //' | sort -u | wc -l)" -eq 31 ]
+# The initial process and its children sleep all at once, and the children wake in the order of their times.
+boot sleep
+grep -q "sleep test passed" "$work/qemu-sleep.log"
+[ "$(grep -oE 'woke after [0-9]+' "$work/qemu-sleep.log" | tr -dc '0-9\n' | tr '\n' ' ')" = "300 600 900 " ]
 echo "every boot passed"

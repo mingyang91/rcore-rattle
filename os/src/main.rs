@@ -1,6 +1,7 @@
 //! The platform glue: the only hand-written Rust (TRUST.md T4). It holds the one global pointer
 //! to the kernel object, boots the kernel, and turns each trap into calls of `kernel::trap` and
-//! `kernel::reap` followed by a return to user mode.
+//! `kernel::reap` followed by a return to user mode. While no task can run, it waits for interrupts and calls
+//! `kernel::poll` after each.
 
 #![no_std]
 #![no_main]
@@ -158,8 +159,8 @@ extern "C" fn rust_main() -> ! {
     let satp = k::kernel_satp(kernel());
     // SAFETY: satp is the kernel's address space (kernel_satp's contract), which maps the kernel
     // image and all frames to themselves (KernelMap, TRUST.md A2), so the code keeps running after
-    // the switch. sie enables the timer interrupt alone, whatever the firmware left there; it takes
-    // effect only in user mode, since sstatus.SIE stays clear in S-mode. The first sfence.vma orders
+    // the switch. sie enables the timer interrupt alone, whatever the firmware left there; it traps
+    // only in user mode, since sstatus.SIE stays clear in S-mode, where it only ends the wfi in run. The first sfence.vma orders
     // boot's writes to the page tables before the hart reads them. Reading satp back shows
     // that the hart took Sv39: a mode it lacks leaves satp as it was (TRUST.md A10).
     let taken: u64;
@@ -172,13 +173,23 @@ extern "C" fn rust_main() -> ! {
     run(next)
 }
 
-/// Returns to user mode in the task that `next` names, or shuts down.
-fn run(next: Next) -> ! {
-    match next {
-        Next::Run(task) => trap_return(k::satp(kernel(), task)),
-        Next::Shutdown => {
-            let _ = writeln!(Console, "[kernel] kernel stack used at most {} bytes", stack_used());
-            sbi::shutdown(false)
+/// Returns to user mode in the task that `next` names, once there is one, or shuts down.
+fn run(mut next: Next) -> ! {
+    loop {
+        match next {
+            Next::Run(task) => trap_return(k::satp(kernel(), task)),
+            Next::Wait => {
+                // SAFETY: wfi changes no memory and no register. It returns once the timer interrupt is pending, which sie
+                // enables, although sstatus.SIE is clear, so the hart does not trap. boot, and every timer interrupt
+                // and poll since, set the timer.
+                unsafe { asm!("wfi", options(nomem, nostack)) };
+                // No page is lent: kernel::trap has returned (TRUST.md A3).
+                next = k::poll(kernel(), platform());
+            }
+            Next::Shutdown => {
+                let _ = writeln!(Console, "[kernel] kernel stack used at most {} bytes", stack_used());
+                sbi::shutdown(false)
+            }
         }
     }
 }

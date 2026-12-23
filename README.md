@@ -1,16 +1,18 @@
 # rcore-rattle
 
-Personal experiment: formal verification of rCore ch4, and then ch5, with Rattle (`anthropics/rattle@3237c1496`,
+Personal experiment: formal verification of rCore ch4, ch5 and parts of ch9 with Rattle (`anthropics/rattle@3237c1496`,
 community build). `.rt` files are the only source; `tools/rt2rs` erases contracts and ghost code to
 produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 -machine virt`.
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the ch5 kernel as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the kernel, ch5 and `sleep`, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
 - `sail/`: the trampoline on Sail's RISC-V model. `sail/step` proves that a step of the kernel's CPU model is a step of
-  Sail's, as far as the two tables use that model, and `sail/whole` that the two tables run on Sail's model from end to end. The model and the theorems about it are
-  a translation from Lean, which the build fetches by its hash from `rcore-rattle-sail`.
+  Sail's, as far as the two tables use that model, and `sail/whole` that the two tables run on Sail's model from end
+  to end. The model and the theorems about it are a translation from Lean, which the build fetches by its hash from
+  `rcore-rattle-sail`.
+- `tests/`: user programs of our own, for what the reference tests leave out (`scripts/run-qemu.sh`).
 - `mutants/`: changes that must fail verification (`scripts/mutants.py`).
 - `.github/workflows/`: on every PR and on main, CI checks the proofs, erases and compiles the kernel,
   boots it on QEMU, compares its trampoline with the proved tables, proves the trampoline on Sail's model and counts the budget; on main it also runs every mutant.
