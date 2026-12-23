@@ -1,0 +1,312 @@
+-- Every step that Cpu.antt takes, Sail's model takes too: what is proved with `run` about the trampoline then holds of Sail.
+-- `Rel σ s` says that s describes the state σ of Sail's model, and `sim` that this is kept by each instruction but sret, which ends in user mode (`sim_sret`).
+
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, ltb, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Logic use inl, inr, ∥∥₁_map, ◌∨₁◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.kernel.types use
+    trampoline-Csr, Satp, Stvec, Sscratch, Sstatus, Sepc,
+    trampoline-Instr, Csrrw, Csrr, SfenceVma, Addi, Ld, Sd, Jr, Sret
+from Rattle.kernel.specs.Paging use IsTable, Shape, option_split, store
+from Rattle.kernel.specs.Isolation use UserMode
+from Rattle.kernel.specs.Cpu use Cpu, canonical, exec, fetch, place, put, reach, reg, returned, sret
+from Rattle.sail_step.specs.Sail use
+    bool_split, got, Access, Fetching, InRam, Loading, Storing, add_f, clear, div_f, eqb_apart, eqb_same, kind, leads, le_mul, le_to, lt_to, may, mod_f, mul_f, need, num, path, reach_split, returned_is, sub_f
+from ml.Base.Notation use ◌<◌ as ◌<ₘ◌, ◌≤◌ as ◌≤ₘ◌
+from ml.Init.Prelude use inst_le_nat, inst_lt_nat
+from ml.Base.Nat use Nat-add, Nat-div, Nat-mul
+from ml.Base.Prop use El, El-prop, Prf-rec, prf, Ω, ⟪◌⟫
+from ml.Init.Prelude use BitVec, BitVec-of_nat, EStateM-Result-ok-con, Nat-mod
+from ml.Core use SailStep-St as State, SailStep-run
+from ml.Base.Codes use Bool-coded
+from ml.Exists use Clear
+from ml.Fence use fence
+from ml.Decode use word_i
+from ml.Store use word_s
+from ml.Read use Holds
+from ml.Hart use SailStep-Hart as Hart, SailStep-Next as Next, SailStep-User as User, Stays, Touches, Way-To
+from ml.Round use Machine
+from ml.Rv64.RiscvExtras use Extras
+from ml.Rv64.Step use try_step
+from ml.Steps use MemBut, go_addi, go_csrr_sepc, go_csrr_sscratch, go_csrr_sstatus, go-fence as go_fence, go_jr, go_ld, go-satp as go_satp, go_sd, go-sepc as go_sepc, go_sret, go-sscratch as go_sscratch, go-sstatus as go_sstatus, go-stvec as go_stvec, next_intro, to_intro, touch_intro
+
+-- The hart after an instruction that only moves pc on.
+abbrev pub moved : Cpu → Cpu
+moved s = record s { pc = (s.pc + 4) % 2 ^ 64 }
+
+-- The machine word of an instruction, by its fields. Sail decodes it to that instruction (`decode_addi` and the like).
+abbrev pub csr : trampoline-Csr → ℕ
+csr Satp = 384
+csr Stvec = 261
+csr Sscratch = 320
+csr Sstatus = 256
+csr Sepc = 321
+
+abbrev pub b5 : ℕ → BitVec 5
+b5 r = BitVec-of_nat 5 r
+abbrev pub b12 : ℕ → BitVec 12
+b12 i = BitVec-of_nat 12 i
+abbrev pub fmt : ℕ → ℕ → ℕ → ℕ → ℕ → BitVec 32
+fmt i r f d o = word_i (b12 i) (b5 r) (BitVec-of_nat 3 f) (b5 d) (BitVec-of_nat 7 o)
+
+abbrev pub word : trampoline-Instr → BitVec 32
+word (Csrrw d c r) = fmt (csr c) r 1 d 115
+word (Csrr d c) = fmt (csr c) 0 2 d 115
+word SfenceVma = fence
+word (Addi d r i) = fmt i r 0 d 19
+word (Ld d o r) = fmt o r 3 d 3
+word (Sd v o r) = word_s (b12 o) (b5 v) (b5 r) (BitVec-of_nat 3 3) (BitVec-of_nat 7 35)
+word (Jr r) = fmt 0 r 0 0 103
+word Sret = BitVec-of_nat 32 270532723
+
+-- The satp values whose tables the hart may still use: the one in force, and the old one until the next sfence.vma.
+abbrev pub Uses : Cpu → ℕ → Type 0
+Uses s v = (v ≡ s.satp) ⊎ (s.old ≡ Some v)
+abbrev pub InUse : Cpu → BitVec 64 → Ω
+InUse s v = ⟪ Uses s (num v) ⟫
+
+-- s describes σ: the registers and sstatus have the values that s gives, memory agrees from lo on, and the TLB holds only what Sail's page walk finds now in tables that are in use.
+abbrev pub Rel : ⦃x : Extras⦄ → ℕ → ℕ → State → Cpu → Type 0
+Rel ⦃x⦄ lo0 lo σ s = Hart ⦃i1 = x⦄ σ lo0 lo (InUse s) s.x s.pc s.satp s.stvec s.sscratch s.sepc s.sstatus s.mem
+
+-- One call of Sail's `try_step` takes σ to τ, and gives false: the hart isn't waiting.
+abbrev pub Step : ⦃x : Extras⦄ → ℕ → Bool → State → State → Type 0
+Step ⦃x⦄ n b σ τ = SailStep-run {α = Bool} ⦃cα = Bool-coded⦄ (try_step ⦃i1 = x⦄ n b) σ ≡ EStateM-Result-ok-con false τ
+
+-- It does, to a state that s' describes; no register changes but those of the trampoline (`moved` of ml.Hart), and no byte but in frame g.
+pub record Stepped ⦃x : Extras⦄ (lo0 lo g n : ℕ) (b : Bool) (σ : State) (s' : Cpu) : Type 0 where
+  pub to : State
+  pub did : Step ⦃x = x⦄ n b σ to
+  pub rel : Rel ⦃x = x⦄ lo0 lo to s'
+  pub stays : Stays σ to
+  pub only : MemBut σ to g
+
+-- The tables under the satp value v are the kernel's: of the right shape, and in main memory from lo on.
+abbrev pub Trees : ℕ → (ℕ → ℕ) → ℕ → Type 0
+Trees lo mem v = Shape mem (v % 2 ^ 44) × InRam lo mem (v % 2 ^ 44)
+
+-- What `sim` asks of an instruction besides that Cpu.antt runs it. The numbers fit their fields; sstatus gets a value for user mode, stvec and pc multiples of 4;
+-- loads and stores are of frames after the kernel image; and a store goes to frame g, which is no table in use.
+-- No table reads satp or stvec with csrr, so there is no theorem about those.
+abbrev pub Data : ℕ → ℕ → Type 0
+Data lo pa = (lo ≤ pa / 4096 * 4096) × (pa / 4096 < 557056)
+abbrev pub Fits : ℕ → ℕ → Cpu → trampoline-Instr → Type 0
+Fits lo g s (Csrrw d Sstatus r) = (d < 32) × (r < 32) × UserMode (reg s r)
+Fits lo g s (Csrrw d Stvec r) = (d < 32) × (r < 32) × (reg s r % 4 ≡ 0)
+Fits lo g s (Csrrw d _ r) = (d < 32) × (r < 32)
+Fits lo g s (Csrr d Satp) = ⊥
+Fits lo g s (Csrr d Stvec) = ⊥
+Fits lo g s (Csrr d _) = d < 32
+Fits lo g s SfenceVma = ⊤
+Fits lo g s (Addi d r i) = (d < 32) × (r < 32) × (i < 2048)
+Fits lo g s (Ld d o r) = (d < 32) × (r < 32) × (o < 2048) × ((pa : ℕ) → place s ((reg s r + o) % 2 ^ 64) 1 ≡ Some pa → Data lo pa)
+Fits lo g s (Sd u o r) = (u < 32) × (r < 32) × (o < 2048) × ((pa : ℕ) → place s ((reg s r + o) % 2 ^ 64) 2 ≡ Some pa → (pa / 4096 ≡ g) × Data lo pa)
+  × ((v : ℕ) → Uses s v → IsTable s.mem (v % 2 ^ 44) g → ⊥)
+Fits lo g s (Jr r) = (r < 32) × (reg s r % 4 ≡ 0)
+Fits lo g s Sret = ⊥
+
+-- Arithmetic.
+wrap : (a b : ℕ) → Nat-mod (Nat-add a b) 18446744073709551616 ≡ (a + b) % 2 ^ 64
+wrap a b = λ i. (mod_f i) ((add_f i) a b) 18446744073709551616
+at_page : (g va : ℕ) → Nat-add (Nat-mul g 4096) (Nat-mod va 4096) ≡ g * 4096 + va % 4096
+at_page g va = λ i. (add_f i) ((mul_f i) g 4096) ((mod_f i) va 4096)
+rem : (a b : ℕ) → Nat-mod a b ≡ a % b
+rem a b = λ i. (mod_f i) a b
+
+reg_zero : (s : Cpu) (r : ℕ) → r ≡ 0 → reg s r ≡ 0
+reg_zero s r e = rw (e) refl
+reg_pos : (s : Cpu) (r : ℕ) → r ≢ 0 → reg s r ≡ s.x r
+reg_pos s r ne = rw (eqb_apart r 0 ne) refl
+put_here : (x : ℕ → ℕ) (d v : ℕ) → cond (eqb d d) v (x d) ≡ v
+put_here x d v = rw (eqb_same d) refl
+put_there : (x : ℕ → ℕ) (d v j : ℕ) → j ≢ d → cond (eqb j d) v (x j) ≡ x j
+put_there x d v j ne = rw (eqb_apart j d ne) refl
+
+-- An access that `reach` allows, in the tables of one satp value.
+pub record Goes (lo : ℕ) (mem : ℕ → ℕ) (v va : ℕ) (a : Access) (pa : ℕ) : Type 0 where
+  pub way : Way-To mem lo v (va / 4096) (pa / 4096) (kind a)
+  pub small : pa / 4096 < 2 ^ 44
+  pub canonical_ : canonical va ≡ true
+  pub here : pa / 4096 * 4096 + va % 4096 ≡ pa
+
+pub goes : ⦃i1 : Extras⦄ (lo : ℕ) (mem : ℕ → ℕ) (v va pa : ℕ) (a : Access) → Trees lo mem v → reach mem v va (need a) ≡ Some pa → Goes lo mem v va a pa
+goes lo mem v va pa a tree ok =
+  let w = reach_split mem v va (need a) pa ok in
+  let f = w.1.0 in
+  let p = w.1.1 in
+  let way = path mem (v % 2 ^ 44) (va / 4096) f p tree.0 w.1.2 in
+  let fr : pa / 4096 ≡ f = omega (w.1.4) in
+  record {
+    way = subst (λ z. Way-To mem lo v (va / 4096) z (kind a)) (sym fr)
+      (to_intro (leads mem lo v (v % 2 ^ 44) (va / 4096) f p refl tree.0 tree.1 w.1.2) (may a p way.small.1 w.1.3));
+    small = rw (fr) way.small.0; canonical_ = w.0; here = rw (fr) w.1.4 }
+
+far : (va : ℕ) → canonical va ≡ true → (◌<ₘ◌ {0} {α = ℕ} ⦃i = inst_lt_nat⦄ va 274877906944) ∨₁ (◌≤ₘ◌ {0} {α = ℕ} ⦃i = inst_le_nat⦄ 18446743798831644672 va)
+far va h = elim (bool_split (ltb va (2 ^ 38))) [
+  | inl lo ↦ ∣ inl (lt_to _ _ (grind (lo))) ∣₁
+  | inr bad ↦ ∣ inr (le_to _ _ (grind (bad, h))) ∣₁ ]
+
+-- The next instruction is c: the tables in use lead pc to frame f, whose word there is c's.
+abbrev pub At : ⦃x : Extras⦄ → ℕ → ℕ → State → Cpu → ℕ → trampoline-Instr → Type 0
+At lo0 lo σ s f c = Next σ lo0 lo (InUse s) s.pc s.mem f (word c)
+
+-- The state s with satp and `old` as after a write of satp, or after an sfence.vma, uses what these say.
+sim_put : (d v : ℕ) (s : Cpu) → put d v (moved s) ≡ record (moved s) { x = λ r. cond (eqb r d) v (s.x r) }
+sim_put d v s = refl
+
+status_is : (v : ℕ) → UserMode v → v ≡ Nat-add 8589934592 (Nat-mul (Nat-mod (Nat-div v 32) 2) 32)
+status_is v u = u ∙ sym (λ i. (add_f i) 8589934592 ((mul_f i) ((mod_f i) ((div_f i) v 32) 2) 32))
+
+pub jr_is : (s : Cpu) (r : ℕ) (s' : Cpu) → reg s r % 4 ≡ 0 → exec (Jr r) (moved s) ≡ Some s' → record (moved s) { pc = reg s r } ≡ s'
+jr_is s r s' al e =
+  let even : reg s r - reg s r % 2 ≡ reg s r = omega (al) in
+  ap (λ z. record (moved s) { pc = z }) (sym even) ∙ got _ _ e
+
+-- What a write of satp that Cpu.antt lets pass was like.
+satp_in : (s : Cpu) (d r : ℕ) (s' : Cpu) → exec (Csrrw d Satp r) (moved s) ≡ Some s' →
+    (s.old ≡ None) × (Nat-div (reg s r) 1152921504606846976 ≡ 8) × (s' ≡ put d s.satp (record (moved s) { satp = reg s r; old = Some s.satp; wrote = false }))
+satp_in s d r s' e = elim (option_split s.old) [
+  | inr o ↦ absurd (grind (o.1, e))
+  | inl none ↦ elim (bool_split s.wrote) [
+    | inl w ↦ absurd (grind (none, w, e))
+    | inr w ↦ elim (bool_split (eqb (reg s r / 2 ^ 60) 8)) [
+      | inr bad ↦ absurd (grind (none, w, bad, e))
+      | inl m ↦ (none, grind (m), sym (got _ _ (rw (none, w, m) at e))) ] ] ]
+
+-- What a load or store that Cpu.antt lets pass was like.
+pub place_in : (s : Cpu) (va n pa : ℕ) → place s va n ≡ Some pa → (s.old ≡ None) × (reach s.mem s.satp va n ≡ Some pa) × (pa % 8 ≡ 0)
+place_in s va n pa e = elim (option_split s.old) [
+  | inr o ↦ absurd (grind (o.1, e))
+  | inl none ↦ elim (option_split (reach s.mem s.satp va n)) [
+    | inl bad ↦ absurd (grind (none, bad, e))
+    | inr q ↦ elim (bool_split (eqb (q.0 % 8) 0)) [
+      | inr bad ↦ absurd (grind (none, q.1, bad, e))
+      | inl al ↦
+          let same : q.0 ≡ pa = got _ _ (rw (none, q.1, al) at e) in
+          (none, q.1 ∙ ap (λ z. Some z) same, subst (λ z. z % 8 ≡ 0) same (grind (al))) ] ] ]
+
+ld_in : (s : Cpu) (d o r : ℕ) (s' : Cpu) → exec (Ld d o r) (moved s) ≡ Some s' →
+    (pa : ℕ) × (place s ((reg s r + o) % 2 ^ 64) 1 ≡ Some pa) × (put d (s.mem pa) (moved s) ≡ s')
+ld_in s d o r s' e = elim (option_split (place s ((reg s r + o) % 2 ^ 64) 1)) [
+  | inl none ↦ absurd (grind (none, e))
+  | inr q ↦ (q.0, q.1, got _ _ (rw (q.1) at e)) ]
+sd_in : (s : Cpu) (u o r : ℕ) (s' : Cpu) → exec (Sd u o r) (moved s) ≡ Some s' →
+    (pa : ℕ) × (place s ((reg s r + o) % 2 ^ 64) 2 ≡ Some pa) × (record (moved s) { mem = store s.mem pa (reg s u); wrote = true } ≡ s')
+sd_in s u o r s' e = elim (option_split (place s ((reg s r + o) % 2 ^ 64) 2)) [
+  | inl none ↦ absurd (grind (none, e))
+  | inr q ↦ (q.0, q.1, got _ _ (rw (q.1) at e)) ]
+
+-- And in Sail's terms, with only satp in use.
+clear_prop : {mem : ℕ → ℕ} {lo v g : ℕ} → IsProp (Clear mem lo v g)
+clear_prop a b = λ i. record { out = El-prop _ a.out b.out i }
+
+touch : ⦃i1 : Extras⦄ (lo0 lo : ℕ) (σ : State) (s : Cpu) (a : Access) (va pa : ℕ) → Rel lo0 lo σ s → ((v : ℕ) → Uses s v → Trees lo s.mem v) →
+    place s va (need a) ≡ Some pa → Data lo pa → Touches lo (InUse s) s.mem (kind a) va (pa / 4096) × (Nat-add (Nat-mul (pa / 4096) 4096) (Nat-mod va 4096) ≡ pa)
+touch lo0 lo σ s a va pa rel tree e dat =
+  let q = place_in s va (need a) pa e in
+  let w = goes lo s.mem s.satp va pa a (tree s.satp (inl refl)) q.1 in
+  let al : va % 8 ≡ 0 = omega (w.here, q.2) in
+  ( touch_intro lo (InUse s) s.mem (kind a) va (pa / 4096)
+      (λ v h. record { out = Prf-rec (El-prop _) (λ u. elim u [
+        | inl i ↦ (subst (λ z. Way-To s.mem lo z (va / 4096) (pa / 4096) (kind a)) (sym i) w.way).out
+        | inr o ↦ absurd (grind (o, q.0)) ]) h })
+      (far va w.canonical_) (rem va 8 ∙ al) (lt_to _ _ w.small) (le_mul lo (pa / 4096) dat.0) (lt_to _ _ dat.1)
+  , at_page (pa / 4096) va ∙ w.here )
+
+plain : ⦃i1 : Extras⦄ (lo0 lo g n : ℕ) (b : Bool) (σ : State) (s s' : Cpu) →
+    ∥ ((τ : State) × (Step n b σ τ × (Rel lo0 lo τ s' × (Stays σ τ × MemBut σ τ g)))) ∥₁ → ∥ Stepped lo0 lo g n b σ s' ∥₁
+plain lo0 lo g n b σ s s' h = ∥∥₁_map h λ w. record { to = w.0; did = w.1.0; rel = w.1.1.0; stays = w.1.1.1.0; only = w.1.1.1.1 }
+
+pub sim : ⦃i1 : Extras⦄ (lo0 lo g n : ℕ) (b : Bool) (σ : State) (s s' : Cpu) (c : trampoline-Instr) (f : ℕ) → Rel lo0 lo σ s →
+    ((v : ℕ) → Uses s v → Trees lo s.mem v) → exec c (moved s) ≡ Some s' → At lo0 lo σ s f c → Fits lo g s c → ∥ Stepped lo0 lo g n b σ s' ∥₁
+sim lo0 lo g n b σ s s' (Addi d r i) f rel tree e at fit =
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) (got _ _ e) (plain lo0 lo g n b σ s (put d ((reg s r + i) % 2 ^ 64) (moved s))
+    (go_addi _ _ _ _ _ _ _ _ _ _ _ _ _ g rel f d r i (reg s r) _ _ (lt_to _ _ fit.0) (lt_to _ _ fit.1) (lt_to _ _ fit.2) at (wrap s.pc 4) (reg_zero s r) (reg_pos s r) (wrap (reg s r) i) (λ _. put_here s.x d ((reg s r + i) % 2 ^ 64)) (λ j _ ne. put_there s.x d ((reg s r + i) % 2 ^ 64) j ne) n b))
+sim lo0 lo g n b σ s s' (Csrr d Satp) f rel tree e at fit =
+  absurd fit
+sim lo0 lo g n b σ s s' (Csrr d Sscratch) f rel tree e at fit =
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) (got _ _ e) (plain lo0 lo g n b σ s (put d s.sscratch (moved s))
+    (go_csrr_sscratch _ _ _ _ _ _ _ _ _ _ _ _ _ g rel f d _ (lt_to _ _ fit) at (wrap s.pc 4) (λ _. put_here s.x d (s.sscratch)) (λ j _ ne. put_there s.x d (s.sscratch) j ne) n b))
+sim lo0 lo g n b σ s s' (Csrr d Sepc) f rel tree e at fit =
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) (got _ _ e) (plain lo0 lo g n b σ s (put d s.sepc (moved s))
+    (go_csrr_sepc _ _ _ _ _ _ _ _ _ _ _ _ _ g rel f d _ (lt_to _ _ fit) at (wrap s.pc 4) (λ _. put_here s.x d (s.sepc)) (λ j _ ne. put_there s.x d (s.sepc) j ne) n b))
+sim lo0 lo g n b σ s s' (Csrr d Sstatus) f rel tree e at fit =
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) (got _ _ e) (plain lo0 lo g n b σ s (put d s.sstatus (moved s))
+    (go_csrr_sstatus _ _ _ _ _ _ _ _ _ _ _ _ _ g rel f d _ (lt_to _ _ fit) at (wrap s.pc 4) (λ _. put_here s.x d (s.sstatus)) (λ j _ ne. put_there s.x d (s.sstatus) j ne) n b))
+sim lo0 lo g n b σ s s' (Csrr d Stvec) f rel tree e at fit =
+  absurd fit
+sim lo0 lo g n b σ s s' (Csrrw d Sscratch r) f rel tree e at fit =
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) (got _ _ e) (plain lo0 lo g n b σ s (put d s.sscratch (record (moved s) { sscratch = reg s r }))
+    (go_sscratch _ _ _ _ _ _ _ _ _ _ _ _ _ g rel f d r (reg s r) _ (lt_to _ _ fit.0) (lt_to _ _ fit.1) at (wrap s.pc 4) (reg_zero s r) (reg_pos s r) (λ _. put_here s.x d (s.sscratch)) (λ j _ ne. put_there s.x d (s.sscratch) j ne) n b))
+sim lo0 lo g n b σ s s' (Csrrw d Stvec r) f rel tree e at fit =
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) (got _ _ e) (plain lo0 lo g n b σ s (put d s.stvec (record (moved s) { stvec = reg s r }))
+    (go_stvec _ _ _ _ _ _ _ _ _ _ _ _ _ g rel f d r (reg s r) _ (lt_to _ _ fit.0) (lt_to _ _ fit.1) at (wrap s.pc 4) (reg_zero s r) (reg_pos s r) (rem (reg s r) 4 ∙ fit.2) (λ _. put_here s.x d (s.stvec)) (λ j _ ne. put_there s.x d (s.stvec) j ne) n b))
+sim lo0 lo g n b σ s s' (Csrrw d Sepc r) f rel tree e at fit =
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) (got _ _ e) (plain lo0 lo g n b σ s (put d s.sepc (record (moved s) { sepc = reg s r - reg s r % 2 }))
+    (go_sepc _ _ _ _ _ _ _ _ _ _ _ _ _ g rel f d r (reg s r) _ _ (lt_to _ _ fit.0) (lt_to _ _ fit.1) at (wrap s.pc 4) (reg_zero s r) (reg_pos s r) (λ i. (sub_f i) (reg s r) ((mod_f i) (reg s r) 2)) (λ _. put_here s.x d (s.sepc)) (λ j _ ne. put_there s.x d (s.sepc) j ne) n b))
+sim lo0 lo g n b σ s s' (Csrrw d Sstatus r) f rel tree e at fit =
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) (got _ _ e) (plain lo0 lo g n b σ s (put d s.sstatus (record (moved s) { sstatus = reg s r }))
+    (go_sstatus _ _ _ _ _ _ _ _ _ _ _ _ _ g rel f d r (reg s r) _ (lt_to _ _ fit.0) (lt_to _ _ fit.1) at (wrap s.pc 4) (reg_zero s r) (reg_pos s r) (status_is (reg s r) fit.2) (λ _. put_here s.x d (s.sstatus)) (λ j _ ne. put_there s.x d (s.sstatus) j ne) n b))
+sim lo0 lo g n b σ s s' (Csrrw d Satp r) f rel tree e at fit =
+  let w = satp_in s d r s' e in
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) (sym w.2) (plain lo0 lo g n b σ s (put d s.satp (record (moved s) { satp = reg s r; old = Some s.satp; wrote = false }))
+    (go_satp _ _ _ _ _ _ _ _ _ _ _ _ _ _ g rel f d r (reg s r) _ (lt_to _ _ fit.0) (lt_to _ _ fit.1) at (wrap s.pc 4) (reg_zero s r) (reg_pos s r) w.1
+      (λ v h. Prf-rec (El-prop _) (λ u. prf (elim u [ | inl q ↦ inr (ap (λ z. Some z) (sym q)) | inr q ↦ absurd (grind (q, w.0)) ])) h) (λ v h. prf (inl h)) (λ _. put_here s.x d s.satp) (λ j _ ne. put_there s.x d s.satp j ne) n b))
+sim lo0 lo g n b σ s s' SfenceVma f rel tree e at fit =
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) (got _ _ e) (plain lo0 lo g n b σ s (record (moved s) { old = None; wrote = false })
+    (go_fence _ _ _ _ _ _ _ _ _ _ _ _ _ g rel f _ at (wrap s.pc 4) (λ v h. prf (inl h)) n b))
+sim lo0 lo g n b σ s s' (Jr r) f rel tree e at fit =
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) (jr_is s r s' fit.1 e) (plain lo0 lo g n b σ s (record (moved s) { pc = reg s r })
+    (go_jr g rel f r (reg s r) (lt_to _ _ fit.0) at (reg_zero s r) (reg_pos s r) (rem (reg s r) 4 ∙ fit.1) n b))
+sim lo0 lo g n b σ s s' (Ld d o r) f rel tree e at fit =
+  let q = ld_in s d o r s' e in
+  let w = touch lo0 lo σ s Loading ((reg s r + o) % 2 ^ 64) q.0 rel tree q.1 (fit.3 q.0 q.1) in
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) q.2 (plain lo0 lo g n b σ s (put d (s.mem q.0) (moved s))
+    (go_ld _ _ _ _ _ _ _ _ _ _ _ _ _ g rel f d o r (reg s r) ((reg s r + o) % 2 ^ 64) q.0 (q.0 / 4096) _ (lt_to _ _ fit.0) (lt_to _ _ fit.1) (lt_to _ _ fit.2) at (wrap s.pc 4)
+      (reg_zero s r) (reg_pos s r) (wrap (reg s r) o) w.0 w.1 (λ _. put_here s.x d (s.mem q.0)) (λ j _ ne. put_there s.x d (s.mem q.0) j ne) n b))
+sim lo0 lo g n b σ s s' (Sd u o r) f rel tree e at fit =
+  let q = sd_in s u o r s' e in
+  let k = fit.3 q.0 q.1 in
+  let w = touch lo0 lo σ s Storing ((reg s r + o) % 2 ^ 64) q.0 rel tree q.1 k.1 in
+  let clr : (v : BitVec 64) → El (InUse s v) → Clear s.mem lo (num v) g =
+    λ v h. Prf-rec clear_prop (λ y. let y' = tree (num v) y in clear s.mem lo (num v) (num v % 2 ^ 44) g refl y'.0 y'.1 (fit.4 (num v) y)) h in
+  subst (λ z. ∥ Stepped lo0 lo g n b σ z ∥₁) q.2 (plain lo0 lo g n b σ s (record (moved s) { mem = store s.mem q.0 (reg s u); wrote = true })
+    (go_sd _ _ _ _ _ _ _ _ _ _ _ _ (store s.mem q.0 (reg s u)) g rel f u o r (reg s r) (reg s u) ((reg s r + o) % 2 ^ 64) q.0 _ (lt_to _ _ fit.0) (lt_to _ _ fit.1) (lt_to _ _ fit.2) at (wrap s.pc 4)
+      (reg_zero s r) (reg_pos s r) (reg_zero s u) (reg_pos s u) (wrap (reg s r) o) (subst (λ z. Touches lo (InUse s) s.mem (kind Storing) ((reg s r + o) % 2 ^ 64) z) k.0 w.0) clr
+      (subst (λ z. Nat-add (Nat-mul z 4096) (Nat-mod ((reg s r + o) % 2 ^ 64) 4096) ≡ q.0) k.0 w.1)
+      (rw (eqb_same q.0) refl) (λ a ne. rw (eqb_apart a q.0 ne) refl) n b))
+sim lo0 lo g n b σ s s' Sret f rel tree e at fit =
+  absurd fit
+
+-- sret, from a state in which SPP names user mode: Sail goes to user mode too, with the numbers of `sret`.
+pub record Left ⦃x : Extras⦄ (lo0 lo g n : ℕ) (b : Bool) (σ : State) (s' : Cpu) : Type 0 where
+  pub to : State
+  pub did : Step ⦃x = x⦄ n b σ to
+  pub user : User ⦃i1 = x⦄ to (InUse s') s'.x s'.pc s'.satp s'.stvec s'.sscratch s'.sstatus
+  pub machine : Machine to lo0 lo s'.mem
+  pub stays : Stays σ to
+  pub only : MemBut σ to g
+
+pub sim_sret : ⦃i1 : Extras⦄ (lo0 lo g n : ℕ) (b : Bool) (σ : State) (s : Cpu) (f : ℕ) → Rel lo0 lo σ s → At lo0 lo σ s f Sret → s.sstatus / 256 % 2 ≡ 0 →
+    ∥ Left lo0 lo g n b σ (sret (moved s)) ∥₁
+sim_sret lo0 lo g n b σ s f rel at spp =
+  ∥∥₁_map (go_sret σ lo0 lo (InUse s) s.x s.pc s.satp s.stvec s.sscratch s.sepc s.sstatus s.mem g rel f at (rem (s.sstatus / 256) 2 ∙ spp) (returned s.sstatus) (returned_is s.sstatus) n b)
+    λ w. record { to = w.0; did = w.1.0; user = w.1.1.0; machine = w.1.1.1.0; stays = w.1.1.1.1.0; only = w.1.1.1.1.1 }
+
+-- What the hart fetches.
+pub fetched : ⦃i1 : Extras⦄ (lo0 lo : ℕ) (σ : State) (s : Cpu) (code : ℕ → Option trampoline-Instr) (c : trampoline-Instr) (pa : ℕ) →
+    ((v : ℕ) → Uses s v → Trees lo s.mem v) → fetch code s ≡ Some c → pa % 4 ≡ 0 → reach s.mem s.satp s.pc 4 ≡ Some pa → code pa ≡ Some c →
+    lo0 ≤ pa / 4096 * 4096 → pa / 4096 < 557056 → Holds σ (BitVec-of_nat 64 pa) 4 (word c) → At lo0 lo σ s (pa / 4096) c
+fetched lo0 lo σ s code c pa tree fe al here _ low high held =
+  let w = goes lo s.mem s.satp s.pc pa Fetching (tree s.satp (inl refl)) here in
+  let every : (v : ℕ) → Uses s v → reach s.mem v s.pc 4 ≡ Some pa = λ v u. elim u [
+    | inl e ↦ subst (λ z. reach s.mem z s.pc 4 ≡ Some pa) (sym e) here
+    | inr o ↦ elim (option_split (reach s.mem v s.pc 4)) [
+      | inl none ↦ absurd (grind (here, o, none, fe))
+      | inr q ↦ elim (bool_split (eqb q.0 pa)) [
+        | inl same ↦ q.1 ∙ ap (λ z. Some z) (grind (same))
+        | inr bad ↦ absurd (grind (here, o, q.1, bad, fe)) ] ] ] in
+  let al4 : s.pc % 4 ≡ 0 = omega (w.here, al) in
+  next_intro σ lo0 lo (InUse s) s.pc s.mem (pa / 4096) (word c)
+    (λ v h. record { out = Prf-rec (El-prop _) (λ u. (goes lo s.mem (num v) s.pc pa Fetching (tree (num v) u) (every (num v) u)).way.out) h })
+    (far s.pc w.canonical_) (rem s.pc 4 ∙ al4) (lt_to _ _ w.small) (le_mul lo0 (pa / 4096) low) (lt_to _ _ high) pa (at_page (pa / 4096) s.pc ∙ w.here) held

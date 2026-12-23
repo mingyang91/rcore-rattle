@@ -1,0 +1,78 @@
+-- The kernel's invariants (Isolation.antt, Trampoline.antt) give what the steps on Sail's model ask of its memory, page tables and TLB.
+
+from RattleGenerated.Prelude use Some, true, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+use native.Nat as L
+from ml.Base.Iter use Coded→set
+from ml.Base.Data use ℕ_coded
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+from Rattle.kernel.types use kernel-Kernel, kernel-Task
+from Rattle.kernel.specs.Paging use IsTable, entry, satp
+from Rattle.kernel.specs.Space use Owned, taken_pool
+from Rattle.kernel.specs.Isolation use Inv, Live
+from Rattle.kernel.specs.Trampoline use Current, no_table, satp_root
+
+from ml.Base.Prop use El, Prf-rec, prf, Ω, ⟪◌⟫
+from ml.Init.Prelude use BitVec
+from ml.Rv64.Defs use Register
+from ml.Rv64.RiscvExtras use Extras
+from ml.Core use SailStep-St as State
+from ml.Total use SailStep-Full as Full
+from ml.Store use Spares
+from ml.Paths use MemIs, SailStep-Open as Open
+from ml.Between use Earlier, paged as Paged, earlier_intro, tlb_idle
+from ml.Tlb use TlbOk
+from ml.Rv64.Defs use Register-tlb-con
+from ml.Exists use clear_spares
+
+from Rattle.sail_step.specs.Sail use InRam, clear, grove, lt_from, mod_f, num, reg_of, runs, slot_is
+
+-- The kernel's tables and a live task's lie in the frames after the kernel image, and the TrapContext page of such a task is none of them.
+pub kernel_ram : (mem : ℕ → ℕ) (k : kernel-Kernel) → Inv mem k → InRam k.machine.ekernel mem k.kernel_root
+kernel_ram mem k inv f tab = let q = inv.1 f (taken_pool k.frames f (inv.0.2 f tab)) in (q.0, q.1)
+pub task_ram : (mem : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Inv mem k → Live k.sched.live i → get_elem? k.tasks i ≡ Some t → InRam k.machine.ekernel mem t.root
+task_ram mem k i t inv li ti f tab = let q = inv.1 f (taken_pool k.frames f ((inv.2 i t li ti).0.0.0.2 f tab)) in (q.0, q.1)
+
+pub off_tables : (mem : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Inv mem k → Live k.sched.live i → get_elem? k.tasks i ≡ Some t →
+    (IsTable mem k.kernel_root t.trap_frame → ⊥) × (IsTable mem t.root t.trap_frame → ⊥)
+off_tables mem k i t inv li ti =
+  let here = inv.2 i t li ti in
+  let own : Owned mem k.frames t.root t.trap_frame = inr (4503599627370494, 3, here.0.1, here.0.2) in
+  (λ tab. here.1 t.trap_frame tab own, λ tab. here.0.0.2 4503599627370494 t.trap_frame 3 here.0.1 here.0.2 tab)
+
+-- A store to the current task's TrapContext page leaves alone what Sail's page walk finds in the kernel's tables and in the task's (`no_table`).
+pub trap_spares : ⦃i1 : Extras⦄ (σ : State) (mem : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current mem k i t →
+    Full σ → Open σ k.machine.ekernel → MemIs σ k.machine.ekernel mem → (S : BitVec 64 → Ω) →
+    ((s : BitVec 64) → El (S s) → (num s ≡ satp k.kernel_root) ⊎ (num s ≡ satp t.root)) →
+    (a x : BitVec 64) → num a / 4096 ≡ t.trap_frame → num a % 8 ≡ 0 → Spares σ S a x
+trap_spares σ mem k i t cur fu op m S which a x here al =
+  let no = no_table mem k i t cur in
+  let own = (cur.0.2 i t cur.2 cur.3).0.0.0 in
+  let small : t.root < 2 ^ 44 = own.0.0 in
+  clear_spares σ fu k.machine.ekernel mem op m S a x (rw (mod_f) al) λ s hs. elim (which s hs) [
+    | inl e ↦ clear mem k.machine.ekernel (num s) k.kernel_root (num a / 4096) (ap (λ z. z % 2 ^ 44) e ∙ satp_root k.kernel_root cur.0.0.0.0)
+        cur.0.0.0 (kernel_ram mem k cur.0) (rw (here) no.0)
+    | inr e ↦ clear mem k.machine.ekernel (num s) t.root (num a / 4096) (ap (λ z. z % 2 ^ 44) e ∙ satp_root t.root small)
+        own.0 (task_ram mem k i t cur.0 cur.2 cur.3) (rw (here) (no.1 i t cur.2 cur.3)) ]
+
+-- Where the TLB invariant comes from when the kernel goes back to a task. `__alltraps` leaves a TLB that holds only what Sail's page walk finds in the kernel's tables
+-- (`Stowed` of Whole.antt). While the kernel then runs, satp stays as it is. If the entries of its tables are the same at the end, the invariant holds there too, whatever
+-- walks added: each entry of the TLB at the end was put there by a walk of a state since then (`Earlier`).
+pub kernel_earlier : ⦃i1 : Extras⦄ (ρ τ : State) (k : kernel-Kernel) (mem mem' : ℕ → ℕ) → Inv mem k → Full ρ → Open ρ k.machine.ekernel → MemIs ρ k.machine.ekernel mem →
+    ((f j : ℕ) → IsTable mem k.kernel_root f → j < 512 → entry mem' f j ≡ entry mem f j) →
+    ((r : Register) → Paged r ≡ true → reg_of τ r ≡ reg_of ρ r) → Earlier ρ τ k.machine.ekernel mem' (satp k.kernel_root)
+kernel_earlier ρ τ k mem mem' inv fu op m same regs =
+  earlier_intro τ ρ k.machine.ekernel mem' mem (satp k.kernel_root) fu op m (λ g. ⟪ IsTable mem k.kernel_root g ⟫)
+    (grove mem k.machine.ekernel (satp k.kernel_root) k.kernel_root (λ g. ⟪ IsTable mem k.kernel_root g ⟫) (satp_root k.kernel_root inv.0.0.0) inv.0.0 (kernel_ram mem k inv) λ g tab. prf tab)
+    (λ f j tab lt. ap mem' (slot_is f j) ∙ Prf-rec (Coded→set ℕ_coded _ _) (λ y. same f j y (lt_from _ _ lt)) tab ∙ sym (ap mem (slot_is f j)))
+    regs
+
+-- The simplest case: no walk added an entry meanwhile. (`tlb_since` of ml.Between is the general one.)
+pub kernel_tlb : ⦃i1 : Extras⦄ (ρ τ : State) (k : kernel-Kernel) (mem mem' : ℕ → ℕ) → Inv mem k → Full ρ → Open ρ k.machine.ekernel → MemIs ρ k.machine.ekernel mem →
+    Full τ → Open τ k.machine.ekernel → MemIs τ k.machine.ekernel mem' →
+    ((f j : ℕ) → IsTable mem k.kernel_root f → j < 512 → entry mem' f j ≡ entry mem f j) →
+    ((r : Register) → Paged r ≡ true → reg_of τ r ≡ reg_of ρ r) → reg_of τ Register-tlb-con ≡ reg_of ρ Register-tlb-con →
+    TlbOk ρ (λ s. ⟪ num s ≡ satp k.kernel_root ⟫) → TlbOk τ (λ s. ⟪ num s ≡ satp k.kernel_root ⟫)
+kernel_tlb ρ τ k mem mem' inv fu op m fu' op' m' same regs tlb ok =
+  tlb_idle fu' op' m' (λ s. ⟪ num s ≡ satp k.kernel_root ⟫) (λ s h. Prf-rec (Coded→set ℕ_coded _ _) (λ y. y) h) (kernel_earlier ρ τ k mem mem' inv fu op m same regs) ok tlb
