@@ -12,7 +12,7 @@
 
 内核模块分两种方言。`fmt`、`sched`、`process`、`frame`、`page_table`、`space` 用普通 Rattle，溢出和越界都是证明目标；其余模块在文件开头写 `#![dialect(Rust)]`，溢出和越界在运行时 panic，内存安全自动证明，它们同样可以带合约（`elf`、`loader`、`syscall`、`kernel` 都带）。生成的代码因此用 `-C overflow-checks=on` 编译。
 
-规格只有一份：合约用到的 AnTT 定义写在 `kernel/specs/` 里（分页、帧分配器和 HAL 的内存模型在 `Paging.antt`，地址空间和用户内存的内容在 `Space.antt`，两个空间之间的复制在 `Copy.antt`，空闲帧和已映射页的计数在 `Count.antt`，`fork`、`exec`、`spawn` 的结果和失败原因在 `Perform.antt`，分配器的账目在 `Account.antt`，调度在 `Stride.antt`，进程树在 `Process.antt`，各任务之间的隔离不变式在 `Isolation.antt`，系统调用的返回值在 `Syscall.antt`，定时器和控制台在 `Console.antt`，ELF 的字段在 `Elf.antt`，跳板用到的 CPU 模型在 `Cpu.antt`，跳板的定理在 `Trampoline.antt`，模型能识别的错误在 `Mistakes.antt`），引理也陈述在这同一组定义上。不另建可能与代码漂移的独立模型。页表的每一步是一次写入，它的引理在 `Paging.antt` 里，`proofs/Lib.antt` 只把引理套到代码上。跨多次陷入的定理在 `proofs/Rounds.antt`，它引用生成的合约，而 `specs/` 在合约之前检查，所以只能放在 `proofs/`。
+规格只有一份：合约用到的 AnTT 定义写在 `kernel/specs/` 里（分页、帧分配器和 HAL 的内存模型在 `Paging.antt`，地址空间和用户内存的内容在 `Space.antt`，两个空间之间的复制在 `Copy.antt`，空闲帧和已映射页的计数在 `Count.antt`，`fork`、`exec`、`spawn` 的结果和失败原因在 `Perform.antt`，分配器的账目在 `Account.antt`，调度在 `Stride.antt`，进程树在 `Process.antt`，各任务之间的隔离不变式在 `Isolation.antt`，系统调用的返回值在 `Syscall.antt`，定时器和控制台在 `Console.antt`，ELF 的字段在 `Elf.antt`，跳板用到的 CPU 模型在 `Cpu.antt`，跳板的定理在 `Trampoline.antt`，模型能识别的错误在 `Mistakes.antt`），引理也陈述在这同一组定义上。不另建可能与代码漂移的独立模型。`sail/` 是建在内核 crate 之上的两个 crate，没有自己的模型：`sail/step` 证明 `Cpu.antt` 的每一步也是 Sail 的 RISC-V 模型的一步，`sail/whole` 证明内核的两张指令表在 Sail 的模型上从头跑到尾。内核不依赖它们。给指令表加新的指令或 CSR 时，这两个 crate 要跟着改，否则它们的构建失败。页表的每一步是一次写入，它的引理在 `Paging.antt` 里，`proofs/Lib.antt` 只把引理套到代码上。跨多次陷入的定理在 `proofs/Rounds.antt`，它引用生成的合约，而 `specs/` 在合约之前检查，所以只能放在 `proofs/`。
 
 ## 可信边界
 
@@ -30,7 +30,8 @@
 2. `python3 -I scripts/prefetch-bazel.py DIR/upstream/rattle CACHE` 按上游锁定的哈希准备 Bazel 的下载缓存，网络慢的机器可以整体拷过去。
 3. 把 `third_party/rattle` 链到 `DIR/upstream/rattle`，在 `user.bazelrc` 里写本机的 `--repository_cache`、`--repo_env=CC=...` 和并行度（这两个路径都在 `.gitignore` 里）。
 4. `bazel build //kernel` 验证内核，构建通过即证明通过；`.bazelrc` 固定了 `--define checked=take`，它只采信 Rattle 自己的逻辑和标准库的证明，内核的证明每次都检查。CI 的 `proof` 工作流在每个 PR 和 main 上做同样的事。`python3 -I scripts/mutants.py` 先做同样的证明，再套用 `mutants/*.tsv` 里的每个反例，每个都必须验证失败，并且失败的目标里要有这一行写明的那个，少一条就不通过。反例各用一份预热好的 AnTT 缓存的副本，正式证明不用这份缓存；`--cold` 让每个反例从空缓存开始，换工具链时跑一遍，与平时的结果（`target/mutants.tsv`）对照；每次运行都先删掉这个文件，所以运行之前要把平时的结果另存一份。CI 的 `mutants` 工作流在 main 的 push 和手动触发时跑全表：只改根目录的 `.md` 或 `docs/` 的 push 不跑，新的运行会取消同一分支上还没跑完的旧运行。它不在 PR 上跑，所以改动合约、证明或反例的 PR 要自己先跑一遍。
-5. `scripts/rt2rs-check.sh` 擦除、做往返检查并把内核 crate 编到 `riscv64gc-unknown-none-elf`。
-6. `scripts/run-qemu.sh WORKDIR` 按固定提交号取参考测例和检查器、离线构建测例（需要 `nightly-2024-05-02` 和 riscv 目标）、构建内核映像，在系统的 `qemu-system-riscv64 -machine virt -bios default` 上启动，再核对串口输出。检查器的 ch5b 和 ch5 用不同的初始进程，所以构建并启动两次，各用对应的模式。在这之前它用真正的初始进程启动一次，由 `scripts/shell.py` 向 shell 输入命令并核对输出。CI 的 `qemu` 工作流做同样的事。
+5. `bazel build //sail/whole:sail_whole` 验证 `sail/` 的两层，连同内核。Sail 的模型和关于它的定理是从 Lean 翻译来的，`MODULE.bazel` 按 SHA-256 从 `rcore-rattle-sail` 的发布附件取；取不到或哈希不符就失败。检查译文约一分钟（12 核），只在译文或工具链变了时才重做；其余部分在它们的输入变了时重证。CI 的 `sail` 工作流在每个 PR 和 main 上都构建这个目标，由 Bazel 按哈希决定要不要重证；main 留下的 Bazel 缓存只用来省时间，PR 只读，每周从头证一次。`python3 -I scripts/mutants.py --target //sail/whole:sail_whole sail/mutants.tsv` 检查只有 Sail 能发现的反例，它直接改当前检出的文件，每条之后还原。
+6. `scripts/rt2rs-check.sh` 擦除、做往返检查并把内核 crate 编到 `riscv64gc-unknown-none-elf`。
+7. `scripts/run-qemu.sh WORKDIR` 按固定提交号取参考测例和检查器、离线构建测例（需要 `nightly-2024-05-02` 和 riscv 目标）、构建内核映像，在系统的 `qemu-system-riscv64 -machine virt -bios default` 上启动，再核对串口输出。检查器的 ch5b 和 ch5 用不同的初始进程，所以构建并启动两次，各用对应的模式。在这之前它用真正的初始进程启动一次，由 `scripts/shell.py` 向 shell 输入命令并核对输出。CI 的 `qemu` 工作流做同样的事。
 
 仓库将来公开：不放密钥、本机绝对路径、主机名或 IP、账号信息，也不提交社区构建的二进制。
