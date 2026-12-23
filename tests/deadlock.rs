@@ -99,6 +99,11 @@ fn permits() {
         assert_eq!(call(SEMAPHORE_UP, 0, 0), 0);
         exit(n as i32)
     }
+    fn gives(n: usize) -> ! {
+        assert_eq!(call(SEMAPHORE_UP, 1, 0), 0);
+        sleep_blocking(100);
+        exit(n as i32)
+    }
     assert_eq!(call(SEMAPHORE_CREATE, 1, 0), 0);
     start(1, borrows);
     assert_eq!(call(ENABLE_DEADLOCK_DETECT, 1, 0), 0);
@@ -110,11 +115,17 @@ fn permits() {
     assert_eq!(call(SEMAPHORE_DOWN, 0, 0), 0);
     assert_eq!(waittid(1), 1);
     assert_eq!(waittid(2), 2);
-    // An empty semaphore from which nobody has a permit is taken for one that stays empty.
+    // A thread that gives a permit without having got one still has none, so nobody but the caller has the one that it takes.
     assert_eq!(call(SEMAPHORE_CREATE, 0, 0), 1);
-    assert_eq!(call(SEMAPHORE_DOWN, 1, 0), DEADLOCK);
-    assert_eq!(call(SEMAPHORE_UP, 1, 0), 0);
+    start(1, gives);
     assert_eq!(call(SEMAPHORE_DOWN, 1, 0), 0);
+    assert_eq!(call(SEMAPHORE_DOWN, 1, 0), DEADLOCK);
+    assert_eq!(waittid(1), 1);
+    // An empty semaphore from which nobody has a permit is taken for one that stays empty.
+    assert_eq!(call(SEMAPHORE_CREATE, 0, 0), 2);
+    assert_eq!(call(SEMAPHORE_DOWN, 2, 0), DEADLOCK);
+    assert_eq!(call(SEMAPHORE_UP, 2, 0), 0);
+    assert_eq!(call(SEMAPHORE_DOWN, 2, 0), 0);
 }
 
 /// A thread that a signal has reached waits for its mutex without having asked for it. No call is refused for that, but one that comes later
