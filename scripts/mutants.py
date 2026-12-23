@@ -2,6 +2,7 @@
 """Prove the kernel, then check that each mutant fails verification at the goal it names.
 
 Usage: python3 -I scripts/mutants.py [--cold] [--jobs N] [--memory-mb N] [mutants/NAME.tsv ...]
+       python3 -I scripts/mutants.py --target LABEL TABLE...
 
 A line of a mutants file is: a file of the kernel crate (kernel/...), a sed expression (GNU sed), the goal that
 must fail, and what the mutant breaks, separated by tabs, none of them empty. A goal is named as in proofs/: a
@@ -14,6 +15,13 @@ one below; Bazel skips it if nothing that it reads has changed since it last pas
 a cache with the command of `bazel run //kernel:kernel.dev`. Each mutant then gets its own copy of the sources
 and of that cache, and the same command checks it, so AnTT rechecks only what the mutant reaches. With --cold a
 mutant gets no cache. That takes far longer; use it to compare the two after a change of the toolchain.
+
+With --target, `bazel build LABEL` checks each mutant, in this checkout and one after another: a target above the
+kernel reads what the kernel's own steps write, so a trial of that target alone would not see a mutant of the kernel.
+Such a table is for mistakes that the kernel's own proof does not see, so a mutant with which a declaration of
+kernel/ fails is not killed (KERNEL FAILS). Each file is put back after its mutant, also when the script is
+interrupted or terminated. Nothing can put it back after a SIGKILL: then look at `git diff`.
+sail/mutants.tsv is for //sail/whole:sail_whole.
 
 A mutant is killed if the check fails and the goal it names is among those that fail. The script fails unless
 it kills every mutant. The other verdicts are:
@@ -37,6 +45,7 @@ import pathlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -136,7 +145,7 @@ class Checker:
 
     def check(self, mutant: list[str], cache: pathlib.Path | None) -> tuple[str, set[str]]:
         """The verdict on a mutant, and every goal that failed."""
-        file, expression, goal, breaks = mutant
+        file, expression, _, _ = mutant
         with tempfile.TemporaryDirectory(dir=self.work) as top:
             folder = self.lay(pathlib.Path(top))
             subprocess.run(["sed", "-i", "-e", expression, folder / file], check=True)
@@ -150,23 +159,54 @@ class Checker:
             began = time.monotonic()
             code, log = self.trial(folder, 1)
             failed = failing(log, folder)
-        if code == 0:
-            verdict = "SURVIVED"
-        elif goal not in failed:
-            verdict = "WRONG GOAL"
-        elif changed & failed:
-            verdict = "BROKEN MUTANT"
-        else:
-            verdict = "killed"
-        if verdict == "killed":
-            others = ""
-        elif any(failed):
-            others = f"; failed: {' '.join(sorted(failed))}"
-        else:
-            end = "\n".join(log.rstrip().split("\n")[-10:])
-            others = f"; no goal failed; exit code {code}; the end of the log:\n{end or '(it is empty)'}"
-        print(f"{verdict} at {goal}: {breaks} ({time.monotonic() - began:.1f} s){others}", flush=True)
-        return verdict, failed
+        return judge(mutant, code, log, failed, changed, began)
+
+
+def judge(mutant: list[str], code: int, log: str, failed: set[str], changed: set[str], began: float) -> tuple[str, set[str]]:
+    """The verdict on a mutant whose check gave this exit code and log, and every goal that failed."""
+    _, _, goal, breaks = mutant
+    if code == 0:
+        verdict = "SURVIVED"
+    elif goal not in failed:
+        verdict = "WRONG GOAL"
+    elif changed & failed:
+        verdict = "BROKEN MUTANT"
+    else:
+        verdict = "killed"
+    if verdict == "killed":
+        others = ""
+    elif any(failed):
+        others = f"; failed: {' '.join(sorted(failed))}"
+    else:
+        end = "\n".join(log.rstrip().split("\n")[-10:])
+        others = f"; no goal failed; exit code {code}; the end of the log:\n{end or '(it is empty)'}"
+    print(f"{verdict} at {goal}: {breaks} ({time.monotonic() - began:.1f} s){others}", flush=True)
+    return verdict, failed
+
+
+def check_by_build(target: str, mutant: list[str]) -> tuple[str, set[str]]:
+    """The verdict on a mutant of this checkout, by Bazel, and every goal that failed."""
+    file, expression, _, _ = mutant
+    path = ROOT / file
+    with tempfile.TemporaryDirectory() as folder:
+        kept = pathlib.Path(folder, path.name)
+        shutil.copy2(path, kept)
+        try:
+            subprocess.run(["sed", "-i", "-e", expression, path], check=True)
+            changed = changed_declarations(kept, path)
+            if changed is None:
+                print(f"not applied: {file}: {expression}", flush=True)
+                return "not applied", set()
+            began = time.monotonic()
+            built = subprocess.run(["bazel", "build", target], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            log = built.stdout.decode(errors="replace")
+            failed = failing(log, ROOT)
+            if "--> kernel/" in log:
+                print(f"KERNEL FAILS: {mutant[3]}; failed: {' '.join(sorted(failed))}", flush=True)
+                return "KERNEL FAILS", failed
+            return judge(mutant, built.returncode, log, failed, changed, began)
+        finally:
+            shutil.copy2(kept, path)
 
 
 def declaration(lines: list[str], number: int) -> str:
@@ -194,7 +234,7 @@ def failing(log: str, folder: pathlib.Path) -> set[str]:
             function = header[1]
         elif goal := re.match(r"    goal +([^ ]+?),?(?: |$)", line):
             found.add(f"{function}-{goal[1]}")
-    for path, at in re.findall(r"--> (kernel/(?:proofs|specs)/[A-Za-z]*\.antt):([0-9]+)", log):
+    for path, at in re.findall(r"--> ((?:kernel|sail/[a-z]+)/(?:proofs|specs)/[A-Za-z]*\.antt):([0-9]+)", log):
         found.add(declaration((folder / path).read_text().split("\n"), int(at)))
     return found
 
@@ -212,6 +252,7 @@ def main() -> None:
     parser.add_argument("--cold", action="store_true", help="check each mutant from an empty cache")
     parser.add_argument("--jobs", type=int, default=16, help="mutants at once; fewer if the cores or the memory are")
     parser.add_argument("--memory-mb", type=int, help="the cap; by default three quarters of the available memory")
+    parser.add_argument("--target", help="build this target for each mutant, in this checkout")
     parser.add_argument("tables", nargs="*", type=pathlib.Path)
     options = parser.parse_args()
 
@@ -223,6 +264,17 @@ def main() -> None:
         mutants += [line.split("\t") for line in lines]
     if not mutants or any(len(mutant) != 4 or not all(mutant) for mutant in mutants):
         raise SystemExit("a table has no mutants, or a line without four fields that all have text")
+
+    if options.target:
+        if not options.tables:
+            raise SystemExit("--target needs a table: those of mutants/ are for the kernel's own trial")
+        # So that `finally` puts a mutant's file back.
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit("terminated"))
+        subprocess.run(["bazel", "build", options.target], cwd=ROOT, check=True)
+        results = [check_by_build(options.target, mutant) for mutant in mutants]
+        killed = sum(verdict == "killed" for verdict, _ in results)
+        print(f"{killed} killed of {len(mutants)} mutants")
+        sys.exit(killed != len(mutants))
 
     cap = options.memory_mb << 20 if options.memory_mb else available() * 3 // 4
     jobs = max(1, min(options.jobs, CORES, cap // MUTANT_BYTES))

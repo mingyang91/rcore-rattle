@@ -1,0 +1,261 @@
+-- The kernel's memory and page tables in the state of Sail's RISC-V model. The library `ml` is that model and the theorems about it,
+-- translated from Lean. What the kernel's side says is in the kernel's own definitions (Paging.antt, Cpu.antt, Isolation.antt).
+
+from RattleGenerated.Prelude use Bool, None, Option, Some, eqb, false, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Prim.Native.Nat use suc
+use native.Nat as L
+from native.Bridge use le_prop
+from std.HLevel use ⊥_prop
+from ml.Base.Explicit use Eqᵖ, Notᵖ, ¬ᵖ_intro, ≡ᵖ_elim
+from ml.Base.Iter use Coded→set
+from ml.Base.Data use ℕ_coded
+from std.Logic use inl, inr, ◌∨₁◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
+from Rattle.kernel.specs.Paging use
+    IsTable, LeafCode, PointerCode, Shape, entry, index, index_below, leaf_form, leaf_pte, next, option_split, perm, pointer, pointer_form, ppn, slot, t0, t1, translate, valid
+from Rattle.kernel.specs.Cpu use allows, canonical, reach, returned, trapped
+from Rattle.kernel.specs.Isolation use UserMode
+
+from ml.Base.Nat use Nat-add, Nat-div, Nat-mul, Nat-sub
+from ml.Base.NatLaws use Nat-add_native, Nat-mul_native, Nat-sub_native, ble_of_le, le_of_ble
+from ml.Base.Notation use ◌<◌ as ◌<ₘ◌, ◌≤◌ as ◌≤ₘ◌
+from ml.Base.Prop use El, El-prop, Prf-rec, prf, Ω, ⟪◌⟫
+from ml.Init.Prelude use Nat-ble-eq_true_of_le, Nat-mod, inst_le_nat, inst_lt_nat, BitVec, BitVec-to_nat, Nat-le_of_ble-eq_true
+from ml.Init.Data.Nat.Div.Basic use Nat-mod_core-eq-mod
+from ml.Rv64.Defs use Mem_payload, Mem_payload-data-con, MemoryAccessType, MemoryAccessType-instruction_fetch-con, MemoryAccessType-load-con, MemoryAccessType-store-con
+from ml.Init.Prelude use Unit-unit, Option-some-con, inst_b_eq_of_decidable_eq
+from ml.Init.Core use inst_lawful_b_eq
+from ml.Rv64.Defs use Register, Register-coded, RegisterType, RegisterType-coded, inst_arch_rv64
+from ml.Sail.ArchSem use Sail-ArchSem-inst_decidable_eq_register, Sail-ArchSem-inst_hashable_register
+from ml.Std.Data.ExtDHashMap.Basic use Std-ExtDHashMap-get?
+from ml.Rv64.RiscvExtras use Extras
+from ml.Core use SailStep-St as State
+from ml.Pages use SailStep-May as May
+from ml.Exists use Clear, Grove, Leads
+from ml.Face use grove_intro, frame_of, perms_of, leads_intro, may_fetch, may_load, may_store
+
+-- Small facts that need nothing of the kernel.
+pub bool_split : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_split true = inl refl
+bool_split false = inr refl
+pub both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both a b e = (grind (e), grind (e))
+pub got : {A : Type 0} (a b : A) → Some a ≡ Some b → a ≡ b
+got a b e = ap (λ o. elim o [ | None ↦ a | Some x ↦ x ]) e
+pub user_mode : (s : ℕ) → UserMode s → (s / 256 % 2 ≡ 0) × (s / 2 % 2 ≡ 0)
+user_mode s u = (omega (u), omega (u))
+
+-- Lean's operations on numbers are AnTT's.
+pub add_f : Nat-add ≡ (λ a b. a + b)
+add_f = fun_ext λ a. fun_ext λ b. Nat-add_native a b ∙ L.add_comm b a
+pub mul_f : Nat-mul ≡ (λ a b. a * b)
+mul_f = fun_ext λ a. fun_ext λ b. Nat-mul_native a b ∙ L.mul_comm b a
+pub sub_f : Nat-sub ≡ (λ a b. a - b)
+sub_f = fun_ext λ a. fun_ext λ b. Nat-sub_native a b
+pub mod_f : Nat-mod ≡ (λ a b. a % b)
+mod_f = fun_ext λ a. fun_ext λ b. sym (Nat-mod_core-eq-mod a b)
+pub div_f : Nat-div ≡ (λ a b. a / b)
+div_f = fun_ext λ a. fun_ext λ b. refl
+
+pub add_is : (a b : ℕ) → Nat-add a b ≡ a + b
+add_is a b = Nat-add_native a b ∙ L.add_comm b a
+pub mul_is : (a b : ℕ) → Nat-mul a b ≡ a * b
+mul_is a b = Nat-mul_native a b ∙ L.mul_comm b a
+
+pub mod_is : (a b : ℕ) → Nat-mod a b ≡ a % b
+mod_is a b = sym (Nat-mod_core-eq-mod a b)
+
+pub le_to : (a b : ℕ) → a ≤ b → ◌≤ₘ◌ {0} {α = ℕ} ⦃i = inst_le_nat⦄ a b
+le_to a b h = Nat-le_of_ble-eq_true _ _ (ble_of_le h)
+pub le_mul : (lo g : ℕ) → lo ≤ g * 4096 → ◌≤ₘ◌ {0} {α = ℕ} ⦃i = inst_le_nat⦄ lo (Nat-mul g 4096)
+le_mul lo g h = le_to lo (Nat-mul g 4096) (subst (λ z. lo ≤ z) (sym (mul_is g 4096)) h)
+pub slot_is : (r i : ℕ) → Nat-add (Nat-mul r 4096) (Nat-mul i 8) ≡ slot r i
+slot_is r i = add_is _ _ ∙ ap (λ z. z + Nat-mul i 8) (mul_is r 4096) ∙ ap (λ z. r * 4096 + z) (mul_is i 8)
+ptr_is : (g : ℕ) → Nat-add (Nat-mul g 1024) 1 ≡ pointer g
+ptr_is g = add_is _ _ ∙ ap (λ z. z + 1) (mul_is g 1024)
+leaf_is : (f p : ℕ) → Nat-add (Nat-add (Nat-add (Nat-mul f 1024) 192) (Nat-mul p 2)) 1 ≡ leaf_pte f p
+leaf_is f p = add_is _ _ ∙ ap (λ z. z + 1) (add_is _ _) ∙ ap (λ z. z + Nat-mul p 2 + 1) (add_is _ _) ∙ ap (λ z. z + 192 + Nat-mul p 2 + 1) (mul_is f 1024)
+  ∙ ap (λ z. f * 1024 + 192 + z + 1) (mul_is p 2)
+pub le_from : (a b : ℕ) → ◌≤ₘ◌ {0} {α = ℕ} ⦃i = inst_le_nat⦄ a b → a ≤ b
+le_from a b h = le_of_ble a b (Nat-ble-eq_true_of_le a b h)
+pub lt_to : (a b : ℕ) → a < b → ◌<ₘ◌ {0} {α = ℕ} ⦃i = inst_lt_nat⦄ a b
+lt_to a b h = record { out = (le_to (suc a) b (omega (h))).out }
+pub lt_from : (a b : ℕ) → ◌<ₘ◌ {0} {α = ℕ} ⦃i = inst_lt_nat⦄ a b → a < b
+lt_from a b h = let k = le_from (suc a) b (record { out = h.out }) in omega (k)
+
+-- Register r of σ holds v.
+abbrev pub reg_is : State → (r : Register) → RegisterType r → Type 0
+reg_is σ r v = Std-ExtDHashMap-get? {0, 0} {α = Register} ⦃cα = Register-coded⦄ {β = λ a. RegisterType a} ⦃cβ = λ a. RegisterType-coded {a = a}⦄ {x = inst_b_eq_of_decidable_eq {0} {α = Register} ⦃i1 = Sail-ArchSem-inst_decidable_eq_register ⦃i1 = inst_arch_rv64⦄⦄} {x' = Sail-ArchSem-inst_hashable_register ⦃i1 = inst_arch_rv64⦄} ⦃i1 = inst_lawful_b_eq {0} Register Register-coded (Sail-ArchSem-inst_decidable_eq_register ⦃i1 = inst_arch_rv64⦄)⦄ σ.regs r ≡ Option-some-con v
+
+-- The value of a 64-bit word.
+abbrev pub num : BitVec 64 → ℕ
+num a = BitVec-to_nat {w = 64} a
+
+pub eqb_same : (a : ℕ) → eqb a a ≡ true
+eqb_same a = grind
+pub eqb_apart : (a b : ℕ) → a ≢ b → eqb a b ≡ false
+eqb_apart a b ne = grind (ne)
+
+-- Page tables. The way that a translation takes through the tables of the tree.
+pub record Path (mem : ℕ → ℕ) (r b f p : ℕ) : Type 0 where
+  pub g1 : ℕ
+  pub g0 : ℕ
+  pub at1 : t1 mem r (index 2 b) ≡ Some g1
+  pub at0 : t0 mem r (index 2 b) (index 1 b) ≡ Some g0
+  pub e2 : entry mem r (index 2 b) ≡ pointer g1
+  pub e1 : entry mem g1 (index 1 b) ≡ pointer g0
+  pub e0 : entry mem g0 (index 0 b) ≡ leaf_pte f p
+  pub small : (f < 2 ^ 44) × (p < 16) × (p % 8 ≢ 0)
+
+next_is : (pte g : ℕ) → next pte ≡ Some g → (valid pte ≡ true) × (ppn pte ≡ g)
+next_is pte g e = (grind (e), grind (e))
+
+t0_down : (mem : ℕ → ℕ) (r i j g f : ℕ) → t1 mem r i ≡ Some g → t0 mem r i j ≡ Some f → next (entry mem g j) ≡ Some f
+t0_down mem r i j g f e1 e0 = grind (e1, e0)
+
+pub path : (mem : ℕ → ℕ) (r b f p : ℕ) → Shape mem r → translate mem r b ≡ Some (f, p) → Path mem r b f p
+path mem r b f p shape tr =
+  let i2 = index_below 2 b in
+  let i1 = index_below 1 b in
+  let i0 = index_below 0 b in
+  elim (option_split (t1 mem r (index 2 b))) [
+  | inl none ↦ absurd (grind (none, tr))
+  | inr a ↦ elim (option_split (t0 mem r (index 2 b) (index 1 b))) [
+    | inl none ↦ absurd (grind (none, tr))
+    | inr c ↦
+        let n2 = next_is (entry mem r (index 2 b)) a.0 a.1 in
+        let d = t0_down mem r (index 2 b) (index 1 b) a.0 c.0 a.1 c.1 in
+        let n1 = next_is (entry mem a.0 (index 1 b)) c.0 d in
+        let v0 : valid (entry mem c.0 (index 0 b)) ≡ true = grind (c.1, tr) in
+        let pf : (ppn (entry mem c.0 (index 0 b)) ≡ f) × (perm (entry mem c.0 (index 0 b)) ≡ p) = (grind (c.1, tr), grind (c.1, tr)) in
+        let c2 = pointer_form _ (shape.6 (index 2 b) i2 n2.0) in
+        let c1 = pointer_form _ (shape.7 (index 2 b) (index 1 b) a.0 i2 i1 a.1 n1.0) in
+        let l0 = shape.8 (index 2 b) (index 1 b) c.0 (index 0 b) i2 i1 i0 c.1 v0 in
+        let c0 = leaf_form _ l0 in
+        record {
+          g1 = a.0; g0 = c.0; at1 = a.1; at0 = c.1;
+          e2 = c2.0 ∙ ap pointer n2.1; e1 = c1.0 ∙ ap pointer n1.1;
+          e0 = c0.0 ∙ ap (λ z. leaf_pte z (perm (entry mem c.0 (index 0 b)))) pf.0 ∙ ap (λ z. leaf_pte f z) pf.1;
+          small = (rw (sym pf.0) c0.1, rw (sym pf.1) c0.2, rw (sym pf.1) (λ z. l0.1 (omega (z)))) } ] ]
+
+-- Every table of the tree lies in main memory from lo on.
+abbrev pub InRam : ℕ → (ℕ → ℕ) → ℕ → Type 0
+InRam lo mem r = (f : ℕ) → IsTable mem r f → (lo ≤ f * 4096) × (f < 557056)
+
+pub leads : ⦃i1 : Extras⦄ (mem : ℕ → ℕ) (lo v r b f p : ℕ) → v % 2 ^ 44 ≡ r → Shape mem r → InRam lo mem r → translate mem r b ≡ Some (f, p) → Leads mem lo v b f p
+leads mem lo v r b f p vr shape ram tr =
+  let w = path mem r b f p shape tr in
+  let l2 = ram r (inl refl) in
+  let l1 = ram w.g1 (inr (inl (index 2 b, index_below 2 b, w.at1))) in
+  let l0 = ram w.g0 (inr (inr (index 2 b, index 1 b, index_below 2 b, index_below 1 b, w.at0))) in
+  leads_intro mem lo v r b w.g1 w.g0 f p (index 2 b) (index 1 b) (index 0 b)
+    (rw (mod_f) vr) (rw (mod_f, div_f) refl) (rw (mod_f, div_f) refl) (rw (mod_f) omega)
+    (le_mul lo r l2.0) (lt_to _ _ l2.1) (le_mul lo w.g1 l1.0) (lt_to _ _ l1.1) (le_mul lo w.g0 l0.0) (lt_to _ _ l0.1)
+    (lt_to _ _ w.small.0) (lt_to _ _ w.small.1) (rw (mod_f) w.small.2)
+    (ap mem (slot_is r (index 2 b)) ∙ w.e2 ∙ sym (ptr_is w.g1)) (ap mem (slot_is w.g1 (index 1 b)) ∙ w.e1 ∙ sym (ptr_is w.g0))
+    (ap mem (slot_is w.g0 (index 0 b)) ∙ w.e0 ∙ sym (leaf_is f p))
+
+-- What `grove_intro` asks of one entry.
+frame_is : (e : ℕ) → frame_of e ≡ ppn e
+frame_is e = mod_is (e / 1024) 17592186044416
+perms_is : (e : ℕ) → perms_of e ≡ perm e
+perms_is e = mod_is (e / 2) 16
+
+word_is : (mem : ℕ → ℕ) (g i : ℕ) → mem (Nat-add (Nat-mul g 4096) (Nat-mul i 8)) ≡ entry mem g i
+word_is mem g i = ap mem (slot_is g i)
+frame_at : (mem : ℕ → ℕ) (g i : ℕ) → frame_of (mem (Nat-add (Nat-mul g 4096) (Nat-mul i 8))) ≡ ppn (entry mem g i)
+frame_at mem g i = frame_is _ ∙ ap ppn (word_is mem g i)
+odd_at : (mem : ℕ → ℕ) (g i : ℕ) → Nat-mod (mem (Nat-add (Nat-mul g 4096) (Nat-mul i 8))) 2 ≡ 1 → entry mem g i % 2 ≡ 1
+odd_at mem g i o = ap (λ z. z % 2) (sym (word_is mem g i)) ∙ sym (mod_is _ 2) ∙ o
+ptr_at : (mem : ℕ → ℕ) (g i : ℕ) → PointerCode (entry mem g i) →
+    mem (Nat-add (Nat-mul g 4096) (Nat-mul i 8)) ≡ Nat-add (Nat-mul (frame_of (mem (Nat-add (Nat-mul g 4096) (Nat-mul i 8)))) 1024) 1
+ptr_at mem g i c = word_is mem g i ∙ (pointer_form _ c).0 ∙ ap pointer (sym (frame_at mem g i)) ∙ sym (ptr_is _)
+leaf_at : (mem : ℕ → ℕ) (g i : ℕ) → LeafCode (entry mem g i) →
+    mem (Nat-add (Nat-mul g 4096) (Nat-mul i 8)) ≡ Nat-add (Nat-add (Nat-add (Nat-mul (frame_of (mem (Nat-add (Nat-mul g 4096) (Nat-mul i 8)))) 1024) 192)
+      (Nat-mul (perms_of (mem (Nat-add (Nat-mul g 4096) (Nat-mul i 8)))) 2)) 1
+leaf_at mem g i c = word_is mem g i ∙ (leaf_form _ c).0 ∙ ap (λ z. leaf_pte z (perm (entry mem g i))) (sym (frame_at mem g i))
+  ∙ ap (λ z. leaf_pte (frame_of (mem (Nat-add (Nat-mul g 4096) (Nat-mul i 8)))) z) (ap perm (sym (word_is mem g i)) ∙ sym (perms_is _)) ∙ sym (leaf_is _ _)
+
+pub grove : ⦃i1 : Extras⦄ (mem : ℕ → ℕ) (lo v r : ℕ) (Q : ℕ → Ω) → v % 2 ^ 44 ≡ r → Shape mem r → InRam lo mem r → ((g : ℕ) → IsTable mem r g → El (Q g)) → Grove mem lo v Q
+grove mem lo v r Q vr shape ram all =
+  let T1 : ℕ → Type 0 = λ g. (i : ℕ) × (i < 512) × (t1 mem r i ≡ Some g) in
+  let T0 : ℕ → Type 0 = λ g. (i : ℕ) × (j : ℕ) × (i < 512) × (j < 512) × (t0 mem r i j ≡ Some g) in
+  let in1 : (g : ℕ) → T1 g → (lo ≤ g * 4096) × (g < 557056) × El (Q g) = λ g h. let k = ram g (inr (inl h)) in (k.0, k.1, all g (inr (inl h))) in
+  let in0 : (g : ℕ) → T0 g → (lo ≤ g * 4096) × (g < 557056) × El (Q g) = λ g h. let k = ram g (inr (inr h)) in (k.0, k.1, all g (inr (inr h))) in
+  let odd : (e : ℕ) → e % 2 ≡ 1 → valid e ≡ true = λ e h. grind (h) in
+  let top : (i : ℕ) → i < 512 → entry mem r i % 2 ≡ 1 → PointerCode (entry mem r i) = λ i h o. shape.6 i h (odd _ o) in
+  let mid : (g i : ℕ) → T1 g → i < 512 → entry mem g i % 2 ≡ 1 → PointerCode (entry mem g i) = λ g i h k o. shape.7 h.0 i g h.1 k h.2 (odd _ o) in
+  let leaf : (g i : ℕ) → T0 g → i < 512 → entry mem g i % 2 ≡ 1 → LeafCode (entry mem g i) = λ g i h k o. shape.8 h.0 h.1 g i h.2 h.3 k h.4 (odd _ o) in
+  let nx : (e : ℕ) → PointerCode e → next e ≡ Some (ppn e) = λ e c. grind (c.0, c.1) in
+  let l2 = ram r (inl refl) in
+  grove_intro mem lo v r Q (λ g. ⟪ T1 g ⟫) (λ g. ⟪ T0 g ⟫) (rw (mod_f) vr)
+    (le_mul lo r l2.0) (lt_to _ _ l2.1) (all r (inl refl))
+    (λ g h. le_mul lo g (Prf-rec le_prop (λ x. (in1 g x).0) h)) (λ g h. lt_to _ _ (Prf-rec le_prop (λ x. (in1 g x).1) h)) (λ g h. Prf-rec (El-prop _) (λ x. (in1 g x).2) h)
+    (λ g h. le_mul lo g (Prf-rec le_prop (λ x. (in0 g x).0) h)) (λ g h. lt_to _ _ (Prf-rec le_prop (λ x. (in0 g x).1) h)) (λ g h. Prf-rec (El-prop _) (λ x. (in0 g x).2) h)
+    (λ i h o. let k = lt_from _ _ h in ptr_at mem r i (top i k (odd_at mem r i o)))
+    (λ i h o. let k = lt_from _ _ h in let c = top i k (odd_at mem r i o) in prf (i, k, nx _ c ∙ ap (λ z. Some z) (sym (frame_at mem r i))))
+    (λ g i t h o. let k = lt_from _ _ h in Prf-rec (Coded→set ℕ_coded _ _) (λ x. ptr_at mem g i (mid g i x k (odd_at mem g i o))) t)
+    (λ g i t h o. let k = lt_from _ _ h in Prf-rec (El-prop _) (λ x. let c = mid g i x k (odd_at mem g i o) in
+      prf (x.0, i, x.1, k, grind only (x.2, nx _ c) ∙ ap (λ z. Some z) (sym (frame_at mem g i)))) t)
+    (λ g i t h o. let k = lt_from _ _ h in Prf-rec (Coded→set ℕ_coded _ _) (λ x. leaf_at mem g i (leaf g i x k (odd_at mem g i o))) t)
+    (λ g i t h o z. let k = lt_from _ _ h in Prf-rec ⊥_prop (λ x. let c = leaf g i x k (odd_at mem g i o) in c.1 (omega (ap (λ y. y % 8) (sym (perms_is _ ∙ ap perm (word_is mem g i))) ∙ sym (mod_is _ 8) ∙ z))) t)
+
+pub clear : ⦃i1 : Extras⦄ (mem : ℕ → ℕ) (lo v r f : ℕ) → v % 2 ^ 44 ≡ r → Shape mem r → InRam lo mem r → (IsTable mem r f → ⊥) → Clear mem lo v f
+clear mem lo v r f vr shape ram off = record {
+  out = (grove mem lo v r (λ g. Notᵖ (Eqᵖ {0} ℕ g f)) vr shape ram λ g tab. ¬ᵖ_intro _ λ e. off (subst (λ z. IsTable mem r z) (≡ᵖ_elim {0} ℕ ℕ_coded g f e) tab)).out }
+
+-- What `reach` of Cpu.antt asks of an access, in Sail's terms. Refine.antt puts these together: where `reach` lets S-mode go, Sail maps the page
+-- for the access, to the same physical address (`Data`).
+pub data Access : Type 0 where
+  Fetching : Access
+  Loading : Access
+  Storing : Access
+
+-- The access in Sail's terms, and the bit of the permissions that `reach` asks for.
+abbrev pub kind : Access → MemoryAccessType Mem_payload
+kind Fetching = MemoryAccessType-instruction_fetch-con Unit-unit
+kind Loading = MemoryAccessType-load-con Mem_payload-data-con
+kind Storing = MemoryAccessType-store-con Mem_payload-data-con
+
+abbrev pub need : Access → ℕ
+need Fetching = 4
+need Loading = 1
+need Storing = 2
+
+pub bits : (p n : ℕ) → allows p n ≡ true → (p / n % 2 ≡ 1) × (p / 8 % 2 ≡ 0) × ((p % 2 ≡ 1) ⊎ (p / 2 % 2 ≡ 0))
+bits p n h =
+  let a = both (eqb (p / n % 2) 1) _ h in
+  let b = both (eqb (p / 8 % 2) 0) _ a.1 in
+  (grind (a.0), grind (b.0), elim (bool_split (eqb (p % 2) 1)) [ | inl o ↦ inl (grind (o)) | inr z ↦ inr (grind (z, b.1)) ])
+
+pub either : (p : ℕ) → (p % 2 ≡ 1) ⊎ (p / 2 % 2 ≡ 0) → (Nat-mod p 2 ≡ 1) ∨₁ (Nat-mod (p / 2) 2 ≡ 0)
+either p h = elim h [ | inl o ↦ ∣ inl (mod_is p 2 ∙ o) ∣₁ | inr z ↦ ∣ inr (mod_is (p / 2) 2 ∙ z) ∣₁ ]
+
+pub found : (o : Option (ℕ × ℕ)) → (o ≡ None) ⊎ ((x : ℕ × ℕ) × (o ≡ Some x))
+found None = inl refl
+found (Some x) = inr (x, refl)
+
+-- What a successful `reach` went through.
+pub reach_split : (mem : ℕ → ℕ) (v va n pa : ℕ) → reach mem v va n ≡ Some pa →
+    (canonical va ≡ true) × ((f : ℕ) × (p : ℕ) × (translate mem (v % 2 ^ 44) (va / 4096) ≡ Some (f, p)) × (allows p n ≡ true) × (f * 4096 + va % 4096 ≡ pa))
+reach_split mem v va n pa h =
+  elim (bool_split (eqb (v / 2 ^ 60) 8 && canonical va)) [
+  | inr bad ↦ absurd (grind (bad, h))
+  | inl good ↦
+      let c = both (eqb (v / 2 ^ 60) 8) (canonical va) good in
+      elim (found (translate mem (v % 2 ^ 44) (va / 4096))) [
+      | inl none ↦ absurd (grind (none, good, h))
+      | inr x ↦ elim (bool_split (allows x.0.1 n)) [
+        | inr bad ↦ absurd (grind (x.1, good, bad, h))
+        | inl ok ↦ (c.1, (x.0.0, x.0.1, x.1, ok, grind (x.1, good, ok, h))) ] ] ]
+
+pub may : ⦃i1 : Extras⦄ (a : Access) (p : ℕ) → p < 16 → allows p (need a) ≡ true → May (kind a) p
+may Fetching p h ok = let b = bits p 4 ok in may_fetch p (lt_to _ _ h) (mod_is (p / 4) 2 ∙ b.0) (mod_is (p / 8) 2 ∙ b.1) (either p b.2)
+may Loading p h ok = let b = bits p 1 ok in may_load p (lt_to _ _ h) (mod_is p 2 ∙ omega (b.0)) (mod_is (p / 8) 2 ∙ b.1)
+may Storing p h ok = let b = bits p 2 ok in may_store p (lt_to _ _ h) (mod_is (p / 2) 2 ∙ b.0) (mod_is (p / 8) 2 ∙ b.1) (either p b.2)
+
+-- sstatus after sret and after a trap from user mode, as Lean's operations on numbers give it.
+pub returned_is : (n : ℕ) → Nat-add (Nat-add (Nat-sub (Nat-sub (Nat-sub n (Nat-mul (Nat-mod (Nat-div n 256) 2) 256)) (Nat-mul (Nat-mod (Nat-div n 32) 2) 32)) (Nat-mul (Nat-mod (Nat-div n 2) 2) 2)) 32) (Nat-mul (Nat-mod (Nat-div n 32) 2) 2) ≡ returned n
+returned_is n = λ i. (add_f i) ((add_f i) ((sub_f i) ((sub_f i) ((sub_f i) n ((mul_f i) ((mod_f i) ((div_f i) n 256) 2) 256)) ((mul_f i) ((mod_f i) ((div_f i) n 32) 2) 32)) ((mul_f i) ((mod_f i) ((div_f i) n 2) 2) 2)) 32) ((mul_f i) ((mod_f i) ((div_f i) n 32) 2) 2)
+pub trapped_is : (n : ℕ) → Nat-add (Nat-sub (Nat-sub (Nat-sub n (Nat-mul (Nat-mod (Nat-div n 256) 2) 256)) (Nat-mul (Nat-mod (Nat-div n 32) 2) 32)) (Nat-mul (Nat-mod (Nat-div n 2) 2) 2)) (Nat-mul (Nat-mod (Nat-div n 2) 2) 32) ≡ trapped n
+trapped_is n = λ i. (add_f i) ((sub_f i) ((sub_f i) ((sub_f i) n ((mul_f i) ((mod_f i) ((div_f i) n 256) 2) 256)) ((mul_f i) ((mod_f i) ((div_f i) n 32) 2) 32)) ((mul_f i) ((mod_f i) ((div_f i) n 2) 2) 2)) ((mul_f i) ((mod_f i) ((div_f i) n 2) 2) 32)
