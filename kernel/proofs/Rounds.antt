@@ -35,13 +35,13 @@ from Rattle.kernel.crate.contracts {𝓁} use
     sched-impl-Sched-EMPTY-ensures-as-written, store-NO_BLOCKS-ensures-as-written, sync-impl-Sync-EMPTY-ensures-as-written
 from Rattle.kernel.types use
     kernel-Kernel, kernel-Task, hal-Machine, trap-TrapContext, trap-Cause, UserEcall, PageFault, IllegalInstruction, Timer, Other,
-    sched-Next, Run, Wait, Exited, No, syscall-Request, Nothing, Fork, Exec, Spawn, process-Family, process-Life, Free, Alive, Zombie, store-Store,
+    sched-Next, Run, Wait, Exited, No, syscall-Request, Nothing, Fork, Exec, Spawn, process-Family, process-Life, Free, Alive, Zombie, store-Store, File, Stdout,
     trampoline-Code, trampoline-Instr
 from Rattle.kernel.specs use Settled, Resumable, Procs
 from Rattle.kernel.specs.Account use Breaks, NoLeak, accounted_page
-from Rattle.kernel.specs.Console use Io, OnlyRead
+from Rattle.kernel.specs.Console use Io, on
 from Rattle.kernel.specs.Cpu use Cpu, Ran, WritesFor, run, trap
-from Rattle.kernel.specs.Files use every_one, tabled_empty
+from Rattle.kernel.specs.Files use Writes, every_one, tabled_empty, writes_one
 from Rattle.kernel.specs.Isolation use Entry, Inv, Live, Saved, Untouched, UserMode, home_lent, home_owned, iso_step, trap_entry, trap_write, untouched_trans
 from Rattle.fs.specs use octet
 from Rattle.kernel.specs.Paging use byte, satp, slot, translate, unread_by, unread_refl
@@ -51,7 +51,7 @@ from Rattle.kernel.specs.Trampoline use
     Current, Enters, Placed, Restored, context_at, satp_root, trampoline_at, user_accounted, user_data, user_keeps, user_runs
 from Rattle.fs.specs.Store use Finds, Live as LiveFile
 from Rattle.fs.specs.Write use SameFile, same_file_refl, same_file_trans
-from Rattle.kernel.specs.Store use Filing, Spares, Stored, Touches, filing_spares, spares_same, stored_on
+from Rattle.kernel.specs.Store use Filing, Spares, Stored, ToFile, Touches, filing_spares, spares_same, stored_on
 from Rattle.kernel.specs.Stride use RousedTo
 from Rattle.kernel.specs.Syscall use Later, OnFiles
 from Rattle.kernel.specs.Virtio use Untried
@@ -797,28 +797,36 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
                                ; k1 = k1; h2 = h2; ctx' = ctx'; traps = λ _. gives; h3 = h3.0; returns = back; reaps = λ _. done
                                ; quiet = (h1.3, h3.3) } ) )
 
-  -- What `Filing` (Store.antt) lets dup, openat and close do conflicts with no other clause of trap. From every state in which trap
-  -- may be called for one of the three, for every store s' and answer r and every state h' of the platform, with the same memory and
-  -- lent page, that `Filing` allows, if the disk was at most read and `Stored` holds, there is an outcome of trap that its whole
-  -- contract allows and that has them: the caller runs on past its ecall with r in a0, and the kernel object is as it was but for
-  -- the store. That there are such s', h' and r is what src/files.rt and src/store.rt show. But for `files`, `store` and `disk`, no
-  -- clause says anything of the new store; `dev`, `reads` and `answer` read the old one.
-  pub filing_open : (k : kernel-Kernel) (h h' : H) (ctx : trap-TrapContext) (stval id a0 a1 a2 r : ℕ) (t : kernel-Task) (s' : store-Store) → OnFiles id →
+  -- What `Filing` (Store.antt) lets dup, openat, close and a write to a file do conflicts with no other clause of trap. From
+  -- every state in which trap may be called for one of the four, for every store s' and answer r and every state h' of the
+  -- platform, with the same memory and lent page, that `Filing` allows, if nothing of the devices but the disk changed and
+  -- `Stored` holds, there is an outcome of trap that its whole contract allows and that has them: the caller runs on past its
+  -- ecall with r in a0, and the kernel object is as it was but for the store. That there are such s', h' and r is what
+  -- src/files.rt and src/store.rt show. But for `files`, `store` and `disk`, no clause says anything of the new store; `dev`,
+  -- `reads` and `answer` read the old one.
+  pub filing_open : (k : kernel-Kernel) (h h' : H) (ctx : trap-TrapContext) (stval id a0 a1 a2 r : ℕ) (t : kernel-Task) (s' : store-Store) → OnFiles id ⊎ ((id ≡ 64) × ToFile k.store.table k.sched.current a0) →
       get_elem? ctx.x 17 ≡ Some id → get_elem? ctx.x 10 ≡ Some a0 → get_elem? ctx.x 11 ≡ Some a1 → get_elem? ctx.x 12 ≡ Some a2 →
-      get_elem? k.tasks k.sched.current ≡ Some t → I.mem h' ≡ I.mem h → I.lent h' ≡ I.lent h → OnlyRead (I.dev h) (I.dev h') →
+      get_elem? k.tasks k.sched.current ≡ Some t → I.mem h' ≡ I.mem h → I.lent h' ≡ I.lent h → I.dev h' ≡ on (I.dev h) (I.dev h').disk →
       TrapNeeds (both k k) (both h h) (both ctx ctx) UserEcall stval →
       Filing k.store.volume (I.mem h) (I.mem h) t.root k.store.table s'.table (I.dev h) (I.dev h') k.sched.current id a0 a1 a2 r →
       Stored s' k.family.life (I.dev h') → s'.volume ≡ k.store.volume →
       let k1 : kernel-Kernel = record k { store = s' } in
       let ctx' : trap-TrapContext = record ctx { x = set ctx.x 10 r; sepc = ctx.sepc + 4 } in
       TrapGives (both k k1) (both h h') (both ctx ctx') UserEcall stval (Run k.sched.current)
-  filing_open k h h' ctx stval id a0 a1 a2 r t s' on e17 e10 e11 e12 at mem lent read needs filing stored volume =
+  filing_open k h h' ctx stval id a0 a1 a2 r t s' on e17 e10 e11 e12 at mem lent dev needs filing stored volume =
     let s = needs.0 in
     let c = k.sched.current in
     let live : Live k.sched.live c = s.3 c s.0 (λ e. absurd (grind (e, s.1))) in
-    let not : (n : ℕ) → n ≢ 24 → n ≢ 56 → n ≢ 57 → (i : ℕ) → get_elem? ctx.x 17 ≡ Some i → i ≢ n = λ n a b c i ei e.
+    let not : (n : ℕ) → n ≢ 24 → n ≢ 56 → n ≢ 57 → n ≢ 64 → (i : ℕ) → get_elem? ctx.x 17 ≡ Some i → i ≢ n = λ n a b c d i ei e.
       let same : id ≡ n = grind only (e, ei, e17) in
-      elim on [ | inl x ↦ a (sym same ∙ x) | inr y ↦ elim y [ | inl x ↦ b (sym same ∙ x) | inr x ↦ c (sym same ∙ x) ] ] in
+      elim on [ | inl f ↦ elim f [ | inl x ↦ a (sym same ∙ x) | inr y ↦ elim y [ | inl x ↦ b (sym same ∙ x) | inr x ↦ c (sym same ∙ x) ] ] | inr w ↦ d (sym same ∙ w.0) ] in
+    -- A write here is to a file, so not to standard output.
+    let write : (i b : ℕ) → get_elem? ctx.x 17 ≡ Some i → get_elem? ctx.x 10 ≡ Some b → i ≡ 64 → (Writes k.store.table c b Stdout → ⊥) × ToFile k.store.table c b = λ i b ei eb e.
+      let same : id ≡ 64 = grind only (e, ei, e17) in
+      let to : ToFile k.store.table c a0 = elim on [
+        | inl f ↦ absurd (elim f [ | inl x ↦ omega (x, same) | inr y ↦ elim y [ | inl x ↦ omega (x, same) | inr x ↦ omega (x, same) ] ]) | inr w ↦ w.1 ] in
+      let x0 : b ≡ a0 = grind only (eb, e10) in
+      rw (x0) (λ out. absurd (grind only (writes_one k.store.table c a0 Stdout (File to.0) out to.1)), to) in
     -- The call wakes nobody: a task is blocked only while it waits for something.
     let asleep : RousedTo 64 k.sched k.sched k.sync.wait =
       ( refl, refl, refl, λ i x st at' p. inr
@@ -827,8 +835,8 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
               | inr ge ↦ inl ge ]
           , at', p ) ) in
     let later : (i : ℕ) → get_elem? ctx.x 17 ≡ Some i → Later i → ⊥ = λ i ei l. elim l [
-      | inl x ↦ not 220 omega omega omega i ei x
-      | inr y ↦ elim y [ | inl x ↦ not 221 omega omega omega i ei x | inr x ↦ not 400 omega omega omega i ei x ] ] in
+      | inl x ↦ not 220 omega omega omega omega i ei x
+      | inr y ↦ elim y [ | inl x ↦ not 221 omega omega omega omega i ei x | inr x ↦ not 400 omega omega omega omega i ei x ] ] in
     record {
       value = ((λ _ e. e), refl, s.3, rw (s.4) tt, (s.0, refl, s.1, s.2, s.6), s.5, (λ _ _ _ a. a), s.7);
       store = (stored, volume);
@@ -842,17 +850,17 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
             let x1 : b1 ≡ a1 = grind only (eb1, e11) in
             let x2 : b2 ≡ a2 = grind only (eb2, e12) in
             let answer : q ≡ r = elim (at_set ctx.x 10 10 r eq) [ | inl a ↦ a.1 | inr a ↦ absurd (a.0 refl) ] in
-            (λ x. absurd (not 93 omega omega omega i ei x), rw (mem, eu, xi, x0, x1, x2, answer) filing) );
+            (λ x. absurd (not 93 omega omega omega omega i ei x), rw (mem, eu, xi, x0, x1, x2, answer) filing) );
       dev =
         ( λ e. absurd (grind (e)), λ _ ne. absurd (ne refl)
-        , λ _ u _ i b0 b1 b2 ei _ _ _. (λ x. absurd (not 64 omega omega omega i ei x), λ _ _. read.0) );
+        , λ _ u _ i b0 b1 b2 ei eb _ _. (λ x out. absurd ((write i b0 ei eb x).0 out), λ _ _. dev) );
       pool = (refl, refl);
       still = ((λ _ _. refl), (λ ne. absurd (ne refl)), (λ _ _ _ _. (mem, refl, refl)), (λ _ _ _ _. refl));
       procs = needs.4;
       family =
         ( λ e. absurd (grind (e)), λ e. absurd (grind (e)), λ e. absurd (elim e [ | inl x ↦ grind (x) | inr x ↦ grind (x) ])
-        , λ _ i b ei _. (λ x. absurd (not 93 omega omega omega i ei x), λ _ _. refl) );
-      waits = λ _ u _ b0 b1 ei _ _. absurd (not 260 omega omega omega 260 ei refl);
+        , λ _ i b ei _. (λ x. absurd (not 93 omega omega omega omega i ei x), λ _ _. refl) );
+      waits = λ _ u _ b0 b1 ei _ _. absurd (not 260 omega omega omega omega 260 ei refl);
       breaks = needs.7;
       request =
         ( λ _ i ei. (λ x. absurd (later i ei (inl x)), λ x. absurd (later i ei (inr (inl x))), λ x. absurd (later i ei (inr (inr x))), λ _. needs.5)
@@ -860,25 +868,26 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       fate =
         ( λ e. absurd (grind (e)), λ _ ne. absurd (ne refl)
         , λ _ i ei.
-            ( λ x. absurd (not 93 omega omega omega i ei x), λ x. absurd (not 124 omega omega omega i ei x), λ _ _ _ _ _. (k.sched, asleep, refl)
-            , λ x. absurd (not 140 omega omega omega i ei x), λ x. absurd (not 101 omega omega omega i ei x) ) );
+            ( λ x. absurd (not 93 omega omega omega omega i ei x), λ x. absurd (not 124 omega omega omega omega i ei x), λ _ _ _ _ _. (k.sched, asleep, refl)
+            , λ x. absurd (not 140 omega omega omega omega i ei x), λ x. absurd (not 101 omega omega omega omega i ei x) ) );
       sync = (λ e. absurd (grind (e)), λ _ ne. absurd (ne refl), λ _ _ _ _. refl);
       isolated = rw (mem) (needs.1, lent, refl, unread_refl (I.mem h) k.kernel_root needs.1.0.0);
       others = λ _ _ _ _ _ _. rw (mem) refl;
       bytes = λ _ _ _ _ _ _ _. rw (mem) refl;
       context = (refl, refl, refl, refl, refl);
       resume = ((λ _ _ _ _. refl), λ ne. absurd (ne refl));
-      reads = λ _ u _ b0 b1 b2 ei _ _ _. absurd (not 63 omega omega omega 63 ei refl);
+      reads = λ _ u _ b0 b1 b2 ei _ _ _. absurd (not 63 omega omega omega omega 63 ei refl);
       registers = λ ne. absurd (ne refl);
-      answer = λ _ u u' _ _ i b0 b1 b2 pid ei _ _ _ _.
-        ( λ x. absurd (not 124 omega omega omega i ei x), λ x. absurd (later i ei x)
+      answer = λ _ u u' _ _ i b0 b1 b2 pid ei eb _ _ _.
+        ( λ x. absurd (not 124 omega omega omega omega i ei x), λ x. absurd (later i ei x)
         , λ _ _ _ _ _.
             ( r, refl
-            , ( λ x. absurd (not 64 omega omega omega i ei x), λ x. absurd (not 64 omega omega omega i ei x), λ x. absurd (not 169 omega omega omega i ei x), λ x. absurd (not 169 omega omega omega i ei x)
-              , λ x. absurd (not 222 omega omega omega i ei x), λ x. absurd (not 215 omega omega omega i ei x), λ x. absurd (not 214 omega omega omega i ei x)
-              , λ x. absurd (elim x [ | inl y ↦ not 222 omega omega omega i ei y | inr y ↦ elim y [ | inl z ↦ not 215 omega omega omega i ei z | inr z ↦ not 214 omega omega omega i ei z ] ])
-              , λ x. absurd (not 172 omega omega omega i ei x), λ x. absurd (not 140 omega omega omega i ei x)
-              , λ _ _ _ _ _ _ _ _ _ other. absurd (other (subst (λ z. OnFiles z) (grind (ei, e17)) on)) ) ) );
+            , ( λ x out. absurd ((write i b0 ei eb x).0 out), λ x _ none. absurd (none (write i b0 ei eb x).1), λ x. absurd (not 169 omega omega omega omega i ei x), λ x. absurd (not 169 omega omega omega omega i ei x)
+              , λ x. absurd (not 222 omega omega omega omega i ei x), λ x. absurd (not 215 omega omega omega omega i ei x), λ x. absurd (not 214 omega omega omega omega i ei x)
+              , λ x. absurd (elim x [ | inl y ↦ not 222 omega omega omega omega i ei y | inr y ↦ elim y [ | inl z ↦ not 215 omega omega omega omega i ei z | inr z ↦ not 214 omega omega omega omega i ei z ] ])
+              , λ x. absurd (not 172 omega omega omega omega i ei x), λ x. absurd (not 140 omega omega omega omega i ei x)
+              , λ no_write _ _ _ _ _ _ _ _ other. absurd (let same : id ≡ i = grind (ei, e17) in elim on [
+                  | inl f ↦ other (subst (λ z. OnFiles z) same f) | inr w ↦ no_write (sym same ∙ w.0) ]) ) ) );
       entry = λ u eu m only saved.
         let end = trap_entry UserMode (I.mem h) (I.mem h) m k.frames k.frames k.kernel_root k.machine k.machine.kernel_stack_top k.machine.trap_handler c
           k.sched.live k.tasks k.tasks u u needs.1 needs.1 needs.3 live eu eu refl (λ _ _. refl) (λ _ _ _ _ _ _ _. refl) (rw (mem) at only) saved in

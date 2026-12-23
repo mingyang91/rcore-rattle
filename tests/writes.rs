@@ -132,6 +132,32 @@ fn small() {
     check!(bytes[..1500].iter().all(|b| *b == 0) && &bytes[1500..1503] == b"end");
     check!(close(fd) == 0);
     check!(close(far) == 0);
+
+    // CREATE empties a file that is there, as TRUNC does.
+    let fd = opened("a\0", OpenFlags::CREATE | OpenFlags::RDWR);
+    check!(read(fd, &mut bytes) == 0);
+    check!(close(fd) == 0);
+
+    // Without a descriptor for it, no file is made and none is emptied.
+    let fd = opened("a\0", OpenFlags::WRONLY);
+    check!(write(fd, b"kept") == 4);
+    let mut last = fd;
+    loop {
+        let next = dup(fd);
+        if next < 0 {
+            break;
+        }
+        last = next as usize;
+    }
+    check!(open("b\0", NEW) == -1);
+    check!(open("a\0", NEW) == -1);
+    for fd in fd..=last {
+        check!(close(fd) == 0);
+    }
+    check!(open("b\0", OpenFlags::RDONLY) == -1);
+    let fd = opened("a\0", OpenFlags::RDONLY);
+    check!(read(fd, &mut bytes) == 4 && &bytes[..4] == b"kept");
+    check!(close(fd) == 0);
 }
 
 /// Two files that grow by turns, so that their blocks lie mixed on the disk. The sizes leave parts of blocks.
