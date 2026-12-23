@@ -6,8 +6,14 @@ mod Rounds
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other, at_bound, at_take, has_some
 from native.List use lengths
+from Rattle.kernel.specs.Waiting use Carries, Runs, answered, answers, kept_called, ticked_runs
 from Rattle.kernel.crate.needs use
-    sched-pick-loop-step-preserved-goal, sched-switch-returns-goal, kernel-boot-returns-clause-entry-goal, kernel-boot-returns-clause-pace-goal,
+    kernel-poll-returns-clause-still-goal,
+    kernel-poll-at-returns-clause-procs, kernel-poll-returns-clause-isolated-goal, kernel-poll-returns-clause-entry-goal, kernel-poll-returns-clause-frames-goal,
+    kernel-poll-returns-clause-breaks-goal, kernel-trap-switch-requires-goal, kernel-trap-returns-goal, kernel-trap-returns-clause-sync-goal,
+    kernel-poll-choose-requires-goal, kernel-poll-returns-clause-sync-goal, kernel-poll-returns-clause-procs-goal,
+    kernel-reap-returns-in-Nothing-clause-procs-goal, kernel-spawn-returns-then-not-load_task-clause-settled-goal, sched-switch-returns-goal, sched-choose-returns-goal,
+    sched-pick-loop-step-preserved-goal, sched-turn-returns-goal, kernel-boot-returns-clause-entry-goal, kernel-boot-returns-clause-pace-goal,
     kernel-trap-returns-clause-fate-goal,
     kernel-trap-returns-clause-reads-goal, syscall-read-returns-clause-step-goal, syscall-read-returns-clause-takes-goal,
     kernel-boot-returns-clause-dev-goal, space-print_user-loop-at-init-goal, space-print_user-returns-then-len-ge274877906944-clause-dev-goal,
@@ -118,7 +124,7 @@ from Rattle.kernel.specs.Paging use
     link_top_ok, link_mid_ok, put_leaf_ok, unlink_mid_ok, unlink_top_ok, pointer, slot, store, Good, Shape,
     NoEmptyBut, PutLeaf, entry, as_leaf, down, index, leaf, t0, t1, valid, map_leaf_ok, map_mid_ok, map_top_ok, map_scarce_ok, unmap_ok, prune_both_ok,
     IsTable, taken, index_below, translate, noempty_weaken, writes_leaf, writes_mid, writes_top, writes_clear, writes_unmap
-from std.Path use refl, subst, sym
+from std.Path use refl, subst, sym, ◌∙◌
 from Rattle.kernel.specs.Space use
     freed_step, leaf_data, top_free, mid_free, leaves_free, LeavesGone, destroyed_back, all_tables_step, Owned, UserAt, LentHigh, read_step, write_step, user_not_lent, local_of_low, low_of_user,
     unmap_fresh_some, unmap_fresh_none, map_fresh_undo, map_fresh_step, map_fresh_fail_iter, local_same,
@@ -133,15 +139,15 @@ from Rattle.kernel.specs.Process use tree_planted, tree_added, tree_left, tree_c
 from Rattle.kernel.specs.Perform use
     Performed, UserString, Reads, NoApp, saved_reg, same_list, string_reaches, string_same, map_found
 from Rattle.kernel.specs.Stride use
-    LeastTo, Turn, Paced, ahead, sought_skip, sought_first, sought_closer, sought_keep, paced_turn
+    LeastTo, Turn, Paced, Passed, ahead, sought_skip, sought_first, sought_closer, sought_keep, turn_or_rest, passed_keeps
 from Rattle.kernel.specs.Syscall use Goes, Later, barred_past, below_four, code_bytes, waits_for, WaitsFor
 from Rattle.kernel.specs.Count use free, free_flip, free_full, free_scarce, free_same, pages, pages_gap, pages_mono, pages_same, pages_step
 from Rattle.kernel.specs.Account use
     Accounted, accounted_step, accounted_page, accounted_failed, accounted_loaded, accounted_replaced, accounted_buried, breaks_set
 
 from Rattle.kernel.specs use
-    exited_unless, handed_over, others_ready, Handled, Effect, matched_added, matched_reclaimed, matched_stays, matched_left, at_trap_admitted, idle_admitted, dead_entry, Matched
-from Rattle.kernel.types use Alive, Zombie, Ready, Running, Exited, sched-Status, Nothing, kernel-Task, frame-Frames, process-Family, sched-Outcome, Exit, Yield, Resume, Weigh
+    Between, StaysExited, OthersStay, exited_unless, between, chosen, passed_on, Handled, Effect, Fated, Procs, Coupled, coupled_over, coupled_admitted, roused_trap, roused_rest, roused_handled, on, polled, matched_added, matched_reclaimed, matched_stays, matched_left, at_trap_admitted, idle_admitted, dead_entry, Matched
+from Rattle.kernel.types use Alive, Zombie, Ready, Running, Exited, sched-Status, Nothing, kernel-Task, frame-Frames, process-Family, sched-Outcome, Exit, Yield, Block, Resume, Weigh, Blocked
 from Rattle.kernel.specs.Isolation use home_lent, set_here, Saved, UserMode, Is, saved_fresh, saved_admit, trap_entry, AllSaved, replaced, Replaced, joined, Joined, trap_write, live_set, untouched_trans, saved_copied, saved_unlive, fresh_untouched, fresh_unread, Isolated, Live, Untouched, iso_fresh, iso_admit, iso_trap_write, iso_step, iso_reap
 from Rattle.kernel.specs.Paging use Same, Unread, unread_refl, unread_trans, Exhausted, octet, octet_first, octet_next, store_byte
 from native.List use length, get_elem?, length-set, get_or, get_elem?-eq-get_or, get_elem?-eq-none, length-replicate, length-take, take
@@ -237,71 +243,30 @@ sched-pick-loop-step-preserved known =
     | inr way ↦
         rw (known.step.is, way.best-is)
           (sought_skip k s.status s.pass s.floor from known.loop-step.best inv.2
-            (λ r. absurd (elim way.in_default.is [ | inl x ↦ grind (here, r, x.is) | inr x ↦ grind (here, r, x.is) ]))) ] )
+            (λ r. absurd (elim way.in_default.is [ | inl x ↦ grind (here, r, x.is) | inr y ↦ elim y [ | inl x ↦ grind (here, r, x.is) | inr x ↦ grind (here, r, x.is) ] ]))) ] )
 
--- switch: a task is always found, since the one that yields is ready, and the initial process has not
--- exited unless it is the one that does.
-pub sched-switch-returns {𝓁} : sched-switch-returns-goal {𝓁}
-sched-switch-returns known =
+-- turn: the ready task found runs now.
+pub sched-turn-returns {𝓁} : sched-turn-returns-goal {𝓁}
+sched-turn-returns known =
   let old = known.args.s.old in
-  let new = known.args.s.new in
-  let at = known.requires.0 in
   let c = old.current in
-  let len = known.ranges.s-status-length in
-  let go : (x : sched-Status) → known.match-outcome.s-status ≡ set old.status c x →
-      ((x ≡ Ready) × (known.match-outcome.s-reaping ≡ None)) ⊎ ((x ≡ Exited) × (c ≢ 0) × (known.match-outcome.s-reaping ≡ Some c)) →
-      Turn (set old.status c x) old new × Handled old new known.match-pick.value × (new.reaping ≡ known.match-outcome.s-reaping)
-      × (x ≡ Exited → get_elem? new.status c ≡ Some Exited) × (x ≡ Ready → get_elem? new.status c ≢ Some Exited) = λ x sx way.
-    let kind : (x ≡ Ready) ⊎ (x ≡ Exited) = elim way [ | inl w ↦ inl w.0 | inr w ↦ inr w.0 ] in
-    let st = set old.status c x in
-    elim known.match-pick.branch [
-    | inl p ↦
-        let n = p.in-Some.field-0 in
-        let sk : (y : ℕ) × LeastTo 65 st old.pass old.floor c n y = rw (sx, p.in-Some.is) at known.pick.ensures.value in
-        let l = sk.1 in
-        let lt : n < 64 = omega (l.3) in
-        let ex : p.element-s-pass.value ≡ sk.0 = grind (l.5, p.element-s-pass.is) in
-        let sum : p.wrapping_add-pass.result ≡ (p.element-s-pass.value + p.stride_of.result) % 2 ^ 64 = p.wrapping_add-pass.ensures.value in
-        let turn : Turn st old new =
-          rw (known.end-s, p.s-current-is, p.s-pass-is, p.s-floor-is)
-            (sk.0, p.element-s-prio.value, l, p.element-s-prio.is, ex, refl, rw (sum, ex, p.stride_of.ensures.value) refl) in
-        let es : new.status ≡ set st n Running = rw (known.end-s, p.s-status-is, sx) refl in
-        let ec : new.current ≡ n = rw (known.end-s, p.s-current-is) refl in
-        let er : new.reaping ≡ known.match-outcome.s-reaping = rw (known.end-s) refl in
-        let paced : Paced new = paced_turn st old new turn at.7.0 (grind (known.ranges.s-floor))
-            (λ i y e. (grind (known.ranges.s-pass-items, e), grind (at_bound old.pass i e, known.ranges.s-pass-length)))
-            (λ i y alive e. at.7.1 i y (λ gone. elim (same_or_not i c) [
-              | inl ic ↦ absurd (grind (ic, gone, at.1))
-              | inr nc ↦ alive (grind (at_set_other old.status c i x nc, gone)) ]) e)
-            (λ i ne alive li. others_ready old x i at len kind li (λ gone. alive (grind (es, at_set_other st n i Running (λ q. ne (grind (q, ec))), gone)))) at.0 in
-        let done = handed_over old new n x at len (elim way [ | inl w ↦ inl (w.0, grind (er, w.1)) | inr w ↦ inr (w.0, w.1, grind (er, w.2)) ])
-            l.4 lt es (rw (known.end-s) refl) ec paced in
-        ( turn, rw (p.value-is) done, er
-        , λ xe.
-            let mine : get_elem? st c ≡ Some Exited = grind (at_set_same old.status c x (omega (at.0, len)), xe) in
-            grind (es, at_set_other st n c Running (λ q. absurd (grind (q, mine, l.4))), mine)
-        , λ xr gone. elim (same_or_not c n) [
-            | inl q ↦ absurd (grind (q, gone, es, at_set_same st n Running (at_bound st n l.4)))
-            | inr ne ↦ absurd (grind (gone, es, at_set_other st n c Running ne, at_set_same old.status c x (omega (at.0, len)), xr)) ] )
-    | inr p ↦
-        let none : (e : ℕ) → 1 ≤ e → e < 65 → get_elem? st ((c + e) % 64) ≢ Some Ready = rw (sx, p.in-None.is) at known.pick.ensures.value in
-        absurd (elim way [
-        | inl w ↦
-            let back : (c + 64) % 64 ≡ c = omega (at.0) in
-            none 64 omega omega (rw (back) (grind (at_set_same old.status c x (omega (at.0, len)), w.0)))
-        | inr w ↦
-            let zero_at : (c + ((63 - c) + 1)) % 64 ≡ 0 = omega (at.0) in
-            none ((63 - c) + 1) omega omega
-              (rw (zero_at) (others_ready old x 0 at len kind omega (λ gone. at.6 (grind (at_set_other old.status c 0 x (λ q. w.1 (sym q)), gone))))) ]) ] in
-  elim known.match-outcome.branch [
-  | inl y ↦
-      let g = go Ready y.s-status-is (inl (refl, grind (y.s-reaping-is, at.4))) in
-      rw (y.in-Yield.is)
-        ((g.4 refl, grind (g.2, y.s-reaping-is, at.4), g.0), g.1)
-  | inr e ↦
-      let g = go Exited e.s-status-is (inr (refl, e.if-current-eq0.is, e.s-reaping-is)) in
-      rw (e.in-Exit.is)
-        ((g.3 refl, grind (g.2, e.s-reaping-is), λ _. g.0), g.1) ]
+  elim known.match-pick.branch [
+  | inl p ↦
+      let n = p.in-Some.field-0 in
+      let sk : (y : ℕ) × LeastTo 65 old.status old.pass old.floor c n y = rw (p.in-Some.is) at known.pick.ensures.value in
+      let l = sk.1 in
+      let ex : p.element-s-pass.value ≡ sk.0 = grind (l.5, p.element-s-pass.is) in
+      let sum : p.wrapping_add-pass.result ≡ (p.element-s-pass.value + p.stride_of.result) % 2 ^ 64 = p.wrapping_add-pass.ensures.value in
+      rw (p.value-is, known.end-s, p.s-current-is, p.s-pass-is, p.s-floor-is, p.s-status-is)
+        ((sk.0, p.element-s-prio.value, l, p.element-s-prio.is, ex, refl, rw (sum, ex, p.stride_of.ensures.value) refl, refl), refl, refl, refl)
+  | inr p ↦
+      let none : (e : ℕ) → 1 ≤ e → e < 65 → get_elem? old.status ((c + e) % 64) ≢ Some Ready = rw (p.in-None.is) at known.pick.ensures.value in
+      rw (p.value-is)
+        ( grind (known.end-s, p.s-status-is, p.s-current-is, p.s-pass-is, p.s-floor-is)
+        , λ i r.
+            let li : i < 64 = grind (at_bound old.status i r, known.ranges.s-status-length) in
+            let at : (c + ((i + 63 - c) % 64 + 1)) % 64 ≡ i = omega (li, known.requires.0) in
+            none ((i + 63 - c) % 64 + 1) omega omega (rw (at) r) ) ]
 
 pub page_table-link_top-returns-clause-step {𝓁} : page_table-link_top-returns-clause-step-goal {𝓁}
 page_table-link_top-returns-clause-step gen known prem =
@@ -1486,7 +1451,9 @@ syscall-dispatch-returns-clause-step gen known =
   | inl way ↦ rw (way.end-h, way.end-frames) (step_refl _ fr _ _ sp le)
   | inr r7 ↦ elim r7 [
   | inl way ↦ rw (way.end-h, way.end-frames) (step_refl _ fr _ _ sp le)
-  | inr way ↦ rw (way.end-h, way.end-frames) (step_refl _ fr _ _ sp le) ] ] ] ] ] ] ] ] ]
+  | inr r8 ↦ elim r8 [
+  | inl way ↦ rw (way.sleep.ensures.still.0, way.end-frames) (step_refl _ fr _ _ sp le)
+  | inr way ↦ rw (way.end-h, way.end-frames) (step_refl _ fr _ _ sp le) ] ] ] ] ] ] ] ] ] ]
 
 -- The answer of each call is that of the function that carries it out. The calls are taken one by one, in
 -- the order of the match.
@@ -1497,24 +1464,26 @@ syscall-dispatch-returns-clause-answer gen known id a0 a1 a2 pid e17 e10 e11 e12
   let e1 : a1 ≡ known.element-ctx-x-3.value = grind (e11, known.element-ctx-x-3.is) in
   let e2 : a2 ≡ known.element-ctx-x-4.value = grind (e12, known.element-ctx-x-4.is) in
   elim known.match-id.branch [
-  | inl way ↦ (grind, grind, grind, λ _ _ n _. absurd (grind (n, way.in_63.is)))
+  | inl way ↦ (grind, grind, grind, λ _ _ n _ _. absurd (grind (n, way.in_63.is)))
   | inr r0 ↦ elim r0 [
-  | inl way ↦ (grind, grind, grind, λ _ _ _ _. (known.match-id.result, grind, grind, grind))
+  | inl way ↦ (grind, grind, grind, λ _ _ _ _ _. (known.match-id.result, grind, grind, grind))
   | inr r1 ↦ elim r1 [
-  | inl way ↦ (grind, grind, grind, λ _ _ _ _. (known.match-id.result, grind, grind, grind))
+  | inl way ↦ (grind, grind, grind, λ _ _ _ _ _. (known.match-id.result, grind, grind, grind))
   | inr r2 ↦ elim r2 [
-  | inl way ↦ (grind, grind, grind, λ _ _ _ _. (known.match-id.result, grind, grind, grind))
+  | inl way ↦ (grind, grind, grind, λ _ _ _ _ _. (known.match-id.result, grind, grind, grind))
   | inr r3 ↦ elim r3 [
-  | inl way ↦ (grind, grind, grind, λ _ _ _ _. (known.match-id.result, grind, grind, grind))
+  | inl way ↦ (grind, grind, grind, λ _ _ _ _ _. (known.match-id.result, grind, grind, grind))
   | inr r4 ↦ elim r4 [
-  | inl way ↦ (grind, grind, grind, λ _ _ _ _. (known.match-id.result, grind, grind, grind))
+  | inl way ↦ (grind, grind, grind, λ _ _ _ _ _. (known.match-id.result, grind, grind, grind))
   | inr r5 ↦ elim r5 [
-  | inl way ↦ (grind, grind, grind, λ _ _ _ _. (known.match-id.result, grind, grind, grind))
+  | inl way ↦ (grind, grind, grind, λ _ _ _ _ _. (known.match-id.result, grind, grind, grind))
   | inr r6 ↦ elim r6 [
-  | inl way ↦ (grind, grind, grind, λ _ _ _ _. (known.match-id.result, grind, grind, grind))
+  | inl way ↦ (grind, grind, grind, λ _ _ _ _ _. (known.match-id.result, grind, grind, grind))
   | inr r7 ↦ elim r7 [
-  | inl way ↦ (grind, grind, grind, λ _ _ _ _. (known.match-id.result, grind, grind, grind))
-  | inr way ↦ (grind, grind, grind, λ _ _ _ _. (known.match-id.result, grind, grind, grind)) ] ] ] ] ] ] ] ] ]
+  | inl way ↦ (grind, grind, grind, λ _ _ _ _ _. (known.match-id.result, grind, grind, grind))
+  | inr r8 ↦ elim r8 [
+  | inl way ↦ (grind, grind, grind, λ _ _ _ _ ns. absurd (ns (rw (ev) way.in_101.is)))
+  | inr way ↦ (grind, grind, grind, λ _ _ _ _ _. (known.match-id.result, grind, grind, grind)) ] ] ] ] ] ] ] ] ] ]
 
 -- load_task: the load failed, which leaves every live task alone.
 pub kernel-load_task-returns-else-load-clause-isolated {𝓁} : kernel-load_task-returns-else-load-clause-isolated-goal {𝓁}
@@ -1689,7 +1658,7 @@ kernel-replace_task-returns-else-load-clause-isolated gen known =
   rw (known.end-k, known.end-h)
     ( iso_fresh m0 m1 k.frames known.borrow-load.new k.kernel_root k.machine k.sched.live k.tasks known.requires.0 fr
     , known.load-image.ensures.lent, refl, refl
-    , fresh_unread m0 m1 k.frames known.borrow-load.new k.kernel_root known.requires.0.0 fr, refl, refl, refl )
+    , fresh_unread m0 m1 k.frames known.borrow-load.new k.kernel_root known.requires.0.0 fr, refl, refl, refl, refl )
 
 pub kernel-replace_task-returns-else-load-clause-entry {𝓁} : kernel-replace_task-returns-else-load-clause-entry-goal {𝓁}
 kernel-replace_task-returns-else-load-clause-entry gen known =
@@ -1734,7 +1703,7 @@ replaced_here gen known =
 pub kernel-replace_task-returns-clause-isolated {𝓁} : kernel-replace_task-returns-clause-isolated-goal {𝓁}
 kernel-replace_task-returns-clause-isolated gen known =
   let r = replaced_here gen known in
-  rw (known.end-k) (r.0, known.enter.ensures.lent, refl, refl, r.1, refl, refl, refl)
+  rw (known.end-k) (r.0, known.enter.ensures.lent, refl, refl, r.1, refl, refl, refl, refl)
 
 pub kernel-replace_task-returns-clause-entry {𝓁} : kernel-replace_task-returns-clause-entry-goal {𝓁}
 kernel-replace_task-returns-clause-entry gen known = rw (known.end-k) (replaced_here gen known).2
@@ -2020,7 +1989,7 @@ kernel-trap-dispatch-outcome-requires gen known =
   let lc : Live known.args.k.old.sched.live c = at.3 c at.0 (λ e. grind (e, at.1)) in
   let home = (known.requires.1.2 c t lc known.element-k-tasks.is).0 in
   ( home.0, rw (known.requires.2 t known.element-k-tasks.is) (home_lent (gen.H-Hal.mem known.args.h.old) known.args.k.old.frames known.args.k.old.machine t home)
-  , known.requires.4.0, (known.requires.7 c t lc known.element-k-tasks.is).0, (known.requires.7 c t lc known.element-k-tasks.is).1 )
+  , known.requires.4.0, (known.requires.7 c t lc known.element-k-tasks.is).0, (known.requires.7 c t lc known.element-k-tasks.is).1, at.0 )
 
 -- trap: a system call that takes the memory to mn and the frames to fn is a step of the current task.
 pub trap_step {𝓁} : (gen : _) (known : kernel-trap-at-returns-clause-others {𝓁} gen) (mn : ℕ → ℕ) (fn : frame-Frames) (t t' : kernel-Task) →
@@ -2062,7 +2031,8 @@ kernel-trap-returns-clause-entry gen known t tc m agree cur =
     let s = trap_entry UserMode mo mo m k.frames k.frames kr ek ks kh c live tasks tasks t t iso iso known.requires.3 lc tc tc refl
       (λ i ne. refl) (λ i u ne li ui a own. refl) (λ a ne. grind (agree a ne, e)) cur' in
     (s.0, s.1) in
-  rw (known.end-k, known.switch.ensures.value.1.1)
+  let kept : known.borrow-switch.new.live ≡ known.args.k.old.sched.live = grind (known.switch.ensures.value.1.1, known.rouse.ensures.value.0) in
+  rw (known.end-k, kept)
   (elim known.match-cause.branch [
     | inl way ↦
         let de = way.dispatch-outcome.ensures in
@@ -2076,7 +2046,7 @@ kernel-trap-returns-clause-entry gen known t tc m agree cur =
         rw (way.k-tasks-is, way.k-frames-is)
           (en.0, en.1)
     | inr r1 ↦ elim r1 [
-    | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (still way.arm_timer.ensures.value.0)
+    | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (still way.arm_timer-now.ensures.value.0)
     | inr r2 ↦ elim r2 [
     | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (still way.send.ensures.value.0)
     | inr r3 ↦ elim r3 [
@@ -2099,7 +2069,8 @@ kernel-trap-returns-clause-frames gen known t tc m agree _ =
   let lc : Live live c = at.3 c at.0 (λ e. grind (e, at.1)) in
   let still : mn ≡ mo → Accounted m k.frames kr live tasks = λ e.
     accounted_page mo m k.frames kr ek c live tasks t iso lc tc (λ a ne. grind (agree a ne, e)) known.requires.6 in
-  rw (known.end-k, known.switch.ensures.value.1.1)
+  let kept : known.borrow-switch.new.live ≡ known.args.k.old.sched.live = grind (known.switch.ensures.value.1.1, known.rouse.ensures.value.0) in
+  rw (known.end-k, kept)
   (elim known.match-cause.branch [
     | inl way ↦
         let de = way.dispatch-outcome.ensures in
@@ -2113,7 +2084,7 @@ kernel-trap-returns-clause-frames gen known t tc m agree _ =
         rw (way.k-tasks-is, way.k-frames-is)
           (accounted_page mn m way.borrow-dispatch.new kr ek c live (set tasks c nt) nt st.0 lc tn (λ a ne. agree a (λ e. ne (grind (e, de.task.1, tt)))) acc)
     | inr r1 ↦ elim r1 [
-    | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (still way.arm_timer.ensures.value.0)
+    | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (still way.arm_timer-now.ensures.value.0)
     | inr r2 ↦ elim r2 [
     | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (still way.send.ensures.value.0)
     | inr r3 ↦ elim r3 [
@@ -2137,7 +2108,7 @@ kernel-trap-returns-clause-still gen known =
             (s.0, rw (s.1) (set_here tasks c way.element-k-tasks.value way.element-k-tasks.is), s.2)
         , λ _ id e n. rw (way.dispatch-outcome.ensures.task.2 id e n) (set_here tasks c way.element-k-tasks.value way.element-k-tasks.is) )
     | inr r1 ↦ elim r1 [
-    | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (λ _ _. refl, λ _. (way.arm_timer.ensures.value.0, refl, refl), λ e. absurd (grind (e, way.in-Timer.is)), λ e. absurd (grind (e, way.in-Timer.is)))
+    | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (λ _ _. refl, λ _. (way.arm_timer-now.ensures.value.0, refl, refl), λ e. absurd (grind (e, way.in-Timer.is)), λ e. absurd (grind (e, way.in-Timer.is)))
     | inr r2 ↦ elim r2 [
     | inl way ↦ rw (way.k-tasks-is, way.k-frames-is) (λ _ _. refl, λ _. (way.send.ensures.value.0, refl, refl), λ e. absurd (grind (e, way.in-PageFault.is)), λ e. absurd (grind (e, way.in-PageFault.is)))
     | inr r3 ↦ elim r3 [
@@ -2148,7 +2119,8 @@ pub kernel-trap-returns-clause-breaks {𝓁} : kernel-trap-returns-clause-breaks
 kernel-trap-returns-clause-breaks gen known =
   let live = known.args.k.old.sched.live in
   let old = known.requires.7 in
-  rw (known.end-k, known.switch.ensures.value.1.1)
+  let kept : known.borrow-switch.new.live ≡ known.args.k.old.sched.live = grind (known.switch.ensures.value.1.1, known.rouse.ensures.value.0) in
+  rw (known.end-k, kept)
   (elim known.match-cause.branch [
     | inl way ↦
         rw (way.k-tasks-is)
@@ -2170,7 +2142,8 @@ kernel-trap-returns-clause-isolated gen known =
   let tasks = known.args.k.old.tasks in
   let lc : Live known.args.k.old.sched.live c = at.3 c at.0 (λ e. grind (e, at.1)) in
   let same = unread_refl (gen.H-Hal.mem known.args.h.old) known.args.k.old.kernel_root iso.0.0 in
-  rw (known.end-k, known.switch.ensures.value.1.1)
+  let kept : known.borrow-switch.new.live ≡ known.args.k.old.sched.live = grind (known.switch.ensures.value.1.1, known.rouse.ensures.value.0) in
+  rw (known.end-k, kept)
   (elim known.match-cause.branch [
     | inl way ↦
         let de = way.dispatch-outcome.ensures in
@@ -2178,7 +2151,7 @@ kernel-trap-returns-clause-isolated gen known =
         let st = trap_step gen known (gen.H-Hal.mem known.args.h.new) way.borrow-dispatch.new way.element-k-tasks.value nt way.element-k-tasks.is de.step de.task.0 de.task.1 in
         rw (way.k-tasks-is, way.k-frames-is) (st.0, de.lent, refl, st.1)
     | inr r1 ↦ elim r1 [
-    | inl way ↦ rw (way.k-tasks-is, way.k-frames-is, way.arm_timer.ensures.value.0, way.arm_timer.ensures.value.1) (iso, refl, refl, same)
+    | inl way ↦ rw (way.k-tasks-is, way.k-frames-is, way.arm_timer-now.ensures.value.0, way.arm_timer-now.ensures.value.1) (iso, refl, refl, same)
     | inr r2 ↦ elim r2 [
     | inl way ↦ rw (way.k-tasks-is, way.k-frames-is, way.send.ensures.value.0, way.send.ensures.value.1) (iso, refl, refl, same)
     | inr r3 ↦ elim r3 [
@@ -2195,7 +2168,7 @@ kernel-trap-returns-clause-others gen known i u ne li ui = elim known.match-caus
       ((trap_step gen known (gen.H-Hal.mem known.args.h.new) way.borrow-dispatch.new way.element-k-tasks.value way.borrow-dispatch-in-UserEcall.new
           way.element-k-tasks.is de.step de.task.0 de.task.1).2 i u ne li ui).0
   | inr r1 ↦ elim r1 [
-  | inl way ↦ rw (way.arm_timer.ensures.value.0) (λ b. refl)
+  | inl way ↦ rw (way.arm_timer-now.ensures.value.0) (λ b. refl)
   | inr r2 ↦ elim r2 [
   | inl way ↦ rw (way.send.ensures.value.0) (λ b. refl)
   | inr r3 ↦ elim r3 [
@@ -2209,7 +2182,7 @@ kernel-trap-returns-clause-bytes gen known i u ne li ui = elim known.match-cause
       ((trap_step gen known (gen.H-Hal.mem known.args.h.new) way.borrow-dispatch.new way.element-k-tasks.value way.borrow-dispatch-in-UserEcall.new
           way.element-k-tasks.is de.step de.task.0 de.task.1).2 i u ne li ui).1
   | inr r1 ↦ elim r1 [
-  | inl way ↦ rw (way.arm_timer.ensures.value.0) (λ a _. refl)
+  | inl way ↦ rw (way.arm_timer-now.ensures.value.0) (λ a _. refl)
   | inr r2 ↦ elim r2 [
   | inl way ↦ rw (way.send.ensures.value.0) (λ a _. refl)
   | inr r3 ↦ elim r3 [
@@ -2252,7 +2225,7 @@ kernel-trap-returns-clause-answer gen known ue t t' tc tc' id a0 a1 a2 pid e17 e
       let ntt : nt ≡ t' =
         grind (tc', known.end-k, way.k-tasks-is,
                at_set_same known.args.k.old.tasks known.args.k.old.sched.current nt (grind (known.ranges.k-tasks-length, known.requires.0.0))) in
-      rw (← tt, ← ntt) (λ e. (an.1 e).1, λ l. (an.2 l).1, λ n1 n2 n3 n4. let w = an.3 n1 n2 n3 n4 in (w.0, w.2, w.3))
+      rw (← tt, ← ntt) (λ e. (an.1 e).1, λ l. (an.2 l).1, λ n1 n2 n3 n4 ns. let w = an.3 n1 n2 n3 n4 ns in (w.0, w.2, w.3))
   | inr r1 ↦ elim r1 [
   | inl way ↦ absurd (grind (ue, way.in-Timer.is))
   | inr r2 ↦ elim r2 [
@@ -2273,9 +2246,9 @@ later_or_not id = elim (same_or_not id 220) [
 -- trap: the cause, and for a system call its number, choose the outcome that switch carries out.
 pub kernel-trap-returns-clause-fate {𝓁} : kernel-trap-returns-clause-fate-goal {𝓁}
 kernel-trap-returns-clause-fate gen known =
-  let effect : (o : sched-Outcome) → known.match-cause.outcome ≡ o → Effect known.args.k.old.sched known.args.k.new.sched o =
+  let effect : (o : sched-Outcome) → known.match-cause.outcome ≡ o → Fated known.args.k.old.sched known.args.k.new.sched known.args.k.new.sync.wait o =
     λ o e. rw (known.end-k)
-      (subst (λ y. Effect known.args.k.old.sched known.borrow-switch.new y) e known.switch.ensures.value.0) in
+      (known.borrow-rouse.new, known.rouse.ensures.value, subst (λ y. Effect known.borrow-rouse.new known.borrow-switch.new y) e known.switch.ensures.value.0) in
   elim known.match-cause.branch [
   | inl way ↦
       let x = known.args.ctx.old.x in
@@ -2289,14 +2262,19 @@ kernel-trap-returns-clause-fate gen known =
           let an = way.dispatch-outcome.ensures.answer id a0.0 a1.0 a2.0 p.0 e17 a0.1 a1.1 a2.1 p.1 in
           ( λ e. effect Exit (grind (way.outcome-is, an.0 e)), λ e. effect Yield (grind (way.outcome-is, (an.1 e).0))
           , λ n1 n2. elim (later_or_not id) [
-              | inl l ↦ λ _ _. effect Resume (grind (way.outcome-is, (an.2 l).0))
-              | inr nl ↦ λ n3 n4. effect Resume (grind (way.outcome-is, (an.3 n1 n2 n4 nl).1.1 (inl n3))) ]
+              | inl l ↦ λ _ _ _. effect Resume (grind (way.outcome-is, (an.2 l).0))
+              | inr nl ↦ λ n3 n4 ns. effect Resume (grind (way.outcome-is, (an.3 n1 n2 n4 nl ns).1.1 (inl n3))) ]
           , λ e b0 eb.
               let ab : a0.0 ≡ b0 = grind (a0.1, eb) in
               let nl : Later id → ⊥ = λ l. elim l [ | inl x ↦ omega (x, e) | inr y ↦ elim y [ | inl x ↦ omega (x, e) | inr z ↦ omega (z, e) ] ] in
-              let go = rw (ab) at (an.3 (λ x. omega (x, e)) (λ x. omega (x, e)) (λ x. omega (x, e)) nl).1 in
+              let go = rw (ab) at (an.3 (λ x. omega (x, e)) (λ x. omega (x, e)) (λ x. omega (x, e)) nl (λ s. omega (s, e))).1 in
               ( λ lo hi. effect (Weigh b0) (grind (way.outcome-is, go.0 e lo hi))
-              , λ bad. effect Resume (grind (way.outcome-is, go.1 (inr bad))) ) ) )
+              , λ bad. effect Resume (grind (way.outcome-is, go.1 (inr bad))) )
+          , λ s b0 eb0.
+              let done = (way.dispatch-outcome.ensures.sync id b0 e17 eb0).1 s in
+              ( done.0, rw (known.end-k, way.k-sync-wait-is) done.1
+              , answered done.0 (λ o. way.dispatch-outcome.result ≡ o) (Fated known.args.k.old.sched known.args.k.new.sched known.args.k.new.sync.wait)
+                  (λ o e. effect o (grind (way.outcome-is, e))) done.2 ) ) )
   | inr r1 ↦ elim r1 [
   | inl way ↦
       ( λ _. effect Yield way.outcome-is, λ ne _. absurd (ne way.in-Timer.is), λ e. absurd (grind (e, way.in-Timer.is)) )
@@ -2315,13 +2293,13 @@ kernel-trap-returns-clause-fate gen known =
 -- trap: a read goes on or waits, as dispatch says, and switch carries that out.
 pub kernel-trap-returns-clause-reads {𝓁} : kernel-trap-returns-clause-reads-goal {𝓁}
 kernel-trap-returns-clause-reads gen known ue t tc a0 a1 a2 e17 e10 e11 e12 =
-  let effect : (o : sched-Outcome) → known.match-cause.outcome ≡ o → Effect known.args.k.old.sched known.args.k.new.sched o =
+  let effect : (o : sched-Outcome) → known.match-cause.outcome ≡ o → Fated known.args.k.old.sched known.args.k.new.sched known.args.k.new.sync.wait o =
     λ o e. rw (known.end-k)
-      (subst (λ y. Effect known.args.k.old.sched known.borrow-switch.new y) e known.switch.ensures.value.0) in
+      (known.borrow-rouse.new, known.rouse.ensures.value, subst (λ y. Effect known.borrow-rouse.new known.borrow-switch.new y) e known.switch.ensures.value.0) in
   elim known.match-cause.branch [
   | inl way ↦
       let tt : way.element-k-tasks.value ≡ t = grind (way.element-k-tasks.is, tc) in
-      rw (← tt) (reading_as (λ o. way.dispatch-outcome.result ≡ o) (Effect known.args.k.old.sched known.args.k.new.sched)
+      rw (← tt) (reading_as (λ o. way.dispatch-outcome.result ≡ o) (Fated known.args.k.old.sched known.args.k.new.sched known.args.k.new.sync.wait)
         (λ o e. effect o (grind (way.outcome-is, e))) (way.dispatch-outcome.ensures.reads a0 a1 a2 e17 e10 e11 e12))
   | inr r1 ↦ elim r1 [
   | inl way ↦ absurd (grind (ue, way.in-Timer.is))
@@ -2354,9 +2332,10 @@ kernel-trap-returns-clause-request gen known =
           | inr nl ↦ absurd (some (grind (known.end-k, way.k-request-is, none, (de.request n.0 n.1).3 nl)))
           | inl l ↦
               let e : known.match-cause.outcome ≡ Resume = grind (way.outcome-is, (an.2 l).0) in
-              let same : known.borrow-switch.new ≡ k.old.sched =
-                subst (λ y. Effect k.old.sched known.borrow-switch.new y) e known.switch.ensures.value.0 in
-              rw (known.end-k, same) known.requires.0 ] )
+              let same : known.borrow-switch.new ≡ known.borrow-rouse.new =
+                subst (λ y. Effect known.borrow-rouse.new known.borrow-switch.new y) e known.switch.ensures.value.0 in
+              rw (known.end-k, same) (roused_trap k.old.sched known.borrow-rouse.new known.match-cause.k-sync-wait known.rouse.ensures.value
+                known.ranges.k-sched-status-length known.ranges.k-sched-pass-length (grind (known.ranges.k-sched-floor)) known.requires.0) ] )
   | inr r1 ↦ elim r1 [
   | inl way ↦ (λ e. absurd (grind (e, way.in-Timer.is)), λ _. quiet way.k-request-is, λ some. absurd (some (quiet way.k-request-is)))
   | inr r2 ↦ elim r2 [
@@ -2395,35 +2374,71 @@ kernel-trap-returns-clause-procs gen known =
   let at = known.requires.0 in
   let procs = known.requires.4 in
   let f1 = known.match-cause.k-family in
+  let two : Procs k → Tree k.family × Matched k.family.life k.sched.status = λ p. (p.0, p.1) in
   let mid : Tree f1 × Matched f1.life k.sched.status = elim known.match-cause.branch [
     | inl way ↦
         let re = way.dispatch-outcome.ensures.family in
         rw (way.k-family-is) (reclaimed_tree k.family _ procs.0 re, matched_reclaimed k.family _ k.sched.status procs.1 re)
     | inr r1 ↦ elim r1 [
-    | inl way ↦ rw (way.k-family-is) procs
+    | inl way ↦ rw (way.k-family-is) (two procs)
     | inr r2 ↦ elim r2 [
-    | inl way ↦ rw (way.k-family-is) procs
+    | inl way ↦ rw (way.k-family-is) (two procs)
     | inr r3 ↦ elim r3 [
-    | inl way ↦ rw (way.k-family-is) procs
-    | inr way ↦ rw (way.k-family-is) procs ] ] ] ] in
+    | inl way ↦ rw (way.k-family-is) (two procs)
+    | inr way ↦ rw (way.k-family-is) (two procs) ] ] ] ] in
   let sw = known.switch.ensures.value in
+  let s1 = known.borrow-rouse.new in
   let s2 = known.borrow-switch.new in
-  let eff : (o : sched-Outcome) → known.match-cause.outcome ≡ o → Effect k.sched s2 o = λ o e. subst (λ y. Effect k.sched s2 y) e sw.0 in
+  let y1 = record k.sync { wait = known.match-cause.k-sync-wait } in
+  let ro = known.rouse.ensures.value in
+  let ls = known.ranges.k-sched-status-length in
+  let lp = known.ranges.k-sched-pass-length in
+  let small : k.sched.floor < 2 ^ 64 = grind (known.ranges.k-sched-floor) in
+  let all : Handled k.sched s2 known.switch.result = roused_handled k.sched s1 y1.wait ro ls lp small s2 known.switch.result sw.1 in
+  let mine : s1.current ≡ k.sched.current = grind (ro.0) in
+  let eff : (o : sched-Outcome) → known.match-cause.outcome ≡ o → Effect s1 s2 o = λ o e. subst (λ y. Effect s1 s2 y) e sw.0 in
+  let runs : Runs k.sync k.sched.current = (procs.2 k.sched.current at.0).1 (λ e. absurd (grind (e, at.1))) in
+  let calm : y1.wait ≡ k.sync.wait → known.match-cause.outcome ≢ Block → Carries k.sync y1 k.sched.current known.match-cause.outcome = λ e nb.
+    rw (e) (λ i _ w. w, λ b. absurd (nb b), λ _. runs) in
+  let moved : Carries k.sync y1 k.sched.current known.match-cause.outcome = elim known.match-cause.branch [
+    | inl way ↦
+        let x = known.args.ctx.old.x in
+        let a0 = has_some x 10 (grind (known.ranges.ctx-x-length)) in
+        let id = has_some x 17 (grind (known.ranges.ctx-x-length)) in
+        let sy = way.dispatch-outcome.ensures.sync id.0 a0.0 id.1 a0.1 in
+        elim (same_or_not id.0 101) [
+        | inr ns ↦ calm (grind (way.k-sync-wait-is, (sy.0 ns).0)) (λ b. (sy.0 ns).1 (grind (b, way.outcome-is)))
+        | inl s ↦
+            let done = sy.1 s in
+            rw (way.k-sync-wait-is, way.outcome-is) (kept_called k.sync way.borrow-dispatch-in-UserEcall-3.new k.sched.current a0.0 _ done.0
+              way.dispatch-outcome.result runs done.1 (answers done.0 (λ o. way.dispatch-outcome.result ≡ o) done.2)) ]
+    | inr r1 ↦ elim r1 [
+    | inl way ↦ let on : (i : ℕ) → Runs k.sync i → Runs way.borrow-tick.new i = λ i. ticked_runs k.sync way.borrow-tick.new _ i way.tick.ensures.value in
+        rw (way.k-sync-wait-is, way.outcome-is) (λ i _. on i, λ b. absurd (grind (b)), λ _. on k.sched.current runs)
+    | inr r2 ↦ elim r2 [
+    | inl way ↦ calm way.k-sync-wait-is (λ b. absurd (grind (b, way.outcome-is)))
+    | inr r3 ↦ elim r3 [
+    | inl way ↦ calm way.k-sync-wait-is (λ b. absurd (grind (b, way.outcome-is)))
+    | inr way ↦ calm way.k-sync-wait-is (λ b. absurd (grind (b, way.outcome-is))) ] ] ] ] in
+  let running : get_elem? s1.status k.sched.current ≡ Some Running = on k.sched s1 y1.wait ro ls lp small k.sched.current at.0 Running (λ x. absurd (grind (x))) at.1 in
+  let coupled : Coupled s2.status y1.wait = coupled_over k.sched s1 s2 k.sync.wait y1.wait known.match-cause.outcome ro ls lp small at sw.0 procs.2
+    moved.0 moved.1 moved.2 in
   elim known.after-match-outcome.branch [
   | inl way ↦
       let le = way.leave.ensures in
       let gone = eff Exit way.in-Exit.is in
       rw (known.end-k, way.k-family-is)
         ( le.tree
-        , matched_left f1.life way.borrow-leave.new.life k.sched s2 mid.1 sw.1.0 sw.1.6 gone.0
-            (at_bound f1.life k.sched.current ((mid.1 k.sched.current at.0).1 (λ e. grind (e, at.1)))) le.left.0 )
+        , matched_left f1.life way.borrow-leave.new.life k.sched s2 mid.1 all.0 all.6 (grind (gone.0, mine))
+            (at_bound f1.life k.sched.current ((mid.1 k.sched.current at.0).1 (λ e. grind (e, at.1)))) le.left.0
+        , coupled )
   | inr way ↦
       let here : get_elem? s2.status k.sched.current ≢ Some Exited = elim way.in_default.is [
-        | inl r ↦ let e = eff Resume r.is in λ x. grind (x, e, at.1)
+        | inl r ↦ let e = eff Resume r.is in λ x. grind (x, e, running)
         | inr q ↦ elim q [
-          | inl w ↦ let e = eff (Weigh w.field-0) w.is in λ x. grind (x, e, at.1)
-          | inr y ↦ (eff Yield y.is).0 ] ] in
-      rw (known.end-k, way.k-family-is) (mid.0, matched_stays f1.life k.sched s2 mid.1 sw.1.0 sw.1.6 here) ]
+          | inl w ↦ let e = eff (Weigh w.field-0) w.is in λ x. grind (x, e, running)
+          | inr y ↦ elim y [ | inl z ↦ λ x. (eff Yield z.is).0 (grind (x, mine)) | inr z ↦ λ x. absurd (grind (x, mine, (eff Block z.is).2)) ] ] ] in
+      rw (known.end-k, way.k-family-is) (mid.0, matched_stays f1.life k.sched s2 mid.1 all.0 all.6 here, coupled) ]
 
 pub goes_on : (id a0 : ℕ) {o : sched-Outcome} → Goes id a0 o → o ≢ Exit
 goes_on id a0 g = λ e. elim (same_or_not id 140) [
@@ -2447,7 +2462,7 @@ kernel-trap-returns-clause-family gen known =
     | inl way ↦ rw (way.k-family-is, ← ez, ← same) way.leave.ensures.left
     | inr way ↦ absurd (elim way.in_default.is [
         | inl x ↦ grind (e, x.is)
-        | inr y ↦ elim y [ | inl z ↦ grind (e, z.is) | inr z ↦ grind (e, z.is) ] ]) ]) in
+        | inr y ↦ elim y [ | inl z ↦ grind (e, z.is) | inr w ↦ elim w [ | inl z ↦ grind (e, z.is) | inr z ↦ grind (e, z.is) ] ] ]) ]) in
   let stays : known.match-cause.outcome ≢ Exit → f1 ≡ k.family → known.args.k.new.family ≡ k.family = λ ne same.
     rw (known.end-k) (elim known.after-match-outcome.branch [
     | inl way ↦ absurd (ne way.in-Exit.is)
@@ -2474,7 +2489,13 @@ kernel-trap-returns-clause-family gen known =
                       | inl r ↦ absurd (elim (reading_goes (λ o. way.dispatch-outcome.result ≡ o) (de.reads a0 a1.0 a2.0 (grind (e17, r)) e10 a1.1 a2.1)) [
                           | inl on ↦ grind (out, way.outcome-is, on)
                           | inr yields ↦ grind (out, way.outcome-is, yields) ])
-                      | inr n4 ↦ absurd (goes_on id a0 (an.3 n1 n3 n4 nl).1 (grind (out, way.outcome-is))) ] ] ]) (same n2) ) )
+                      | inr n4 ↦ elim (same_or_not id 101) [
+                          | inr ns ↦ absurd (goes_on id a0 (an.3 n1 n3 n4 nl ns).1 (grind (out, way.outcome-is)))
+                          | inl s ↦
+                              let done = (de.sync id a0 e17 e10).1 s in
+                              absurd (elim (answers done.0 (λ o. way.dispatch-outcome.result ≡ o) done.2) [
+                                | inl r ↦ grind (out, way.outcome-is, r.1)
+                                | inr r ↦ grind (out, way.outcome-is, r.1) ]) ] ] ] ]) (same n2) ) )
   | inr r1 ↦ elim r1 [
   | inl way ↦
       ( λ _. stays (λ out. absurd (grind (out, way.outcome-is))) way.k-family-is, λ e. absurd (grind (e, way.in-Timer.is))
@@ -2520,7 +2541,7 @@ kernel-boot-returns-clause-pace gen known =
   let ad = known.load_task.ensures.sched.0 known.if-not-load_task.is in
   let st = known.start.ensures.pace in
   let first : ad.6 ≡ old.floor = elim ad.7 [
-    | inl l ↦ absurd (l.1.2 (known.requires.5 l.1.0 l.1.1))
+    | inl l ↦ let gone = known.requires.5 l.1.0 l.1.1 in absurd (elim l.1.2 [ | inl a ↦ grind (a, gone) | inr a ↦ grind (a, gone) ])
     | inr none ↦ none.0 ] in
   rw (known.end-k, st.0, st.1, st.2)
     ( grind (ad.5, at_set_same old.prio 0 16 (grind (known.ranges.k-sched-prio-length)))
@@ -2569,7 +2590,12 @@ kernel-boot-returns-clause-procs gen known =
   let se = known.start.ensures.value.2 in
   rw (known.end-k)
     ( ( pl.0
-      , λ i lt. (λ a x. (m1 i lt).0 a ((se i lt).1 x), λ n. (m1 i lt).1 (λ x. n ((se i lt).0 x))) )
+      , λ i lt. (λ a x. (m1 i lt).0 a ((se i lt).1 x), λ n. (m1 i lt).1 (λ x. n ((se i lt).0 x)))
+      , λ i lt. rw (ls.4)
+          ( λ b. absurd (elim (at_set s1.status 0 i Running (subst (λ l. get_elem? l i ≡ Some Blocked) known.start.ensures.status b)) [
+              | inl a ↦ grind (a.1)
+              | inr a ↦ grind (a.1, ad.0, at_set_other k.sched.status 0 i Ready a.0, known.requires.5 i lt) ])
+          , λ _. known.requires.7 i lt ) )
     , grind (ls.3, known.requires.6), subst (λ y. Planted y known.borrow-plant.new) ls.2 pl.1 )
 
 pub kernel-boot-returns-clause-program {𝓁} : kernel-boot-returns-clause-program-goal {𝓁}
@@ -2693,7 +2719,7 @@ kernel-perform-returns-clause-settled gen known = elim known.match-request.branc
 
 pub kernel-perform-returns-clause-kept {𝓁} : kernel-perform-returns-clause-kept-goal {𝓁}
 kernel-perform-returns-clause-kept gen known = elim known.match-request.branch [
-  | inl way ↦ rw (way.end-h, way.end-k) (refl, refl, unread_refl (gen.H-Hal.mem known.args.h.old) known.args.k.old.kernel_root known.requires.0.1.0.0, refl)
+  | inl way ↦ rw (way.end-h, way.end-k) (refl, refl, unread_refl (gen.H-Hal.mem known.args.h.old) known.args.k.old.kernel_root known.requires.0.1.0.0, refl, refl)
   | inr r1 ↦ elim r1 [
     | inl way ↦ way.fork.ensures.kept
     | inr r2 ↦ elim r2 [
@@ -2754,7 +2780,7 @@ kernel-fork-returns-else-fork-clause-kept gen known =
     ( refl, refl
     , fresh_unread (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-fork-2.new) k.frames known.borrow-fork.new k.kernel_root
         known.requires.0.1.0 known.fork-root.ensures.fresh
-    , refl )
+    , refl, refl )
 
 -- fork: the copy joined the others, with 0 in its a0.
 pub fork_joined {𝓁} : (gen : _) (known : kernel-fork-at-returns-clause-settled {𝓁} gen) →
@@ -2807,7 +2833,9 @@ kernel-fork-returns-clause-settled gen known =
       , rw (ad.1) jn.0, rw (ad.1) jn.2
       , ( new.tree
         , matched_added k.family.life known.borrow-add.new.life k.sched.status known.borrow-admit.new.status i st.3.1
-            (at_bound k.family.life i new.added.0.0) bs new.added.0.1 ad.0 )
+            (at_bound k.family.life i new.added.0.0) bs new.added.0.1 ad.0
+        , coupled_admitted k.sched.status known.borrow-admit.new.status k.sync.wait i st.3.2
+            (λ e. absurd (grind (e, (st.3.1 i lt).1 (λ x. absurd (grind (x, e))), new.added.0.0))) bs ad.0 )
       , rw (ad.1)
           (accounted_loaded (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.borrow-fork-2.new) (gen.H-Hal.mem known.args.h.new) k.frames
             known.borrow-fork.new k.kernel_root k.machine i k.sched.live k.tasks _ bl (grind (lt, known.ranges.k-tasks-length))
@@ -2821,7 +2849,7 @@ kernel-fork-returns-clause-settled gen known =
 
 pub kernel-fork-returns-clause-kept {𝓁} : kernel-fork-returns-clause-kept-goal {𝓁}
 kernel-fork-returns-clause-kept gen known =
-  rw (known.end-k) (known.admit.ensures.value.2, refl, (fork_joined gen known).1, refl)
+  rw (known.end-k) (known.admit.ensures.value.2, refl, (fork_joined gen known).1, refl, refl)
 
 pub kernel-fork-add-2-requires {𝓁} : kernel-fork-add-2-requires-goal {𝓁}
 kernel-fork-add-2-requires gen known =
@@ -2868,7 +2896,9 @@ kernel-spawn-returns-clause-settled gen known =
     ( ( at_trap_admitted k.sched known.borrow-load_task.new.sched i at ad other bs bl, lo.isolated.0, lo.entry
       , ( new.tree
         , matched_added k.family.life known.borrow-add.new.life k.sched.status known.borrow-load_task.new.sched.status i st.3.1
-            (at_bound k.family.life i free) bs life ad.0 )
+            (at_bound k.family.life i free) bs life ad.0
+        , rw (lo.sched.4) (coupled_admitted k.sched.status known.borrow-load_task.new.sched.status k.sync.wait i st.3.2
+            (λ e. absurd (grind (e, (st.3.1 i lt).1 (λ x. absurd (grind (x, e))), free))) bs ad.0) )
       , lo.frames (rw (same) st.4), lo.breaks st.5 )
     , lo.isolated.1, grind (lo.sched.3, known.requires.2) )
 
@@ -3727,3 +3757,181 @@ alltraps_wrong_stvec e ks kh ep et f8 =
 
 pub alltraps_wrong_stvec_here {𝓁} : Fails (Kept 2240 2304) (at_trap (patch 43 (Addi 7 6 0) (trampoline-ALLTRAPS-value {𝓁})) omega)
 alltraps_wrong_stvec_here = alltraps_wrong_stvec {𝓁} (at_trap (patch 43 (Addi 7 6 0) (trampoline-ALLTRAPS-value {𝓁})) omega) 2240 2304 refl refl refl
+
+-- switch: the state that the task that trapped leaves behind, and from there to the next one.
+pub sched-switch-returns {𝓁} : sched-switch-returns-goal {𝓁}
+sched-switch-returns known =
+  let old = known.args.s.old in
+  let new = known.args.s.new in
+  let at = known.requires.0 in
+  let c = old.current in
+  let len = known.ranges.s-status-length in
+  let next = known.turn.result in
+  let mid = record old { status = known.match-outcome.s-status; reaping = known.match-outcome.s-reaping; pass = known.match-outcome.s-pass } in
+  let passed : Passed mid.status mid new next = known.turn.ensures.value in
+  let sc : (x : sched-Status) → get_elem? (set old.status c x) c ≡ Some x = λ x. at_set_same old.status c x (omega (at.0, len)) in
+  -- What was so of the others, is so of them.
+  let was : (x y : sched-Status) (i : ℕ) → i ≢ c → get_elem? (set old.status c x) i ≡ Some y → get_elem? old.status i ≡ Some y =
+    λ x y i ne e. grind (at_set_other old.status c i x ne, e) in
+  let handled : Between mid × StaysExited old mid × OthersStay old mid → Handled old new next = λ b.
+    let d = passed_on mid new next (grind (known.ranges-match-outcome.s-status-length)) (grind (known.ranges.s-floor))
+      (λ i y e. (grind (known.ranges-match-outcome.s-pass-items, e), grind (at_bound mid.pass i e, known.ranges-match-outcome.s-pass-length))) b.0 passed in
+    ( λ i e. (d.0 i).0 (b.1 i e), d.1, d.2, d.3, d.4, d.5
+    , λ i li ne alive e. b.2 i li ne alive ((d.0 i).1 e), d.6 ) in
+  -- The pass of a task that yields or exits stays.
+  let paced : (x : sched-Status) → x ≢ Running → x ≢ Blocked → mid.status ≡ set old.status c x → mid.pass ≡ old.pass → Paced mid = λ x nr nb es ep.
+    ( at.7.0
+    , λ i z up e. elim (same_or_not i c) [
+        | inl ic ↦ at.7.1 i z (inr (grind (ic, at.1))) (grind (ep, e))
+        | inr nc ↦ at.7.1 i z (elim up [ | inl a ↦ inl (was x Ready i nc (grind (es, a))) | inr a ↦ inr (was x Running i nc (grind (es, a))) ]) (grind (ep, e)) ]
+    , λ i z b e. elim (same_or_not i c) [
+        | inl ic ↦ absurd (nb (grind (ic, b, es, sc x)))
+        | inr nc ↦ at.7.2 i z (was x Blocked i nc (grind (es, b))) (grind (ep, e)) ] ) in
+  let way = turn_or_rest mid new next passed in
+  let keeps = passed_keeps mid new next passed in
+  elim known.match-outcome.branch [
+  | inl y ↦
+      let ready : get_elem? mid.status c ≡ Some Ready = grind (y.s-status-is, sc Ready) in
+      let turn : Turn mid.status mid new = elim way [ | inl t ↦ t | inr r ↦ absurd (r.0 c ready) ] in
+      let none : mid.reaping ≡ None = grind (y.s-reaping-is, at.4) in
+      rw (y.in-Yield.is)
+        ( ( λ gone. elim (same_or_not c new.current) [
+              | inl q ↦ absurd (grind (q, gone, turn.7, at_set_same mid.status new.current Running (at_bound mid.status new.current turn.2.4)))
+              | inr n ↦ absurd (grind (gone, turn.7, at_set_other mid.status new.current c Running n, ready)) ]
+          , grind (keeps.0, none), rw (y.s-status-is, y.s-pass-is) at turn )
+        , handled (between old mid Ready at len (λ x. absurd (grind (x))) (inl (λ x. absurd (grind (x)), none)) y.s-status-is refl refl
+            (paced Ready (λ x. absurd (grind (x))) (λ x. absurd (grind (x))) y.s-status-is y.s-pass-is)) )
+  | inr rest ↦ elim rest [
+  | inl b ↦
+      let lead : b.lead-pass.result ≡ ahead old.floor b.element-s-pass.value = b.lead-pass.ensures.value in
+      let none : mid.reaping ≡ None = grind (b.s-reaping-is, at.4) in
+      -- The pass of one that blocks becomes how far ahead of the floor it was.
+      let led : Paced mid =
+        ( at.7.0
+        , λ i z up e. elim (same_or_not i c) [
+            | inl ic ↦ absurd (elim up [ | inl a ↦ grind (ic, a, b.s-status-is, sc Blocked) | inr a ↦ grind (ic, a, b.s-status-is, sc Blocked) ])
+            | inr nc ↦ at.7.1 i z (elim up [ | inl a ↦ inl (was Blocked Ready i nc (grind (b.s-status-is, a))) | inr a ↦ inr (was Blocked Running i nc (grind (b.s-status-is, a))) ])
+                (grind (b.s-pass-is, e, at_set_other old.pass c i b.lead-pass.result nc)) ]
+        , λ i z blocked e. elim (same_or_not i c) [
+            | inl ic ↦
+                let is : z ≡ ahead old.floor b.element-s-pass.value =
+                  grind (ic, e, b.s-pass-is, at_set_same old.pass c b.lead-pass.result (at_bound old.pass c b.element-s-pass.is), lead) in
+                rw (is) (at.7.1 c b.element-s-pass.value (inr at.1) b.element-s-pass.is)
+            | inr nc ↦ at.7.2 i z (was Blocked Blocked i nc (grind (b.s-status-is, blocked)))
+                (grind (b.s-pass-is, e, at_set_other old.pass c i b.lead-pass.result nc)) ] ) in
+      rw (b.in-Block.is)
+        ( ( b.element-s-pass.value, b.element-s-pass.is, keeps.1 c Blocked (grind (b.s-status-is, sc Blocked)) (λ x. absurd (grind (x)))
+          , grind (keeps.0, none), rw (b.s-status-is, b.s-pass-is, lead) at way )
+        , handled (between old mid Blocked at len (λ x. absurd (grind (x))) (inl (λ x. absurd (grind (x)), none)) b.s-status-is refl refl led) )
+  | inr e ↦
+      rw (e.in-Exit.is)
+        ( ( keeps.1 c Exited (grind (e.s-status-is, sc Exited)) (λ x. absurd (grind (x))), grind (keeps.0, e.s-reaping-is)
+          , λ _. rw (e.s-status-is, e.s-pass-is) at way, λ z. absurd (e.if-current-eq0.is z) )
+        , handled (between old mid Exited at len (λ x. absurd (grind (x))) (inr (refl, e.if-current-eq0.is, e.s-reaping-is)) e.s-status-is refl refl
+            (paced Exited (λ x. absurd (grind (x))) (λ x. absurd (grind (x))) e.s-status-is e.s-pass-is)) ) ] ]
+
+-- choose: a turn from a state in which no task runs.
+pub sched-choose-returns {𝓁} : sched-choose-returns-goal {𝓁}
+sched-choose-returns known = (known.turn.ensures.value, chosen known.args.s.old known.args.s.new known.turn.result known.requires
+  known.ranges.s-status-length (grind (known.ranges.s-floor))
+  (λ i y e. (grind (known.ranges.s-pass-items, e), grind (at_bound known.args.s.old.pass i e, known.ranges.s-pass-length))) known.turn.ensures.value)
+
+pub kernel-trap-switch-requires {𝓁} : kernel-trap-switch-requires-goal {𝓁}
+kernel-trap-switch-requires gen known =
+  ( roused_trap known.args.k.old.sched known.borrow-rouse.new known.match-cause.k-sync-wait known.rouse.ensures.value
+      known.ranges.k-sched-status-length known.ranges.k-sched-pass-length (grind (known.ranges.k-sched-floor)) known.requires.0
+  , elim known.match-cause.branch [
+    | inl way ↦ λ p e. way.dispatch-outcome.ensures.weighs p (grind (e, way.outcome-is))
+    | inr r1 ↦ elim r1 [
+    | inl way ↦ λ p e. absurd (grind (e, way.outcome-is))
+    | inr r2 ↦ elim r2 [
+    | inl way ↦ λ p e. absurd (grind (e, way.outcome-is))
+    | inr r3 ↦ elim r3 [
+    | inl way ↦ λ p e. absurd (grind (e, way.outcome-is))
+    | inr way ↦ λ p e. absurd (grind (e, way.outcome-is)) ] ] ] ] )
+
+pub kernel-trap-returns {𝓁} : kernel-trap-returns-goal {𝓁}
+kernel-trap-returns gen known = rw (known.end-k)
+  (roused_handled known.args.k.old.sched known.borrow-rouse.new known.match-cause.k-sync-wait known.rouse.ensures.value
+    known.ranges.k-sched-status-length known.ranges.k-sched-pass-length (grind (known.ranges.k-sched-floor)) known.borrow-switch.new known.switch.result
+    known.switch.ensures.value.1)
+
+pub kernel-trap-returns-clause-sync {𝓁} : kernel-trap-returns-clause-sync-goal {𝓁}
+kernel-trap-returns-clause-sync gen known = rw (known.end-k) (elim known.match-cause.branch [
+  | inl way ↦
+      let x = known.args.ctx.old.x in
+      let a0 = has_some x 10 (grind (known.ranges.ctx-x-length)) in
+      ( λ e. absurd (grind (e, way.in-UserEcall.is)), λ _ e. absurd (e way.in-UserEcall.is)
+      , λ _ id e ns. grind (way.k-sync-wait-is, ((way.dispatch-outcome.ensures.sync id a0.0 e a0.1).0 ns).0) )
+  | inr r1 ↦ elim r1 [
+  | inl way ↦ (λ _. rw (way.k-sync-wait-is, ← way.arm_timer-now.ensures.value.2) way.tick.ensures.value, λ n. absurd (n way.in-Timer.is), λ e. absurd (grind (e, way.in-Timer.is)))
+  | inr r2 ↦ elim r2 [
+  | inl way ↦ (λ e. absurd (grind (e, way.in-PageFault.is)), λ _ _. rw (way.k-sync-wait-is) refl, λ e. absurd (grind (e, way.in-PageFault.is)))
+  | inr r3 ↦ elim r3 [
+  | inl way ↦ (λ e. absurd (grind (e, way.in-IllegalInstruction.is)), λ _ _. rw (way.k-sync-wait-is) refl, λ e. absurd (grind (e, way.in-IllegalInstruction.is)))
+  | inr way ↦ (λ e. absurd (grind (e, way.in-Other.is)), λ _ _. rw (way.k-sync-wait-is) refl, λ e. absurd (grind (e, way.in-Other.is))) ] ] ] ])
+
+-- poll: time passes, and one of those that wake runs.
+pub kernel-poll-choose-requires {𝓁} : kernel-poll-choose-requires-goal {𝓁}
+kernel-poll-choose-requires gen known =
+  roused_rest known.args.k.old.sched known.borrow-rouse.new known.borrow-tick.new.wait known.rouse.ensures.value
+    known.ranges.k-sched-status-length known.ranges.k-sched-pass-length (grind (known.ranges.k-sched-floor)) known.requires.0
+
+pub kernel-poll-returns-clause-sync {𝓁} : kernel-poll-returns-clause-sync-goal {𝓁}
+kernel-poll-returns-clause-sync gen known = rw (known.end-k)
+  (rw (← known.arm_timer-now.ensures.value.2) known.tick.ensures.value, known.borrow-rouse.new, known.rouse.ensures.value, known.choose.ensures.value.0)
+
+pub polled_here {𝓁} : (gen : _) (known : kernel-poll-at-returns-clause-procs {𝓁} gen) →
+    Matched known.args.k.old.family.life known.borrow-choose.new.status × Coupled known.borrow-choose.new.status known.borrow-tick.new.wait
+    × (known.borrow-choose.new.live ≡ known.args.k.old.sched.live)
+    × ((i : ℕ) → get_elem? known.borrow-choose.new.status i ≡ Some Exited → get_elem? known.args.k.old.sched.status i ≡ Some Exited)
+polled_here gen known =
+  let k = known.args.k.old in
+  polled k.sched known.borrow-rouse.new known.borrow-choose.new k.sync known.borrow-tick.new known.choose.result _ k.family.life
+    known.rouse.ensures.value known.ranges.k-sched-status-length known.ranges.k-sched-pass-length (grind (known.ranges.k-sched-floor))
+    known.requires.4.1 known.requires.4.2 known.tick.ensures.value known.choose.ensures.value.0
+
+pub kernel-poll-returns-clause-procs {𝓁} : kernel-poll-returns-clause-procs-goal {𝓁}
+kernel-poll-returns-clause-procs gen known =
+  let done = polled_here gen known in
+  rw (known.end-k) ((known.requires.4.0, done.0, done.1), known.requires.5)
+
+pub kernel-poll-returns-clause-still {𝓁} : kernel-poll-returns-clause-still-goal {𝓁}
+kernel-poll-returns-clause-still gen known =
+  let done = polled_here gen known in
+  rw (known.end-k) (known.arm_timer-now.ensures.value.0, refl, refl, refl, done.2, done.3)
+
+-- Neither the memory nor what the invariants say of the kernel changes.
+pub kernel-poll-returns-clause-isolated {𝓁} : kernel-poll-returns-clause-isolated-goal {𝓁}
+kernel-poll-returns-clause-isolated gen known =
+  let t = known.arm_timer-now.ensures.value in
+  rw (known.end-k, t.0, (polled_here gen known).2)
+    (known.requires.1, t.1 ∙ known.requires.2, refl, unread_refl (gen.H-Hal.mem known.args.h.old) known.args.k.old.kernel_root known.requires.1.0.0, refl)
+
+pub kernel-poll-returns-clause-entry {𝓁} : kernel-poll-returns-clause-entry-goal {𝓁}
+kernel-poll-returns-clause-entry gen known = rw (known.end-k, known.arm_timer-now.ensures.value.0, (polled_here gen known).2) known.requires.3
+
+pub kernel-poll-returns-clause-frames {𝓁} : kernel-poll-returns-clause-frames-goal {𝓁}
+kernel-poll-returns-clause-frames gen known = rw (known.end-k, known.arm_timer-now.ensures.value.0, (polled_here gen known).2) known.requires.6
+
+pub kernel-poll-returns-clause-breaks {𝓁} : kernel-poll-returns-clause-breaks-goal {𝓁}
+kernel-poll-returns-clause-breaks gen known = rw (known.end-k, (polled_here gen known).2) known.requires.7
+
+pub kernel-reap-returns-in-Nothing-clause-procs {𝓁} : kernel-reap-returns-in-Nothing-clause-procs-goal {𝓁}
+kernel-reap-returns-in-Nothing-clause-procs gen _ known =
+  let rest = known.bury.ensures.rest in
+  let procs = known.requires.7 in
+  rw (known.end-k, rest.0.0, rest.1, rest.5) (procs, refl, refl)
+
+pub kernel-spawn-returns-then-not-load_task-clause-settled {𝓁} : kernel-spawn-returns-then-not-load_task-clause-settled-goal {𝓁}
+kernel-spawn-returns-then-not-load_task-clause-settled gen known =
+  let k = known.args.k.old in
+  let st = known.requires.0 in
+  let lo = known.load_task.ensures in
+  let s = lo.sched in
+  let same : gen.H-Hal.mem known.borrow-read_u64.new ≡ gen.H-Hal.mem known.args.h.old =
+    grind (known.read_u64-sstatus.ensures.value.1, known.named-data.ensures.value.0) in
+  let sched = s.1 known.if-not-load_task.is in
+  rw (known.end-k)
+  ( ( rw (sched) st.0, lo.isolated.0, lo.entry, rw (sched, s.2, s.4) st.3, lo.frames (rw (same) st.4), lo.breaks st.5 )
+  , lo.isolated.1, grind (s.3, known.requires.2) )
