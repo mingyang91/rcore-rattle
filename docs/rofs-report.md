@@ -35,9 +35,10 @@
 | `Program`、`NoProgram` | 沿用原名 `Named`、`Unnamed`，内容是设计的 | 原名换了定义，不留两套 |
 | `Filing` 在 `Files.antt` | 在 `kernel/specs/Store.antt`，与 `Stored` 一起 | 它提到盘和缓存 |
 | 检查镜像和读文件写在一个模块 | 分成 `check` 和 `store` | 两者的规格和证明没有多少共用 |
-| `openat` 的标志表 | 只接受 0，只写和读写也返回 −1 | 还不能写文件；设计只说带 CREATE 或 TRUNC 的返回 −1 |
+| `openat` 的标志表 | 只接受 0，只写和读写也返回 −1 | 还不能写文件；设计只说带 CREATE 或 TRUNC 的返回 −1。这是临时限制，加入写文件时放开 |
 | `blocks::start` 启动时读第一个扇区 | 只启动磁盘 | `mount` 读超级块，读不出来时停机 |
 | 打包用官方 `easy-fs` 的 ch9 分支 | 用 ch6 分支 | 检查器的 14,000 块打包程序 `easy-fs-fuse.rs` 配的是没有中断方法的接口；两个分支的 `layout.rs` 只差注释 |
+| `reap` 的 `dev` 改弱；磁盘部分没有逐字写出 `trap`、`reap` 的 `disk` 子句 | PR 28 的 `disk` 子句从“驱动和磁盘都不变”改为“扇区不变”（`trap`：原因不是系统调用时磁盘仍不变） | `openat`、`read` 在 `trap` 里读盘，`exec`、`spawn` 在 `reap` 里读盘。驱动空闲由 `Stored` 保证。相对设计没有变弱 |
 | `read_name` 要求没有借出的页 | 只要求借出的页不在用户能到的地方 | `openat` 在 `trap` 里读名字，这时 TrapContext 页正借给 `trap` |
 
 ## 合约没有说的
