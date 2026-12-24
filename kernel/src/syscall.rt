@@ -1,4 +1,4 @@
-//! The system calls of ch5, those on descriptors and files, sleep and those about threads, mutexes, semaphores, condition variables and
+//! The system calls of ch5, those on descriptors, files and pipes, sleep and those about threads, mutexes, semaphores, condition variables and
 //! deadlocks. Each works on the calling process: its memory, its TrapContext page, its records in the process table, its descriptors
 //! and its threads.
 
@@ -11,6 +11,7 @@ use crate::frame::Frames;
 use crate::hal::Hal;
 use crate::kernel::Task;
 use crate::page_table::PERM_W;
+use crate::pipe::{self, Flow, Ring};
 use crate::process::{self, Family, Waited};
 use crate::sched::{Outcome, Sched};
 use crate::space;
@@ -22,14 +23,17 @@ use crate::trap::TrapContext;
 ghost { from Rattle.kernel.types use frame-Frames as Allocator };
 ghost { from Rattle.kernel.specs.Space use Space, Lent, Step, TimeVal, OnlyBytes, UserChecked, Intact };
 ghost { from Rattle.kernel.specs.Process use Tree, Reclaimed };
+ghost { from Rattle.kernel.specs.Pipe use FromPipe, MakesPipe, Piping, Plumbed, ReadsPipe, Settles, Sizes, ToPipe, WritesPipe, need };
+ghost { from Rattle.kernel.types use pipe-Flow as Moves, pipe-Ring as Bytes, sync-Wait as Waiting };
+ghost { from Rattle.fs.specs use octet };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Barred, Goes, Later, Past, Quiet, Sbrk, Waits };
 ghost { from Rattle.kernel.specs.Console use OnlyRead, Prints, Reading, Shows, Takes, on };
 ghost { from Rattle.kernel.types use files-Open as Entry };
-ghost { from Rattle.kernel.specs.Files use Dups, Reads, Tabled, Writes };
+ghost { from Rattle.kernel.specs.Files use Dups, Reads, Standing, Tabled, Writes };
 ghost { from Rattle.kernel.specs.Store use Filing, FromFile, Opens, ReadsFile, Stored, ToFile, WritesFile, answer };
 ghost { from Rattle.kernel.specs.Files use Names };
 ghost { from native.List use get_elem?, set };
-ghost { from Rattle.kernel.specs.Waiting use Absent, Called, Local, Sound, Syncing, Within };
+ghost { from Rattle.kernel.specs.Waiting use Absent, Called, Local, Piped, Sound, Syncing, Within };
 ghost { from Rattle.kernel.specs.Deadlock use Detects };
 ghost { from Rattle.kernel.specs.Thread use Crewed, Threading, Threads };
 
@@ -38,6 +42,7 @@ pub const SYSCALL_UNLINKAT: u64 = 35;
 pub const SYSCALL_LINKAT: u64 = 37;
 pub const SYSCALL_OPENAT: u64 = 56;
 pub const SYSCALL_CLOSE: u64 = 57;
+pub const SYSCALL_PIPE: u64 = 59;
 pub const SYSCALL_READ: u64 = 63;
 pub const SYSCALL_WRITE: u64 = 64;
 pub const SYSCALL_FSTAT: u64 = 80;
@@ -92,7 +97,8 @@ fn status(ok: bool) -> u64
 
 /// Carries out the system call in `ctx`: resumes after the `ecall`, and puts the result in a0 for the
 /// calls that return to the caller. `exit` ends the process if its main thread calls it, and else the caller alone; `yield` returns 0. A `read` that finds no input
-/// yields too, and leaves the registers and sepc as they are, so that the task makes the same call again.
+/// yields too, and leaves the registers and sepc as they are, so that the task makes the same call again. A `read` or `write` that has to
+/// wait for a pipe leaves them so as well, and blocks the thread.
 /// The calls that make a space or replace the task's own only leave a request and the registers as they
 /// are: `reap` reads the arguments there and answers once the trap has returned. A call that has to wait blocks the
 /// thread, with its answer, 0, in a0 already.
@@ -116,14 +122,16 @@ pub fn dispatch<H: Hal>(
         × specs.AtTrap sched.old × me ≡ sched.old.current × Crewed crew.old sched.old.home sched.old.status
         × Sound sync.old × Local sched.old.home sched.old.status sync.old × get_elem? sync.old.wait sched.old.thread ≡ Some types.No
         × Stored store.old family.old.life (H-Hal.dev h.old) × get_elem? family.old.life me ≡ Some types.Alive
+        × Plumbed store.old.pipes store.old.table
     }
     ensures store { Stored store.new family.new.life (H-Hal.dev h.new) × store.new.volume ≡ store.old.volume }
+    ensures plumbed { Plumbed store.new.pipes store.new.table }
     ensures files {
-        (id a0 a1 a2 a3 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1
+        (get_elem? ctx.old.x 17 ≡ Some 93 → store.new ≡ store.old × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk)
+        × ((id a0 a1 a2 a3 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1
             → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? ctx.old.x 13 ≡ Some a3 → get_elem? ctx.new.x 10 ≡ Some r →
-            (id ≡ 93 → store.new ≡ store.old × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk)
-            × Filing store.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root store.old.table store.new.table
-                (H-Hal.dev h.old) (H-Hal.dev h.new) me id a0 a1 a2 a3 r
+            Filing store.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root store.old.table store.new.table
+                (H-Hal.dev h.old) (H-Hal.dev h.new) me id a0 a1 a2 a3 r)
     }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
@@ -149,13 +157,15 @@ pub fn dispatch<H: Hal>(
             (id ≡ 93 → (sched.old.thread ≡ me → result ≡ types.Exit) × (sched.old.thread ≢ me → result ≡ types.Quit))
             × (id ≡ 124 → result ≡ types.Yield × ctx.new.x ≡ set ctx.old.x 10 0)
             × (Later id → result ≡ types.Resume × ctx.new.x ≡ ctx.old.x)
-            × (id ≢ 93 → id ≢ 124 → id ≢ 63 → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
+            × (id ≢ 93 → id ≢ 124 → id ≢ 63 → id ≢ 59 → (id ≡ 64 → ToPipe store.old.table me a0 → ⊥) → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
                  (r : ℕ) × Goes id a0 result × (ctx.new.x ≡ set ctx.old.x 10 r)
                  × Answer (Writes store.old.table me a0 types.Stdout) (ToFile store.old.table me a0) (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
     }
     ensures sync {
         (id a0 a1 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1 →
-            ((Syncing id → ⊥) → sync.new ≡ sync.old × result ≢ types.Block)
+            ((Syncing id → ⊥) →
+               (sync.new ≡ sync.old × result ≢ types.Block)
+               ⊎ ((id ≡ 63 ⊎ id ≡ 64) × ((w : Waiting) × Piped w × Sizes w × sync.new ≡ record sync.old { wait = set sync.old.wait sched.old.thread w } × result ≡ types.Block)))
             × (Syncing id → (got : Option ℕ) × Called sync.old sync.new sched.old.thread me id a0 a1 (H-Hal.clock h.old) got
                  × elim got [
                    | Some r ↦ result ≡ types.Resume × ctx.new.x ≡ set ctx.old.x 10 r
@@ -174,12 +184,22 @@ pub fn dispatch<H: Hal>(
     }
     ensures weighs { (p : ℕ) → result ≡ types.Weigh p → 2 ≤ p }
     ensures request { (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Asked id request.old request.new }
-    ensures resume { (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 63 → ctx.new.sepc ≡ ctx.old.sepc + 4 }
+    ensures resume {
+        (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 63 →
+            ((a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 → id ≡ 64 → ToPipe store.old.table me a0 → ⊥) → ctx.new.sepc ≡ ctx.old.sepc + 4
+    }
     ensures reads {
         (a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some 63 → get_elem? ctx.old.x 10 ≡ Some a0
-            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → (FromPipe store.old.table me a0 → ⊥) →
             Reading (λ o. result ≡ o) (Reads store.old.table me a0 types.Stdin) (FromFile store.old.table me a0) (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root
                 (H-Hal.dev h.old) (H-Hal.dev h.new) a1 a2 ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
+    }
+    ensures pipes {
+        (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
+            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+            Piping (λ o. result ≡ o) (λ w. get_elem? sync.new.wait sched.old.thread ≡ Some w) (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root
+                store.old.table store.new.table store.old.pipes store.new.pipes (H-Hal.dev h.old) (H-Hal.dev h.new) me id a0 a1 a2
+                ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
     }
     ensures context {
         ctx.new.sstatus ≡ ctx.old.sstatus × ctx.new.kernel_satp ≡ ctx.old.kernel_satp × ctx.new.kernel_sp ≡ ctx.old.kernel_sp
@@ -193,6 +213,10 @@ pub fn dispatch<H: Hal>(
 {
     let id = ctx.x[17];
     let (a0, a1, a2, a3) = (ctx.x[10], ctx.x[11], ctx.x[12], ctx.x[13]);
+    if let Some(end) = pipe_end(&store.table, me, id, a0) {
+        let (flow, wait) = transfer(h, &mut store.pipes, &store.table, task, end, a1, a2);
+        return settle(sync, sched.thread, ctx, flow, wait);
+    }
     ctx.sepc += 4;
     let result = match id {
         SYSCALL_EXIT => return if sched.thread == me { Outcome::Exit } else { Outcome::Quit },
@@ -262,10 +286,135 @@ pub fn dispatch<H: Hal>(
             *request = Request::Spawn;
             return Outcome::Resume;
         }
+        SYSCALL_PIPE => pipe(h, store, me, task, a0),
         _ => FAIL,
     };
     ctx.x[10] = result;
     Outcome::Resume
+}
+
+/// The end of a pipe that call `id` of process `me` reads or writes with descriptor `fd`, if the call is a read or a write and the descriptor
+/// is one for that.
+fn pipe_end(table: &Table, me: usize, id: u64, fd: u64) -> Option<Object>
+    requires { ((life : List types.process-Life) × Tabled table.now life) × me < 64 }
+    ensures some {
+        (x : types.files-Object) → result ≡ Some x →
+            (id ≡ 63 × ((q : ℕ) × x ≡ types.Reader q × Reads table.now me fd x)) ⊎ (id ≡ 64 × ((q : ℕ) × x ≡ types.Writer q × Writes table.now me fd x))
+    }
+    ensures none { result ≡ None → (id ≡ 63 → FromPipe table.now me fd → ⊥) × (id ≡ 64 → ToPipe table.now me fd → ⊥) }
+{
+    match id {
+        SYSCALL_READ => match files::readable(table, me, fd as usize) {
+            Some((_, Object::Reader(q))) => Some(Object::Reader(q)),
+            _ => None,
+        },
+        SYSCALL_WRITE => match files::writable(table, me, fd as usize) {
+            Some((_, Object::Writer(q))) => Some(Object::Writer(q)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// read or write, of `len` bytes at user address `va`, on the end `end` of a pipe: what it comes to, and what the caller would wait for.
+fn transfer<H: Hal>(h: &mut H, pipes: &mut [Ring; 16], table: &Table, task: &Task, end: Object, va: u64, len: u64) -> (Flow, Wait)
+    requires {
+        ((fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old))
+        × Plumbed pipes.old table.now × ((q : ℕ) × q < 16 × ((end ≡ types.Reader q) ⊎ (end ≡ types.Writer q)))
+    }
+    ensures plumbed { Plumbed pipes.new table.now }
+    ensures same { H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
+    }
+    ensures reads {
+        (q : ℕ) → end ≡ types.Reader q → (r : Bytes) × (r' : Bytes) × get_elem? pipes.old q ≡ Some r × pipes.new ≡ set pipes.old q r' × result.1 ≡ types.Bytes q
+            × ReadsPipe (Standing table.now (types.Writer q)) r r' (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root va len result.0
+    }
+    ensures writes {
+        (q : ℕ) → end ≡ types.Writer q → (r : Bytes) × (r' : Bytes) × get_elem? pipes.old q ≡ Some r × pipes.new ≡ set pipes.old q r'
+            × result.1 ≡ types.Room q (need len) × H-Hal.mem h.new ≡ H-Hal.mem h.old
+            × WritesPipe (Standing table.now (types.Reader q)) r r' (H-Hal.mem h.old) task.now.root va len result.0
+    }
+{
+    match end {
+        Object::Reader(q) => {
+            let open = files::standing(table, Object::Writer(q));
+            (pipe::read(&mut pipes[q], h, open, task.root, va, len), Wait::Bytes(q))
+        }
+        Object::Writer(q) => {
+            let open = files::standing(table, Object::Reader(q));
+            (pipe::write(&mut pipes[q], h, open, task.root, va, len), Wait::Room(q, pipe::needed(len)))
+        }
+        _ => (Flow::Fails, Wait::No),
+    }
+}
+
+/// Ends a read or write of a pipe by the thread `me`: with its answer, or by making the thread wait for `wait`. Then the registers and sepc
+/// stay as they are, so that the thread makes the same call again when it is woken.
+fn settle(sync: &mut Sync, me: usize, ctx: &mut TrapContext, flow: Flow, wait: Wait) -> Outcome
+    requires { me < 128 }
+    ensures settles {
+        Settles (λ o. result ≡ o) (λ w. get_elem? sync.new.wait me ≡ Some w) wait flow ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
+    }
+    ensures sync {
+        (sync.new ≡ sync.old × result ≡ types.Resume) ⊎ (flow ≡ types.Parks × sync.new ≡ record sync.old { wait = set sync.old.wait me wait } × result ≡ types.Block)
+    }
+    ensures context {
+        ctx.new.sstatus ≡ ctx.old.sstatus × ctx.new.kernel_satp ≡ ctx.old.kernel_satp × ctx.new.kernel_sp ≡ ctx.old.kernel_sp
+        × ctx.new.trap_handler ≡ ctx.old.trap_handler
+    }
+    ensures code { get_elem? ctx.new.x 17 ≡ get_elem? ctx.old.x 17 }
+{
+    ctx.x[10] = match flow {
+        Flow::Moved(n) => n,
+        Flow::Fails => FAIL,
+        Flow::Parks => {
+            sync::park(sync, me, wait);
+            return Outcome::Block;
+        }
+    };
+    ctx.sepc += 4;
+    Outcome::Resume
+}
+
+/// pipe: makes a pipe and writes its two new descriptors at user address `va`, first the one that is read. It makes sure of everything
+/// first, so that a call that fails changes nothing.
+fn pipe<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, va: u64) -> u64
+    requires {
+        ((fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old))
+        × ((life : List types.process-Life) × Stored store.old life (H-Hal.dev h.old) × get_elem? life me ≡ Some types.Alive) × me < 64
+        × Plumbed store.old.pipes store.old.table
+    }
+    ensures plumbed { Plumbed store.new.pipes store.new.table }
+    ensures store {
+        ((life : List types.process-Life) → Stored store.old life (H-Hal.dev h.old) → get_elem? life me ≡ Some types.Alive → Stored store.new life (H-Hal.dev h.new))
+        × store.new ≡ record store.old { table = store.new.table; pipes = store.new.pipes }
+    }
+    ensures same { H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
+    }
+    ensures makes {
+        MakesPipe (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root store.old.table store.new.table store.old.pipes store.new.pipes me va result
+    }
+{
+    if !space::check_user(h, task.root, va, 16, PERM_W) {
+        return FAIL;
+    }
+    let Some((fd, gd, i, j)) = files::pair(&store.table, me) else {
+        return FAIL;
+    };
+    let Some(q) = pipe::idle(&store.table) else {
+        return FAIL;
+    };
+    store.pipes[q].len = 0;
+    files::open(&mut store.table, me, fd, i, Object::Reader(q), true, false);
+    files::open(&mut store.table, me, gd, j, Object::Writer(q), false, true);
+    space::write_user(h, task.root, va, &two_words(fd as u64, gd as u64));
+    0
 }
 
 /// sleep, enable_deadlock_detect, and the calls on mutexes, semaphores and condition variables, made by the thread `me` of process `p`: the
@@ -385,7 +534,7 @@ fn write<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, fd: u64, 
     }
     ensures store {
         ((life : List types.process-Life) → Stored store.old life (H-Hal.dev h.old) → Stored store.new life (H-Hal.dev h.new))
-        × store.new.volume ≡ store.old.volume
+        × store.new.volume ≡ store.old.volume × store.new.pipes ≡ store.old.pipes
     }
     ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures dev { (Writes store.old.table me fd types.Stdout → ⊥) → H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk }
@@ -428,7 +577,7 @@ fn read<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, fd: u64, v
     }
     ensures store {
         ((life : List types.process-Life) → Stored store.old life (H-Hal.dev h.old) → Stored store.new life (H-Hal.dev h.new))
-        × store.new.volume ≡ store.old.volume
+        × store.new.volume ≡ store.old.volume × store.new.pipes ≡ store.old.pipes
     }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step {
@@ -531,18 +680,25 @@ fn get_time<H: Hal>(h: &mut H, task: &Task, ts: u64) -> u64
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let us = h.time() / (CLOCK_FREQ / 1_000_000);
-    let mut sec = us / 1_000_000;
-    let mut usec = us % 1_000_000;
+    status(space::write_user(h, task.root, ts, &two_words(us / 1_000_000, us % 1_000_000)))
+}
+
+/// The bytes of two u64, one behind the other.
+fn two_words(a: u64, b: u64) -> [u8; 16]
+    ensures { (k : ℕ) → k < 8 → get_elem? result k ≡ Some (octet a k) × get_elem? result (8 + k) ≡ Some (octet b k) }
+{
+    let mut first = a;
+    let mut second = b;
     let mut bytes = [0u8; 16];
     let mut i: usize = 0;
     while i < 8 {
-        bytes[i] = sec as u8;
-        bytes[8 + i] = usec as u8;
-        sec >>= 8;
-        usec >>= 8;
+        bytes[i] = first as u8;
+        bytes[8 + i] = second as u8;
+        first >>= 8;
+        second >>= 8;
         i += 1;
     }
-    status(space::write_user(h, task.root, ts, &bytes))
+    bytes
 }
 
 /// Moves the program break by the i32 in the low 32 bits of `a0` and returns the old one; fails

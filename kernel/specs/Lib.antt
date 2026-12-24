@@ -72,6 +72,8 @@ pub use Rattle.kernel.specs.Console as console
 -- Descriptors, the files on the disk, and the calls on both.
 pub mod Files
 pub use Rattle.kernel.specs.Files as files
+pub mod Pipe
+pub use Rattle.kernel.specs.Pipe as pipe
 pub mod Store
 pub use Rattle.kernel.specs.Store as store
 
@@ -93,6 +95,7 @@ from Rattle.kernel.specs.Account use NoLeak, Breaks
 from Rattle.kernel.specs.Stride use Paced, Reaped, Turn, Rest, Passed, Held, held_over, turn_or_rest, Enlisted, Lowest, Admitted, Finished, Freed, Of, RousedTo, ahead, of_one, of_or_not, stride, paced_turn
 from Rattle.kernel.specs.Thread use
     Creates, Crewed, Disbanded, Quits, Threading, Threads, crewed_creates, crewed_disbanded, crewed_held, crewed_joins, crewed_quits
+from Rattle.kernel.specs.Pipe use Parked, Plumbed
 from Rattle.kernel.specs.Waiting use
     Abandoned, Bare, Counts, Ended, Local, Sound, Ticked, abandoned_keeps, bare_counts, bare_ended, ended_keeps, local_alive, local_enlisted, local_ticked, sound_ticked, ticked_runs
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
@@ -476,10 +479,12 @@ abbrev pub Stripped : List process-Life → sync-Sync → Type 0
 Stripped life s = (p : ℕ) → p < 64 → get_elem? life p ≢ Some Alive → Bare s p
 
 -- The tables agree: processes with their main threads, blocked threads with what they wait for, mutexes with the threads that hold them,
--- numbers and seats with the threads that there are, and what has been created with the processes that are alive.
+-- numbers and seats with the threads that there are, what has been created with the processes that are alive, and pipes with the ends that are open and
+-- with the threads that wait for them.
 abbrev pub Procs : kernel-Kernel → Type 0
 Procs k = Tree k.family × Matched k.family.life k.sched.status × Coupled k.sched.status k.sync.wait × Sound k.sync
   × Local k.sched.home k.sched.status k.sync × Crewed k.crew k.sched.home k.sched.status × Stripped k.family.life k.sync
+  × Plumbed k.store.pipes k.store.table × Parked k.store.pipes k.store.table k.sync.wait
 
 -- The TrapContext page of the process that runs holds the registers of the thread that does.
 abbrev pub Seated : kernel-Kernel → Type 0
@@ -774,10 +779,10 @@ crewed_left old mid new wait o c c' y y' r ls lp small at e extra lt crewed out 
       let l' : Finished old.home mid.status st old.current = rw (home, current) at l in
       crewed_disbanded c c' old.home mid.status st now old.current out.0 lt at.0.1.0 l'.1
 
-pub sound_left : (old mid new : sched-Sched) (o : sched-Outcome) (c c' : thread-Crew) (y y' : sync-Sync) → RousedTo 128 old mid y'.wait →
+pub sound_left : (old mid new : sched-Sched) (wait : List sync-Wait) (o : sched-Outcome) (c c' : thread-Crew) (y y' : sync-Sync) → RousedTo 128 old mid wait →
     length old.status ≡ 128 → length old.pass ≡ 128 → old.floor < 2 ^ 64 → AtTrap old → Effect mid new o → length y.holder ≡ 512 →
     Sound y → Local old.home old.status y → Dismissed o c c' y y' old → Sound y' × Local new.home new.status y'
-sound_left old mid new o c c' y y' r ls lp small at e lh sound local out =
+sound_left old mid new wait o c c' y y' r ls lp small at e lh sound local out =
   let l = leaves mid new o e in
   let w = go o l.0 l.1 out in
   ( w.0
@@ -788,7 +793,7 @@ sound_left old mid new o c c' y y' r ls lp small at e lh sound local out =
     current : mid.current ≡ old.current
     current = grind (r.0)
     was : (h : ℕ) → get_elem? mid.status h ≡ Some Exited → get_elem? old.status h ≡ Some Exited
-    was h e = back old mid y'.wait r ls lp small h (bound old mid y'.wait r ls lp small h Exited e) Exited (λ x. absurd (grind (x))) e
+    was h e = back old mid wait r ls lp small h (bound old mid wait r ls lp small h Exited e) Exited (λ x. absurd (grind (x))) e
     -- Nobody has exited.
     stays : (st : List sched-Status) → ((h : ℕ) → get_elem? st h ≡ Some Exited → get_elem? mid.status h ≡ Some Exited) → y' ≡ y → Sound y' × Local old.home st y'
     stays st on same = rw (same) (sound, local_alive old.home old.status st y (λ h e. was h (on h e)) local)

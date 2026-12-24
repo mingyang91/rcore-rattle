@@ -9,15 +9,15 @@ from native.List use set
 
 from Rattle.kernel.crate.given use
     fmt-push_hex-given, fmt-push_bytes-given, frame-impl-Frames-alloc-given, frame-impl-Frames-in_use-given,
-    syscall-get_time-given, elf-le-given, page_table-is_empty-given, page_table-map-given, page_table-map_top-given,
+    syscall-two_words-given, elf-le-given, page_table-is_empty-given, page_table-map-given, page_table-map_top-given,
     page_table-map_mid-given, page_table-map_leaf-given, page_table-unmap_leaf-given, page_table-prune-given, page_table-destroy-given, space-print_user-given, space-write_user-given, space-map_fresh-given, space-unmap_fresh-given, space-munmap-given, space-identity-given, loader-map_segments-given, loader-copy_segment-given,
     sched-rouse-given, sched-finish-given, sync-first-given, sync-tick-given, sync-timeless-given, sync-abandon-given, sync-forget-given, sync-end-given, deadlock-held-given, deadlock-sieve-given, deadlock-jammed-given, thread-alone-given, thread-find-given, thread-unused-given, thread-vacant-given,
     thread-disband-given, thread-file-given, thread-fetch-given, sched-pick-given, sched-lowest-given, process-room-given, process-disown-given, process-look-given, space-copy_page-given, space-copy_user-given, space-read_name-given, space-read_user-given, space-check_user-given, store-load-given, store-read-given, store-write-given,
-    files-vacant-given, files-room-given, files-copy-given, files-opens-given, store-vacate-given, store-stat_bytes-given
+    files-spare-given, files-standing-given, files-vacant-given, files-copy-given, files-opens-given, pipe-idle-given, pipe-read-given, pipe-write-given, sync-stir-given, store-vacate-given, store-stat_bytes-given
 from Rattle.kernel.specs use hex_digit
 from Rattle.kernel.specs.Console use Io, OnlyRead, say, user_byte, user_span
 from Rattle.kernel.specs.Paging use entry, index, valid, t1, t0
-from Rattle.kernel.specs.Space use IdMap, Keeps, AllTables, OnlyBytes, Grows, Zeroed, Outwith, Copied, Wrote, High, FreedOwned, TopGone, MidGone, LeavesGone, UserChecked, WriteInv, LentHigh, MapFreshInv, UnmapFreshInv, Still, UserMapped, Local, LowWrites
+from Rattle.kernel.specs.Space use IdMap, Keeps, AllTables, OnlyBytes, Grows, Zeroed, Outwith, Copied, Wrote, High, FreedOwned, TopGone, MidGone, LeavesGone, UserChecked, WriteInv, UserBytes, UserWrites, LentHigh, MapFreshInv, UnmapFreshInv, Still, UserMapped, Local, LowWrites
 from Rattle.fs.specs use octet
 from Rattle.fs.specs.Store use byte as file_byte, size as file_size
 from Rattle.kernel.specs.Store use Filled, Leaves, Mounted, Placed, Stored
@@ -27,6 +27,9 @@ from Rattle.kernel.types use elf-Segment
 from native.List use length
 from Rattle.kernel.types use Alive, Free, No, Until, process-Life
 from Rattle.kernel.specs.Files use Became, Tabled, Vacant, Free as Unused, open_on
+from Rattle.kernel.specs.Pipe use Fits, Idle, Stirred, held as pipe-held
+from std.List use ◌++◌
+from Rattle.kernel.types use files-Open
 from Rattle.kernel.specs.Stride use FinishedTo, LowestTo, Of, RousedTo, Sought, Up
 from Rattle.kernel.specs.Process use Looked
 from Rattle.kernel.specs.Copy use PageCopy, CopyInv, NoUser
@@ -79,16 +82,16 @@ sched-lowest = record {
   loop-j-measure = λ now. 128 - now.j;
 }
 
--- get_time: the bytes before i are those of the seconds and microseconds on entry, and what is
+-- two_words: the bytes before i are those of the two words on entry, and what is
 -- left of each is its bytes from i on.
-abbrev pub syscall-get_time {𝓁} : (generics : _) → syscall-get_time-given {𝓁, _} generics
-syscall-get_time gen = record {
+abbrev pub syscall-two_words {𝓁} : syscall-two_words-given {𝓁, _}
+syscall-two_words = record {
   loop-i = λ now.
     (now.i ≤ 8)
     × ((j : ℕ) → j < now.i →
-         (get_elem? now.bytes j ≡ Some (octet now.sec-initial j)) × (get_elem? now.bytes (8 + j) ≡ Some (octet now.usec-initial j)))
-    × ((k : ℕ) → octet now.sec k ≡ octet now.sec-initial (now.i + k))
-    × ((k : ℕ) → octet now.usec k ≡ octet now.usec-initial (now.i + k));
+         (get_elem? now.bytes j ≡ Some (octet now.first-initial j)) × (get_elem? now.bytes (8 + j) ≡ Some (octet now.second-initial j)))
+    × ((k : ℕ) → octet now.first k ≡ octet now.first-initial (now.i + k))
+    × ((k : ℕ) → octet now.second k ≡ octet now.second-initial (now.i + k));
 }
 
 -- le: value holds the i bytes below end, little-endian.
@@ -537,15 +540,54 @@ thread-fetch gen = record {
 -- vacant: every descriptor before fd names something.
 abbrev pub files-vacant {𝓁} : files-vacant-given {𝓁, _}
 files-vacant = record {
-  loop-fd = λ now. (i : ℕ) → i < now.fd → Vacant now.t.now now.p i → ⊥;
+  loop-fd = λ now. (now.from ≤ now.fd) × ((i : ℕ) → now.from ≤ i → i < now.fd → Vacant now.t.now now.p i → ⊥);
   loop-fd-measure = λ now. 16 - now.fd;
 }
 
--- open: no entry before j is free.
-abbrev pub files-room {𝓁} : files-room-given {𝓁, _}
-files-room = record {
-  loop-j = λ now. (i : ℕ) → i < now.j → Unused now.t.now i → ⊥;
+-- spare: no entry before j is free.
+abbrev pub files-spare {𝓁} : files-spare-given {𝓁, _}
+files-spare = record {
+  loop-j = λ now. (now.from ≤ now.j) × ((i : ℕ) → now.from ≤ i → i < now.j → Unused now.t.now i → ⊥);
   loop-j-measure = λ now. 128 - now.j;
+}
+
+-- standing: no entry before j is x and has a descriptor.
+abbrev pub files-standing {𝓁} : files-standing-given {𝓁, _}
+files-standing = record {
+  loop-j = λ now. (j : ℕ) (e : files-Open) → j < now.j → get_elem? now.t.now.opens j ≡ Some e → 1 ≤ e.refs → e.object ≢ now.x;
+  loop-j-measure = λ now. 128 - now.j;
+}
+
+-- idle: one end or the other of every pipe before q is open.
+abbrev pub pipe-idle {𝓁} : pipe-idle-given {𝓁, _}
+pipe-idle = record {
+  loop-q = λ now. (q : ℕ) → q < now.q → Idle now.t.now q → ⊥;
+  loop-q-measure = λ now. 16 - now.q;
+}
+
+abbrev pub sync-stir {𝓁} : sync-stir-given {𝓁, _}
+sync-stir = record {
+  loop-i = λ now. (now.i ≤ 128) × Stirred now.i now.args.s.old now.s.old now.rings.now now.t.now;
+  loop-i-measure = λ now. 128 - now.i;
+}
+
+-- read: the first i bytes, the oldest, have left the pipe and are in user memory.
+abbrev pub pipe-read {𝓁} : (generics : _) → pipe-read-given {𝓁, _} generics
+pipe-read gen = record {
+  loop-i = λ now.
+    let mo = gen.H-Hal.mem now.args.h.old in let m = gen.H-Hal.mem now.h.old in
+    Fits now.p.old × (now.i ≤ now.n) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old)
+    × UserWrites mo m now.root now.va now.i × OnlyBytes mo m now.root now.va now.i
+    × ((xs : List ℕ) × (length xs ≡ now.i) × (pipe-held now.args.p.old ≡ xs ++ pipe-held now.p.old) × UserBytes m now.root now.va xs);
+}
+
+-- write: the first i bytes are in the pipe, behind what was there.
+abbrev pub pipe-write {𝓁} : (generics : _) → pipe-write-given {𝓁, _} generics
+pipe-write gen = record {
+  loop-i = λ now.
+    Fits now.p.old
+    × ((gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old))
+    × (now.i ≤ now.n) × (pipe-held now.p.old ≡ pipe-held now.args.p.old ++ user_span (gen.H-Hal.mem now.args.h.old) now.root now.va now.i);
 }
 
 -- copy: q has p's descriptors before fd, and none from fd on.
@@ -573,7 +615,7 @@ store-vacate gen = record {
     ((life : List process-Life) → Stored now.args.s.old life old → Stored now.s.old life io) × (now.s.old.volume ≡ now.args.s.old.volume)
     × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (io ≡ on old io.disk)
     × ((row : List (Option ℕ)) × Became now.args.s.old.table now.s.old.table now.p row × ((i : ℕ) → i < now.fd → get_elem? row i ≡ Some None))
-    × Leaves now.args.s.old.volume now.s.old.table old.disk.sectors io.disk.sectors;
+    × Leaves now.args.s.old.volume now.s.old.table old.disk.sectors io.disk.sectors × (now.s.old.pipes ≡ now.args.s.old.pipes);
 }
 
 -- stat_bytes: the first i bytes of the inode's number and of the number of names are there.

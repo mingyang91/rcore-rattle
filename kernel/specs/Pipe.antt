@@ -1,0 +1,527 @@
+-- Pipes: a queue of bytes in a ring, what the calls on it do, and who waits for it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, leb, length, min, true, ℕ, ◌∷◌, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-none, get_or, get_elem?-eq-get_or, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_elements, same_or_not
+from native.Nat use add-zero
+from std.List use append-nil, append_assoc, ◌++◌
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym, ◌∙◌
+from Rattle.kernel.types use Alive, pipe-Flow, Moved, Fails, Parks, pipe-Ring, files-Object, files-Open, files-Table, File, Reader, Writer, Stdin, Stdout, process-Life, sync-Sync, sync-Wait, No, Cond, Lock, Sem, Until, Bytes, Room, sync-Answer, Done, Waits, Refused, sched-Outcome, Resume, Block
+from Rattle.kernel.specs.Console use Io, user_span
+from Rattle.kernel.specs.Files use after_row, Fresh, Least, NamedBefore, Names, Reads, Recounted, Shaped, Standing, Tabled, TwoFree, TwoVacant, Writes, holder_of, named_or_not, names_one, recounted_back
+from Rattle.kernel.specs.Files use held as counted
+from Rattle.kernel.specs.Space use bool_split, OnlyBytes, UserBytes, UserChecked, UserWord
+from Rattle.kernel.specs.Syscall use Barred, Failed, Past
+from Rattle.kernel.specs.Stride use of_or_not
+from Rattle.kernel.specs.Waiting use Abandoned, Asks, Called, Ended, Freed, Move, Piped, Ticked, handed, Awaits, Locks, Lowers, MakesCond, MakesLock, MakesSem, Pauses, Raises, Signals, Sleeps, Stirs, Ticks, Unlocks, Watches
+
+abbrev pub Fits : pipe-Ring → Type 0
+Fits p = (p.head < 4096) × (p.len ≤ 4096)
+
+-- The n bytes from position a on, the oldest first; and what the pipe holds.
+pub ring : List ℕ → ℕ → ℕ → List ℕ
+ring d a zero = []
+ring d a (suc n) = get_or d (a % 4096) 0 ∷ ring d (a + 1) n
+
+abbrev pub held : pipe-Ring → List ℕ
+held p = ring p.bytes p.head p.len
+
+abbrev pub Put : pipe-Ring → pipe-Ring → ℕ → Bool → Type 0
+Put old new b ok =
+  (ok ≡ true → held new ≡ held old ++ (b ∷ [])) × (ok ≡ false → (new ≡ old) × (length (held old) ≡ 4096))
+
+abbrev pub Taken : pipe-Ring → pipe-Ring → Option ℕ → Type 0
+Taken old new got = elim got [ | Some b ↦ held old ≡ b ∷ held new | None ↦ (new ≡ old) × (held old ≡ []) ]
+
+-- Neither end of pipe q is open.
+abbrev pub Idle : files-Table → ℕ → Type 0
+Idle t q = (Standing t (Reader q) → ⊥) × (Standing t (Writer q) → ⊥)
+
+-- read, of len bytes to user address va. `writer` is that the other end is open. The caller gets the oldest bytes, as many as there are but
+-- no more than len, and they are no longer in the pipe. It gets none only if it asks for none, or if there is none and no writer: that is the end. If
+-- there is none and a writer, it waits, and nothing has happened. It fails, and does nothing, if user mode may not write all of the buffer.
+abbrev pub ReadsPipe : Type 0 → pipe-Ring → pipe-Ring → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → pipe-Flow → Type 0
+ReadsPipe writer r r' mo mn root va len got =
+  ((xs : List ℕ) × (got ≡ Moved (length xs)) × (held r ≡ xs ++ held r') × (length xs ≡ min len (length (held r)))
+     × UserBytes mn root va xs × OnlyBytes mo mn root va (length xs) × UserChecked mo root va len 2
+     × (length xs ≡ 0 → (len ≡ 0) ⊎ (writer → ⊥)))
+  ⊎ (((got ≡ Parks) × (r' ≡ r) × (mn ≡ mo) × (held r ≡ []) × writer × (1 ≤ len) × UserChecked mo root va len 2)
+  ⊎ ((got ≡ Fails) × (r' ≡ r) × (mn ≡ mo) × (Past va len ⊎ Barred mo root va len 2)))
+
+-- A read that asked for something and got nothing says that there will be nothing more: the pipe is empty and nobody can write to it.
+pub read_ends : (writer : Type 0) (r r' : pipe-Ring) (mo mn : ℕ → ℕ) (root va len : ℕ) → 1 ≤ len → ReadsPipe writer r r' mo mn root va len (Moved 0) →
+    (held r ≡ []) × (writer → ⊥)
+read_ends writer r r' mo mn root va len some reads = elim reads [
+  | inr rest ↦ absurd (elim rest [ | inl a ↦ grind (a.0) | inr a ↦ grind (a.0) ])
+  | inl moved ↦
+      let none : length moved.0 ≡ 0 = grind (moved.1) in
+      let empty : length (held r) ≡ 0 = omega (moved.3, none, some) in
+      (nothing (held r) empty, elim (moved.7 none) [ | inl zero_len ↦ absurd (omega (zero_len, some)) | inr shut ↦ shut ]) ]
+  where
+    nothing : (xs : List ℕ) → length xs ≡ 0 → xs ≡ []
+    nothing [] e = refl
+    nothing (x ∷ xs) e = absurd (grind (e))
+
+-- How much room a write of len bytes waits for: for all of them if a pipe can hold them, so that they go in together; and else for one.
+abbrev pub need : ℕ → ℕ
+need len = cond (leb len 4096) len 1
+
+-- write, of the len bytes at user address va. `reader` is that the other end is open. The bytes go in behind those that are there: all of
+-- them, or, if they are more than a pipe holds, as many as there is room for. While there is no room for that, the caller waits, and nothing
+-- has happened. It fails, and does nothing, if user mode may not read all of the buffer, or if there is no reader.
+abbrev pub WritesPipe : Type 0 → pipe-Ring → pipe-Ring → (ℕ → ℕ) → ℕ → ℕ → ℕ → pipe-Flow → Type 0
+WritesPipe reader r r' m root va len got =
+  ((n : ℕ) × (got ≡ Moved n) × reader × (held r' ≡ held r ++ user_span m root va n) × UserChecked m root va len 1
+     × (((n ≡ len) × (length (held r) + len ≤ 4096)) ⊎ ((4096 < len) × (1 ≤ n) × (length (held r) + n ≡ 4096))))
+  ⊎ (((got ≡ Parks) × (r' ≡ r) × reader × UserChecked m root va len 1 × (4096 < length (held r) + need len))
+  ⊎ ((got ≡ Fails) × (r' ≡ r) × (Past va len ⊎ (Barred m root va len 1 ⊎ (reader → ⊥)))))
+
+-- pipe, of process p, with the user address `at` for two numbers of 8 bytes: a pipe that nobody had open and that is empty now, its two least
+-- descriptors that were free, the first for the end that is read, and those two numbers. It fails, and does nothing, if user mode may not
+-- write there, or for want of descriptors, entries or pipes.
+abbrev pub end_of : files-Object → Bool → files-Open
+end_of x reads = record { object = x; refs = 1; offset = 0; read = reads; write = cond reads false true }
+
+abbrev pub MakesPipe : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → files-Table → files-Table → List pipe-Ring → List pipe-Ring → ℕ → ℕ → ℕ → Type 0
+MakesPipe mo mn root t t' rs rs' p at r =
+  ((q : ℕ) × (fd : ℕ) × (gd : ℕ) × (i : ℕ) × (j : ℕ) × (mid : files-Table) × (new : pipe-Ring)
+     × (r ≡ 0) × (q < 16) × Idle t q × Least t p fd × Fresh t mid p fd i (end_of (Reader q) true)
+     × Least mid p gd × Fresh mid t' p gd j (end_of (Writer q) false)
+     × (rs' ≡ set rs q new) × (held new ≡ [])
+     × UserWord mn root at fd × UserWord mn root (at + 8) gd × OnlyBytes mo mn root at 16 × UserChecked mo root at 16 2)
+  ⊎ (Failed r × (t' ≡ t) × (rs' ≡ rs) × (mn ≡ mo)
+     × (Barred mo root at 16 2 ⊎ ((TwoVacant t p → ⊥) ⊎ ((TwoFree t → ⊥) ⊎ ((q : ℕ) → q < 16 → Idle t q → ⊥)))))
+
+-- A descriptor that is the end of a pipe that p may read, or write.
+abbrev pub FromPipe : files-Table → ℕ → ℕ → Type 0
+FromPipe t p fd = (q : ℕ) × Reads t p fd (Reader q)
+
+abbrev pub ToPipe : files-Table → ℕ → ℕ → Type 0
+ToPipe t p fd = (q : ℕ) × Writes t p fd (Writer q)
+
+reader_or_not : (x : files-Object) → ((q : ℕ) × (x ≡ Reader q)) ⊎ ((q : ℕ) → x ≡ Reader q → ⊥)
+reader_or_not Stdin = inr (λ q e. absurd (grind (e)))
+reader_or_not Stdout = inr (λ q e. absurd (grind (e)))
+reader_or_not (File k) = inr (λ q e. absurd (grind (e)))
+reader_or_not (Reader q) = inl (q, refl)
+reader_or_not (Writer q) = inr (λ q e. absurd (grind (e)))
+
+writer_or_not : (x : files-Object) → ((q : ℕ) × (x ≡ Writer q)) ⊎ ((q : ℕ) → x ≡ Writer q → ⊥)
+writer_or_not Stdin = inr (λ q e. absurd (grind (e)))
+writer_or_not Stdout = inr (λ q e. absurd (grind (e)))
+writer_or_not (File k) = inr (λ q e. absurd (grind (e)))
+writer_or_not (Reader q) = inr (λ q e. absurd (grind (e)))
+writer_or_not (Writer q) = inl (q, refl)
+
+pub reader_one : {a b : ℕ} → Reader a ≡ Reader b → a ≡ b
+reader_one e = grind (e)
+
+pub writer_one : {a b : ℕ} → Writer a ≡ Writer b → a ≡ b
+writer_one e = grind (e)
+
+pub from_or_not : (t : files-Table) (p fd : ℕ) → FromPipe t p fd ⊎ (FromPipe t p fd → ⊥)
+from_or_not t p fd = elim (named_or_not t p fd) [
+  | inr none ↦ inr (λ f. none f.1.0 f.1.1 f.1.2)
+  | inl y ↦ elim (reader_or_not y.1.object) [
+    | inr other ↦ inr (λ f. other f.0 (rw ((names_one t p fd y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1) f.1.3))
+    | inl is ↦ elim (bool_split y.1.read) [
+      | inl may ↦ inl (is.0, (y.0, y.1, y.2, is.1, may))
+      | inr shut ↦ inr (λ f. absurd (grind only (shut, f.1.4, (names_one t p fd y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1))) ] ] ]
+
+pub to_or_not : (t : files-Table) (p fd : ℕ) → ToPipe t p fd ⊎ (ToPipe t p fd → ⊥)
+to_or_not t p fd = elim (named_or_not t p fd) [
+  | inr none ↦ inr (λ f. none f.1.0 f.1.1 f.1.2)
+  | inl y ↦ elim (writer_or_not y.1.object) [
+    | inr other ↦ inr (λ f. other f.0 (rw ((names_one t p fd y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1) f.1.3))
+    | inl is ↦ elim (bool_split y.1.write) [
+      | inl may ↦ inl (is.0, (y.0, y.1, y.2, is.1, may))
+      | inr shut ↦ inr (λ f. absurd (grind only (shut, f.1.4, (names_one t p fd y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1))) ] ] ]
+
+-- What the trap makes of that. A call that is done leaves its answer in a0 and the caller runs on after the ecall. One that has to wait leaves the
+-- registers and sepc as they are, so that the caller makes the same call again when it is woken, and w is what it waits for.
+abbrev pub Settles : (sched-Outcome → Type 0) → (sync-Wait → Type 0) → sync-Wait → pipe-Flow → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Settles Goes Stops w (Moved n) x x' pc pc' = Goes Resume × (x' ≡ set x 10 n) × (pc' ≡ pc + 4)
+Settles Goes Stops w Fails x x' pc pc' = Goes Resume × (x' ≡ set x 10 18446744073709551615) × (pc' ≡ pc + 4)
+Settles Goes Stops w Parks x x' pc pc' = Goes Block × Stops w × (x' ≡ x) × (pc' ≡ pc)
+
+-- What system call id does to the pipes, rs to rs', made by p with the arguments a0 to a2. A read or write of a pipe leaves the descriptors
+-- and the devices alone, and every other pipe; and no other call but pipe changes anything in one.
+abbrev pub Piping : (sched-Outcome → Type 0) → (sync-Wait → Type 0) → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → files-Table → files-Table → List pipe-Ring → List pipe-Ring →
+    Io → Io → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Piping Goes Stops mo mn root t t' rs rs' old new p id a0 a1 a2 x x' pc pc' =
+  (id ≡ 59 → (r : ℕ) × MakesPipe mo mn root t t' rs rs' p a0 r × Goes Resume × (x' ≡ set x 10 r))
+  × (id ≡ 63 → (q : ℕ) → Reads t p a0 (Reader q) →
+       (r : pipe-Ring) × (r' : pipe-Ring) × (got : pipe-Flow) × (get_elem? rs q ≡ Some r) × (rs' ≡ set rs q r') × (new ≡ old)
+       × ReadsPipe (Standing t (Writer q)) r r' mo mn root a1 a2 got × Settles Goes Stops (Bytes q) got x x' pc pc')
+  × (id ≡ 64 → (q : ℕ) → Writes t p a0 (Writer q) →
+       (r : pipe-Ring) × (r' : pipe-Ring) × (got : pipe-Flow) × (get_elem? rs q ≡ Some r) × (rs' ≡ set rs q r') × (new ≡ old)
+       × WritesPipe (Standing t (Reader q)) r r' mo root a1 a2 got × Settles Goes Stops (Room q (need a2)) got x x' pc pc')
+  × (id ≢ 59 → (id ≡ 63 → FromPipe t p a0 → ⊥) → (id ≡ 64 → ToPipe t p a0 → ⊥) → rs' ≡ rs)
+
+-- What holds of the pipes between two calls: no pipe holds more than it can, and an end that is open is one of a pipe that there is.
+abbrev pub Plumbed : List pipe-Ring → files-Table → Type 0
+Plumbed rs t = ((q : ℕ) (r : pipe-Ring) → get_elem? rs q ≡ Some r → Fits r)
+  × ((q : ℕ) → Standing t (Reader q) ⊎ Standing t (Writer q) → q < 16)
+
+-- Who waits. A thread that waits for bytes, or for room for n more, need not wait any longer: there are some, or there is; or an end
+-- of the pipe is closed. If it is the other one, there never will be. If it is the thread's own, which another thread of its process closed, its call
+-- fails when it is made again.
+abbrev pub Severed : files-Table → ℕ → Type 0
+Severed t q = (Standing t (Reader q) → ⊥) ⊎ (Standing t (Writer q) → ⊥)
+
+abbrev pub Ripe : List pipe-Ring → files-Table → sync-Wait → Type 0
+Ripe rs t (Bytes q) = (r : pipe-Ring) × (get_elem? rs q ≡ Some r) × ((held r ≢ []) ⊎ Severed t q)
+Ripe rs t (Room q n) = (r : pipe-Ring) × (get_elem? rs q ≡ Some r) × ((length (held r) + n ≤ 4096) ⊎ Severed t q)
+Ripe rs t _ = ⊥
+
+-- stir: each of the entries below k that need not wait any longer does not, and nothing else changes. Those that it wakes make their call again.
+abbrev pub Stirred : ℕ → sync-Sync → sync-Sync → List pipe-Ring → files-Table → Type 0
+Stirred k old new rs t =
+  (new ≡ record old { wait = new.wait }) × (length new.wait ≡ length old.wait)
+  × ((i : ℕ) (w : sync-Wait) → get_elem? old.wait i ≡ Some w →
+       ((i < k) × Ripe rs t w × (get_elem? new.wait i ≡ Some No)) ⊎ (((k ≤ i) ⊎ (Ripe rs t w → ⊥)) × (get_elem? new.wait i ≡ Some w)))
+
+-- Whoever waits for a pipe has to: no wake-up is ever lost, whoever filled or emptied the pipe or closed an end, and however. What it waits for is
+-- a pipe, and no more room than one has.
+abbrev pub Parked : List pipe-Ring → files-Table → List sync-Wait → Type 0
+Parked rs t wait = (i : ℕ) (w : sync-Wait) → get_elem? wait i ≡ Some w →
+  (Ripe rs t w → ⊥) × ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
+
+-- No end is open that was not: so it is when a descriptor is closed or copied, or when a process ends or starts with the standard ones. The lengths
+-- are those of the Rust types.
+abbrev pub NoNewEnd : files-Table → files-Table → Type 0
+NoNewEnd t t' = (x : files-Object) → x ≢ Stdin → x ≢ Stdout → Standing t' x → Standing t x
+
+pub standing_before : (t t' : files-Table) (life life' : List process-Life) → Tabled t life → Tabled t' life' → Shaped t →
+    Recounted t t' → NamedBefore t t' → NoNewEnd t t'
+standing_before t t' life life' old new shape same before x not_in not_out there =
+  let j = there.0 in
+  let e' = there.1 in
+  let y = same j e' there.2 in
+  let is : y.0.object ≡ x = grind only (y.2, there.4) in
+  elim (first j) [
+  | inl e0 ↦ absurd (not_in (grind ((new.stdin e' (rw (e0) at there.2)).0, there.4)))
+  | inr r ↦ elim r [
+    | inl one ↦ absurd (not_out (grind ((new.stdout e' (rw (one) at there.2)).0, there.4)))
+    | inr far ↦
+        let now = holder_of t' life' j e' new there.2 far there.3 in
+        let b = before now.0 now.1 j now.2 far in
+        (j, y.0, y.1, counted t life b.0 b.1 j y.0 old (omega (at_bound t.slots b.0 b.2.1, shape.0)) shape.0 (shape.1 b.0) b.2 y.1, is) ] ]
+  where
+    first : (j : ℕ) → (j ≡ 0) ⊎ ((j ≡ 1) ⊎ (2 ≤ j))
+    first j = omega
+
+pub plumbed_less : (rs : List pipe-Ring) (t t' : files-Table) → NoNewEnd t t' → Plumbed rs t → Plumbed rs t'
+plumbed_less rs t t' less p = (p.0, λ q s. p.1 q (elim s [
+  | inl a ↦ inl (less (Reader q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) a)
+  | inr a ↦ inr (less (Writer q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) a) ]))
+
+-- While no end is closed, whoever has to wait for a pipe still has to. So it is for dup, openat, pipe, fork and spawn, and nobody need be woken.
+pub parked_more : (rs : List pipe-Ring) (t t' : files-Table) (wait : List sync-Wait) → NoNewEnd t' t → Parked rs t wait → Parked rs t' wait
+parked_more rs t t' wait more parked i w at = let p = parked i w at in (λ ripe. p.0 (back w ripe), p.1, p.2)
+  where
+    cut : (q : ℕ) → Severed t' q → Severed t q
+    cut q x = elim x [
+      | inl shut ↦ inl (λ s. shut (more (Reader q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) s))
+      | inr shut ↦ inr (λ s. shut (more (Writer q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) s)) ]
+    back : (w : sync-Wait) → Ripe rs t' w → Ripe rs t w
+    back No r = r
+    back (Until n) r = r
+    back (Lock m) r = r
+    back (Cond c m) r = r
+    back (Sem q) r = r
+    back (Bytes q) r = (r.0, r.1, elim r.2 [ | inl some ↦ inl some | inr x ↦ inr (cut q x) ])
+    back (Room q n) r = (r.0, r.1, elim r.2 [ | inl some ↦ inl some | inr x ↦ inr (cut q x) ])
+
+-- fork and spawn: q had no descriptor and gets a row of them, all of what was open. So the same ends are open, and nobody need be woken.
+pub born_apart : (rs : List pipe-Ring) (t t' : files-Table) (life life' : List process-Life) (wait : List sync-Wait) (q : ℕ) (row : List (Option ℕ)) → Tabled t life → Tabled t' life' →
+    get_elem? life q ≢ Some Alive → t'.slots ≡ set t.slots q row → Recounted t t' → NamedBefore t t' → Shaped t → Shaped t' →
+    Plumbed rs t → Parked rs t wait → Plumbed rs t' × Parked rs t' wait
+born_apart rs t t' life life' wait q row old new free slots same before shape shape' plumbed parked =
+  ( plumbed_less rs t t' (standing_before t t' life life' old new shape same before) plumbed
+  , parked_more rs t t' wait (standing_before t' t life' life new old shape' (recounted_back t t' (shape'.2 ∙ sym shape.2) same)
+      (after_row t t' q row slots (λ fd j at. absurd (free (old.living q fd j at))))) parked )
+
+-- Nobody waits for a pipe that need not, so stir changes nothing.
+pub stirred_none : (k : ℕ) (old new : sync-Sync) (rs : List pipe-Ring) (t : files-Table) → Parked rs t old.wait → Stirred k old new rs t → new ≡ old
+stirred_none k old new rs t parked done =
+  let same : new.wait ≡ old.wait = same_elements new.wait old.wait (λ i. at i (get_elem? old.wait i) refl) in
+  done.0 ∙ (rw (same) refl)
+  where
+    inside : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    inside a b = omega
+    beyond : (l : List sync-Wait) (i : ℕ) → get_elem? l i ≡ None → length l ≤ i
+    beyond l i e = elim (inside i (length l)) [ | inl lt ↦ absurd (grind ((has_some l i lt).1, e)) | inr ge ↦ ge ]
+    at : (i : ℕ) (o : Option sync-Wait) → get_elem? old.wait i ≡ o → get_elem? new.wait i ≡ get_elem? old.wait i
+    at i None e = get_elem?-eq-none new.wait {n = i} (rw (done.1) (beyond old.wait i e)) ∙ sym e
+    at i (Some w) e = elim (done.2 i w e) [ | inl up ↦ absurd ((parked i w e).0 up.1) | inr stay ↦ stay.1 ∙ sym e ]
+
+-- And that stir changes nothing is one of the things that it may do then.
+pub stirred_quiet : (k : ℕ) (s : sync-Sync) (rs : List pipe-Ring) (t : files-Table) → Parked rs t s.wait → Stirred k s s rs t
+stirred_quiet k s rs t parked = (refl, refl, λ i w at. inr (inr (parked i w at).0, at))
+
+pub ripe_piped : (rs : List pipe-Ring) (t : files-Table) (w : sync-Wait) → Ripe rs t w → Piped w
+ripe_piped rs t (Bytes q) r = tt
+ripe_piped rs t (Room q n) r = tt
+ripe_piped rs t No r = r
+ripe_piped rs t (Until n) r = r
+ripe_piped rs t (Lock m) r = r
+ripe_piped rs t (Cond c m) r = r
+ripe_piped rs t (Sem q) r = r
+
+-- In any case it wakes only threads that wait for a pipe.
+pub stirred_freed : (k : ℕ) (old new : sync-Sync) (rs : List pipe-Ring) (t : files-Table) → Stirred k old new rs t → Freed old new
+stirred_freed k old new rs t done = (done.0, done.1, λ i w at. elim (done.2 i w at) [ | inl up ↦ inr (ripe_piped rs t w up.1, up.2) | inr stay ↦ inl stay.1 ])
+
+-- Nobody began to wait for a pipe: so it is for the clock, for the calls on mutexes, semaphores and condition variables, and when a thread or a process ends.
+abbrev pub NoneBegan : List sync-Wait → List sync-Wait → Type 0
+NoneBegan old new = (i : ℕ) (w : sync-Wait) → get_elem? new i ≡ Some w → (get_elem? old i ≡ Some w) ⊎ (Piped w → ⊥)
+
+pub parked_less : (rs : List pipe-Ring) (t : files-Table) (old new : List sync-Wait) → NoneBegan old new → Parked rs t old → Parked rs t new
+parked_less rs t old new none parked i w at = elim (none i w at) [ | inl was ↦ parked i w was | inr dry ↦ clear w dry ]
+  where
+    clear : (w : sync-Wait) → (Piped w → ⊥) → (Ripe rs t w → ⊥) × ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
+    clear (Bytes q) dry = absurd (dry tt)
+    clear (Room q n) dry = absurd (dry tt)
+    clear No dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
+    clear (Until n) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
+    clear (Lock m) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
+    clear (Cond c m) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
+    clear (Sem q) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
+
+pub ticked_none : (old new : sync-Sync) (now : ℕ) → Ticked 128 old new now → NoneBegan old.wait new.wait
+ticked_none old new now t i w at =
+  let o = has_some old.wait i (rw (← t.1) (at_bound new.wait i at)) in
+  elim (t.2 i o.0 o.1) [
+  | inl due ↦ let n : w ≡ No = grind (due.2, at) in inr (λ p. subst (λ z. Piped z) n p)
+  | inr not ↦ inl (o.1 ∙ (sym not.1 ∙ at)) ]
+
+pub ended_none : (old new : sync-Sync) (p : ℕ) (home : List ℕ) → length old.wait ≡ 128 → Ended 128 old new p home → NoneBegan old.wait new.wait
+ended_none old new p home len e i w at =
+  let lt : i < 128 = omega (at_bound new.wait i at, e.1, len) in
+  elim (of_or_not home i p) [
+  | inl mine ↦ let n : w ≡ No = grind ((e.2 i lt).0 (lt, mine), at) in inr (λ q. subst (λ z. Piped z) n q)
+  | inr other ↦ inl (sym ((e.2 i lt).1 (inr other)) ∙ at) ]
+
+pub abandoned_none : (old new : sync-Sync) (t : ℕ) → Abandoned 512 old new t → NoneBegan old.wait new.wait
+abandoned_none old new t a i w at = inl (rw (← same) at)
+  where
+    same : new.wait ≡ old.wait
+    same = grind (a.0)
+
+pub called_none : (old new : sync-Sync) (me p id a0 a1 clock : ℕ) (got : Option ℕ) → Called old new me p id a0 a1 clock got → NoneBegan old.wait new.wait
+called_none old new me p id a0 a1 clock got (inl failed) = rw (failed.1) (λ i w at. inl at)
+called_none old new me p id a0 a1 clock got (inr (inl halts)) = rw (halts.1) (λ i w at. inl at)
+called_none old new me p id a0 a1 clock got (inr (inr done)) = go done.0 done.1
+  where
+    same : new ≡ old → NoneBegan old.wait new.wait
+    same e = rw (e) (λ i w at. inl at)
+    put : (l : List sync-Wait) (n : ℕ) (x : sync-Wait) → (Piped x → ⊥) → NoneBegan l (set l n x)
+    put l n x dry i w at = elim (at_set l n i x at) [ | inl here ↦ inr (λ q. dry (subst (λ z. Piped z) here.1 q)) | inr far ↦ inl far.1 ]
+    hand : (m : ℕ) (who : Option ℕ) → NoneBegan old.wait (handed old m who).wait
+    hand m None = λ i w at. inl at
+    hand m (Some n) = put old.wait n No (λ x. x)
+    go : (y : Move old new me) → Asks y p id a0 a1 clock got → NoneBegan old.wait new.wait
+    go (Locks m Done b t) a = rw (t.1) (λ i w at. inl at)
+    go (Locks m Waits b t) a = rw (t.1) (put old.wait me (Lock m) (λ x. x))
+    go (Locks m Refused b t) a = same t.1
+    go (Unlocks m ok b t) a = let g = t.0 a.3 in rw (g.1.2) (hand m g.1.0)
+    go (Awaits c m ok b t) a =
+      let g = t.0 a.5 in rw (g.1.2) (λ i w at. elim (put (handed old m g.1.0).wait me (Cond c m) (λ x. x) i w at) [ | inl was ↦ hand m g.1.0 i w was | inr dry ↦ inr dry ])
+    go (Signals c (None, f, s)) a = same s
+    go (Signals c (Some n, f, (m, was, way))) a = elim way [
+      | inl free ↦ rw (free.1) (put old.wait n No (λ x. x))
+      | inr held ↦ rw (held.1) (put old.wait n (Lock m) (λ x. x)) ]
+    go (Lowers q Done b t) a = rw (t.2) (λ i w at. inl at)
+    go (Lowers q Waits b t) a = rw (t.1) (put old.wait me (Sem q) (λ x. x))
+    go (Lowers q Refused b t) a = same t.2
+    go (Raises q ok b (None, f, (n, was, way))) a = elim way [ | inl y ↦ rw (y.1) (λ i w at. inl at) | inr y ↦ same y.2 ]
+    go (Raises q ok b (Some n, f, s)) a = rw (s.1) (put old.wait n No (λ x. x))
+    go (Sleeps t ok way) a = elim way [ | inl y ↦ rw (y.1) (put old.wait me (Until t) (λ x. x)) | inr n ↦ same n.2 ]
+    go (Ticks now t) a = absurd a
+    go (MakesLock q r t) a = elim t.2 [ | inl y ↦ rw (y.2) (λ i w at. inl at) | inr n ↦ same n.2 ]
+    go (MakesSem q v r t) a = elim t.2 [ | inl y ↦ rw (y.3) (λ i w at. inl at) | inr n ↦ same n.2 ]
+    go (MakesCond q r t) a = elim t.2 [ | inl y ↦ rw (y.2) (λ i w at. inl at) | inr n ↦ same n.2 ]
+    go (Watches q on t) a = rw (t) (λ i w at. inl at)
+    go (Pauses w q t) a = absurd a
+    go (Stirs f) a = absurd a
+
+-- The ring.
+
+pub ring_length : (d : List ℕ) (a n : ℕ) → length (ring d a n) ≡ n
+unfolding ring
+ring_length d a zero = refl
+ring_length d a (suc n) = grind (ring_length d (a + 1) n)
+
+-- Positions are the same modulo 4096, and a byte stored elsewhere does not matter.
+pub ring_same : (d e : List ℕ) (a b n : ℕ) → a % 4096 ≡ b % 4096 → ((j : ℕ) → j < n → get_or e ((a + j) % 4096) 0 ≡ get_or d ((a + j) % 4096) 0) →
+    ring e b n ≡ ring d a n
+unfolding ring
+ring_same d e a b zero same at = refl
+ring_same d e a b (suc n) same at =
+  let first : get_or e (a % 4096) 0 ≡ get_or d (a % 4096) 0 = rw (add-zero a) at (at 0 omega) in
+  let rest = ring_same d e (a + 1) (b + 1) n (omega (same)) (λ j lt.
+    let s : (a + 1 + j) % 4096 ≡ (a + (j + 1)) % 4096 = omega in rw (s) (at (j + 1) (omega (lt)))) in
+  rw (← same, first, rest) refl
+
+pub ring_snoc : (d : List ℕ) (a n : ℕ) → ring d a (n + 1) ≡ ring d a n ++ (get_or d ((a + n) % 4096) 0 ∷ [])
+unfolding ring
+ring_snoc d a zero = rw (add-zero a) refl
+ring_snoc d a (suc n) =
+  let s : a + 1 + n ≡ a + suc n = omega in
+  let h = ring_snoc d (a + 1) n in
+  grind (h, s)
+
+pub put_ring : (d : List ℕ) (a n b : ℕ) → length d ≡ 4096 → n < 4096 → ring (set d ((a + n) % 4096) b) a (n + 1) ≡ ring d a n ++ (b ∷ [])
+put_ring d a n b len lt =
+  let e = set d ((a + n) % 4096) b in
+  let here : get_or e ((a + n) % 4096) 0 ≡ b =
+    grind (at_set_same d ((a + n) % 4096) b (omega (len)), get_elem?-eq-get_or e 0 {n = (a + n) % 4096} (grind (at_bound e ((a + n) % 4096) (at_set_same d ((a + n) % 4096) b (omega (len)))))) in
+  let same = ring_same d e a a n refl (λ j jl.
+    let ne : (a + j) % 4096 ≢ (a + n) % 4096 = omega (jl, lt) in
+    let o = at_set_other d ((a + n) % 4096) ((a + j) % 4096) b ne in
+    let x = has_some d ((a + j) % 4096) (omega (len)) in
+    grind (o, x.1, get_elem?-eq-get_or d 0 {n = (a + j) % 4096} (omega (len)), get_elem?-eq-get_or e 0 {n = (a + j) % 4096} (at_bound e ((a + j) % 4096) (o ∙ x.1)))) in
+  rw (ring_snoc e a n, here, same) refl
+
+pub put_ok : (p new : pipe-Ring) (b : ℕ) → length p.bytes ≡ 4096 → p.len < 4096 →
+    new ≡ record p { bytes = set p.bytes ((p.head + p.len) % 4096) b; len = p.len + 1 } → held new ≡ held p ++ (b ∷ [])
+put_ok p new b len lt e = rw (e) (put_ring p.bytes p.head p.len b len lt)
+
+pub take_ok : (p new : pipe-Ring) (b : ℕ) → p.head < 4096 → p.len ≢ 0 → get_elem? p.bytes p.head ≡ Some b →
+    new ≡ record p { head = (p.head + 1) % 4096; len = p.len - 1 } → held p ≡ b ∷ held new
+unfolding ring
+take_ok p new b lt some at e = rw (e) (go p.len some)
+  where
+    go : (n : ℕ) → n ≢ 0 → ring p.bytes p.head n ≡ b ∷ ring p.bytes ((p.head + 1) % 4096) (n - 1)
+    go zero z = absurd (z refl)
+    go (suc n) z =
+      let m : p.head % 4096 ≡ p.head = omega (lt) in
+      let first : get_or p.bytes (p.head % 4096) 0 ≡ b = grind (m, at, get_elem?-eq-get_or p.bytes 0 {n = p.head} (at_bound p.bytes p.head at)) in
+      let rest = ring_same p.bytes p.bytes ((p.head + 1) % 4096) (p.head + 1) n omega (λ j jl.
+        let s : (((p.head + 1) % 4096) + j) % 4096 ≡ (p.head + 1 + j) % 4096 = omega in refl) in
+      let back : suc n - 1 ≡ n = omega in
+      rw (first, rest, back) refl
+
+pub none_held : (p : pipe-Ring) → p.len ≡ 0 → held p ≡ []
+unfolding ring
+none_held p e = rw (e) refl
+
+-- An end that a descriptor names is open.
+pub names_stand : (t : files-Table) (life : List process-Life) (p fd j : ℕ) (e : files-Open) → Tabled t life → p < 64 → Shaped t → Names t p fd j e → Standing t e.object
+names_stand t life p fd j e old lp shape names = (j, e, names.1, counted t life p fd j e old lp shape.0 (shape.1 p) names.0 names.1, refl)
+
+pub reads_stand : (t : files-Table) (life : List process-Life) (p fd : ℕ) (x : files-Object) → Tabled t life → p < 64 → Shaped t → Reads t p fd x → Standing t x
+reads_stand t life p fd x old lp shape r = rw (r.3) at (names_stand t life p fd r.0 r.1 old lp shape r.2)
+
+pub writes_stand : (t : files-Table) (life : List process-Life) (p fd : ℕ) (x : files-Object) → Tabled t life → p < 64 → Shaped t → Writes t p fd x → Standing t x
+writes_stand t life p fd x old lp shape r = rw (r.3) at (names_stand t life p fd r.0 r.1 old lp shape r.2)
+
+-- What the trap makes of a call on a pipe, from what dispatch does: the outcome is one that switch carries out, and the thread that waits still does.
+settles_as : (F G : sched-Outcome → Type 0) (S T : sync-Wait → Type 0) (w : sync-Wait) (got : pipe-Flow) (x x' : List ℕ) (pc pc' : ℕ) →
+    ((o : sched-Outcome) → F o → G o) → (F Block → S w → T w) → Settles F S w got x x' pc pc' → Settles G T w got x x' pc pc'
+settles_as F G S T w (Moved n) x x' pc pc' goes stops s = (goes Resume s.0, s.1, s.2)
+settles_as F G S T w Fails x x' pc pc' goes stops s = (goes Resume s.0, s.1, s.2)
+settles_as F G S T w Parks x x' pc pc' goes stops s = (goes Block s.0, stops s.0 s.1, s.2, s.3)
+
+pub settles_goes : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) (w : sync-Wait) (got : pipe-Flow) (x x' : List ℕ) (pc pc' : ℕ) →
+    Settles F S w got x x' pc pc' → F Resume ⊎ ((got ≡ Parks) × F Block × S w × (x' ≡ x))
+settles_goes F S w (Moved n) x x' pc pc' s = inl s.0
+settles_goes F S w Fails x x' pc pc' s = inl s.0
+settles_goes F S w Parks x x' pc pc' s = inr (refl, s.0, s.1, s.2)
+
+mod _ {mo mn : ℕ → ℕ} {root : ℕ} {t t' : files-Table} {rs rs' : List pipe-Ring} {old new : Io} {p id a0 a1 a2 : ℕ} {x x' : List ℕ} {pc pc' : ℕ} where
+  pub piping_as : (F G : sched-Outcome → Type 0) (S T : sync-Wait → Type 0) → ((o : sched-Outcome) → F o → G o) → ((w : sync-Wait) → F Block → S w → T w) →
+      Piping F S mo mn root t t' rs rs' old new p id a0 a1 a2 x x' pc pc' → Piping G T mo mn root t t' rs rs' old new p id a0 a1 a2 x x' pc pc'
+  piping_as F G S T goes stops y =
+    ( λ e. let z = y.0 e in (z.0, z.1, goes Resume z.2, z.3)
+    , λ e q r. let z = y.1 e q r in (z.0, z.1, z.2, z.3, z.4, z.5, z.6, settles_as F G S T (Bytes q) z.2 x x' pc pc' goes (stops (Bytes q)) z.7)
+    , λ e q w. let z = y.2 e q w in (z.0, z.1, z.2, z.3, z.4, z.5, z.6, settles_as F G S T (Room q (need a2)) z.2 x x' pc pc' goes (stops (Room q (need a2))) z.7)
+    , y.3 )
+
+  pub piping_goes : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Piping F S mo mn root t t' rs rs' old new p id a0 a1 a2 x x' pc pc' →
+      ((id ≡ 63) × FromPipe t p a0) ⊎ ((id ≡ 64) × ToPipe t p a0) → F Resume ⊎ (F Block × (x' ≡ x))
+  piping_goes F S y (inl r) = let z = y.1 r.0 r.1.0 r.1.1 in elim (settles_goes F S (Bytes r.1.0) z.2 x x' pc pc' z.7) [ | inl on ↦ inl on | inr halts ↦ inr (halts.1, halts.3) ]
+  piping_goes F S y (inr r) = let z = y.2 r.0 r.1.0 r.1.1 in elim (settles_goes F S (Room r.1.0 (need a2)) z.2 x x' pc pc' z.7) [ | inl on ↦ inl on | inr halts ↦ inr (halts.1, halts.3) ]
+
+  -- A read or a write of a pipe goes on or waits, and one that waits does so for what is not there, with both ends open.
+  pub piping_waits : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) (life : List process-Life) → Piping F S mo mn root t t' rs rs' old new p id a0 a1 a2 x x' pc pc' →
+      ((id ≡ 63) × FromPipe t p a0) ⊎ ((id ≡ 64) × ToPipe t p a0) → t' ≡ t → Tabled t life → p < 64 → Shaped t →
+      F Resume ⊎ (F Block × ((w : sync-Wait) × S w × Piped w × (Ripe rs' t' w → ⊥)))
+  piping_waits F S life y (inl r) same tabled lp shape =
+    let q = r.1.0 in
+    let z = y.1 r.0 q r.1.1 in
+    elim (settles_goes F S (Bytes q) z.2 x x' pc pc' z.7) [
+    | inl on ↦ inl on
+    | inr halts ↦ inr (halts.1, (Bytes q, halts.2, tt, λ ripe. elim (rw (halts.0) at z.6) [
+        | inl m ↦ absurd (grind (m.1))
+        | inr rest ↦ elim rest [
+          | inr f ↦ absurd (grind (f.0))
+          | inl w ↦
+              let here : ripe.0 ≡ z.0 = grind (ripe.1, z.4, w.1, at_set_same rs q z.1 (at_bound rs q z.3)) in
+              elim ripe.2 [
+              | inl some ↦ some (rw (here) w.3)
+              | inr cut ↦ elim (rw (same) at cut) [
+                | inl shut ↦ shut (reads_stand t life p a0 (Reader q) tabled lp shape r.1.1)
+                | inr shut ↦ shut w.4 ] ] ] ])) ]
+  piping_waits F S life y (inr r) same tabled lp shape =
+    let q = r.1.0 in
+    let z = y.2 r.0 q r.1.1 in
+    elim (settles_goes F S (Room q (need a2)) z.2 x x' pc pc' z.7) [
+    | inl on ↦ inl on
+    | inr halts ↦ inr (halts.1, (Room q (need a2), halts.2, tt, λ ripe. elim (rw (halts.0) at z.6) [
+        | inl m ↦ absurd (grind (m.1))
+        | inr rest ↦ elim rest [
+          | inr f ↦ absurd (grind (f.0))
+          | inl w ↦
+              let here : ripe.0 ≡ z.0 = grind (ripe.1, z.4, w.1, at_set_same rs q z.1 (at_bound rs q z.3)) in
+              elim ripe.2 [
+              | inl some ↦ omega (rw (here) at some, w.4)
+              | inr cut ↦ elim (rw (same) at cut) [
+                | inl shut ↦ shut w.2
+                | inr shut ↦ shut (writes_stand t life p a0 (Writer q) tabled lp shape r.1.1) ] ] ] ])) ]
+
+-- What a thread that waits for a pipe waits for is one of the pipes that there are, and no more room than one has.
+abbrev pub Sizes : sync-Wait → Type 0
+Sizes w = ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
+
+abbrev pub Sized : List sync-Wait → Type 0
+Sized wait = (i : ℕ) (w : sync-Wait) → get_elem? wait i ≡ Some w → Sizes w
+
+pub parked_sized : (rs : List pipe-Ring) (t : files-Table) (wait : List sync-Wait) → Parked rs t wait → Sized wait
+parked_sized rs t wait parked i w at = let y = parked i w at in (y.1, y.2)
+
+pub sized_less : (old new : List sync-Wait) → NoneBegan old new → Sized old → Sized new
+sized_less old new none sized i w at = elim (none i w at) [
+  | inl was ↦ sized i w was
+  | inr dry ↦ (λ q e. absurd (dry (subst (λ z. Piped z) (sym e) tt)), λ q n e. absurd (dry (subst (λ z. Piped z) (sym e) tt))) ]
+
+pub sized_put : (l : List sync-Wait) (n : ℕ) (x : sync-Wait) → Sized l → Sizes x → Sized (set l n x)
+sized_put l n x sized fits i w at = elim (at_set l n i x at) [ | inl here ↦ rw (here.1) fits | inr far ↦ sized i w far.1 ]
+
+-- After stir everybody who still waits for a pipe has to, whatever happened to the pipes and the descriptors before.
+
+pub stirred_parked : (k : ℕ) (old new : sync-Sync) (rs : List pipe-Ring) (t : files-Table) → length old.wait ≤ k → Sized old.wait → Stirred k old new rs t → Parked rs t new.wait
+stirred_parked k old new rs t all sized done i w at =
+  let lt : i < length old.wait = rw (← done.1) (at_bound new.wait i at) in
+  let was = has_some old.wait i lt in
+  elim (done.2 i was.0 was.1) [
+  | inl up ↦ let free : w ≡ No = grind (at, up.2) in
+      rw (free) ((λ r. r), (λ q e. absurd (grind (e))), (λ q n e. absurd (grind (e))))
+  | inr stay ↦ let same : was.0 ≡ w = grind (at, stay.1) in
+      let not : Ripe rs t w → ⊥ = elim stay.0 [ | inl far ↦ absurd (omega (far, lt, all)) | inr n ↦ rw (same) at n ] in
+      let s = sized i w (rw (same) at was.1) in
+      (not, s.0, s.1) ]
+
+-- A reader and a writer never wait for the same pipe at once: so of the threads that use a pipe with both ends open, not all are
+-- stopped by the pipe itself.
+pub never_both : (rs : List pipe-Ring) (t : files-Table) (wait : List sync-Wait) (i j q n : ℕ) → Parked rs t wait → q < length rs →
+    get_elem? wait i ≡ Some (Bytes q) → get_elem? wait j ≡ Some (Room q n) → ⊥
+unfolding ring
+never_both rs t wait i j q n parked lt a b =
+  let r = has_some rs q lt in
+  let small = ((parked j (Room q n) b).2 q n refl).1 in
+  (parked i (Bytes q) a).0 (r.0, r.1, inl (λ empty.
+    (parked j (Room q n) b).0 (r.0, r.1, inl (rw (empty) (omega (small))))))
