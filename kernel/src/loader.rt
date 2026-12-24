@@ -4,7 +4,7 @@
 
 #![dialect(Rust)]
 
-use crate::config::{PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_END, USER_STACK_SIZE};
+use crate::config::{ARGS_SIZE, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_END, USER_STACK_SIZE};
 use crate::elf;
 use crate::frame::Frames;
 use crate::hal::{Hal, Machine};
@@ -17,6 +17,10 @@ ghost { from Rattle.kernel.specs.Space use Space, Local, Fresh, Owned, InPool, L
 ghost { from Rattle.kernel.specs.Copy use Forked, NoUser };
 ghost { from Rattle.kernel.specs.Count use free, pages, Short };
 ghost { from Rattle.kernel.specs.Syscall use InUse };
+ghost { from Rattle.kernel.specs.Perform use Args, Argued };
+ghost { from Rattle.kernel.specs.Isolation use Apart };
+ghost { from Rattle.kernel.specs.Space use Within };
+ghost { from Rattle.kernel.types use frame-Frames as Allocator };
 
 /// The page of the TrapContext, TRAP_CONTEXT_BASE / 4096.
 const TRAP_PAGE: u64 = TRAP_CONTEXT_BASE / PAGE_SIZE;
@@ -67,6 +71,42 @@ pub fn load<H: Hal>(h: &mut H, frames: &mut Frames, data: &[u8], m: &Machine) ->
     }
     page_table::destroy(h, frames, root);
     None
+}
+
+/// exec: copies the `n` arguments that user address `va` of the space `from` leads to on the stack of the new space `to`, whose top is `top`, and
+/// returns the stack pointer that the program starts with. Their addresses begin at `top - 8 * (n + 1)`. Nothing else changes in either space.
+/// The word after the last address is not written, since a new stack is zero.
+pub fn arrange<H: Hal>(h: &mut H, from: u64, va: u64, to: u64, top: u64, n: usize) -> u64
+    requires {
+        ((fr : Allocator) × Space (H-Hal.mem h.old) fr from × Space (H-Hal.mem h.old) fr to × Apart (H-Hal.mem h.old) fr from to)
+        × H-Hal.lent h.old ≡ None × specs.elf.Stack (H-Hal.mem h.old) to top × top % 4096 ≡ 0 × 8192 ≤ top × top ≤ 2 ^ 38
+        × ((ss : List (List ℕ)) × Args (H-Hal.mem h.old) from va ss × n ≡ length ss)
+    }
+    ensures same { H-Hal.lent h.new ≡ None × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures argued {
+        result ≤ top × top ≤ result + 4096 × Within (H-Hal.mem h.old) (H-Hal.mem h.new) to result top
+        × ((ss : List (List ℕ)) → Args (H-Hal.mem h.old) from va ss → Argued (H-Hal.mem h.new) to top result (top - 8 * (n + 1)) ss)
+    }
+{
+    let argv = top - 8 * (n as u64 + 1);
+    let mut low = argv;
+    let mut i: u64 = 0;
+    while i < n as u64 {
+        let Some(at) = space::read_word(h, from, va + 8 * i) else {
+            return low;
+        };
+        let Some(length) = space::string_length(h, from, at, ARGS_SIZE) else {
+            return low;
+        };
+        low -= length + 1;
+        space::copy_between(h, from, at, to, low, length + 1);
+        let Some(slot) = space::user_pa(h, to, argv + 8 * i, W) else {
+            return low;
+        };
+        h.write_u64(slot, low);
+        i += 1;
+    }
+    low / 16 * 16
 }
 
 /// fork: builds a copy of the space `parent`, whose TrapContext page is the frame `context`: the

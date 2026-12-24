@@ -13,11 +13,12 @@ ghost { from Rattle.kernel.specs.Paging use translate, taken, Good, Same, Others
 ghost {
     from Rattle.kernel.specs.Space use
         InPool, Space, Local, Lent, LentHigh, High, LentRange, MapFreshPost, UnmapFreshPost, Outside, Fills, Clears,
-        UserAt, UserChecked, UserWrites, UserMapped, HighKernel, UserBytes, Grows, Zeroed, OnlyBytes, IdMap, Keeps, KernelMap, AllTables, Still, Intact, Wiped
+        UserAt, UserChecked, UserWrites, UserMapped, HighKernel, UserBytes, Grows, Zeroed, OnlyBytes, IdMap, Keeps, KernelMap, AllTables, Still, Intact, Wiped,
+        Within, Writable
 };
 ghost { from Rattle.kernel.specs.Isolation use Apart, Untouched };
 ghost { from Rattle.kernel.specs.Copy use PageCopy, NoUser, Twin };
-ghost { from Rattle.kernel.specs.Perform use UserString };
+ghost { from Rattle.kernel.specs.Perform use Reads, ReadsWord, UserString };
 ghost { from Rattle.kernel.specs.Console use Prints, user_byte };
 ghost { from Rattle.kernel.specs.Count use free, pages, Short };
 ghost { from Rattle.kernel.specs.Syscall use Past, InUse, Barred, MmapFails, MunmapFails };
@@ -300,6 +301,74 @@ pub fn read_name<H: Hal>(h: &mut H, root: u64, va: u64, name: &mut [u8; 64]) -> 
         i += 1;
     }
     None
+}
+
+/// The u64 at user address `va`, if user mode can read all of its bytes.
+pub fn read_word<H: Hal>(h: &mut H, root: u64, va: u64) -> Option<u64>
+    requires { root < 2 ^ 44 × H-Hal.lent h.old ≡ None }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures some { (w : ℕ) → result ≡ Some w → ReadsWord (H-Hal.mem h.old) root va w }
+    ensures none { result ≡ None → (w : ℕ) → ReadsWord (H-Hal.mem h.old) root va w → ⊥ }
+{
+    if va >= USER_END {
+        return None;
+    }
+    let mut word: u64 = 0;
+    let mut i: u64 = 8;
+    while i > 0 {
+        i -= 1;
+        let pa = user_pa(h, root, va + i, R)?;
+        word = word * 256 + h.read_u8(pa) as u64;
+    }
+    Some(word)
+}
+
+/// The length of the string at user address `va`. It fails at a byte that user mode cannot read, or if there is no NUL among the
+/// first `limit` bytes.
+pub fn string_length<H: Hal>(h: &mut H, root: u64, va: u64, limit: u64) -> Option<u64>
+    requires { root < 2 ^ 44 × H-Hal.lent h.old ≡ None × limit ≤ 2048 }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures some { (n : ℕ) → result ≡ Some n → n < limit × ((s : List ℕ) × UserString (H-Hal.mem h.old) root va s × n ≡ length s) }
+    ensures none { result ≡ None → (s : List ℕ) → length s < limit → UserString (H-Hal.mem h.old) root va s → ⊥ }
+{
+    if va >= USER_END {
+        return None;
+    }
+    let mut i: u64 = 0;
+    while i < limit {
+        let pa = user_pa(h, root, va + i, R)?;
+        if h.read_u8(pa) == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Copies the `n` bytes at user address `at` of the space `from` to user address `to_at` of the space `to`, which has no frame in common with it.
+pub fn copy_between<H: Hal>(h: &mut H, from: u64, at: u64, to: u64, to_at: u64, n: u64)
+    requires {
+        ((fr : Allocator) × Space (H-Hal.mem h.old) fr from × Space (H-Hal.mem h.old) fr to × Apart (H-Hal.mem h.old) fr from to)
+        × H-Hal.lent h.old ≡ None × UserChecked (H-Hal.mem h.old) from at n 1 × Writable (H-Hal.mem h.old) to to_at n
+    }
+    ensures same { H-Hal.lent h.new ≡ None × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures copied {
+        Within (H-Hal.mem h.old) (H-Hal.mem h.new) to to_at (to_at + n)
+        × ((j c : ℕ) → j < n → Reads (H-Hal.mem h.old) from (at + j) c → Reads (H-Hal.mem h.new) to (to_at + j) c)
+    }
+{
+    let mut j: u64 = 0;
+    while j < n {
+        let Some(source) = user_pa(h, from, at + j, R) else {
+            return;
+        };
+        let byte = h.read_u8(source);
+        let Some(target) = user_pa(h, to, to_at + j, W) else {
+            return;
+        };
+        h.write_u8(target, byte);
+        j += 1;
+    }
 }
 
 /// Writes `len` bytes of user memory from `va` to the console, a page at a time. It fails at a page

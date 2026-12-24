@@ -4,7 +4,7 @@
 #
 # Usage: scripts/run-qemu.sh WORKDIR   (WORKDIR as for scripts/build-user.sh)
 # The programs are files of an easy-fs image on the disk (scripts/build-image.sh), and the kernel loads them
-# from there; its initial process is the file ch6b_initproc.
+# from there; its initial process is the file ch7b_initproc.
 # As the checker does, it boots once with ch5b_usertest and once with ch5_usertest as the initial
 # process, and fails unless every pattern of the checker's ch5b and ch5 files matches. Those run neither
 # every test of the earlier chapters nor every pattern of their files, so it then boots with each test
@@ -80,7 +80,7 @@ ran() { # <the same> [<argument of QEMU>...]
   grep -q "Sectors of the disk: 0x00000000000036b0" "$work/qemu-$1.log"
 }
 packed() { # <name of the program to run as the initial process>
-  cp "$work/elf/$1.elf" "$work/elf/ch6b_initproc.elf"
+  cp "$work/elf/$1.elf" "$work/elf/ch7b_initproc.elf"
   pack
 }
 boot() { # <the same> [<argument of QEMU>...]
@@ -173,6 +173,8 @@ grep -q "main thread exits" "$work/qemu-early_exit.log"
 absent early_exit "woke too late"
 boot barrier
 grep -q "barrier test passed" "$work/qemu-barrier.log"
+boot args
+grep -q "exec arguments test passed" "$work/qemu-args.log"
 boot locks
 grep -q "lock calls test passed" "$work/qemu-locks.log"
 boot deadlock

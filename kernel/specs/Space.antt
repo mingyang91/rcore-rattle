@@ -17,7 +17,7 @@ from Rattle.kernel.types use frame-Frames, hal-Machine
 from Rattle.kernel.specs.Paging use
     taken, translate, IsTable, Good, Shape, NoEmpty, NoEmptyBut, Covered, entry, slot, index, t1, t0, walk,
     Unread, unread_by, Same, SameTables, option_split, Took, Mapped, Unmapped, Others, Tracked, SameTaken,
-    fresh_ok, clear_away, not_free, Writes, Loose, store_byte, LentTab, clear_same, down, next, valid, leaf,
+    fresh_ok, clear_away, not_free, Writes, Loose, store, store_byte, LentTab, clear_same, down, next, valid, leaf,
     as_leaf, ppn, perm, MapCore, LentOff, byte, byte_store_same, byte_store_other, index_below
 
 -- The frames that the allocator manages, whether handed out or not.
@@ -1417,6 +1417,64 @@ mod _ (mo m mn : ℕ → ℕ) (fr : frame-Frames) (r va i n : ℕ) (sp : Space m
     , only (old.0 * 4096 + (va + j) % 4096) (λ w.
         let tw : translate mo r (w.0 / 4096) ≡ Some (w.3.0, w.3.1) = grind (same_first (w.0 / 4096), w.3.2) in
         user_apart mo fr r (va + j) w.0 old.0 w.3.0 old.1 w.3.1 sp (λ e. omega (e, w.1, lt)) to tw low w.3.4 w.3.5) ∙ old.3 )
+
+-- Of user memory only bytes of [a, b) changed, on pages that user mode may write.
+abbrev pub Within : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+Within mo mn r a b = UserWrites mo mn r a (b - a) × OnlyBytes mo mn r a (b - a)
+
+-- User mode may read and write each byte of [va, va + n), as on the stack.
+abbrev pub Writable : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+Writable m r va n = (x : ℕ) → va ≤ x → x < va + n → (x / 4096 < 2 ^ 26) × ((f : ℕ) × (translate m r (x / 4096) ≡ Some (f, 11)))
+
+pub within_wide : (mo mn : ℕ → ℕ) (r a b c d : ℕ) → c ≤ a → b ≤ d → Within mo mn r a b → Within mo mn r c d
+within_wide mo mn r a b c d lo hi w =
+  ( λ x none. w.0 x (λ u. none (u.0, u.1, omega (u.2, lo), omega (u.2, u.3, lo, hi), u.4, u.5, u.6))
+  , λ q none. w.1 q (λ u. none (u.0, omega (u.1, lo), omega (u.1, u.2, lo, hi), u.3)) )
+
+mod _ (mo m : ℕ → ℕ) (fr : frame-Frames) (r a b : ℕ) (sp : Space mo fr r) (one : Within mo m r a b) where
+  pub within_local : Local mo fr m fr r × Same mo m r
+  within_local = local_of_low mo m fr r sp (low_of_user mo m r a (b - a) one.0)
+
+  pub within_then : (mn : ℕ → ℕ) → Within m mn r a b → Within mo mn r a b
+  within_then mn two =
+    let same = within_local.1 in
+    ( λ x none. two.0 x (λ u. none (u.0, u.1, u.2, u.3, grind (same (u.0 / 4096), u.4), u.5, u.6)) ∙ one.0 x none
+    , λ q none. two.1 q (λ u. none (u.0, u.1, u.2, (u.3.0, u.3.1, grind (same (u.0 / 4096), u.3.2), u.3.3, u.3.4, u.3.5))) ∙ one.1 q none )
+
+  -- A byte of user memory at an address outside [a, b) is as it was, because no two addresses are the same byte.
+  pub within_misses : (x f p : ℕ) → (x < a) ⊎ (b ≤ x) → translate mo r (x / 4096) ≡ Some (f, p) → x / 4096 < 2 ^ 26 →
+      (translate m r (x / 4096) ≡ Some (f, p)) × (byte m (f * 4096 + x % 4096) ≡ byte mo (f * 4096 + x % 4096))
+  within_misses x f p out at low =
+    ( grind (within_local.1 (x / 4096), at)
+    , one.1 (f * 4096 + x % 4096) (λ u.
+        user_apart mo fr r x u.0 f u.3.0 p u.3.1 sp (λ e. absurd (omega (e, out, u.1, u.2))) at u.3.2 low u.3.4 u.3.5) )
+
+-- Writing a byte, or a word at a multiple of 8, on a page that user mode may write.
+pub within_byte : (m mn : ℕ → ℕ) (r va pa x : ℕ) → UserAt m r va 2 pa → x < 256 → mn ≡ store_byte m pa x → Within m mn r va (va + 1)
+within_byte m mn r va pa x at small eq =
+  let here : pa / 4096 ≡ at.0 = omega (at.5) in
+  ( λ a none. rw (eq) (store_byte_away m pa x a (λ e. none (va, at.1, omega, omega, grind (at.2, e, here), at.3, at.4)))
+  , λ q none. rw (eq) (byte_store_other m pa x q (λ e. none (va, omega, omega, (at.0, at.1, at.2, at.3, at.4, grind (e, at.5)))) small) )
+
+pub within_word : (m mn : ℕ → ℕ) (r va pa v : ℕ) → UserAt m r va 2 pa → va % 8 ≡ 0 → mn ≡ store m pa v →
+    Within m mn r va (va + 8) × ((k : ℕ) → k < 8 → byte mn (pa + k) ≡ octet v k)
+within_word m mn r va pa v at even eq =
+  let here : pa / 4096 ≡ at.0 = omega (at.5) in
+  ( ( λ a none. elim (same_or_not a pa) [
+        | inl e ↦ absurd (none (va, at.1, omega, omega, grind (at.2, e, here), at.3, at.4))
+        | inr ne ↦ grind (eq, ne) ]
+    , λ q none. elim (same_or_not (q - q % 8) pa) [
+        | inl e ↦ absurd (none
+            ( va + q % 8, omega, omega
+            , (at.0, at.1, grind (at.2, page (q % 8) omega), at.3, omega (at.4, page (q % 8) omega), omega (e, at.5, even)) ))
+        | inr ne ↦ grind (eq, ne) ] )
+  , λ k lt.
+      let start : pa + k - (pa + k) % 8 ≡ pa = omega (at.5, even, lt) in
+      let off : (pa + k) % 8 ≡ k = omega (at.5, even, lt) in
+      grind (eq, start, off) )
+  where
+    page : (k : ℕ) → k < 8 → (va + k) / 4096 ≡ va / 4096
+    page k lt = omega (even, lt)
 
 -- Identity mappings. The pages [s, e) map themselves with the permissions p.
 abbrev pub IdMap : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Type 0

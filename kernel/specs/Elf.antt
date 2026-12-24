@@ -133,38 +133,46 @@ pages_skip d n b pg none =
   let all : Pages d (suc n) b = (b, pg, λ s sa. absurd (none s sa), λ _. refl) in
   subst (λ y. Pages d y b) next all
 
--- The user stack: the two pages below its top, readable and writable by the user and zero.
-abbrev pub Stack : (ℕ → ℕ) → ℕ → ℕ → Type 0
-Stack m r top =
+-- The user stack: the two pages below its top, readable and writable by the user, and zero below sp. exec puts the program's arguments
+-- from sp up; a program without arguments finds all of it zero.
+abbrev pub StackTo : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+StackTo m r top sp =
   ((v : ℕ) → top / 4096 ≤ v + 2 → v < top / 4096 → (f : ℕ) × (translate m r v ≡ Some (f, 11)))
-  × ((x : ℕ) → top ≤ x + 8192 → x < top → UserByte m r x 0)
+  × ((x : ℕ) → top ≤ x + 8192 → x < sp → UserByte m r x 0)
 
-pub stack_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r top : ℕ) → Space m fr r → Kept m fr mn r → top ≤ 2 ^ 38 → Stack m r top → Stack mn r top
-stack_kept m mn fr r top sp kept small st =
+abbrev pub Stack : (ℕ → ℕ) → ℕ → ℕ → Type 0
+Stack m r top = StackTo m r top top
+
+pub stack_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r top sp : ℕ) → Space m fr r → Kept m fr mn r → top ≤ 2 ^ 38 → sp ≤ top →
+    StackTo m r top sp → StackTo mn r top sp
+stack_kept m mn fr r top low_end sp kept small le st =
   ( λ v lo hi.
       let w = st.0 v lo hi in
       let low : v % 2 ^ 27 < 2 ^ 26 = omega (small, hi) in
       (w.0, (kept v w.0 11 low w.1 (sp.4 v w.0 11 w.1 low)).0)
-  , λ x lo hi. user_kept m mn fr r x 0 sp kept (omega (small, hi)) (st.1 x lo hi) )
+  , λ x lo hi. user_kept m mn fr r x 0 sp kept (omega (small, hi, le)) (st.1 x lo hi) )
 
 -- A whole program in user memory, and nothing else: every loadable segment of the file d; above the highest
 -- one a guard page, which is not mapped, since `only` leaves it out; and then the stack, whose top is also
 -- where the heap starts. A program header of type 1 that is no `SegmentAt`, because its file bytes do not
 -- lie in the file or outnumber its memory bytes, is passed over and not refused: the program then starts
 -- without that segment.
-abbrev pub Image : (ℕ → ℕ) → ℕ → List ℕ → ℕ → Type 0
-Image m r d top =
+abbrev pub ImageTo : (ℕ → ℕ) → ℕ → List ℕ → ℕ → ℕ → Type 0
+ImageTo m r d top sp =
   Header d
   × ((i : ℕ) (s : elf-Segment) → i < le d 56 2 → SegmentAt d i s → Loaded m r d s)
-  × (e : ℕ) × Highest d (le d 56 2) e × (top ≡ (e + 3) * 4096) × (top ≤ 2 ^ 38) × Stack m r top
+  × (e : ℕ) × Highest d (le d 56 2) e × (top ≡ (e + 3) * 4096) × (top ≤ 2 ^ 38) × StackTo m r top sp
   × ((v : ℕ) → v < 2 ^ 26 → translate m r v ≢ None → InSegment d (le d 56 2) v ⊎ ((top / 4096 ≤ v + 2) × (v < top / 4096)))
 
-pub image_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) (d : List ℕ) (top : ℕ) → Space m fr r → Kept m fr mn r × Same m mn r →
-    Image m r d top → Image mn r d top
-image_kept m mn fr r d top sp kept im =
+abbrev pub Image : (ℕ → ℕ) → ℕ → List ℕ → ℕ → Type 0
+Image m r d top = ImageTo m r d top top
+
+pub image_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) (d : List ℕ) (top sp : ℕ) → Space m fr r → Kept m fr mn r × Same m mn r → sp ≤ top →
+    ImageTo m r d top sp → ImageTo mn r d top sp
+image_kept m mn fr r d top low_end sp kept le im =
   ( im.0
   , λ i s lt at. bytes_kept m mn fr r d s.vaddr s.offset s.filesz s.memsz (seg_perm s.flags) sp kept.0 (im.1 i s lt at)
-  , im.2, im.3, im.4, im.5, stack_kept m mn fr r top sp kept.0 im.5 im.6
+  , im.2, im.3, im.4, im.5, stack_kept m mn fr r top low_end sp kept.0 im.5 le im.6
   , λ v lt some. im.7 v lt (λ none. some (grind (kept.1 v, none))) )
 
 -- Why the file d cannot be loaded when x frames are free. It is no ELF file for this machine, or shorter

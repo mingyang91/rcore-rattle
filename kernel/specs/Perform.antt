@@ -9,9 +9,10 @@
 -- process had them, with sepc past the ecall. So a child of fork, whose page is a copy but for a0,
 -- resumes where its parent does.
 
-from RattleGenerated.Prelude use [], List, None, Option, Some, length, ℕ, ◌∷◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use [], List, None, Option, Some, length, ℕ, ◌∷◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Prim.Native.Nat use suc
-from native.List use get_elem?, set, get_elem?-eq-none
+from native.List use get_elem?, set, take, get_elem?-eq-none
+from Rattle.fs.specs use octet
 from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
 from std.Logic use inl, inr
 from std.Path use refl, subst
@@ -21,9 +22,9 @@ from Rattle.kernel.types use kernel-Kernel, kernel-Task, syscall-Request, Fork, 
 from Rattle.kernel.specs.Console use Io, Refusal
 from Rattle.kernel.specs.Paging use entry, byte, store
 from Rattle.kernel.specs.Space use UserAt
-from Rattle.kernel.specs.Isolation use Live, Untouched, Starts
+from Rattle.kernel.specs.Isolation use Live, Untouched, Starts, StartsWith
 from Rattle.kernel.specs.Copy use Twin
-from Rattle.kernel.specs.Elf use Image, LoadFails, le
+from Rattle.kernel.specs.Elf use Image, ImageTo, LoadFails, le
 from Rattle.kernel.specs.Count use free, pages, Short
 from Rattle.kernel.specs.Process use Added, Full
 from Rattle.kernel.specs.Stride use Admitted
@@ -54,15 +55,53 @@ Path m r va s = (length s < 64) × UserString m r va s
 abbrev pub NoPath : (ℕ → ℕ) → ℕ → ℕ → Type 0
 NoPath m r va = (s : List ℕ) → Path m r va s → ⊥
 
+-- The u64 w stands at user address va, and user mode can read it.
+abbrev pub ReadsWord : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+ReadsWord m r va w = (w < 2 ^ 64) × ((k : ℕ) → k < 8 → Reads m r (va + k) (octet w k))
+
+-- The strings of ss with a 0 after each take so many bytes.
+unfoldable pub room_for : List (List ℕ) → ℕ
+room_for [] = 0
+room_for (s ∷ ss) = length s + 1 + room_for ss
+
+-- From user address va on stand the addresses of the strings ss.
+abbrev pub Listed : (ℕ → ℕ) → ℕ → ℕ → List (List ℕ) → Type 0
+Listed m r va ss = (i : ℕ) (s : List ℕ) → get_elem? ss i ≡ Some s → (at : ℕ) × (at ≢ 0) × ReadsWord m r (va + 8 * i) at × UserString m r at s
+
+-- The arguments that a call finds at user address va: the addresses of the strings ss, and a 0 after the last. There are at most 32, of at
+-- most 2048 bytes together with the 0 after each.
+abbrev pub Args : (ℕ → ℕ) → ℕ → ℕ → List (List ℕ) → Type 0
+Args m r va ss = (length ss ≤ 32) × (room_for ss ≤ 2048) × Listed m r va ss × ReadsWord m r (va + 8 * length ss) 0
+
+abbrev pub NoArgs : (ℕ → ℕ) → ℕ → ℕ → Type 0
+NoArgs m r va = (ss : List (List ℕ)) → Args m r va ss → ⊥
+
+-- What exec leaves on the stack, whose top is `top`: from argv up to the top, the addresses of the strings and a 0 after them; below argv the
+-- strings themselves, the first one highest, each right below the one before it; and below these no more than 15 zeros, so that the
+-- stack pointer sp that the program starts with is a multiple of 16. So every byte from sp up is told here, and none is left over from anybody else.
+abbrev pub place : ℕ → List (List ℕ) → ℕ → ℕ
+place argv ss i = argv - room_for (take (i + 1) ss)
+
+-- The first n strings and their addresses stand there.
+abbrev pub Laid : (ℕ → ℕ) → ℕ → ℕ → List (List ℕ) → ℕ → Type 0
+Laid m r argv ss n = (i : ℕ) (s : List ℕ) → i < n → get_elem? ss i ≡ Some s →
+  ReadsWord m r (argv + 8 * i) (place argv ss i) × UserString m r (place argv ss i) s
+
+abbrev pub Argued : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → List (List ℕ) → Type 0
+Argued m r top sp argv ss =
+  (argv + 8 * (length ss + 1) ≡ top) × (sp ≡ (argv - room_for ss) / 16 * 16)
+  × Laid m r argv ss (length ss) × ReadsWord m r (argv + 8 * length ss) 0
+  × ((x : ℕ) → sp ≤ x → x < argv - room_for ss → Reads m r x 0)
+
 -- The task t asked for the program d: its a0 is the address of a file's name, on the disk v, and d is all that the file holds.
 abbrev pub Named : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ) → kernel-Task → List ℕ → Type 0
 Named l v m t d = (s : List ℕ) × Path m t.root (saved_reg m t.trap_frame 10) s × FileAt l v s d
 
 -- Or it asked for none that the kernel can read into its buffer of 2^17 bytes. old and new are the devices before the call and
--- after it.
+-- after it, and the kernel looks at the name before it reads the disk.
 abbrev pub Unnamed : volume-Volume → Io → Io → (ℕ → ℕ) → kernel-Task → Type 0
 Unnamed l old new m t =
-  NoPath m t.root (saved_reg m t.trap_frame 10)
+  (NoPath m t.root (saved_reg m t.trap_frame 10) × (new ≡ old))
   ⊎ (((s : List ℕ) × Path m t.root (saved_reg m t.trap_frame 10) s
         × (Absent l old.disk.sectors s ⊎ ((k : ℕ) × Finds l old.disk.sectors s k × (2 ^ 17 < size l old.disk.sectors k))))
   ⊎ Refusal old new)
@@ -73,6 +112,12 @@ abbrev pub Runs : (ℕ → ℕ) → kernel-Task → List ℕ → ℕ → Type 0
 Runs m t d v =
   Image m t.root d t.heap_bottom × Starts m t.trap_frame (le d 24 8) t.heap_bottom × (t.brk ≡ t.heap_bottom)
   × (m (t.trap_frame * 4096 + 256) ≡ v)
+
+-- The same, with the arguments ss on its stack, their number in x10 and the address of the first one's address in x11.
+abbrev pub RunsWith : (ℕ → ℕ) → kernel-Task → List ℕ → List (List ℕ) → ℕ → Type 0
+RunsWith m t d ss v = (sp : ℕ) × (argv : ℕ) ×
+  ImageTo m t.root d t.heap_bottom sp × Argued m t.root t.heap_bottom sp argv ss
+  × StartsWith m t.trap_frame (le d 24 8) sp (length ss) argv × (t.brk ≡ t.heap_bottom) × (m (t.trap_frame * 4096 + 256) ≡ v)
 
 -- Every live task but the current one stays alive and keeps its entry, its translations and its memory.
 abbrev pub Others : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → Type 0
@@ -109,11 +154,12 @@ abbrev pub Spawns : volume-Volume → Io → (ℕ → ℕ) → kernel-Kernel →
 Spawns l old mo ko mn kn t r = (i : ℕ) × (t' : kernel-Task) × (d : List ℕ) × Newborn mo ko mn kn t i t' r
   × Named l old.disk.sectors mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256))
 
--- exec: the process stays the same one, and starts the program that it named, with the sstatus it had.
+-- exec: the process stays the same one, and starts the program that it named, with the arguments that its a1 leads to and the sstatus it had.
+-- The answer is the number of arguments, since it goes into the a0 that the program starts with.
 abbrev pub Execs : volume-Volume → Io → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
-Execs l old mo ko mn kn t r = Alone ko.crew ko.sched.home ko.sched.current × (t' : kernel-Task) × (d : List ℕ)
-  × (r ≡ 0) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ set ko.tasks ko.sched.current t') × (kn.crew ≡ ko.crew)
-  × Named l old.disk.sectors mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256))
+Execs l old mo ko mn kn t r = Alone ko.crew ko.sched.home ko.sched.current × (t' : kernel-Task) × (d : List ℕ) × (ss : List (List ℕ))
+  × (r ≡ length ss) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ set ko.tasks ko.sched.current t') × (kn.crew ≡ ko.crew)
+  × Named l old.disk.sectors mo t d × Args mo t.root (saved_reg mo t.trap_frame 11) ss × RunsWith mn t' d ss (mo (t.trap_frame * 4096 + 256))
 
 -- The calling process has more threads than its main one, some of them perhaps exited and not waited for. A copy of its space, or a new one,
 -- would be made for one thread only.
@@ -130,9 +176,11 @@ ForkFails mo ko t = Crowded ko ⊎ Full ko.family ⊎ Short ko.frames (pages mo 
 abbrev pub Unloadable : volume-Volume → Io → Io → (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
 Unloadable l old new mo ko t = Unnamed l old new mo t ⊎ ((d : List ℕ) × Named l old.disk.sectors mo t d × LoadFails d (free ko.frames))
 
--- exec looks for other threads, and spawn for a free entry, before it reads the disk: such a failure leaves the devices as they were.
+-- exec looks for other threads and at the arguments, and spawn for a free entry, before it reads the disk: such a failure leaves the devices as
+-- they were.
 abbrev pub ExecFails : volume-Volume → Io → Io → (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
-ExecFails l old new mo ko t = (Crowded ko × (new ≡ old)) ⊎ Unloadable l old new mo ko t
+ExecFails l old new mo ko t =
+  ((Crowded ko ⊎ NoArgs mo t.root (saved_reg mo t.trap_frame 11)) × (new ≡ old)) ⊎ Unloadable l old new mo ko t
 
 abbrev pub SpawnFails : volume-Volume → Io → Io → (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
 SpawnFails l old new mo ko t = (Full ko.family × (new ≡ old)) ⊎ Unloadable l old new mo ko t

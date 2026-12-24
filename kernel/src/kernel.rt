@@ -3,7 +3,7 @@
 
 #![dialect(Rust)]
 
-use crate::config::{CLOCK_FREQ, MEMORY_END, PAGE_SIZE, TICKS_PER_SEC};
+use crate::config::{ARGS_SIZE, CLOCK_FREQ, MAX_ARGS, MEMORY_END, PAGE_SIZE, TICKS_PER_SEC};
 use crate::files;
 use crate::frame::Frames;
 use crate::hal::{Hal, Machine};
@@ -26,13 +26,13 @@ ghost { from Rattle.kernel.specs.Deadlock use Detects };
 ghost { from Rattle.kernel.specs.Stride use Of };
 ghost { from Rattle.kernel.specs.Thread use Crewed, Disbanded, Quits, Sat, Threading, Threads, Unstirred };
 ghost { from Rattle.kernel.specs.Account use NoLeak, Breaks };
-ghost { from Rattle.kernel.specs.Perform use FileAt, Named, Unnamed, Runs, Performed, Answered };
+ghost { from Rattle.kernel.specs.Perform use Args, NoArgs, FileAt, Named, Unnamed, Runs, RunsWith, Performed, Answered };
 ghost { from Rattle.kernel.specs.Elf use LoadFails };
 ghost { from Rattle.kernel.specs.Count use free };
 ghost { from Rattle.kernel.specs.Process use Planted, Left };
 ghost { from Rattle.kernel.specs.Paging use Same, Unread };
 ghost { from Rattle.kernel.specs.Space use Owned };
-ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, Starts, UserMode };
+ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, StartsWith, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set, take };
 ghost { from Rattle.kernel.specs.Console use Logs, LogsBeside, OnlyRead, Reading, Shows };
@@ -74,7 +74,7 @@ pub struct Kernel {
 const NO_TASK: Task = Task { root: 0, trap_frame: 0, heap_bottom: 0, brk: 0 };
 
 /// The name of the initial process's program.
-const INITPROC: [u8; 13] = *b"ch6b_initproc";
+const INITPROC: [u8; 13] = *b"ch7b_initproc";
 
 /// The exit codes of a process that the kernel ends, i32 as their bits: -2 after a page fault or another
 /// trap that it cannot survive, -3 after an illegal instruction.
@@ -247,21 +247,21 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, length: usize, sstatus
     };
     k.tasks[i] = Task { root: image.root, trap_frame: image.trap_frame, heap_bottom: image.stack_top, brk: image.stack_top };
     k.crew.seat[i] = Some(i);
-    enter(h, &image, sstatus, k.kernel_root, &k.machine);
+    enter(h, &image, image.stack_top, 0, 0, sstatus, k.kernel_root, &k.machine);
     sched::admit(&mut k.sched, i);
     true
 }
 
-/// Fills the TrapContext page of a loaded image, so that the task starts at the image's entry point on
-/// its stack, and its traps enter the kernel. It writes nothing else.
-fn enter<H: Hal>(h: &mut H, image: &Image, sstatus: u64, kernel_root: u64, m: &Machine)
+/// Fills the TrapContext page of a loaded image, so that the task starts at the image's entry point with the stack pointer `sp` and
+/// `argc` arguments, whose addresses stand at `argv`, and its traps enter the kernel. It writes nothing else.
+fn enter<H: Hal>(h: &mut H, image: &Image, sp: u64, argc: u64, argv: u64, sstatus: u64, kernel_root: u64, m: &Machine)
     requires { H-Hal.lent h.old ≡ None }
     ensures lent { H-Hal.lent h.new ≡ None }
     ensures only { (a : ℕ) → a / 4096 ≢ image.now.trap_frame → H-Hal.mem h.new a ≡ H-Hal.mem h.old a }
     ensures saved {
         Saved (Is sstatus) (H-Hal.mem h.new) kernel_root m.now.kernel_stack_top m.now.trap_handler image.now.trap_frame
     }
-    ensures starts { Starts (H-Hal.mem h.new) image.now.trap_frame image.now.entry image.now.stack_top }
+    ensures starts { StartsWith (H-Hal.mem h.new) image.now.trap_frame image.now.entry sp argc argv }
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let kernel_satp = page_table::token(kernel_root);
@@ -274,17 +274,21 @@ fn enter<H: Hal>(h: &mut H, image: &Image, sstatus: u64, kernel_root: u64, m: &M
         kernel_sp: m.kernel_stack_top,
         trap_handler: m.trap_handler,
     };
-    ctx.x[2] = image.stack_top;
+    ctx.x[2] = sp;
+    ctx.x[10] = argc;
+    ctx.x[11] = argv;
 }
 
-/// exec: replaces the space of the live task `i` by the one that the ELF image in the first `length` bytes of
+/// exec: replaces the space of the live task `i` by the one that the ELF image in the first `size` bytes of
 /// `store.program` describes, and frees the old one. It builds the new space first, so if that fails, the task and every other are as
-/// they were. No page is lent: the caller is `reap`, after the trap that asked has returned, since the
-/// old space holds the TrapContext page that the trap borrows. The page's sstatus carries over.
-fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, length: usize) -> bool
+/// they were. The `argc` arguments that `argv` leads to in the old space go on the new stack while both spaces are there. No page is
+/// lent: the caller is `reap`, after the trap that asked has returned, since the old space holds the TrapContext page that the trap
+/// borrows. The page's sstatus carries over.
+fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, size: usize, argv: u64, argc: usize) -> bool
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     requires {
         Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × Live k.old.sched.live i × H-Hal.lent h.old ≡ None
+        × ((t : TaskState) → get_elem? k.old.tasks i ≡ Some t → (ss : List (List ℕ)) × Args (H-Hal.mem h.old) t.root argv ss × argc ≡ length ss)
     }
     ensures frames { NoLeak (H-Hal.mem h.old) k.old → NoLeak (H-Hal.mem h.new) k.new }
     ensures breaks { Breaks k.old.sched.live k.old.tasks → Breaks k.new.sched.live k.new.tasks }
@@ -301,22 +305,24 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, length: usize) -> b
     }
     ensures start {
         result ≡ true → (t t' : TaskState) → get_elem? k.old.tasks i ≡ Some t → get_elem? k.new.tasks i ≡ Some t' →
-            Runs (H-Hal.mem h.new) t' (take length k.old.store.program) (H-Hal.mem h.old (t.trap_frame * 4096 + 256))
+            (ss : List (List ℕ)) → Args (H-Hal.mem h.old) t.root argv ss →
+            RunsWith (H-Hal.mem h.new) t' (take size k.old.store.program) ss (H-Hal.mem h.old (t.trap_frame * 4096 + 256))
     }
     ensures tasks {
         (result ≡ true → (t : TaskState) × k.new.tasks ≡ set k.old.tasks i t) × (result ≡ false → k.new.tasks ≡ k.old.tasks)
     }
-    ensures reason { result ≡ false → LoadFails (take length k.old.store.program) (free k.old.frames) }
+    ensures reason { result ≡ false → LoadFails (take size k.old.store.program) (free k.old.frames) }
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let old = k.tasks[i];
     let sstatus = h.read_u64(old.trap_frame * PAGE_SIZE + 256);
-    let Some(image) = loader::load(h, &mut k.frames, &k.store.program[..length], &k.machine) else {
+    let Some(image) = loader::load(h, &mut k.frames, &k.store.program[..size], &k.machine) else {
         return false;
     };
+    let sp = loader::arrange(h, old.root, argv, image.root, image.stack_top, argc);
     page_table::destroy(h, &mut k.frames, old.root);
     k.tasks[i] = Task { root: image.root, trap_frame: image.trap_frame, heap_bottom: image.stack_top, brk: image.stack_top };
-    enter(h, &image, sstatus, k.kernel_root, &k.machine);
+    enter(h, &image, sp, argc as u64, image.stack_top - 8 * (argc as u64 + 1), sstatus, k.kernel_root, &k.machine);
     true
 }
 
@@ -853,8 +859,28 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     process::add(&mut k.family, me, i)
 }
 
-/// exec: the current process starts the program that it names, in a space of its own. Returns 0, the a0
-/// that the program starts with.
+/// How many arguments user address `va` in the space `root` leads to, if exec takes them.
+fn arguments<H: Hal>(h: &mut H, root: u64, va: u64) -> Option<usize>
+    requires { root < 2 ^ 44 × H-Hal.lent h.old ≡ None }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures some { (n : ℕ) → result ≡ Some n → (ss : List (List ℕ)) × Args (H-Hal.mem h.old) root va ss × n ≡ length ss }
+    ensures none { result ≡ None → NoArgs (H-Hal.mem h.old) root va }
+{
+    let mut used: u64 = 0;
+    let mut n: usize = 0;
+    while n <= MAX_ARGS {
+        let at = space::read_word(h, root, va + 8 * n as u64)?;
+        if at == 0 {
+            return Some(n);
+        }
+        used += space::string_length(h, root, at, ARGS_SIZE - used)? + 1;
+        n += 1;
+    }
+    None
+}
+
+/// exec: the current process starts the program that it names, in a space of its own, with the arguments that its a1 leads to. Returns how
+/// many those are, the a0 that the program starts with.
 fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures done { Performed k.old.store.volume (H-Hal.dev h.old) (H-Hal.dev h.new) types.Exec (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
@@ -873,8 +899,12 @@ fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
         return FAIL;
     }
     let task = k.tasks[k.sched.current];
-    let Some(length) = named(&mut k.store, h, &task) else {
+    let argv = h.read_u64(task.trap_frame * PAGE_SIZE + 88);
+    let Some(argc) = arguments(h, task.root, argv) else {
         return FAIL;
     };
-    if replace_task(k, h, k.sched.current, length) { 0 } else { FAIL }
+    let Some(size) = named(&mut k.store, h, &task) else {
+        return FAIL;
+    };
+    if replace_task(k, h, k.sched.current, size, argv, argc) { argc as u64 } else { FAIL }
 }
