@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Erase the kernel crate into target/gen/kernel, check that each generated file has exactly its .rt
-# file's tokens without the annotations, and compile the crate as a library for the kernel's target
-# into target/riscv.
+# Erase the crates fs and kernel into target/gen, check that each generated file has exactly its .rt
+# file's tokens without the annotations, and compile the crates as libraries for the kernel's
+# target into target/riscv.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -11,19 +11,21 @@ rt2rs=tools/rt2rs/target/release/rt2rs
 
 rm -rf target/gen
 mkdir -p target/riscv
-for root in kernel; do
-  crate=$(basename "$root")
-  for source in $(cd "$root/src" && find . -name '*.rt' | sort); do
+# The kernel uses fs.
+for crate in fs kernel; do
+  for source in $(cd "$crate/src" && find . -name '*.rt' | sort); do
     out="target/gen/$crate/${source%.rt}.rs"
     mkdir -p "$(dirname "$out")"
     flag=()
     [ "$source" = ./lib.rt ] && flag=(--root)
-    "$rt2rs" erase "${flag[@]}" "$root/src/$source" "$out"
-    "$rt2rs" check "${flag[@]}" "$root/src/$source" "$out"
+    "$rt2rs" erase "${flag[@]}" "$crate/src/$source" "$out"
+    "$rt2rs" check "${flag[@]}" "$crate/src/$source" "$out"
   done
+  uses=()
+  [ "$crate" = kernel ] && uses=(--extern fs=target/riscv/libfs.rlib)
   # A panic must stop the kernel where Rattle's Rust dialect panics, so overflow checks stay on.
   rustc --edition 2024 --crate-type lib --crate-name "$crate" --target riscv64gc-unknown-none-elf \
     -O -C overflow-checks=on -C panic=abort -D warnings \
-    --out-dir target/riscv "target/gen/$crate/lib.rs"
-  echo "erased, checked and compiled: $root"
+    "${uses[@]}" --out-dir target/riscv "target/gen/$crate/lib.rs"
+  echo "erased, checked and compiled: $crate"
 done

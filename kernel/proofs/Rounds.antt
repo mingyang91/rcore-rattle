@@ -7,10 +7,12 @@
 -- * the hart goes through the trampoline and user mode as the CPU model lets it (`Turn`; TRUST.md A11 and A12), from a
 --   state that the glue sets up (`Enters`; A1, A3);
 -- * the glue lends trap the current task's TrapContext page, and takes it back before reap (`lends`, `returns`; A3, A4);
+-- * between the calls nothing happens to the devices (`quiet`; A3);
 -- * trap and reap ensure what their contracts say, if what they require holds (`traps`, `reaps`). So a theorem has to
 --   prove what they require before it can use what they ensure.
 -- While no task can run, a `Poll` takes the place of a `Step`. It assumes that memory stays as it is while the glue waits
--- for an interrupt and that no page is lent then (`waits`; A3), and that poll ensures what its contract says, if what it
+-- for an interrupt and that no page is lent then (`waits`; A3), that nothing happens to the devices either (`quiet`; A3), and that
+-- poll ensures what its contract says, if what it
 -- requires holds (`polls`).
 -- Nothing is said of whether a call returns, or of which task runs how often.
 
@@ -21,7 +23,7 @@ from RattleGenerated.Prelude use List, None, Some, Option, [], cond, eqb, false,
 from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-replicate, replicate, set
 from Prim.Native.Nat use suc, zero
 from std.Logic use inl, inr
-from std.Path use refl, subst, sym, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
 from Rattle.core.crate.declarations use ops-Drop-Members
 from Rattle.core.specs.Lemmas.Lists use at_replicate
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
@@ -29,13 +31,16 @@ from Rattle.kernel.contracts {𝓁} use
     hal-Hal-Members, kernel-boot-requires-as-written, kernel-boot-ensures-as-written, kernel-trap-requires-as-written,
     kernel-trap-ensures-as-written, kernel-reap-requires-as-written, kernel-reap-ensures-as-written, kernel-poll-requires-as-written, kernel-poll-ensures-as-written, trampoline-code-ensures-as-written
 from Rattle.kernel.crate.contracts {𝓁} use
-    files-impl-Table-EMPTY-ensures-as-written, process-impl-Family-EMPTY-ensures-as-written, sched-impl-Sched-EMPTY-ensures-as-written, sync-impl-Sync-EMPTY-ensures-as-written
+    disk-impl-Driver-RESTING-ensures-as-written, files-impl-Table-EMPTY-ensures-as-written, process-impl-Family-EMPTY-ensures-as-written,
+    sched-impl-Sched-EMPTY-ensures-as-written, sync-impl-Sync-EMPTY-ensures-as-written
 from Rattle.kernel.types use
     kernel-Kernel, kernel-Task, hal-Machine, trap-TrapContext, trap-Cause, UserEcall, PageFault, IllegalInstruction, Timer, Other,
     sched-Next, Run, Wait, Exited, No, syscall-Request, Nothing, Fork, Exec, Spawn, process-Family, process-Life, Free, Alive, Zombie, files-Table,
     trampoline-Code, trampoline-Instr
 from Rattle.kernel.specs use Settled, Resumable, Procs
 from Rattle.kernel.specs.Account use Breaks, NoLeak, accounted_page
+from Rattle.kernel.specs.Blocks use Driven
+from Rattle.kernel.specs.Console use Io
 from Rattle.kernel.specs.Cpu use Cpu, Ran, WritesFor, run, trap
 from Rattle.kernel.specs.Files use Filing, Tabled, every_one, tabled_empty
 from Rattle.kernel.specs.Isolation use Entry, Inv, Live, Saved, Untouched, UserMode, home_lent, home_owned, iso_step, trap_entry, trap_write, untouched_trans
@@ -46,6 +51,7 @@ from Rattle.kernel.specs.Trampoline use
     Current, Enters, Placed, Restored, context_at, satp_root, trampoline_at, user_accounted, user_data, user_keeps, user_runs
 from Rattle.kernel.specs.Stride use RousedTo
 from Rattle.kernel.specs.Syscall use Later, OnFiles
+from Rattle.kernel.specs.Virtio use Untried
 from RattleDescriptions.Calls use ThisCall
 from RattleOwnership.Formula.Binders {0, 𝓁} use Raised
 from RattleOwnership.Formula.Forms {𝓁} use Trivial
@@ -212,12 +218,14 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     pub h3 : H
     pub returns : (I.lent h3 ≡ None) × Page (I.mem h3) t.trap_frame ctx' × ((a : ℕ) → a / 4096 ≢ t.trap_frame → I.mem h3 a ≡ I.mem h2 a)
     pub reaps : ReapNeeds next (both k1 k') (both h3 h') → ReapGives next (both k1 k') (both h3 h')
+    pub quiet : (I.dev h1 ≡ I.dev h) × (I.dev h3 ≡ I.dev h2)
 
   -- No task runs. The glue waits for an interrupt, which changes no memory, and calls poll, with no page lent.
   pub record Poll (k : kernel-Kernel) (h : H) (k' : kernel-Kernel) (h' : H) (next : sched-Next) : Type 0 where
     pub h1 : H
     pub waits : (I.mem h1 ≡ I.mem h) × (I.lent h1 ≡ None)
     pub polls : PollNeeds (both k k') (both h1 h') → PollGives (both k k') (both h1 h') next
+    pub quiet : I.dev h1 ≡ I.dev h
 
   -- What holds while no task runs.
   abbrev pub Quieted : (ℕ → ℕ) → kernel-Kernel → Type 0
@@ -456,6 +464,27 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let r = poll_rests k k' h h' next so.0 y in
     (r.1, ages_trans k0.family k.family k'.family so.1 (ages_same k.family k'.family (y.polls r.0).still.3))
 
+  -- The disk after any number of steps: the driver is idle and the device ready for its next request, and the sectors hold what
+  -- they held. The clause `disk` of boot gives the premise.
+  pub after_driven : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) →
+      Rests (I.mem h0) k0 next0 → Driven k0.store.driver (I.dev h0).disk → After k0 h0 next0 n k h next →
+      Driven k.store.driver (I.dev h).disk × ((I.dev h).disk.sectors ≡ (I.dev h0).disk.sectors)
+  after_driven k0 h0 next0 _ _ _ _ rests driven Here = (driven, refl)
+  after_driven k0 h0 next0 _ _ _ _ rests driven (Then n i k k' h h' next run y) =
+    let so = after_driven k0 h0 next0 n k h (Run i) rests driven run in
+    let r = step_rests k k' h h' i next (after_rests k0 h0 next0 n k h (Run i) rests run).0 y in
+    let trapped = (y.traps r.0).disk in
+    let reaped = (y.reaps r.1).disk in
+    let driver : k'.store.driver ≡ k.store.driver = reaped.0 ∙ trapped.0 in
+    let disk : (I.dev h').disk ≡ (I.dev h).disk =
+      reaped.1 ∙ (ap (λ z. z.disk) y.quiet.1 ∙ (trapped.1 ∙ ap (λ z. z.disk) y.quiet.0)) in
+    rw (driver, disk) so
+  after_driven k0 h0 next0 _ _ _ _ rests driven (Else n k k' h h' next run y) =
+    let so = after_driven k0 h0 next0 n k h Wait rests driven run in
+    let polled = (y.polls (poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y).0) in
+    let disk : (I.dev h').disk ≡ (I.dev h).disk = polled.disk ∙ ap (λ z. z.disk) y.quiet in
+    rw (polled.store, disk) so
+
   -- A process that has exited never runs again. p is a pid that k0 had given out, and no process that is alive in k0 has
   -- it, whether its parent has waited for it or not. Then the process that is about to run after n steps is not p, whoever
   -- has p's entry by then.
@@ -690,10 +719,10 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   -- whatever reap gives makes a step. That the contracts allow anything at all in such a state is not said, nor that a
   -- call returns.
   --
-  -- The premise is that the glue can bring about any memory and any lent page. It is about any memory at all, words of more
-  -- than 64 bits included, so it does not describe the platform that is deployed; a pair of a memory and a lent page
-  -- meets it. The lengths are those of the Rust types.
-  pub step_open : ((m : ℕ → ℕ) (l : Option ℕ) → (h : H) × (I.mem h ≡ m) × (I.lent h ≡ l)) →
+  -- The premise is that the glue can bring about any memory, any lent page and any state of the devices. It is about any
+  -- memory at all, words of more than 64 bits included, so it does not describe the platform that is deployed; a triple of a
+  -- memory, a lent page and a state of the devices meets it. The lengths are those of the Rust types.
+  pub step_open : ((m : ℕ → ℕ) (l : Option ℕ) (d : Io) → (h : H) × (I.mem h ≡ m) × (I.lent h ≡ l) × (I.dev h ≡ d)) →
       (k : kernel-Kernel) (h : H) (i : ℕ) (cause : trap-Cause) (stval : ℕ) → length k.tasks ≡ 64 → Rests (I.mem h) k (Run i) →
       (h1 : H) × (ctx : trap-TrapContext)
       × ((k1 : kernel-Kernel) (h2 : H) (ctx' : trap-TrapContext) → TrapNeeds (both k k1) (both h1 h2) (both ctx ctx') cause stval)
@@ -709,20 +738,21 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let t = at.0 in
     let f = t.trap_frame in
     let ran = turn_exists k me t (I.mem h) rests.1 (st.1, st.2, live, at.1) in
-    let h1 = platform ran.0 (Some f) in
+    let h1 = platform ran.0 (Some f) (I.dev h) in
     let turn : Turn k t (I.mem h) (I.mem h1.0) = subst (λ z. Turn k t (I.mem h) z) (sym h1.1) ran.1 in
     let ctx = held (I.mem h1.0) f in
     let page : Page (I.mem h1.0) f ctx = (refl, refl, refl, refl, refl, words_at (I.mem h1.0) (f * 4096) 32) in
     let ready = trap_ready k h h1.0 i t rests at.1 turn h1.2 in
     ( h1.0, ctx, (λ k1 h2 ctx'. ready k1 h2 ctx ctx' cause stval)
     , λ k1 h2 ctx' next full gives.
-        let h3 = platform (filled (I.mem h2) f ctx') None in
+        let h3 = platform (filled (I.mem h2) f ctx') None (I.dev h2) in
         let back : (I.lent h3.0 ≡ None) × Page (I.mem h3.0) f ctx' × ((a : ℕ) → a / 4096 ≢ f → I.mem h3.0 a ≡ I.mem h2 a) =
           (h3.2, subst (λ z. Page z f ctx') (sym h3.1) (filled_page (I.mem h2) f ctx' full), λ a far. grind (h3.1, far)) in
         ( h3.0
         , (λ k' h'. reap_ready k k1 h1.0 h2 h3.0 ctx ctx' cause stval next t k' h' (ready k1 h2 ctx ctx' cause stval) gives at.1 page back)
         , λ k' h' done. record { t = t; at = at.1; h1 = h1.0; turn = turn; ctx = ctx; lends = (h1.2, page); cause = cause; stval = stval
-                               ; k1 = k1; h2 = h2; ctx' = ctx'; traps = λ _. gives; h3 = h3.0; returns = back; reaps = λ _. done } ) )
+                               ; k1 = k1; h2 = h2; ctx' = ctx'; traps = λ _. gives; h3 = h3.0; returns = back; reaps = λ _. done
+                               ; quiet = (h1.3, h3.3) } ) )
 
   -- What `Filing` (Files.antt) lets dup and close do conflicts with no other clause of trap. From every state in which trap may
   -- be called for one of the two, and for every table t' and answer r that `Filing` allows and that keep `Tabled`, there is an
@@ -733,7 +763,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   pub filing_open : (k : kernel-Kernel) (h : H) (ctx : trap-TrapContext) (stval id a0 r : ℕ) (t : kernel-Task) (t' : files-Table) → OnFiles id →
       get_elem? ctx.x 17 ≡ Some id → get_elem? ctx.x 10 ≡ Some a0 → get_elem? k.tasks k.sched.current ≡ Some t →
       TrapNeeds (both k k) (both h h) (both ctx ctx) UserEcall stval → Filing k.store.table t' k.sched.current id a0 r → Tabled t' k.family.life →
-      let k1 : kernel-Kernel = record k { store = record { table = t' } } in
+      let k1 : kernel-Kernel = record k { store = record k.store { table = t' } } in
       let ctx' : trap-TrapContext = record ctx { x = set ctx.x 10 r; sepc = ctx.sepc + 4 } in
       TrapGives (both k k1) (both h h) (both ctx ctx') UserEcall stval (Run k.sched.current)
   filing_open k h ctx stval id a0 r t t' on e17 e10 at needs filing tabled =
@@ -756,6 +786,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     record {
       value = ((λ _ e. e), refl, s.3, rw (s.4) tt, (s.0, refl, s.1, s.2, s.6), s.5, (λ _ _ _ a. a), s.7);
       store = tabled;
+      disk = (refl, refl);
       files =
         ( λ e. absurd (grind (e)), λ _ ne. absurd (ne refl)
         , λ _ i b q ei eb eq.
@@ -812,13 +843,14 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
 
   -- What boot requires holds of `Kernel::EMPTY` (src/kernel.rt). Rattle gives the values of the constants that it is made
   -- of, but none for itself, since the allocator's table is too long. So this is said of a kernel object whose scheduler,
-  -- process table and descriptor table are those of `Sched::EMPTY`, `Family::EMPTY` and `Table::EMPTY`, and which has no request.
+  -- process table and descriptor table are those of `Sched::EMPTY`, `Family::EMPTY` and `Table::EMPTY`, whose driver is
+  -- `Driver::RESTING`, and which has no request.
   pub boot_ready : (k k' : kernel-Kernel) (h h' : H) (mc : hal-Machine) → sched-impl-Sched-EMPTY-ensures-as-written g o k.sched →
       process-impl-Family-EMPTY-ensures-as-written g o k.family → files-impl-Table-EMPTY-ensures-as-written g o k.store.table → k.request ≡ Nothing →
       sync-impl-Sync-EMPTY-ensures-as-written g o k.sync → I.lent h ≡ None → UserMode mc.user_sstatus →
-      BootNeeds (both k k') (both h h') mc
+      disk-impl-Driver-RESTING-ensures-as-written g o k.store.driver → Untried (I.dev h).disk → BootNeeds (both k k') (both h h') mc
   unfolding replicate
-  boot_ready k k' h h' mc sched family table quiet sync free user =
+  boot_ready k k' h h' mc sched family table quiet sync free user driver untried =
     let status : k.sched.status ≡ replicate 64 Exited = rw (sched) refl in
     let live : k.sched.live ≡ replicate 64 false = rw (sched) refl in
     let prio : k.sched.prio ≡ replicate 64 16 = rw (sched) refl in
@@ -832,4 +864,4 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       , ( λ i p e. omega ((every_one 64 i 16 p (rw (prio) at e)).1)
         , λ i x up e. let gone = exited i (every_one 64 i 0 x (rw (pass) at e)).0 in absurd (elim up [ | inl a ↦ grind (a, gone) | inr a ↦ grind (a, gone) ])
         , λ i x b e. absurd (grind (b, exited i (every_one 64 i 0 x (rw (pass) at e)).0)) ) )
-    , dead, free, user, λ i l e. (every_one 64 i Free l (rw (life) at e)).1, exited, quiet, λ i lt. rw (wait) (at_replicate 64 i No lt), unused.0, unused.1 )
+    , dead, free, user, λ i l e. (every_one 64 i Free l (rw (life) at e)).1, exited, quiet, λ i lt. rw (wait) (at_replicate 64 i No lt), unused.0, unused.1, untried, driver )

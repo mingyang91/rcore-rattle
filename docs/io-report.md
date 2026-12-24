@@ -4,7 +4,7 @@
 
 ## write 的合约
 
-HAL 的 ghost 成员 `timer` 换成 `dev`。它是一个记录（`Io`，`kernel/specs/Console.antt`），有定时器的截止时刻 `timer` 和写到控制台的全部字节 `console`。HAL 的每个方法都说明 `dev` 怎样变，所以“没有输出”和“没有动定时器”是同一句话。
+HAL 的 ghost 成员 `timer` 换成 `dev`。它是一个记录（`Io`，`kernel/specs/Console.antt`），有定时器的截止时刻 `timer` 和写到控制台的全部字节 `console`（磁盘的状态也在里面，见 `docs/disk-report.md`）。HAL 的每个方法都说明 `dev` 怎样变，所以“没有输出”和“没有动定时器”是同一句话。
 
 `write` 的描述符指标准输出时，控制台多出的正好是缓冲区的前 n 个字节，次序相同，没有别的（`Prints`）：
 

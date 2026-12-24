@@ -4,7 +4,7 @@
 
 ## 结构
 
-`Kernel` 多一个字段 `store`，里面现在只有 `table`。表有两部分：
+`Kernel` 多一个字段 `store`，里面的 `table` 是描述符表，另有磁盘驱动（`docs/disk-report.md`）。表有两部分：
 
 | | 内容 |
 | --- | --- |
