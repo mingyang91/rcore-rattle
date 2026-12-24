@@ -1,23 +1,26 @@
 //! What the kernel does with a disk before it uses the files on it: it checks the whole image. Every number in it is only
 //! that, a number, until the check is over, so a block is read only once it is known to lie on the disk.
 //!
-//! Nothing is written. The kernel stops if the disk refuses to read a block, since it then has no files to go on with.
+//! Nothing is written before the image is known to be sound. Then the files that have no name are freed. The kernel stops if the disk
+//! refuses a block, since it then has no files to go on with.
 
 #![dialect(Rust)]
 
 use crate::bitmap;
 use crate::cache::Cache;
-use crate::device::{BlockDevice, Got};
+use crate::device::{must, BlockDevice};
 use crate::half;
 use crate::store::{self, ENTRY};
 use crate::volume::{self, Volume};
+use crate::write;
 
 ghost { from native.List use get_elem?, take };
 ghost { from Rattle.fs.types use volume-Volume as Layout };
 ghost { from Rattle.fs.specs use Clean, bit, half };
-ghost { from Rattle.fs.specs.Store use Called, Filed, Image, Sound, Super, blocks_for, byte, in_use, number, size };
+ghost { from Rattle.fs.specs.Store use Anchored, Called, Filed, Image, Sound, Super, blocks_for, byte, in_use, number, size };
 ghost { from Rattle.fs.specs.Volume use Laid, Marked, Reached, block as block_of };
-ghost { from Rattle.fs.specs.Check use Counted, KeptTo, NamesTo, Proper, ProperInode, mark_of, nth, upto };
+ghost { from Rattle.fs.specs.Write use Purged };
+ghost { from Rattle.fs.specs.Check use Counted, NamesTo, Proper, ProperInode, mark_of, nth, upto };
 
 /// The first u32 of an easy-fs image.
 const MAGIC: u64 = 0x3b80_0001;
@@ -25,28 +28,20 @@ const MAGIC: u64 = 0x3b80_0001;
 const LISTS: u32 = 130;
 const BLOCKS: u32 = 16540;
 
-/// What the disk gave.
-fn must<T>(got: Got<T>) -> T
-    ensures { got ≡ types.Here result }
-{
-    match got {
-        Got::Here(x) => x,
-        Got::Refused(_) => panic!("the disk refuses to read a block"),
-    }
-}
-
 /// Whether the disk has an image that is sound: the numbers in the superblock fit together and the disk, every block of
-/// every file is one of the data's and no other file's, the bitmap marks just those, the names are good and name files, and
-/// every file has a name. `marks` is room for a byte for each data block; the kernel stops if an image has more. What it holds
-/// afterwards is not stated.
+/// every file is one of the data's and no other file's, the bitmap marks just those, and the names are good and name files. If so,
+/// it frees the files that have no name: a program had them open when the last run ended. `marks` is room for a byte for each data
+/// block; the kernel stops if an image has more. What it holds afterwards is not stated.
 pub fn mount<D: BlockDevice>(d: &mut D, c: &mut Cache, capacity: u64, marks: &mut [u8]) -> Option<Volume>
     requires { D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × capacity ≡ D-BlockDevice.capacity d.old }
     ensures kept {
         D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
-        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
-        × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+        × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
     }
-    ensures some { (l : Layout) → result ≡ Some l → Image l (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) }
+    ensures some {
+        (l : Layout) → result ≡ Some l → Image l (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old)
+            × Sound l (D-BlockDevice.disk d.new) × Anchored l (D-BlockDevice.disk d.new) (λ _. false) × Purged l (λ _. false) (D-BlockDevice.disk d.old) (D-BlockDevice.disk d.new)
+    }
     ensures none { result ≡ None → (l : Layout) → Image l (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) → ⊥ }
 {
     let l = layout(d, c, capacity)?;
@@ -62,9 +57,10 @@ pub fn mount<D: BlockDevice>(d: &mut D, c: &mut Cache, capacity: u64, marks: &mu
     if !bits(d, c, &l, marks) {
         return None;
     }
-    if !names(d, c, &l) || !kept(d, c, &l) {
+    if !names(d, c, &l) {
         return None;
     }
+    purge(d, c, &l);
     Some(l)
 }
 
@@ -305,50 +301,24 @@ fn names<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume) -> bool
     true
 }
 
-/// Whether one of the first `entries` entries of the directory is for file `k`.
-fn has_name<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, entries: u32) -> bool
+/// Frees every file that has no name.
+fn purge<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume)
     requires {
-        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Filed l.now (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old)
-        × 32 * entries ≤ size l.now (D-BlockDevice.disk d.old) 0
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Sound l.now (D-BlockDevice.disk d.old)
+        × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old
     }
     ensures kept {
         D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
-        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
-        × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+        × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
     }
-    ensures yes {
-        result ≡ true → (n : ℕ) × n < entries × byte l.now (D-BlockDevice.disk d.old) 0 (32 * n) ≢ 0 × number l.now (D-BlockDevice.disk d.old) n ≡ k
-    }
-    ensures no { result ≡ false → (n : ℕ) → n < entries → byte l.now (D-BlockDevice.disk d.old) 0 (32 * n) ≢ 0 → number l.now (D-BlockDevice.disk d.old) n ≢ k }
+    ensures sound { Sound l.now (D-BlockDevice.disk d.new) }
+    ensures purged { Purged l.now (λ _. false) (D-BlockDevice.disk d.old) (D-BlockDevice.disk d.new) }
 {
-    let mut n: u32 = 0;
-    while n < entries {
-        if must(store::byte(d, c, l, 0, ENTRY * n)) != 0 && must(store::number(d, c, l, n)) == k {
-            return true;
-        }
-        n += 1;
-    }
-    false
-}
-
-/// Whether every file has a name.
-fn kept<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume) -> bool
-    requires { D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Filed l.now (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Counted l.now }
-    ensures kept {
-        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
-        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
-        × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
-    }
-    ensures yes { result ≡ true → KeptTo l.now (D-BlockDevice.disk d.old) l.now.count }
-    ensures bad { result ≡ false → Sound l.now (D-BlockDevice.disk d.old) → ⊥ }
-{
-    let entries = must(store::field(d, c, l, 0, 0)) / ENTRY;
     let mut k: u32 = 1;
     while k < l.count {
-        if must(bitmap::test(d, c, 1, k)) && !has_name(d, c, l, k, entries) {
-            return false;
+        if must(bitmap::test(d, c, 1, k)) {
+            write::close(d, c, l, k);
         }
         k += 1;
     }
-    true
 }

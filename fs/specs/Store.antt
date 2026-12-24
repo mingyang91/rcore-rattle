@@ -1,5 +1,6 @@
 -- What a disk with an easy-fs image holds: files with their bytes, and one directory with their names. Everything is read off
--- the words of the disk, v b w; there is no second model beside them. `Sound` is the invariant of the disk.
+-- the words of the disk, v b w; there is no second model beside them. `Sound` is the invariant of the disk, and `Anchored` that no file
+-- is lost.
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, length, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌
 from Prim.Native.Nat use suc, zero
 from native.List use get_elem?, take
@@ -10,6 +11,7 @@ from std.Path use refl
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, take_at
 from Rattle.fs.types use device-Got, Here, Refused, volume-Volume
 from Rattle.fs.specs use bit, half, octet, shift
+from Rattle.fs.specs.Count use count
 from Rattle.fs.specs.Volume use Laid, Owned, Reached, block, field, parent, reach, uses, uses_small, uses_up
 
 -- Byte i of file k, wherever its block is.
@@ -62,6 +64,13 @@ Finds l v s k = (n : ℕ) × Entry l v n s k
 abbrev pub Absent : volume-Volume → (ℕ → ℕ → ℕ) → List ℕ → Type 0
 Absent l v s = (k : ℕ) → Finds l v s k → ⊥
 
+-- How many entries of the directory name inode k.
+abbrev pub names_it : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → Bool
+names_it l v k n = cond (eqb (byte l v 0 (32 * n)) 0) false (eqb (number l v n) k)
+
+abbrev pub links : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ
+links l v k = count (names_it l v k) (size l v 0 / 32)
+
 pub record Sound (l : volume-Volume) (v : ℕ → ℕ → ℕ) : Type 0 where
   pub laid : Laid l
   pub inodes : (1 ≤ l.count) × (l.count ≤ (l.inodes - 1) * 4096)
@@ -76,8 +85,12 @@ pub record Sound (l : volume-Volume) (v : ℕ → ℕ → ℕ) : Type 0 where
   pub named : (n : ℕ) → 32 * n + 32 ≤ size l v 0 → byte l v 0 (32 * n) ≢ 0 → (s : List ℕ) × (k : ℕ) × Entry l v n s k
   pub once : (n m : ℕ) (s : List ℕ) (k j : ℕ) → Entry l v n s k → Entry l v m s j → n ≡ m
   pub file : (n : ℕ) (s : List ℕ) (k : ℕ) → Entry l v n s k → Live l v k × (k ≢ 0)
-  -- No inode is lost: a file has a name.
-  pub kept : (k : ℕ) → Live l v k → k ≢ 0 → (s : List ℕ) × Finds l v s k
+
+-- No inode is lost: a file has a name, or somebody has it open, as `opened` says; and what is open is a file. Whoever takes the
+-- last of these from a file has to free it (`write::close`).
+pub record Anchored (l : volume-Volume) (v : ℕ → ℕ → ℕ) (opened : ℕ → Bool) : Type 0 where
+  pub kept : (k : ℕ) → Live l v k → k ≢ 0 → (1 ≤ links l v k) ⊎ (opened k ≡ true)
+  pub held : (k : ℕ) → opened k ≡ true → Live l v k × (k ≢ 0)
 
 -- The superblock, block 0, says that the layout is l, and the image fits on a disk of `cap` blocks.
 abbrev pub Super : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → Type 0
@@ -85,7 +98,8 @@ Super l v cap =
   (half v 0 0 ≡ 998244353) × (l.inodes ≡ 1 + half v 0 2) × (l.count ≡ 4 * half v 0 3) × (l.bits ≡ l.inodes + half v 0 3)
   × (l.bit_blocks ≡ half v 0 4) × (l.data ≡ l.bits + l.bit_blocks) × (l.blocks ≡ half v 0 5) × (l.data + l.blocks ≤ half v 0 1) × (half v 0 1 ≤ cap)
 
--- What an image has to be so that it is mounted.
+-- What an image has to be so that it is mounted. A file without a name is no reason to refuse it: the last run may have ended while a
+-- program had the file open. `check::mount` frees it.
 abbrev pub Image : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → Type 0
 Image l v cap = Super l v cap × Sound l v
 
@@ -149,8 +163,7 @@ empty_sound l laid some = record {
   files = λ k live ne. absurd (ne (only_root k live));
   named = λ n lt. absurd (too_long n lt);
   once = λ n m s k j e. absurd (too_long n e.0);
-  file = λ n s k e. absurd (too_long n e.0);
-  kept = λ k live ne. absurd (ne (only_root k live)) }
+  file = λ n s k e. absurd (too_long n e.0) }
   where
     v : ℕ → ℕ → ℕ
     v = empty_disk l
