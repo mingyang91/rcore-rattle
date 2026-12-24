@@ -15,7 +15,7 @@
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
 # read; one of those boots finds it write-protected. The checker's ch6b and ch6, ch6_file3, tests/writes.rs and tests/links.rs write
 # files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound. A kernel that cannot write to its disk must stop. A kernel that finds no disk, or one that fails to read, or an
-# image that is broken (scripts/bad-images.py), must say so and stop.
+# image that is broken (scripts/bad-images.py), must say so and stop, and must not have written to the disk.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # As scripts/build-kernel.sh does, but before scripts/build-user.sh may fail.
@@ -35,8 +35,8 @@ pack() { # the files of WORKDIR/elf into the image
   scripts/build-image.sh "$work" "$work/elf" "$image"
   before=$(sha256sum "$image")
 }
-unchanged() { # <name of the boot>
-  [ "$(sha256sum "$image")" = "$before" ] || { echo "$1: the kernel wrote to the disk" >&2; exit 1; }
+unchanged() { # <name of the boot> [<image>]
+  [ "$(sha256sum "${2:-$image}")" = "$before" ] || { echo "$1: the kernel wrote to the disk" >&2; exit 1; }
 }
 
 scripts/build-kernel.sh
@@ -61,7 +61,9 @@ unchanged bad-disk
 mkdir -p "$work/bad"
 broken=$(python3 -I scripts/bad-images.py "$image" "$work/bad")
 for bad in $broken; do
+  before=$(sha256sum "$bad")
   stops "$(basename "$bad" .img)" "no easy-fs image that is sound" -drive "file=$bad,if=none,format=raw,id=disk" "${slot[@]}"
+  unchanged "$(basename "$bad" .img)" "$bad"
 done
 
 run() { # <name of the program that is the initial process> [<argument of QEMU>...]
