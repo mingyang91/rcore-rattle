@@ -1,15 +1,15 @@
 -- Descriptors, and what happens to them. `Tabled` is the invariant of the table. What a trap makes of each call that has to do
 -- with them is `Filing` (Store.antt).
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, leb, length, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, leb, length, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_elem?-eq-none, length-replicate, length-set, replicate, set
 from Rattle.core.specs.Lemmas.Lists use at_replicate
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_elements, same_or_not
 from std.Logic use inl, inr
 from std.Path use refl, sym, ◌∙◌
 from Prim.Native.Nat use suc, zero
-from Rattle.kernel.types use process-Life, process-Family, syscall-Request, Fork, Spawn, Alive, files-Open, files-Object, files-Table, Stdin, Stdout
-from Rattle.fs.specs.Count use count, count_drop, count_none, count_same, count_some
+from Rattle.kernel.types use process-Life, process-Family, syscall-Request, Fork, Spawn, Alive, files-Open, files-Object, files-Table, File, Stdin, Stdout
+from Rattle.fs.specs.Count use count, count_drop, count_none, count_same, count_some, count_zero
 from Rattle.kernel.specs.Process use Added, Reclaimed
 from Rattle.kernel.specs.Space use bool_split
 from Rattle.kernel.specs.Syscall use Failed
@@ -48,6 +48,19 @@ pub record Tabled (t : files-Table) (life : List process-Life) : Type 0 where
   pub stdin : (e : files-Open) → get_elem? t.opens 0 ≡ Some e → (e.object ≡ Stdin) × (e.read ≡ true) × (e.write ≡ false)
   pub stdout : (e : files-Open) → get_elem? t.opens 1 ≡ Some e → (e.object ≡ Stdout) × (e.read ≡ false) × (e.write ≡ true)
   pub living : (p fd j : ℕ) → At t p fd j → get_elem? life p ≡ Some Alive
+
+-- Whether an open object is file k, and whether one that a descriptor names is.
+abbrev pub is_file : ℕ → files-Object → Bool
+is_file k Stdin = false
+is_file k Stdout = false
+is_file k (File i) = eqb i k
+
+abbrev pub open_on : ℕ → Option files-Open → Bool
+open_on k None = false
+open_on k (Some e) = leb 1 e.refs && is_file k e.object
+
+abbrev pub opened : files-Table → ℕ → Bool
+opened t k = leb 1 (count (λ j. open_on k (get_elem? t.opens j)) 128)
 
 -- What happens to the table.
 
@@ -101,11 +114,6 @@ Reads t p fd x = (j : ℕ) × (e : files-Open) × Names t p fd j e × (e.object 
 
 abbrev pub Writes : files-Table → ℕ → ℕ → files-Object → Type 0
 Writes t p fd x = (j : ℕ) × (e : files-Open) × Names t p fd j e × (e.object ≡ x) × (e.write ≡ true)
-
-abbrev pub Close : files-Table → files-Table → ℕ → ℕ → ℕ → Type 0
-Close t t' p fd r =
-  ((r ≡ 0) × ((j : ℕ) × (e : files-Open) × Closes t t' p fd j e))
-  ⊎ (Failed r × (t' ≡ t) × ((j : ℕ) → At t p fd j → ⊥))
 
 abbrev pub Dups : files-Table → files-Table → ℕ → ℕ → ℕ → Type 0
 Dups t t' p fd r =
@@ -356,6 +364,116 @@ before_standard t t' p new = before_row t t' p _ new.0 (λ fd j at far. absurd (
     row (suc zero) j at far = absurd (grind (at, far))
     row (suc (suc zero)) j at far = absurd (grind (at, far))
     row (suc (suc (suc fd))) j at far = rest 13 fd j at
+
+-- And what the old one's name, some descriptor names still: so it is unless one is closed. The slot that changes named nothing.
+pub after_points : (t t' : files-Table) (p fd : ℕ) (x : Option ℕ) → Points t t' p fd x → Vacant t p fd → NamedBefore t' t
+after_points t t' p fd x new free q gd j at _ = (q, gd, elim (same_or_not q p) [
+  | inr ne ↦ (at.0, rw (new.2) (at_set_other t.slots p q _ ne ∙ at.1), at.2)
+  | inl e ↦
+      let mine : at.0 ≡ new.0 = grind (at.1, new.1, e) in
+      let far : gd ≢ fd = λ f. absurd (grind (at.1, at.2, free.1, free.2, e, f)) in
+      (set new.0 fd x, rw (new.2, e) (at_set_same t.slots p _ (at_bound t.slots p new.1)), at_set_other new.0 fd gd x far ∙ (rw (mine) at at.2)) ])
+
+pub after_row : (t t' : files-Table) (q : ℕ) (row : List (Option ℕ)) → t'.slots ≡ set t.slots q row → ((fd j : ℕ) → At t q fd j → ⊥) → NamedBefore t' t
+after_row t t' q row new none p fd j at _ =
+  (p, fd, (at.0, rw (new) (at_set_other t.slots q p row (λ e. none fd j (rw (e) at at)) ∙ at.1), at.2))
+
+pub recounted_back : (t t' : files-Table) → length t'.opens ≡ length t.opens → Recounted t t' → Recounted t' t
+recounted_back t t' len r j e at =
+  let y = has_some t'.opens j (rw (len) (at_bound t.opens j at)) in
+  let w = r j y.0 y.1 in
+  let same : w.0 ≡ e = grind (w.1, at) in
+  (y.0, y.1, (let z = w.2 in grind only (z, same)))
+
+-- Which files are open.
+pub opened_by : (t : files-Table) (j k : ℕ) (e : files-Open) → j < 128 → get_elem? t.opens j ≡ Some e → 1 ≤ e.refs → e.object ≡ File k → opened t k ≡ true
+opened_by t j k e lt at some is = elim (zero_or_not (count (λ i. open_on k (get_elem? t.opens i)) 128)) [
+  | inr some ↦ grind only (some)
+  | inl none ↦
+      let off : open_on k (get_elem? t.opens j) ≡ false = count_zero (λ i. open_on k (get_elem? t.opens i)) 128 j none lt in
+      let on : open_on k (get_elem? t.opens j) ≡ true = rw (at, is) (here e.refs some) in absurd (grind only (off, on)) ]
+  where
+    zero_or_not : (n : ℕ) → (n ≡ 0) ⊎ (1 ≤ n)
+    zero_or_not n = omega
+    here : (n : ℕ) → 1 ≤ n → (leb 1 n && eqb k k) ≡ true
+    here n lt = grind only (lt)
+
+pub opener : (t : files-Table) (k : ℕ) → opened t k ≡ true → (j : ℕ) × (e : files-Open) × (j < 128) × (get_elem? t.opens j ≡ Some e) × (1 ≤ e.refs) × (e.object ≡ File k)
+opener t k on =
+  let c = count_some (λ i. open_on k (get_elem? t.opens i)) 128 (grind only (on)) in
+  let y = which (get_elem? t.opens c.0) refl c.2 in (c.0, y.0, c.1, y.1, y.2, y.3)
+  where
+    object : (x : files-Object) → is_file k x ≡ true → x ≡ File k
+    object Stdin e = absurd (grind (e))
+    object Stdout e = absurd (grind (e))
+    object (File i) e = let same : i ≡ k = grind (e) in rw (same) refl
+    which : {j : ℕ} (o : Option files-Open) → get_elem? t.opens j ≡ o → open_on k o ≡ true → (e : files-Open) × (get_elem? t.opens j ≡ Some e) × (1 ≤ e.refs) × (e.object ≡ File k)
+    which None e o = absurd (grind (o))
+    which (Some e) at o = (e, at, grind (o), object e.object (both (leb 1 e.refs) (is_file k e.object) o))
+      where
+        both : (a b : Bool) → (a && b) ≡ true → b ≡ true
+        both a b e = grind (e)
+
+-- The table of the Rust types: 64 processes with 16 descriptors each, and 128 open objects.
+abbrev pub Shaped : files-Table → Type 0
+Shaped t = (length t.slots ≡ 64) × ((p : ℕ) (row : List (Option ℕ)) → get_elem? t.slots p ≡ Some row → length row ≡ 16) × (length t.opens ≡ 128)
+
+-- A file that is open in the new table was open before, if descriptors name only what some descriptor named.
+pub opened_less : (t t' : files-Table) (life life' : List process-Life) → Tabled t life → Tabled t' life' → Shaped t → Recounted t t' → NamedBefore t t' →
+    (k : ℕ) → opened t' k ≡ true → opened t k ≡ true
+opened_less t t' life life' old new shape same before k on =
+  let o = opener t' k on in
+  let j = o.0 in
+  let y = same j o.1 o.3 in
+  let is : y.0.object ≡ File k = let z = y.2 in let w = o.5 in grind only (z, w) in
+  elim (first j) [
+  | inl none ↦ absurd (grind ((new.stdin o.1 (rw (none) at o.3)).0, o.5))
+  | inr r ↦ elim r [
+      | inl one ↦ absurd (grind ((new.stdout o.1 (rw (one) at o.3)).0, o.5))
+      | inr far ↦
+          let now = holder_of t' life' j o.1 new o.3 far o.4 in
+          let b = before now.0 now.1 j now.2 far in
+          opened_by t j k y.0 o.2 y.1 (held t life b.0 b.1 j y.0 old (omega (at_bound t.slots b.0 b.2.1, shape.0)) shape.0 (shape.1 b.0) b.2 y.1) is ] ]
+  where
+    first : (j : ℕ) → (j ≡ 0) ⊎ ((j ≡ 1) ⊎ (2 ≤ j))
+    first j = omega
+
+-- close: a file that was open still is, unless this was the last descriptor of an entry for it.
+pub closed_keeps : (t t' : files-Table) (p fd j : ℕ) (e : files-Open) → Closes t t' p fd j e → (k : ℕ) → opened t k ≡ true →
+    (opened t' k ≡ true) ⊎ ((e.refs ≤ 1) × (e.object ≡ File k))
+closed_keeps t t' p fd j e c k on =
+  let o = opener t k on in
+  elim (same_or_not o.0 j) [
+  | inr ne ↦ inl (opened_by t' o.0 k o.1 o.2 (rw (c.3) (at_set_other t.opens j o.0 _ ne ∙ o.3)) o.4 o.5)
+  | inl same ↦
+      let mine : o.1 ≡ e = grind (o.3, c.2, same) in
+      let is : e.object ≡ File k = rw (← mine) o.5 in
+      elim (few e.refs) [
+      | inl last ↦ inr (last, is)
+      | inr more ↦ inl (opened_by t' j k (record e { refs = e.refs - 1 }) (rw (← same) o.2) (rw (c.3) (at_set_same t.opens j _ (at_bound t.opens j c.2))) (omega (more)) is) ] ]
+  where
+    few : (n : ℕ) → (n ≤ 1) ⊎ (2 ≤ n)
+    few n = omega
+
+-- open: the new entry adds the file that it names.
+pub fresh_opened : (t t' : files-Table) (p fd j k : ℕ) (e : files-Open) → Fresh t t' p fd j e → e.object ≡ File k →
+    ((i : ℕ) → opened t' i ≡ true → (opened t i ≡ true) ⊎ (i ≡ k)) × ((i : ℕ) → opened t i ≡ true → opened t' i ≡ true)
+fresh_opened t t' p fd j k e f is =
+  ( λ i on.
+      let o = opener t' i on in
+      elim (at_set t.opens j o.0 e (rw (f.2) at o.3)) [
+      | inl here ↦ inr (let a = o.5 in let b = here.1 in grind only (a, b, is))
+      | inr there ↦ inl (opened_by t o.0 i o.1 o.2 there.1 o.4 o.5) ]
+  , λ i on.
+      let o = opener t i on in
+      let ne : o.0 ≢ j = λ q. absurd (omega (o.4, same_refs o.1 f.1.0 (grind (o.3, f.1.1, q)), f.1.2)) in
+      opened_by t' o.0 i o.1 o.2 (rw (f.2) (at_set_other t.opens j o.0 e ne ∙ o.3)) o.4 o.5 )
+  where
+    same_refs : (a b : files-Open) → a ≡ b → a.refs ≡ b.refs
+    same_refs a b q = rw (q) refl
+
+pub opened_same : (t t' : files-Table) (k : ℕ) → ((j : ℕ) → open_on k (get_elem? t'.opens j) ≡ open_on k (get_elem? t.opens j)) → opened t' k ≡ opened t k
+opened_same t t' k same = rw (count_same (λ j. open_on k (get_elem? t'.opens j)) (λ j. open_on k (get_elem? t.opens j)) 128 (λ j _. same j)) refl
 
 -- An open object is one thing, so a descriptor stands for one.
 pub names_one : (t : files-Table) (p fd i j : ℕ) (e f : files-Open) → Names t p fd i e → Names t p fd j f → (i ≡ j) × (e ≡ f)

@@ -3,7 +3,7 @@
 
 use crate::blocks::{self, Device};
 use crate::disk::Driver;
-use crate::files::{self, Object, Table};
+use crate::files::{self, Closed, Object, Table};
 use crate::hal::Hal;
 use crate::page_table::{PERM_R, PERM_W};
 use crate::space;
@@ -16,13 +16,14 @@ use fs::write::{self, Named};
 
 ghost { from native.List use get_elem?, take };
 ghost { from Rattle.fs.types use Here, Refused };
-ghost { from Rattle.fs.specs.Store use Absent, Finds, Live, Reports, byte as byte_of, size };
+ghost { from Rattle.fs.specs.Store use Absent, Anchored, Finds, Live, Reports, byte as byte_of, links, size };
 ghost { from Rattle.kernel.types use files-Open as Entry, frame-Frames as Allocator };
 ghost { from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal, on };
 ghost { from Rattle.kernel.specs.Perform use FileAt };
-ghost { from Rattle.kernel.specs.Space use Lent, Space, Step, UserChecked };
-ghost { from Rattle.fs.specs.Write use BadName, Cleared, Created, NoEntry, NoInode, Put, SameMarks, SameStore, Stretched };
-ghost { from Rattle.kernel.specs.Store use Mounted, Opens, Placed, ReadsFile, Stored, Unmounted, WritesFile, empties };
+ghost { from Rattle.kernel.specs.Space use Lent, OnlyBytes, Space, Step, UserChecked };
+ghost { from Rattle.fs.specs.Write use BadName, Cleared, Created, Freed, Linked, NoEntry, NoInode, Purged, Put, SameMarks, SameStore, Stretched, Unlinked };
+ghost { from Rattle.kernel.specs.Store use Leaves, Links, Mounted, Opens, Placed, ReadsFile, Stats, Stored, Unlinks, Unmounted, WritesFile, empties, stat_byte };
+ghost { from Rattle.kernel.specs.Files use At, Closes, Vacated, opened };
 
 /// The longest program: exec reads it whole before it lets go of the old one.
 pub const PROGRAM: usize = 1 << 17;
@@ -48,16 +49,17 @@ impl Store {
         Store { table: Table::EMPTY, volume: Volume::NONE, cache: NO_BLOCKS, driver: Driver::RESTING, program: [0; 131072] };
 }
 
-/// Starts the disk and checks the image on it, and returns how many sectors the disk has. The kernel stops if there is no
-/// disk that it can use, or no image that is sound.
+/// Starts the disk and checks the image on it, and returns how many sectors the disk has. A file without a name is freed. The kernel
+/// stops if there is no disk that it can use, or no image that is sound.
 pub fn start<H: Hal + Drop>(s: &mut Store, h: &mut H) -> u64
     requires { specs.virtio.Untried (H-Hal.dev h.old).disk × Unmounted s.old }
     ensures { result ≡ (H-Hal.dev h.old).disk.capacity }
     ensures mounted { Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
-    ensures dev {
-        H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
-        × (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors
+    ensures dev { H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk }
+    ensures purged {
+        Purged s.new.volume (λ _. false) (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors
+        × Anchored s.new.volume (H-Hal.dev h.new).disk.sectors (λ _. false)
     }
 {
     let sectors = blocks::start(h);
@@ -170,6 +172,88 @@ fn create<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, n
     match write::create(&mut d, c, l, name) {
         Named::Done(k) => Some(k),
         _ => None,
+    }
+}
+
+/// How many names file `k` has.
+fn names_of<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32) -> Got<u32>
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures links { (n : ℕ) → result ≡ Here n → n ≡ links l.now (H-Hal.dev h.old).disk.sectors k }
+    ensures refused { Reports result (H-Hal.dev h.old).disk.refused (H-Hal.dev h.new).disk.refused }
+{
+    let mut d = Device { h, v };
+    store::names_of(&mut d, c, l, k)
+}
+
+/// Gives file `k` this name too, and returns whether it could.
+fn add_name<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, name: &[u8], k: u32) -> bool
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k × k ≢ 0 }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures yes { result ≡ true → Linked l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors name.now k }
+    ensures no {
+        result ≡ false → SameStore l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors
+            × ((BadName name.now ⊎ ((j : ℕ) × Finds l.now (H-Hal.dev h.old).disk.sectors name.now j)) ⊎ NoEntry l.now (H-Hal.dev h.old).disk.sectors)
+    }
+{
+    let mut d = Device { h, v };
+    match write::link(&mut d, c, l, name, k) {
+        Named::Done(_) => true,
+        _ => false,
+    }
+}
+
+/// Takes this name away, and returns whose it was. The file stays.
+fn drop_name<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, name: &[u8]) -> Option<u32>
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures some { (k : ℕ) → result ≡ Some k → Unlinked l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors name.now k }
+    ensures none {
+        result ≡ None → Absent l.now (H-Hal.dev h.old).disk.sectors name.now × (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors
+    }
+{
+    let mut d = Device { h, v };
+    write::unlink(&mut d, c, l, name)
+}
+
+/// Frees file `k`, which nobody has open, if it has no name.
+fn free<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32)
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k × k ≢ 0 }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures named { 1 ≤ links l.now (H-Hal.dev h.old).disk.sectors k → (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors }
+    ensures freed { links l.now (H-Hal.dev h.old).disk.sectors k ≡ 0 → Freed l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors k }
+    ensures superblock { (x : ℕ) → x < 64 → (H-Hal.dev h.new).disk.sectors 0 x ≡ (H-Hal.dev h.old).disk.sectors 0 x }
+{
+    let mut d = Device { h, v };
+    write::close(&mut d, c, l, k);
+}
+
+/// File `k` has lost a name or a descriptor. If it has neither any more, it is freed. Another descriptor may have opened it by
+/// itself, so all of them count.
+fn release<H: Hal + Drop>(s: &mut Store, h: &mut H, k: u32)
+    requires {
+        Mounted s.old.driver s.old.cache s.old.volume (H-Hal.dev h.old) × Live s.old.volume (H-Hal.dev h.old).disk.sectors k × k ≢ 0
+        × ((j : ℕ) → Live s.old.volume (H-Hal.dev h.old).disk.sectors j → j ≢ 0 → j ≢ k →
+             (1 ≤ links s.old.volume (H-Hal.dev h.old).disk.sectors j) ⊎ (opened s.old.table j ≡ true))
+    }
+    ensures mounted { Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.volume ≡ s.old.volume }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures leaves { Leaves s.old.volume s.old.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors }
+{
+    if !files::opens(&s.table, k) {
+        free(&mut s.driver, &mut s.cache, &s.volume, h, k);
     }
 }
 
@@ -384,4 +468,154 @@ pub fn write<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u6
     }
     s.table.opens[j].offset = start + n as u32;
     Some(n)
+}
+
+/// close: takes descriptor `fd` from process `p`, and returns whether it named anything. A file that it had open, and that has neither
+/// a name nor another descriptor, is freed.
+pub fn close<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, fd: usize) -> bool
+    requires { ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old)) × p < 64 }
+    ensures stored {
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume
+    }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures yes {
+        result ≡ true → ((j : ℕ) × (e : Entry) × Closes s.old.table s.new.table p fd j e)
+            × Leaves s.old.volume s.new.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors
+    }
+    ensures no { result ≡ false → s.new ≡ s.old × H-Hal.dev h.new ≡ H-Hal.dev h.old × ((j : ℕ) → At s.old.table p fd j → ⊥) }
+{
+    match files::close(&mut s.table, p, fd) {
+        Closed::Bad => return false,
+        Closed::Last(Object::File(k)) => release(s, h, k),
+        _ => {}
+    }
+    true
+}
+
+/// exit: process `p` closes every descriptor that it has.
+pub fn vacate<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize)
+    requires { ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old)) × p < 64 }
+    ensures stored {
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume
+    }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures vacated { Vacated s.old.table s.new.table p }
+    ensures leaves { Leaves s.old.volume s.new.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors }
+{
+    let mut fd: usize = 0;
+    while fd < files::DESCRIPTORS {
+        close(s, h, p, fd);
+        fd += 1;
+    }
+}
+
+/// linkat: gives the file whose name stands at user address `old` the name at `new` too, and returns whether it could.
+pub fn link<H: Hal + Drop>(s: &mut Store, h: &mut H, root: u64, old: u64, new: u64) -> bool
+    requires {
+        ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old))
+        × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+    }
+    ensures stored {
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume
+    }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures table { s.new.table ≡ s.old.table }
+    ensures links { Links s.old.volume (H-Hal.mem h.old) root (H-Hal.dev h.old) (H-Hal.dev h.new) old new (elim result [ | true ↦ 0 | false ↦ 18446744073709551615 ]) }
+{
+    let mut from = [0u8; 64];
+    let Some(n) = space::read_name(h, root, old, &mut from) else {
+        return false;
+    };
+    let mut to = [0u8; 64];
+    let Some(m) = space::read_name(h, root, new, &mut to) else {
+        return false;
+    };
+    let Got::Here(Some(k)) = find(&mut s.driver, &mut s.cache, &s.volume, h, &from[..n]) else {
+        return false;
+    };
+    add_name(&mut s.driver, &mut s.cache, &s.volume, h, &to[..m], k)
+}
+
+/// unlinkat: takes the name at user address `va` away, and returns whether there was one. Its file is freed if it has no other and
+/// nobody has it open.
+pub fn unlink<H: Hal + Drop>(s: &mut Store, h: &mut H, root: u64, va: u64) -> bool
+    requires {
+        ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old))
+        × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+    }
+    ensures stored {
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume
+    }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures table { s.new.table ≡ s.old.table }
+    ensures unlinks {
+        Unlinks s.old.volume (H-Hal.mem h.old) root s.old.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors va
+            (elim result [ | true ↦ 0 | false ↦ 18446744073709551615 ])
+    }
+{
+    let mut name = [0u8; 64];
+    let Some(n) = space::read_name(h, root, va, &mut name) else {
+        return false;
+    };
+    let Some(k) = drop_name(&mut s.driver, &mut s.cache, &s.volume, h, &name[..n]) else {
+        return false;
+    };
+    release(s, h, k);
+    true
+}
+
+/// What fstat says of file `k`, which has `n` names.
+#[total]
+fn stat_bytes(k: u32, n: u32) -> [u8; 80]
+    ensures { (i : ℕ) → i < 80 → get_elem? result i ≡ Some (stat_byte k n i) }
+{
+    let mut bytes = [0u8; 80];
+    let mut i: usize = 0;
+    while i < 4 {
+        bytes[8 + i] = ((k >> (8 * i)) % 256) as u8;
+        bytes[20 + i] = ((n >> (8 * i)) % 256) as u8;
+        i += 1;
+    }
+    bytes[17] = 0x80;
+    bytes
+}
+
+/// fstat: writes what descriptor `fd` of process `p` says of its file to user address `va`, and returns whether it could.
+pub fn stat<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, fd: usize, va: u64) -> bool
+    requires {
+        ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old)) × p < 64
+        × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+    }
+    ensures stored {
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume
+    }
+    ensures table { s.new.table ≡ s.old.table }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr root → Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr root (H-Hal.lent h.old)
+    }
+    ensures stats {
+        Stats s.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) root s.old.table (H-Hal.dev h.old) (H-Hal.dev h.new) p fd va
+            (elim result [ | true ↦ 0 | false ↦ 18446744073709551615 ])
+    }
+{
+    let Some(k) = files::file(&s.table, p, fd) else {
+        return false;
+    };
+    if !space::check_user(h, root, va, 80, PERM_W) {
+        return false;
+    }
+    let Got::Here(n) = names_of(&mut s.driver, &mut s.cache, &s.volume, h, k) else {
+        return false;
+    };
+    space::write_user(h, root, va, &stat_bytes(k, n))
 }

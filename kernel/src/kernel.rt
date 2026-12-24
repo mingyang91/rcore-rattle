@@ -36,7 +36,8 @@ ghost { from Rattle.kernel.specs.Virtio use Untried };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later, Quiet, Waits };
 ghost { from Rattle.kernel.specs.Process use Unused };
 ghost { from Rattle.kernel.specs.Files use At, Follows, Reads, Standard, Tabled, Vacated, Writes };
-ghost { from Rattle.kernel.specs.Store use Filing, FromFile, Mounted, Stored, ToFile, Unmounted };
+ghost { from Rattle.kernel.specs.Store use Filing, FromFile, Leaves, Mounted, Stored, ToFile, Unmounted };
+ghost { from Rattle.fs.specs.Write use Purged };
 
 /// A task's memory.
 #[derive(Clone, Copy)]
@@ -136,7 +137,7 @@ fn arm_timer<H: Hal>(h: &mut H) -> u64
 /// Builds the kernel's address space and starts the initial process. Runs with paging off; the glue then
 /// switches to the kernel's address space. The glue calls it on `Kernel::EMPTY`, whose tasks are not
 /// live, with no TrapContext page lent (TRUST.md A3), and on a disk that nobody has touched (A24). It starts that,
-/// checks that it has a sound easy-fs image, and changes nothing on it. The kernel stops if it has none, or if that has no
+/// checks that it has a sound easy-fs image, and frees the files on it that have no name. The kernel stops if it has none, or if that has no
 /// program for the initial process. The allocator then has every frame between the end of
 /// the image and the end of memory, if the image ends in the 128 MiB from 2^31 on. The timer is set one time
 /// slice ahead of the clock, but the `dev` clause does not guarantee it: it can only call the reading the
@@ -152,7 +153,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures { Resumable k.new.sched result × result ≡ types.Run 0 }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) }
     ensures files { Standard k.old.store.table k.new.store.table 0 }
-    ensures disk { (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors }
+    ensures disk { Purged k.new.store.volume (λ _. false) (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors }
     ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.machine ≡ m }
     ensures entry { Initial (H-Hal.mem h.new) k.new × Entry (H-Hal.mem h.new) k.new }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing × Planted k.old.family k.new.family }
@@ -336,18 +337,21 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × k.new.store.volume ≡ k.old.store.volume }
     ensures files {
         (cause ≡ types.Timer → k.new.store ≡ k.old.store)
-        × (cause ≢ types.Timer → cause ≢ types.UserEcall → Vacated k.old.store.table k.new.store.table k.old.sched.current)
+        × (cause ≢ types.Timer → cause ≢ types.UserEcall →
+             Vacated k.old.store.table k.new.store.table k.old.sched.current
+             × Leaves k.old.store.volume k.new.store.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors)
         × (cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
-             (id a0 a1 a2 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1
-             → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? ctx.new.x 10 ≡ Some r →
-             (id ≡ 93 → Vacated k.old.store.table k.new.store.table k.old.sched.current)
+             (id a0 a1 a2 a3 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1
+             → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? ctx.old.x 13 ≡ Some a3 → get_elem? ctx.new.x 10 ≡ Some r →
+             (id ≡ 93 → Vacated k.old.store.table k.new.store.table k.old.sched.current
+                × Leaves k.old.store.volume k.new.store.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors)
              × Filing k.old.store.volume (H-Hal.mem h.old) (H-Hal.mem h.new) t.root k.old.store.table k.new.store.table
-                 (H-Hal.dev h.old) (H-Hal.dev h.new) k.old.sched.current id a0 a1 a2 r)
+                 (H-Hal.dev h.old) (H-Hal.dev h.new) k.old.sched.current id a0 a1 a2 a3 r)
     }
-    ensures disk { cause ≢ types.UserEcall → (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
+    ensures disk { cause ≡ types.Timer → (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
     ensures dev {
         (cause ≡ types.Timer → H-Hal.dev h.new ≡ specs.console.due (H-Hal.dev h.old) (H-Hal.clock h.old + 100000))
-        × (cause ≢ types.Timer → cause ≢ types.UserEcall → Logs (H-Hal.dev h.old) (H-Hal.dev h.new))
+        × (cause ≢ types.Timer → cause ≢ types.UserEcall → LogsBeside (H-Hal.dev h.old) (H-Hal.dev h.new))
         × (cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
              (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
              → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
@@ -487,7 +491,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     };
     sched::rouse(&mut k.sched, &k.sync.wait);
     if let Outcome::Exit = outcome {
-        files::vacate(&mut k.store.table, current);
+        store::vacate(&mut k.store, h, current);
         process::leave(&mut k.family, current, code);
     }
     sched::switch(&mut k.sched, outcome)

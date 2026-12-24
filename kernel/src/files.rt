@@ -4,9 +4,9 @@
 
 ghost { from native.List use get_elem?, set };
 ghost { from Rattle.kernel.types use files-Open as Entry };
-ghost { from Rattle.kernel.specs.Files use At, Closes, Copied, Free, Fresh, Given, Least, Names, Reads, Standard, Tabled, Vacant, Vacated, Writes };
+ghost { from Rattle.kernel.specs.Files use At, Closes, Copied, Free, Fresh, Given, Least, Names, Reads, Standard, Tabled, Vacant, Writes, opened };
 
-const DESCRIPTORS: usize = 16;
+pub const DESCRIPTORS: usize = 16;
 const OPENS: usize = 128;
 
 /// Pipes, the keyboard and the screen will be cases of this.
@@ -95,6 +95,37 @@ pub fn writable(t: &Table, p: usize, fd: usize) -> Option<(usize, Object)>
     let j = named(t, p, fd)?;
     let entry = t.opens[j];
     if entry.write { Some((j, entry.object)) } else { None }
+}
+
+/// The file that descriptor `fd` of process `p` names.
+#[total]
+pub fn file(t: &Table, p: usize, fd: usize) -> Option<u32>
+    requires { ((life : List types.process-Life) × Tabled t.now life) × p < 64 }
+    ensures some { (k : ℕ) → result ≡ Some k → (j : ℕ) × (e : Entry) × Names t.now p fd j e × e.object ≡ types.File k }
+    ensures none { result ≡ None → (j : ℕ) (e : Entry) (k : ℕ) → Names t.now p fd j e → e.object ≡ types.File k → ⊥ }
+{
+    let j = named(t, p, fd)?;
+    match t.opens[j].object {
+        Object::File(k) => Some(k),
+        _ => None,
+    }
+}
+
+/// Whether some descriptor has file `k` open.
+#[total]
+pub fn opens(t: &Table, k: u32) -> bool
+    ensures { result ≡ opened t.now k }
+{
+    let mut j: usize = 0;
+    while j < OPENS {
+        if let Object::File(i) = t.opens[j].object {
+            if i == k && t.opens[j].refs > 0 {
+                return true;
+            }
+        }
+        j += 1;
+    }
+    false
 }
 
 /// The least descriptor that process `p` does not use.
@@ -223,18 +254,4 @@ pub fn standard(t: &mut Table, q: usize)
     point(t, q, 0, STDIN);
     point(t, q, 1, STDOUT);
     point(t, q, 2, STDOUT);
-}
-
-/// exit: process `p` closes every descriptor that it has.
-#[total]
-pub fn vacate(t: &mut Table, p: usize)
-    requires { ((life : List types.process-Life) × Tabled t.old life) × p < 64 }
-    ensures table { (life : List types.process-Life) → Tabled t.old life → Tabled t.new life }
-    ensures vacated { Vacated t.old t.new p }
-{
-    let mut fd: usize = 0;
-    while fd < DESCRIPTORS {
-        close(t, p, fd);
-        fd += 1;
-    }
 }
