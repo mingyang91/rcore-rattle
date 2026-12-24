@@ -4,8 +4,8 @@
 Usage: python3 -I scripts/reads.py slow|errors IMAGE LOG QEMU [ARGUMENT]...
 
 QEMU with its arguments boots a kernel whose initial process is the program, without a disk; the script adds the disk, which is IMAGE, and a QMP monitor.
-`slow` has the program write its files, and then lets the disk begin only so many reads in a second; writes are as fast as ever. `errors` takes the disk
-that `slow` left, finds two blocks of the files on it, and has QEMU refuse to read them. The serial output goes to LOG.
+`slow` has the program write its files, and then lets the disk begin only so many reads in a second; writes are as fast as ever. The machine then also has a
+display. `errors` takes the disk that `slow` left, finds two blocks of the files on it, and has QEMU refuse to read them. The serial output goes to LOG.
 """
 
 import pathlib
@@ -15,6 +15,7 @@ import sys
 # With -I Python does not look here by itself.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from machine import Machine  # noqa: E402
+from screen import HEIGHT, WIDTH, Screen  # noqa: E402
 
 BLOCK = 512
 # The time from one read of the disk to the next, in milliseconds, while the program measures.
@@ -54,9 +55,27 @@ def computes(machine: Machine) -> None:
     print(f"reads: they took, and the process that computes stood still for, {said}")
 
 
-def slow(machine: Machine) -> None:
+def draws(machine: Machine, file: pathlib.Path) -> None:
+    """While one process waits for the disk, another one draws, and has the display show each picture before it draws the next. The reads get what is in the
+    file, and the display shows the last picture. During most of the reads the display showed at least one picture from its first pixel to its last."""
+    pace(machine, 1000 // APART)
+    printed = part(machine, "draws")
+    reads = spans(printed, "read")
+    (n,), flushed = ([int(line.split()[1]) for line in printed.splitlines() if line.startswith(word)] for word in ("drew ", "flushed "))
+    # A picture that is there before the read ends, and that the program began when the one before was there, after the read began.
+    whole = [sum(start <= time <= end for time in flushed) - 1 for start, end in reads]
+    said = ", ".join(f"{end - start} ms ({max(number, 0)})" for (start, end), number in zip(reads, whole))
+    if not reads or 2 * sum(number > 0 for number in whole) < len(reads):
+        machine.fail(f"the display showed too little while a process waited for the disk; the reads took, with so many pictures, {said}")
+    last = b"".join(((i * 0x9E3779 + n * 0x123457) % 0x1000000).to_bytes(3, "big") for i in range(WIDTH * HEIGHT))
+    Screen(machine, file).shows(f"picture {n}, drawn while another process read", last)
+    print(f"reads: they took, and the display meanwhile showed whole pictures, {said}")
+
+
+def slow(machine: Machine, file: pathlib.Path) -> None:
     part(machine, "make")
     computes(machine)
+    draws(machine, file)
     pace(machine, 50)
     for name in "cut", "shut", "gone":
         part(machine, name)
@@ -84,11 +103,13 @@ def main() -> None:
         drive = f"if=none,id=disk,driver=raw,file.driver=blkdebug,file.image.driver=file,file.image.filename={path}"
         for i, (where, once) in enumerate([(sector(image, 0, 3), "off"), (sector(image, 1, 5), "on")]):
             drive += f",file.inject-error.{i}.event=read_aio,file.inject-error.{i}.sector={where},file.inject-error.{i}.once={once}"
+    else:
+        command += ["-device", "virtio-gpu-device,bus=virtio-mmio-bus.6"]
     machine = Machine([*command, "-drive", drive])
     try:
         machine.ready(b"ready to read")
         if kind == "slow":
-            slow(machine)
+            slow(machine, pathlib.Path(log + ".ppm"))
         else:
             part(machine, "errors")
         machine.type("end\n")

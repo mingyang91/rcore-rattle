@@ -12,7 +12,8 @@
 # system call trace, which ch5 has no more. It boots with ch8b_race_adder_atomic, which ch8 leaves out, with two tests of
 # pipes of ch7, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process, whose shell is that of ch7, and
 # with the shell of ch8 and types commands into both shells (scripts/shell.py), and it types to tests/keys.rs too. For tests/input.rs scripts/input.py presses keys and moves the mouse,
-# and for tests/reads.rs scripts/reads.py makes the disk slow. The serial output is left in WORKDIR/qemu-NAME.log.
+# for tests/reads.rs scripts/reads.py makes the disk slow, and for tests/screen.rs scripts/screen.py compares the picture of the display with what the program drew.
+# The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
 # read; one of those boots finds it write-protected. The checker's ch6b, ch6 and ch8b, ch6_file3, tests/writes.rs, tests/links.rs and tests/reads.rs write
@@ -107,13 +108,15 @@ for chapter in ch6b ch6 ch8b; do
     (cd "$work/check" && python3 $chapter.py < "$work/qemu-${chapter}_usertest.log" | tail -1)
   done
 done
-# Files that are made and unlinked again and again leave no block behind. The blocks in use are the marks in the bitmap.
+# Files that are made and unlinked again and again leave no block behind. The blocks in use are the marks in the bitmap, without those of the root directory,
+# which gets another one for every sixteenth name and keeps it.
 used() {
   python3 -I -c 'import struct, sys
 image = open(sys.argv[1], "rb").read()
 _, _, inode_bitmap, inodes, bitmap, blocks = struct.unpack_from("<6I", image)
+(root,) = struct.unpack_from("<I", image, 512 * (1 + inode_bitmap))
 start = 512 * (1 + inode_bitmap + inodes)
-print(sum(byte.bit_count() for byte in image[start : start + 512 * bitmap]))' "$image"
+print(sum(byte.bit_count() for byte in image[start : start + 512 * bitmap]) - -(-root // 512))' "$image"
 }
 packed ch6_file3
 blocks=$(used)
@@ -205,6 +208,13 @@ python3 -I scripts/reads.py slow "$image" "$work/qemu-reads-slow.log" "${machine
 before=$(sha256sum "$image")
 python3 -I scripts/reads.py errors "$image" "$work/qemu-reads-errors.log" "${machine[@]}" "${slot[@]}"
 unchanged reads-errors
+# framebuffer and framebuffer_flush on a machine with a display, on one without, on one with another device in its slot, and on one whose display has too little
+# memory for the picture.
+packed screen
+for devices in display none other small; do
+  python3 -I scripts/screen.py $devices "$work" "$work/qemu-screen-$devices.log" "${machine[@]}" "${disk[@]}"
+  unchanged "screen-$devices"
+done
 # Two processes read each other's empty pipes. A third one sleeps, and until it ends the kernel must not give up.
 packed crossed
 run crossed

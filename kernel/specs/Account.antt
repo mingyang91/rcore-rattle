@@ -14,7 +14,7 @@ from std.Path use refl, subst, sym
 from Rattle.kernel.types use frame-Frames, kernel-Task, kernel-Kernel, hal-Machine
 from Rattle.kernel.specs.Paging use taken, IsTable, Unread
 from Rattle.kernel.specs.Space use
-    Owned, Step, Fresh, FreedOwned, DataWrites, bool_split, pool_back, kept_by, good_kept, local_data, lent_none
+    Owned, Step, Fresh, FreedOwned, DataWrites, Draws, bool_split, pool_back, kept_by, good_kept, Confined, confined, confined_data, local_data, lent_none
 from Rattle.kernel.specs.Isolation use Isolated, Live, Home, fresh_unread, iso_admit, iso_swap, iso_fresh, fresh_newcomer
 
 abbrev pub Accounted : (ℕ → ℕ) → frame-Frames → ℕ → List Bool → List kernel-Task → Type 0
@@ -32,12 +32,12 @@ owned_unread mo mn fo fn q f un eb ec own = elim own [
   | inr d ↦ inr (d.0, d.1, grind (un.2 d.0, d.2), pool_back fo fn f eb ec d.3) ]
 
 -- One step of task c's space.
-pub accounted_step : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr : ℕ) (mc : hal-Machine) (c : ℕ) (live : List Bool)
-    (tasks tasks' : List kernel-Task) (t t' : kernel-Task) (l : _) → Isolated mo fo kr mc live tasks → Live live c → get_elem? tasks c ≡ Some t →
-    Step mo fo mn fn t.root l → get_elem? tasks' c ≡ Some t' → t'.root ≡ t.root →
+-- It may map the screen: that takes no frame but for tables, which are the space's own.
+pub accounted_move : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr : ℕ) (mc : hal-Machine) (c : ℕ) (live : List Bool)
+    (tasks tasks' : List kernel-Task) (t t' : kernel-Task) → Isolated mo fo kr mc live tasks → Live live c → get_elem? tasks c ≡ Some t →
+    Confined mo fo mn fn t.root → get_elem? tasks' c ≡ Some t' → t'.root ≡ t.root →
     ((i : ℕ) → i ≢ c → get_elem? tasks' i ≡ get_elem? tasks i) → Accounted mo fo kr live tasks → Accounted mn fn kr live tasks'
-accounted_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er others acc = λ f held.
-  let loc = st.0 in
+accounted_move mo mn fo fn kr mc c live tasks tasks' t t' iso lc tc loc tc' er others acc = λ f held.
   let mine : Owned mn fn t.root f → Owned mn fn t'.root f = λ own. subst (λ y. Owned mn fn y f) (sym er) own in
   elim (bool_split (taken fo f)) [
   | inr free ↦ inr (c, t', lc, tc', mine (loc.6.1 f free held))
@@ -53,13 +53,27 @@ accounted_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er 
                   (λ g tab own. iso.3 w.0 c w.1 t ne w.2 lc w.3 tc g (inl tab) own) in
               inr (w.0, w.1, w.2, grind (others w.0 ne, w.3), owned_unread mo mn fo fn w.1.root f un loc.3 loc.4 w.4) ] ] ]
 
--- Writing only data frames of the live task i: its TrapContext page, or user memory as it runs.
+pub accounted_step : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr : ℕ) (mc : hal-Machine) (c : ℕ) (live : List Bool)
+    (tasks tasks' : List kernel-Task) (t t' : kernel-Task) (l : _) → Isolated mo fo kr mc live tasks → Live live c → get_elem? tasks c ≡ Some t →
+    Step mo fo mn fn t.root l → get_elem? tasks' c ≡ Some t' → t'.root ≡ t.root →
+    ((i : ℕ) → i ≢ c → get_elem? tasks' i ≡ get_elem? tasks i) → Accounted mo fo kr live tasks → Accounted mn fn kr live tasks'
+accounted_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er others acc =
+  accounted_move mo mn fo fn kr mc c live tasks tasks' t t' iso lc tc (confined mo mn fo fn t.root st.0) tc' er others acc
+
+-- Writing only data frames of the live task i: its TrapContext page.
 pub accounted_data : (m mn : ℕ → ℕ) (fr : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool) (tasks : List kernel-Task)
     (t : kernel-Task) → Isolated m fr kr mc live tasks → Live live i → get_elem? tasks i ≡ Some t → DataWrites m fr mn t.root →
     Accounted m fr kr live tasks → Accounted mn fr kr live tasks
 accounted_data m mn fr kr mc i live tasks t iso li ti only acc =
   let ld = local_data m mn fr t.root (iso.2 i t li ti).0.0 only in
   accounted_step m mn fr fr kr mc i live tasks tasks t t None iso li ti (ld.0, lent_none mn fr t.root, λ b _. ld.1 b) ti refl (λ _ _. refl) acc
+
+-- User mode, which may also draw.
+pub accounted_draws : (m mn : ℕ → ℕ) (fr : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool) (tasks : List kernel-Task)
+    (t : kernel-Task) → Isolated m fr kr mc live tasks → Live live i → get_elem? tasks i ≡ Some t → Draws m fr mn t.root →
+    Accounted m fr kr live tasks → Accounted mn fr kr live tasks
+accounted_draws m mn fr kr mc i live tasks t iso li ti only acc =
+  accounted_move m mn fr fr kr mc i live tasks tasks t t iso li ti (confined_data m mn fr t.root (iso.2 i t li ti).0.0 only).0 ti refl (λ _ _. refl) acc
 
 pub accounted_page : (m mn : ℕ → ℕ) (fr : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool) (tasks : List kernel-Task)
     (t : kernel-Task) → Isolated m fr kr mc live tasks → Live live i → get_elem? tasks i ≡ Some t →

@@ -7,7 +7,7 @@ ghost { from native.List use get_elem? };
 ghost { from Rattle.kernel.specs.Paging use store };
 ghost { from Rattle.kernel.specs.Console use on };
 ghost { from Rattle.kernel.specs.Virtio use Ask, Busy, Filled, Filling, Held, Offered, Put, Got, Next, Started, Torn, Word, lend, given_back };
-ghost { from Rattle.kernel.specs.Queue use Cell, Chain, Kept, Onward, Postable, Woken, Written, back, lent as posted, looked };
+ghost { from Rattle.kernel.specs.Queue use Cell, Chain, Command, Did, Kept, Onward, Panel, Postable, Says, Woken, Written, back, kind, lent as posted, looked };
 ghost { from Rattle.kernel.specs.Console use queue };
 
 /// The addresses the linker gives and the values the glue reads at boot.
@@ -41,9 +41,12 @@ pub struct Machine {
 pub trait Hal {
     ghost mem: { Self → ℕ → ℕ };
     ghost lent: { Self → Option ℕ };
+    /// How often the memory of `mem` was written to, through the HAL, through the borrow of `lent` or by a program. Only `post` and `done` speak of it: a
+    /// method that does not may have written.
+    ghost writes: { Self → ℕ };
     /// The value of the `time` CSR when the next method is called.
     ghost clock: { Self → ℕ };
-    /// The timer's deadline, what was written to and read from the console, the disk, the PLIC, and the queues of the keyboard and the mouse. Only `set_timer`, the
+    /// The timer's deadline, what was written to and read from the console, the disk, the PLIC, the queues of the keyboard, the mouse and the display, and the display. Only `set_timer`, the
     /// three console methods and the methods from `disk_register` on change it. The contracts say what deadline is set, and not that an interrupt
     /// comes then: nothing relates one `clock` to the next.
     ghost dev: { Self → specs.console.Io };
@@ -230,23 +233,23 @@ pub trait Hal {
 
     /// The physical address of the page that device `q`, 0 the keyboard and 1 the mouse, shares with the kernel (specs/Queue.antt), in the kernel
     /// image like the DMA area. `mem` does not cover it. Its ghost state is `dev`'s `queues q`, and only the methods from here on change that. What they
-    /// promise of the device is in TRUST.md, A26 to A32.
+    /// promise of the device is in TRUST.md, A26 to A32, and of the display A40 to A42 too.
     ghost share: { ℕ → ℕ };
     fn page_base(&self, q: u64) -> u64
-        requires { q < 2 }
+        requires { q < 3 }
         ensures { result ≡ share q × share q % 4096 ≡ 0 × share q + 4096 ≤ 2 ^ 44 };
     /// As `disk_register` and `set_disk_register`, for the virtio-mmio slot of device `q`. Only the steps that start the device may be written, so it uses no
     /// memory but its page.
     fn queue_register(&mut self, q: u64, at: u64) -> u32
-        requires { q < 2 × at % 4 ≡ 0 × at < 256 }
+        requires { q < 3 × at % 4 ≡ 0 × at < 256 }
         ensures {
             mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
             × dev self.new ≡ queue (dev self.old) q (record ((dev self.old).queues q) { steps = ((dev self.old).queues q).steps ++ (Got at result ∷ []) })
         };
     fn set_queue_register(&mut self, q: u64, at: u64, value: u32)
         requires {
-            q < 2 × at % 4 ≡ 0 × at < 256 × ((dev self.old).queues q).live ≡ false × Onward (share q) ((dev self.old).queues q).steps (Put at value)
-            × (at ≡ 112 → value ≡ 7 → Woken (share q) (((dev self.old).queues q).steps ++ (Put at value ∷ [])))
+            q < 3 × at % 4 ≡ 0 × at < 256 × ((dev self.old).queues q).live ≡ false × Onward (kind q) (share q) ((dev self.old).queues q).steps (Put at value)
+            × (at ≡ 112 → value ≡ 7 → Woken (kind q) (share q) (((dev self.old).queues q).steps ++ (Put at value ∷ [])))
         }
         ensures {
             mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
@@ -255,37 +258,42 @@ pub trait Hal {
         };
     /// Reads the word at offset `at` of the page, which the device is not writing.
     fn page_read(&mut self, q: u64, at: u64) -> u64
-        requires { q < 2 × Cell at × (Written ((dev self.old).queues q).out at → ⊥) }
+        requires { q < 3 × Cell at × (Written ((dev self.old).queues q).out at → ⊥) }
         ensures { result ≡ ((dev self.old).queues q).ram at × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };
     /// Writes it. No part of it is on loan, not even for the device to read.
     fn page_write(&mut self, q: u64, at: u64, value: u64)
-        requires { q < 2 × Cell at × (Kept ((dev self.old).queues q).out at → ⊥) }
+        requires { q < 3 × Cell at × (Kept ((dev self.old).queues q).out at → ⊥) }
         ensures {
             mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
             × dev self.new ≡ queue (dev self.old) q (record ((dev self.old).queues q) { ram = store ((dev self.old).queues q).ram at value })
         };
     /// Publishes request number `turn`, whose first descriptor is `head`: the entry of the available ring, a fence, the ring's index, a fence, and the
     /// notification. The memory of the request is on loan from here on. The device has to be live, since it may not be notified before
-    /// DRIVER_OK (virtio 1.2, 3.1.1), and it has read the entry already.
+    /// DRIVER_OK (virtio 1.2, 3.1.1), and it has read the entry already. The display gets one command at a time, and room for the header of its answer.
     fn post(&mut self, q: u64, turn: u64, head: u64)
         requires {
-            q < 2 × turn ≡ ((dev self.old).queues q).queued × turn < ((dev self.old).queues q).popped + 64 × ((dev self.old).queues q).live ≡ true
-            × ((c : Chain) × Postable (share q) ((dev self.old).queues q) head c)
+            q < 3 × turn ≡ ((dev self.old).queues q).queued × turn < ((dev self.old).queues q).popped + 64 × ((dev self.old).queues q).live ≡ true
+            × ((c : Chain) × Postable (share q) ((dev self.old).queues q) head c
+               × (q ≡ 2 → turn ≡ ((dev self.old).queues q).popped × 24 ≤ c.room × ((cmd : Command) × Says ((dev self.old).queues q).ram c cmd)))
         }
         ensures {
-            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × writes self.new ≡ writes self.old
             × ((c : Chain) × Postable (share q) ((dev self.old).queues q) head c
-               × (dev self.new ≡ queue (dev self.old) q (posted ((dev self.old).queues q) head c)))
+               × (dev self.new ≡ queue (dev self.old) q (posted ((dev self.old).queues q) head c (writes self.old))))
         };
     /// Looks once whether the device has done request number `turn`, and returns its first descriptor if so, with a fence before anything else is read. The
-    /// loan ends. The device does the requests in any order; `turn` counts those that are done.
+    /// loan ends. The device does the requests in any order; `turn` counts those that are done. What the display did it says in its answer, and that is known
+    /// of what it copied only if the kernel has not written to memory since the request went out.
     fn done(&mut self, q: u64, turn: u64) -> Option<u32>
-        requires { q < 2 × turn ≡ ((dev self.old).queues q).popped × turn < ((dev self.old).queues q).queued }
-        ensures same { mem self.new ≡ mem self.old × lent self.new ≡ lent self.old }
+        requires { q < 3 × turn ≡ ((dev self.old).queues q).popped × turn < ((dev self.old).queues q).queued }
+        ensures same { mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × writes self.new ≡ writes self.old }
         ensures none { result ≡ None → dev self.new ≡ queue (dev self.old) q (looked ((dev self.old).queues q)) }
         ensures some {
             (h : ℕ) → result ≡ Some h →
-                (c : Chain) × (ram : ℕ → ℕ) × (((dev self.old).queues q).out h ≡ Some c)
-                × (dev self.new ≡ queue (dev self.old) q (back ((dev self.old).queues q) h c ram))
+                (c : Chain) × (ram : ℕ → ℕ) × (panel : Panel) × (((dev self.old).queues q).out h ≡ Some c)
+                × (dev self.new ≡ record (queue (dev self.old) q (back ((dev self.old).queues q) h c ram)) { panel = panel })
+                × (q ≢ 2 → panel ≡ (dev self.old).panel)
+                × (q ≡ 2 → (cmd : Command) → Says ((dev self.old).queues q).ram c cmd →
+                     Did (writes self.old ≡ ((dev self.old).queues q).since) cmd (ram c.to % 2 ^ 32) (mem self.old) (dev self.old).panel panel)
         };
 }

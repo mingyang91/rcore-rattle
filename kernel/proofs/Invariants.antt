@@ -2,11 +2,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.kernel.crate.given use blocks-impl-BlockDevice-for-Device-a-H-read_block-given, blocks-impl-BlockDevice-for-Device-a-H-write_block-given, disk-claimed-given, disk-transfer-given
-from Rattle.kernel.crate.given use queue-attach-given
+from Rattle.kernel.crate.given use queue-attach-given, queue-flush-given, queue-link-given, queue-tell-given
 from Rattle.kernel.specs.Signal use Victim
 from Rattle.kernel.specs.Console use queue as at_queue
 from Rattle.kernel.specs.Input use Tracks, ears
-from Rattle.kernel.specs.Queue use Woken
+from Rattle.kernel.specs.Queue use Attach, Create, Flush, Scan, Transfer, Woken, holds, kind
 from Rattle.kernel.specs.Blocks use Buffer, Comes, Driven, Has, Lands, Lined, Tied, Unlined, job, on_line
 from Rattle.kernel.crate.given use store-prepare-given
 from Rattle.kernel.crate.given use disk-arrives-given, disk-collect-given, disk-forget-given, disk-room-given, disk-take-given
@@ -24,6 +24,8 @@ from Rattle.kernel.crate.given use
     thread-disband-given, thread-file-given, thread-fetch-given, sched-pick-given, sched-lowest-given, process-room-given, process-victim-given, process-disown-given, process-look-given, space-copy_page-given, space-copy_user-given, space-read_name-given, space-read_user-given, space-check_user-given, store-load-given, store-read-given, store-write-given,
     files-spare-given, files-standing-given, files-vacant-given, files-copy-given, files-opens-given, pipe-idle-given, pipe-read-given, pipe-write-given, sync-stir-given, kernel-serve-given, store-vacate-given, store-stat_bytes-given
 from Rattle.kernel.crate.given use kernel-arguments-given, loader-arrange-given, space-copy_between-given, space-read_word-given, space-string_length-given
+from Rattle.kernel.crate.given use frame-impl-Frames-left-given, screen-clear-given, screen-map-given
+from Rattle.kernel.specs.Screen use Showing, order
 from Rattle.kernel.specs.Args use Copying, Counted, NoEnd, Placing, WordFrom
 from Rattle.kernel.specs use hex_digit
 from Rattle.kernel.specs.Console use Io, OnlyRead, say, user_byte, user_span
@@ -32,7 +34,7 @@ from Rattle.kernel.specs.Space use IdMap, Keeps, AllTables, OnlyBytes, Grows, Ze
 from Rattle.fs.specs use octet
 from Rattle.fs.specs.Store use byte as file_byte, size as file_size
 from Rattle.kernel.specs.Store use Filled, Leaves, Mounted, Placed, Stored
-from Rattle.kernel.specs.Paging use Good, translate
+from Rattle.kernel.specs.Paging use Aside, Good, translate
 from Rattle.kernel.specs.Elf use le as specs-le, SegmentAt, Loaded, Highest, InSegment, Pages
 from Rattle.kernel.types use elf-Segment
 from native.List use length
@@ -45,7 +47,7 @@ from Rattle.kernel.specs.Stride use FinishedTo, LowestTo, Of, RousedTo, Sought, 
 from Rattle.kernel.specs.Process use Looked
 from Rattle.kernel.specs.Copy use PageCopy, CopyInv, NoUser
 from Rattle.kernel.specs.Perform use Text
-from Rattle.kernel.specs.Count use free, pages
+from Rattle.kernel.specs.Count use free, free_to, pages
 from Rattle.kernel.specs.Deadlock use Closed, Finds, In, Left, size
 from Rattle.kernel.specs.Waiting use Forgot, Found, Ticked, share, Hopeful
 from Rattle.kernel.specs.Thread use Beside, Unnamed
@@ -280,7 +282,8 @@ space-identity gen = record {
     × IdMap (gen.H-Hal.mem now.h.old) now.root (now.args.start / 4096) now.vpn now.perm
     × Keeps (gen.H-Hal.mem now.args.h.old) (gen.H-Hal.mem now.h.old) now.root
     × (AllTables (gen.H-Hal.mem now.args.h.old) now.args.frames.old now.root → AllTables (gen.H-Hal.mem now.h.old) now.frames.old now.root)
-    × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old);
+    × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old)
+    × Aside now.args.frames.old (gen.H-Hal.mem now.args.h.old) (gen.H-Hal.mem now.h.old);
 }
 
 -- map_segments: the segments so far are one local change of the space, below user memory's end. They are
@@ -813,5 +816,58 @@ queue-attach gen = record {
     let old = gen.H-Hal.dev now.args.h.old in let io = gen.H-Hal.dev now.h.old in let d = io.queues now.args.q in
     (now.b ≤ 64) × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × (io ≡ at_queue old now.args.q d) × (d.live ≡ true) × ((x : ℕ) → d.out x ≡ ears now.b x) × (d.queued ≡ now.b) × (d.popped ≡ 0) × (d.looks ≡ [])
-    × Tracks now.s.old io × Woken (gen.H-Hal.share now.args.q) d.steps;
+    × Tracks now.s.old io × Woken (kind now.args.q) (gen.H-Hal.share now.args.q) d.steps
+    × (now.s.old.linked ≡ now.args.s.old.linked) × (now.s.old.turn ≡ now.args.s.old.turn);
+}
+
+-- left: the frames below i are counted.
+abbrev pub frame-impl-Frames-left {𝓁} : frame-impl-Frames-left-given {𝓁, _}
+frame-impl-Frames-left = record {
+  loop-i = λ now. (now.total ≡ free_to now.self.now now.i) × (now.total ≤ now.i) × (now.i ≤ min now.self.now.count 32768);
+  loop-i-measure = λ now. min now.self.count 32768 - now.i;
+}
+
+-- clear: the first i frames are black.
+abbrev pub screen-clear {𝓁} : (generics : _) → screen-clear-given {𝓁, _} generics
+screen-clear gen = record {
+  loop-i = λ now.
+    (gen.H-Hal.lent now.h.old ≡ None) × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old)
+    × ((a : ℕ) → now.args.first ≤ a / 4096 → a / 4096 < now.args.first + now.i → gen.H-Hal.mem now.h.old a ≡ 0);
+}
+
+-- map: the space shows the first i pages of the screen.
+abbrev pub screen-map {𝓁} : (generics : _) → screen-map-given {𝓁, _} generics
+screen-map gen = record {
+  loop-i = λ now.
+    (now.i ≤ 1000) × (gen.H-Hal.lent now.h.old ≡ None) × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old)
+    × Showing (gen.H-Hal.mem now.args.h.old) now.args.frames.old (gen.H-Hal.mem now.h.old) now.frames.old now.args.root now.i;
+}
+
+-- tell: the first i words stand. Then the request is out, and nothing else happened but that the kernel looked for it.
+abbrev pub queue-tell {𝓁} : (generics : _) → (ghosts : _) → queue-tell-given {𝓁, _} generics ghosts
+queue-tell gen ghosts = record {
+  loop-i = λ now.
+    let old = gen.H-Hal.dev now.args.h.old in let io = gen.H-Hal.dev now.h.old in let d = io.queues 2 in
+    (now.i ≤ length now.args.words.now) × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × (io ≡ at_queue old 2 (record (old.queues 2) { ram = d.ram }))
+    × ((j w : ℕ) → j < now.i → get_elem? now.args.words.now j ≡ Some w → d.ram (2560 + 8 * j) ≡ w);
+  loop-h = λ now.
+    let old = gen.H-Hal.dev now.args.h.old in let io = gen.H-Hal.dev now.h.old in let d = io.queues 2 in
+    (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × (io ≡ at_queue old 2 d) × (d.live ≡ true) × (d.steps ≡ (old.queues 2).steps) × (d.popped ≡ now.args.s.old.turn) × (d.queued ≡ now.args.s.old.turn + 1)
+    × ((x : ℕ) → d.out x ≡ holds (λ _. None) 0 (Some (order (length now.args.words.now))) x) × (gen.H-Hal.writes now.h.old ≡ d.since)
+    × ((j w : ℕ) → get_elem? now.args.words.now j ≡ Some w → d.ram (2560 + 8 * j) ≡ w);
+}
+
+abbrev pub queue-link {𝓁} : (generics : _) → queue-link-given {𝓁} generics
+queue-link _ = record {
+  tell-ghosts = λ plain. record { cmd = Create};
+  tell-then-tell-eq4352-ghosts = λ plain. record { cmd = Attach plain.at};
+  tell-then-tell-eq4352-2-ghosts = λ plain. record { cmd = Scan};
+}
+
+abbrev pub queue-flush {𝓁} : (generics : _) → queue-flush-given {𝓁} generics
+queue-flush _ = record {
+  tell-ghosts = record { cmd = Transfer };
+  tell-then-tell-eq4352-ghosts = record { cmd = Flush };
 }

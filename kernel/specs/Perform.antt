@@ -1,15 +1,15 @@
--- What fork, exec and spawn do. The trap only leaves the request (`Asked`, Syscall.antt); `reap` carries it
+-- What fork, exec, spawn and framebuffer do. The trap only leaves the request (`Asked`, Syscall.antt); `reap` carries it
 -- out and `Performed` says what came of it, from the memory mo and the kernel object ko, as the trap left
 -- them, to mn and kn, with the answer r that `reap` then writes to the current process's a0. A call
 -- either does all of what it is for, or is `Refused` and changes nothing, for a reason that `ForkFails`,
--- `ExecFails` and `SpawnFails` find in mo and ko. The trap leaves there what the call was made on
+-- `ExecFails`, `SpawnFails` and `PictureFails` find in mo and ko. The trap leaves there what the call was made on
 -- (`Quiet`, Syscall.antt).
 --
 -- The arguments are the registers in the current process's TrapContext page, which the trap leaves as the
 -- process had them, with sepc past the ecall. So a child of fork, whose page is a copy but for a0,
 -- resumes where its parent does.
 
-from RattleGenerated.Prelude use [], List, None, Option, Some, length, ℕ, ◌∷◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use [], List, None, Option, Some, false, length, true, ℕ, ◌∷◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Prim.Native.Nat use suc
 from native.List use get_elem?, set, take, get_elem?-eq-none
 from Rattle.fs.specs use octet
@@ -18,10 +18,10 @@ from std.Logic use inl, inr
 from std.Path use refl, subst
 from Rattle.fs.types use volume-Volume
 from Rattle.fs.specs.Store use Absent, Finds, content, size
-from Rattle.kernel.types use kernel-Kernel, kernel-Task, syscall-Request, Fork, Exec, Spawn
+from Rattle.kernel.types use kernel-Kernel, kernel-Task, syscall-Request, Fork, Exec, Spawn, Screen
 from Rattle.kernel.specs.Console use Io, Refusal
 from Rattle.kernel.specs.Paging use entry, byte, store
-from Rattle.kernel.specs.Space use UserAt
+from Rattle.kernel.specs.Space use Grows, Outside, Seen, Unseen, UserAt
 from Rattle.kernel.specs.Isolation use Live, Untouched, Starts, StartsWith
 from Rattle.kernel.specs.Copy use Twin
 from Rattle.kernel.specs.Elf use Image, ImageTo, LoadFails, le
@@ -161,6 +161,19 @@ Execs l old mo ko mn kn t r = Alone ko.crew ko.sched.home ko.sched.current × (t
   × (r ≡ length ss) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ set ko.tasks ko.sched.current t') × (kn.crew ≡ ko.crew)
   × Named l old.disk.sectors mo t d × Args mo t.root (saved_reg mo t.trap_frame 11) ss × RunsWith mn t' d ss (mo (t.trap_frame * 4096 + 256))
 
+-- framebuffer: the answer is the address of the screen, 0xffffffffff800000, and the caller sees all 1000 frames of it there, to read and write. No other page
+-- of its space changed, nor what is on any. If the screen was there already, nothing changes. The frames that the tables take are at most two.
+abbrev pub Pictures : Io → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
+Pictures old mo ko mn kn t r =
+  (r ≡ 18446744073701163008) × (old.panel.linked ≡ true) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ ko.tasks) × (kn.crew ≡ ko.crew)
+  × Seen mn kn.frames t.root × Outside mo mn t.root 4503599627368448 4503599627369448 × Grows mo ko.frames mn t.root
+  × (free ko.frames ≤ free kn.frames + 2) × (Seen mo ko.frames t.root → (mn ≡ mo) × (kn.frames ≡ ko.frames))
+
+-- It fails if the kernel has no display that shows the screen, or for want of frames for the tables, of which two are always enough. Then not even the
+-- allocator changes.
+abbrev pub PictureFails : Io → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
+PictureFails old mo ko mn kn t = (mn ≡ mo) × (kn.frames ≡ ko.frames) × ((old.panel.linked ≡ false) ⊎ (Unseen mo t.root × (free ko.frames < 2)))
+
 -- The calling process has more threads than its main one, some of them perhaps exited and not waited for. A copy of its space, or a new one,
 -- would be made for one thread only.
 abbrev pub Crowded : kernel-Kernel → Type 0
@@ -191,7 +204,8 @@ Performed l old new q mo ko mn kn r =
   × ((t : kernel-Task) → get_elem? ko.tasks ko.sched.current ≡ Some t →
        (q ≡ Fork → Forks mo ko mn kn t r ⊎ (Refused mo ko mn kn t r × ForkFails mo ko t))
        × (q ≡ Exec → Execs l old mo ko mn kn t r ⊎ (Refused mo ko mn kn t r × ExecFails l old new mo ko t))
-       × (q ≡ Spawn → Spawns l old mo ko mn kn t r ⊎ (Refused mo ko mn kn t r × SpawnFails l old new mo ko t)))
+       × (q ≡ Spawn → Spawns l old mo ko mn kn t r ⊎ (Refused mo ko mn kn t r × SpawnFails l old new mo ko t))
+       × (q ≡ Screen → Pictures old mo ko mn kn t r ⊎ (Refused mo ko mn kn t r × PictureFails old mo ko mn kn t)))
 
 -- What reap makes of a request: it is performed once, and then the answer goes into a0 of the current task.
 abbrev pub Answered : volume-Volume → Io → Io → syscall-Request → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → Type 0

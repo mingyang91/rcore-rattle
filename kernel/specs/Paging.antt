@@ -239,9 +239,17 @@ LentOff mem root l = (f : ℕ) → l ≡ Some f → IsTable mem root f → ⊥
 abbrev pub LentTab : (ℕ → ℕ) → frame-Frames → ℕ → Option ℕ → Type 0
 LentTab mem fr root l = (f : ℕ) → l ≡ Some f → (taken fr f ≡ true) × (IsTable mem root f → ⊥)
 
--- Only frames that are tables of the old tree, or that the allocator had not handed out, changed.
+-- Frame f was handed out, or the allocator has nothing to do with it, like the frames of the screen.
+abbrev pub Held : frame-Frames → ℕ → Type 0
+Held fr f = fr.base ≤ f → f < fr.base + min fr.count 32768 → taken fr f ≡ true
+
+-- Of the memory outside the allocator's frames, nothing changed. The screen is there.
+abbrev pub Aside : frame-Frames → (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+Aside fr mo mn = (a : ℕ) → (fr.base ≤ a / 4096 → a / 4096 < fr.base + min fr.count 32768 → ⊥) → mn a ≡ mo a
+
+-- Only frames that are tables of the old tree, or that the allocator had and had not handed out, changed.
 abbrev pub Writes : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → Type 0
-Writes mo fo mn root = (a : ℕ) → (IsTable mo root (a / 4096) → ⊥) → taken fo (a / 4096) ≡ true → mn a ≡ mo a
+Writes mo fo mn root = (a : ℕ) → (IsTable mo root (a / 4096) → ⊥) → Held fo (a / 4096) → mn a ≡ mo a
 
 -- Every table of the tree is a frame that the allocator handed out.
 abbrev pub Covered : (ℕ → ℕ) → frame-Frames → ℕ → Type 0
@@ -275,6 +283,12 @@ Pruned mo fo mn fn root = Good mn fn root × Tracked mo fo mn fn root × Same mo
 -- Arguments that map refuses: a PPN past Sv39's 44 bits, or permissions that are no leaf's.
 abbrev pub BadLeaf : ℕ → ℕ → Type 0
 BadLeaf p r = (2 ^ 44 ≤ p) ⊎ ((16 ≤ r) ⊎ (r % 8 ≡ 0))
+
+-- How many tables the walk to page `vpn` lacks.
+abbrev pub lacks : (ℕ → ℕ) → ℕ → ℕ → ℕ
+lacks mem root vpn = elim (t1 mem root (index 2 vpn)) [
+  | None ↦ 2
+  | Some p ↦ elim (down mem p (index 1 vpn)) [ | None ↦ 1 | Some _ ↦ 0 ] ]
 
 -- What map does to a good tree: on success the page `vpn` was not mapped and now translates to `p`
 -- with permissions `r`; on failure no translation and no frame of the allocator changes, and the page was mapped, at
@@ -1291,37 +1305,46 @@ clear_away m g a apart =
   let out : (a < g * 4096) ⊎ (g * 4096 + 4096 ≤ a) = omega (apart) in
   elim out [ | inl early ↦ grind (early) | inr late ↦ grind (late) ]
 
--- A frame that is no table of the tree is not the table x; a taken frame is not the free frame g.
+-- A frame that is no table of the tree is not the table x; a held frame is not the free frame g.
 pub not_table : (m : ℕ → ℕ) (root x a : ℕ) → IsTable m root x → (IsTable m root (a / 4096) → ⊥) → a / 4096 ≢ x
 not_table m root x a tab away = λ e. away (subst (λ y. IsTable m root y) (sym e) tab)
 
-pub not_free : (fr : frame-Frames) (g a : ℕ) → taken fr g ≡ false → taken fr (a / 4096) ≡ true → a / 4096 ≢ g
-not_free fr g a free tk = λ e. grind (e, free, tk)
+pub not_free : (fr : frame-Frames) (g a : ℕ) → taken fr g ≡ false → (fr.base ≤ g) × (g < fr.base + min fr.count 32768) → Held fr (a / 4096) → a / 4096 ≢ g
+not_free fr g a free pool held = λ e.
+  let tk : taken fr g ≡ true = (subst (λ y. Held fr y) e held) pool.0 pool.1 in
+  absurd (grind (free, tk))
+
+-- A frame that the allocator gives is one of its own.
+pub took_pool : (f0 f1 : frame-Frames) (m0 m1 : ℕ → ℕ) (g : ℕ) → Took f0 f1 m0 m1 g → f1.base ≡ f0.base → f1.count ≡ f0.count →
+    (f0.base ≤ g) × (g < f0.base + min f0.count 32768)
+took_pool f0 f1 m0 m1 g tk eb ec = (grind (tk.2, eb), grind (tk.2, eb, ec))
 
 pub writes_leaf : (mo mn : ℕ → ℕ) (fo : frame-Frames) (root g k v : ℕ) → k < 512 → IsTable mo root g →
     mn ≡ store mo (slot g k) v → Writes mo fo mn root
 writes_leaf mo mn fo root g k v hk tab eq = λ a away tk.
   grind (eq, store_away mo g k v a hk (not_table mo root g a tab away))
 
-pub writes_clear : (mo mn : ℕ → ℕ) (fo : frame-Frames) (root g : ℕ) → taken fo g ≡ false → mn ≡ clear mo g →
+pub writes_clear : (mo mn : ℕ → ℕ) (fo : frame-Frames) (root g : ℕ) → taken fo g ≡ false →
+    (fo.base ≤ g) × (g < fo.base + min fo.count 32768) → mn ≡ clear mo g →
     Writes mo fo mn root
-writes_clear mo mn fo root g free eq = λ a away tk. grind (eq, clear_away mo g a (not_free fo g a free tk))
+writes_clear mo mn fo root g free pool eq = λ a away tk. grind (eq, clear_away mo g a (not_free fo g a free pool tk))
 
 pub writes_mid : (mo m1 m2 mn : ℕ → ℕ) (fo : frame-Frames) (root q g j k w1 w2 : ℕ) → j < 512 → k < 512 →
-    IsTable mo root q → taken fo g ≡ false → m1 ≡ clear mo g → m2 ≡ store m1 (slot q j) w1 →
+    IsTable mo root q → taken fo g ≡ false → (fo.base ≤ g) × (g < fo.base + min fo.count 32768) → m1 ≡ clear mo g → m2 ≡ store m1 (slot q j) w1 →
     mn ≡ store m2 (slot g k) w2 → Writes mo fo mn root
-writes_mid mo m1 m2 mn fo root q g j k w1 w2 hj hk tab free e1 e2 e3 = λ a away tk.
-  let ng : a / 4096 ≢ g = not_free fo g a free tk in
+writes_mid mo m1 m2 mn fo root q g j k w1 w2 hj hk tab free pool e1 e2 e3 = λ a away tk.
+  let ng : a / 4096 ≢ g = not_free fo g a free pool tk in
   grind ( e3, e2, e1, store_away m2 g k w2 a hk ng, store_away m1 q j w1 a hj (not_table mo root q a tab away)
         , clear_away mo g a ng )
 
 pub writes_top : (mo m1 m2 m3 m4 mn : ℕ → ℕ) (fo : frame-Frames) (root q g i j k w1 w2 w3 : ℕ) → i < 512 →
-    j < 512 → k < 512 → taken fo q ≡ false → taken fo g ≡ false → m1 ≡ clear mo q → m2 ≡ clear m1 g →
+    j < 512 → k < 512 → taken fo q ≡ false → taken fo g ≡ false →
+    (fo.base ≤ q) × (q < fo.base + min fo.count 32768) → (fo.base ≤ g) × (g < fo.base + min fo.count 32768) → m1 ≡ clear mo q → m2 ≡ clear m1 g →
     m3 ≡ store m2 (slot root i) w1 → m4 ≡ store m3 (slot q j) w2 → mn ≡ store m4 (slot g k) w3 →
     Writes mo fo mn root
-writes_top mo m1 m2 m3 m4 mn fo root q g i j k w1 w2 w3 hi hj hk fq fg e1 e2 e3 e4 e5 = λ a away tk.
-  let nq : a / 4096 ≢ q = not_free fo q a fq tk in
-  let ng : a / 4096 ≢ g = not_free fo g a fg tk in
+writes_top mo m1 m2 m3 m4 mn fo root q g i j k w1 w2 w3 hi hj hk fq fg pq pg e1 e2 e3 e4 e5 = λ a away tk.
+  let nq : a / 4096 ≢ q = not_free fo q a fq pq tk in
+  let ng : a / 4096 ≢ g = not_free fo g a fg pg tk in
   let nr : a / 4096 ≢ root = not_table mo root root a (inl refl) away in
   grind ( e5, e4, e3, e2, e1, store_away m4 g k w3 a hk ng, store_away m3 q j w2 a hj nq
         , store_away m2 root i w1 a hi nr, clear_away m1 g a ng, clear_away mo q a nq )

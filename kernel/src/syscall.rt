@@ -31,6 +31,7 @@ ghost { from Rattle.kernel.types use pipe-Flow as Moves, pipe-Ring as Bytes, syn
 ghost { from Rattle.fs.specs use octet };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Barred, Goes, Later, Past, Quiet, Sbrk, Waits };
 ghost { from Rattle.kernel.specs.Input use Hears, Listening };
+ghost { from Rattle.kernel.specs.Screen use Flushes, Painted, screen_at };
 ghost { from Rattle.kernel.specs.Console use OnlyRead, Prints, Shows, on };
 ghost { from Rattle.kernel.specs.Devices use Attends, Pressed, Reading, Takes, Unheard };
 ghost { from Rattle.kernel.types use files-Open as Entry };
@@ -78,6 +79,8 @@ pub const SYSCALL_SEMAPHORE_DOWN: u64 = 470;
 pub const SYSCALL_CONDVAR_CREATE: u64 = 471;
 pub const SYSCALL_CONDVAR_SIGNAL: u64 = 472;
 pub const SYSCALL_CONDVAR_WAIT: u64 = 473;
+pub const SYSCALL_FRAMEBUFFER: u64 = 2000;
+pub const SYSCALL_FRAMEBUFFER_FLUSH: u64 = 2001;
 pub const SYSCALL_EVENT_GET: u64 = 3000;
 pub const SYSCALL_KEY_PRESSED: u64 = 3001;
 
@@ -95,6 +98,7 @@ pub enum Request {
     Fork,
     Exec,
     Spawn,
+    Screen,
 }
 
 fn status(ok: bool) -> u64
@@ -106,7 +110,7 @@ fn status(ok: bool) -> u64
 /// Carries out the system call in `ctx`: resumes after the `ecall`, and puts the result in a0 for the
 /// calls that return to the caller. `exit` ends the process if its main thread calls it, and else the caller alone; `yield` returns 0. A `read` or `write` that has to
 /// wait for the console, a pipe or a block of a file leaves the registers and sepc as they are and blocks the thread, which makes the same call again when it is woken.
-/// The calls that make a space or replace the task's own only leave a request and the registers as they
+/// The calls that make a space, replace the task's own or map the screen only leave a request and the registers as they
 /// are: `reap` reads the arguments there and answers once the trap has returned. A call that has to wait blocks the
 /// thread, with its answer, 0, in a0 already.
 /// `me` is the entry of the calling process, and the thread that calls is the one that the scheduler runs.
@@ -132,11 +136,13 @@ pub fn dispatch<H: Hal>(
         × Plumbed store.old.pipes store.old.table
         × Attends store.old.keys (H-Hal.dev h.old)
         × Listening store.old.queues (H-Hal.dev h.old)
+        × Painted store.old.queues (screen_at frames.old.base) (H-Hal.dev h.old)
     }
     ensures served { Attends store.new.keys (H-Hal.dev h.new) }
     ensures store { Stored store.new family.new.life (H-Hal.dev h.new) × store.new.volume ≡ store.old.volume }
     ensures plumbed { Plumbed store.new.pipes store.new.table }
     ensures listening { Listening store.new.queues (H-Hal.dev h.new) }
+    ensures painted { Painted store.new.queues (screen_at frames.old.base) (H-Hal.dev h.new) }
     ensures files {
         ((get_elem? ctx.old.x 17 ≡ Some 93) ⊎ (get_elem? ctx.old.x 17 ≡ Some 129) → store.new ≡ store.old × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk)
         × ((id a0 a1 a2 a3 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1
@@ -241,8 +247,16 @@ pub fn dispatch<H: Hal>(
         get_elem? ctx.old.x 17 ≡ Some 3000 →
             (r : ℕ) × (result ≡ types.Resume) × (ctx.new.x ≡ set ctx.old.x 10 r) × Hears (H-Hal.dev h.old) (H-Hal.dev h.new) r
     }
+    ensures flushes {
+        get_elem? ctx.old.x 17 ≡ Some 2001 →
+            (r : ℕ) × (result ≡ types.Resume) × (ctx.new.x ≡ set ctx.old.x 10 r)
+            × Flushes (screen_at frames.old.base) (H-Hal.mem h.old) (H-Hal.dev h.old) (H-Hal.dev h.new) r
+    }
     ensures deaf {
-        get_elem? ctx.old.x 17 ≢ Some 3000 → store.new.queues ≡ store.old.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues
+        get_elem? ctx.old.x 17 ≢ Some 3000 →
+            store.new.queues ≡ record store.old.queues { turn = store.new.queues.turn } × ((q : ℕ) → q < 2 → (H-Hal.dev h.new).queues q ≡ (H-Hal.dev h.old).queues q)
+            × (get_elem? ctx.old.x 17 ≢ Some 2001 →
+                 store.new.queues ≡ store.old.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues × (H-Hal.dev h.new).panel ≡ (H-Hal.dev h.old).panel)
     }
 {
     let id = ctx.x[17];
@@ -327,8 +341,13 @@ pub fn dispatch<H: Hal>(
             *request = Request::Spawn;
             return Outcome::Resume;
         }
+        SYSCALL_FRAMEBUFFER => {
+            *request = Request::Screen;
+            return Outcome::Resume;
+        }
         SYSCALL_PIPE => pipe(h, store, me, task, a0),
         SYSCALL_EVENT_GET => queue::hear(&mut store.queues, h),
+        SYSCALL_FRAMEBUFFER_FLUSH => queue::flush(&mut store.queues, h),
         SYSCALL_KEY_PRESSED => (store.keys.count > 0) as u64,
         _ => FAIL,
     };
@@ -602,7 +621,7 @@ fn write<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, fd: u64, 
     ensures none {
         (Writes store.old.table me fd types.Stdout → ⊥) → (ToFile store.old.table me fd → ⊥) → H-Hal.dev h.new ≡ H-Hal.dev h.old × result ≡ 18446744073709551615
     }
-    ensures queues { store.new.queues ≡ store.old.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues }
+    ensures queues { store.new.queues ≡ store.old.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues × (H-Hal.dev h.new).panel ≡ (H-Hal.dev h.old).panel }
 {
     match files::writable(&store.table, me, fd as usize) {
         Some((_, Object::Stdout)) => if space::print_user(h, task.root, va, len) { len } else { FAIL },
@@ -649,7 +668,7 @@ fn read<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, fd: u64, v
                ⊎ ((result.0 ≡ types.Parks) × ((b : ℕ) × result.1 ≡ types.Sector b
                   × Fetching store.old store.new (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root (H-Hal.dev h.old) (H-Hal.dev h.new) k e.offset va len b)))
     }
-    ensures queues { store.new.queues ≡ store.old.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues }
+    ensures queues { store.new.queues ≡ store.old.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues × (H-Hal.dev h.new).panel ≡ (H-Hal.dev h.old).panel }
 {
     match files::readable(&store.table, me, fd as usize) {
         Some((_, Object::Stdin)) => (listen(h, &mut store.keys, task, va, len), Wait::Key),

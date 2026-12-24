@@ -107,16 +107,16 @@ fn ends(child: isize, code: i32) {
     check!(child > 0 && waitpid(child as usize, &mut ended) == child && ended == code);
 }
 
-/// One process reads a block at a time while another one computes. Both print the times that `scripts/reads.py` compares: the start and the end of each read,
-/// and of each time that the computing process stood still for 20 ms or more.
-fn computes() {
+/// A process that reads the file a block at a time, and then prints when each read began and when it ended. `scripts/reads.py` compares the times with what
+/// the others did meanwhile.
+fn reading(file: usize) -> isize {
     let child = fork();
     if child == 0 {
-        let fd = opened(NAMES[0], OpenFlags::RDONLY);
+        let fd = opened(NAMES[file], OpenFlags::RDONLY);
         let mut times = [(0, 0); 12];
         for (block, times) in times.iter_mut().enumerate() {
             let start = get_time();
-            check!(next(fd) == (WHOLE, number(0, 0, block)));
+            check!(next(fd) == (WHOLE, number(file, 0, block)));
             *times = (start, get_time());
         }
         for (start, end) in times.iter() {
@@ -124,6 +124,12 @@ fn computes() {
         }
         exit(0);
     }
+    child
+}
+
+/// One process reads while another one computes, which prints each time that it stood still for 20 ms or more.
+fn computes() {
+    let child = reading(0);
     let mut stood = [(0, 0); 400];
     let mut n = 0;
     let mut last = get_time();
@@ -140,6 +146,44 @@ fn computes() {
     check!(code == 0);
     for (start, end) in stood[..n].iter() {
         println!("still {} {}", start, end);
+    }
+}
+
+const SCREEN: *mut u32 = 0xffff_ffff_ff80_0000 as *mut u32;
+const PIXELS: usize = 1280 * 800;
+
+/// framebuffer (2000) or framebuffer_flush (2001).
+fn screen(id: usize) -> isize {
+    let answer: isize;
+    // SAFETY: neither call changes memory that Rust knows of.
+    unsafe { core::arch::asm!("ecall", out("a0") answer, in("a7") id) };
+    answer
+}
+
+/// When the display showed each of the first pictures.
+static FLUSHED: [AtomicU64; 8000] = [const { AtomicU64::new(0) }; 8000];
+
+/// One process reads while another one draws one picture after the other, and has the display show each.
+fn draws() {
+    check!(screen(2000) == SCREEN as isize);
+    let child = reading(1);
+    let mut n = 0;
+    let mut code = 0x5a5a;
+    while ended(child, &mut code) == -2 {
+        for i in 0..PIXELS {
+            // SAFETY: the pixel is on the screen, which this process sees.
+            unsafe { SCREEN.add(i).write_volatile(((i * 0x9e_3779 + (n + 1) * 0x12_3457) % 0x100_0000) as u32) };
+        }
+        check!(screen(2001) == 0);
+        if n < FLUSHED.len() {
+            FLUSHED[n].store(get_time() as u64, SeqCst);
+        }
+        n += 1;
+    }
+    check!(code == 0);
+    println!("drew {}", n);
+    for time in FLUSHED.iter().take(n) {
+        println!("flushed {}", time.load(SeqCst));
     }
 }
 
@@ -411,6 +455,7 @@ pub fn main() -> i32 {
                 }
             }
             b"computes" => computes(),
+            b"draws" => draws(),
             b"crowd" => crowd(),
             b"cut" => cut(),
             b"shut" => shut(),

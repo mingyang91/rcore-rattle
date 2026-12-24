@@ -1,4 +1,4 @@
-"""A machine that runs in QEMU, with its serial line and a QMP monitor. scripts/input.py and scripts/reads.py use it."""
+"""A machine that runs in QEMU, with its serial line and a QMP monitor. scripts/input.py, scripts/reads.py and scripts/screen.py use it."""
 
 import json
 import pathlib
