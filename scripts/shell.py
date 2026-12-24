@@ -4,7 +4,7 @@
 Usage: python3 -I scripts/shell.py SESSION LOG QEMU [ARGUMENT]...
 
 QEMU with its arguments boots a kernel that runs a shell, on a disk that has filea as scripts/run-qemu.sh makes it. For the session `files` that is the shell of
-ch6, which ch6b_initproc starts. For `pipes` it is that of ch8, which is the initial process and shows its prompt only at the end of the next line. The shell
+ch7, which ch7b_initproc starts. For `pipes` it is that of ch8, which is the initial process and shows its prompt only at the end of the next line. The shell
 never exits, so the script stops QEMU once it has seen everything. The serial output goes to LOG.
 """
 
@@ -33,12 +33,20 @@ FILES = [
     (b"descriptors\n", [b"descriptor 3 still prints", b"the child has descriptor 3", b"the parent kept it", HELLO,
                         b"the descriptors are as they should be", b"exited with code 0"]),
     (b"ch6b_cat\n", [NUMBERS, b"exited with code 0"]),
+    # Programs with arguments. Two spaces in a row make an empty one.
+    (b"ch7b_cat filea\n", [NUMBERS, b"exited with code 0"]),
+    (b"cmdline_args one  three\n", [b"argc = 4", b"argv[0] = cmdline_args\r\n", b"argv[1] = one\r\n", b"argv[2] = \r\n", b"argv[3] = three\r\n",
+                                    b"exited with code 0"]),
+    (b"cmdline_args\n", [b"argc = 1", b"argv[0] = cmdline_args\r\n", b"exited with code 0"]),
     # tests/files.rs: what openat, read, dup, fork and close do to files of the disk.
     (b"files\n", [b"the files are as they should be", b"exited with code 0"]),
     # The reference tests of openat and write; the second writes over filea.
     (b"ch6_file0\n", [b"Test file0 OK", b"exited with code 0"]),
     (b"ch6b_filetest_simple\n", [b"file_test passed", b"exited with code 0"]),
-    (b"ch6b_cat\n", [b"Hello, world!", b"exited with code 0"]),
+    (b"ch7b_cat filea\n", [b"Hello, world!", b"exited with code 0"]),
+    # The shell puts the output of a program into a file.
+    (b"cmdline_args to a file > said\n", [b"exited with code 0"]),
+    (b"ch7b_cat said\n", [b"argc = 4", b"argv[3] = file\r\n", b"exited with code 0"]),
     # Typed at once, so most of it comes while the programs run. None of it may be lost.
     (b"ch3_sleep\n" + b"ch2b_hello_world\n" * 12, [b"exited with code 0"] + [HELLO, b"exited with code 0"] * 12),
 ]
@@ -53,6 +61,10 @@ COMMANDS = [
     (b"capitals < loud", [LOUD]),
     (b"capitals < filea | capitals | capitals > again", []),
     (b"capitals < again", [NUMBERS]),
+    # Arguments for the programs of a pipeline.
+    (b"ch7b_cat filea | capitals", [NUMBERS]),
+    (b"cmdline_args one two | capitals | capitals > said", []),
+    (b"ch7b_cat said | capitals", [b"ARGC = 3", b"ARGV[0] = CMDLINE_ARGS", b"ARGV[1] = ONE", b"ARGV[2] = TWO"]),
     # The first program is not there, so the next one reads what the shell's child says, and then the end.
     (b"no_such_program | capitals", [b"ERROR WHEN EXECUTING!"]),
     # The pipes of all of these are free again.

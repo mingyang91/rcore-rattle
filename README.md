@@ -6,7 +6,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, pipes, `dup`, `close`, `openat`, `read`, `write`, `linkat`, `unlinkat` and `fstat`, with programs loaded from the disk, as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, pipes, `exec` with arguments, `dup`, `close`, `openat`, `read`, `write`, `linkat`, `unlinkat` and `fstat`, with programs loaded from the disk, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `fs/`: the file system, a crate of its own: the block cache, the check of a whole easy-fs image when it is mounted, and
   finding, reading, making, writing, emptying, linking and deleting files.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
@@ -28,6 +28,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/disk-report.md`: the virtio block driver and the `fs` crate.
 - `docs/io-report.md`: what `write` prints and `read` takes, and the shell.
 - `docs/descriptors-report.md`: the descriptor table, dup and close.
+- `docs/args-report.md`: `exec` with arguments.
 - `docs/pipes-report.md`: pipes, and who waits for one and who is woken.
 - `docs/rwfs-report.md`: making, writing and emptying files.
 - `docs/rofs-report.md`: the read-only file system, and programs loaded from it.
