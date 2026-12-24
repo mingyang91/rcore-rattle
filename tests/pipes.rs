@@ -248,7 +248,8 @@ fn whole_pieces() {
 
 fn waiting() {
     let (from, to) = ends();
-    // A reader waits for a byte.
+    // A reader waits for a byte. One is enough.
+    waits(reads, from, 10, || assert_eq!(write(to, b"a"), 1), 1);
     waits(reads, from, 10, || assert_eq!(write(to, b"abc"), 3), 3);
     // A pipe holds 4096 bytes. A writer waits until there is room for all that it writes.
     assert_eq!(write(to, &FULL), 4096);
