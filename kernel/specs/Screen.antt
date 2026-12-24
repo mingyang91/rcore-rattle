@@ -1,15 +1,64 @@
--- framebuffer: how a process gets the screen, all of it or nothing (`Seen` and `Unseen`, Space.antt).
+-- framebuffer: how a process gets the screen, all of it or nothing (`Seen` and `Unseen`, Space.antt). And framebuffer_flush: how the display gets
+-- what is on it. The screen is the 1000 frames before the first of the allocator's.
 
-from RattleGenerated.Prelude use None, Option, Some, false, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌%◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use [], None, Option, Some, eqb, false, length, true, ⊤, ℕ, ◌∷◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌%◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from std.List use append_assoc, ◌++◌
 from std.Logic use inl, inr
-from std.Path use refl, subst, ◌∙◌
-from Rattle.kernel.types use frame-Frames
+from std.Path use ap, refl, subst, ◌∙◌
+from Rattle.kernel.types use frame-Frames, queue-Queues
+from Rattle.kernel.specs.Console use Io
+from Rattle.kernel.specs.Queue use Attach, Chain, Command, Create, Did, Flush, Linked, Missing, Obeys, Panel, Scan, Transfer, Woken, kind, okay, phrase, taught
+from Rattle.kernel.specs.Syscall use Failed
 from Rattle.kernel.specs.Count use free
 from Rattle.kernel.specs.Paging use BadLeaf, IsTable, Mapped, down, index, lacks, option_split, t1, translate
 from Rattle.kernel.specs.Space use
     Framed, Grows, InPool, InRange, Local, Outside, Seen, Shown, Space, Unseen, Upper, keeps_map, local_map_foreign, local_trans, outside_step, pool_back, pool_move,
     range_split, translate_same
+
+-- What does something only to the display.
+abbrev pub OnDisplay : Io → Io → Type 0
+OnDisplay old new = (new ≡ record old { queues = new.queues; panel = new.panel }) × ((q : ℕ) → q ≢ 2 → new.queues q ≡ old.queues q)
+
+-- What the kernel keeps between two calls: its own record of the display is right, no command is on its way, and if the display is linked, it takes its
+-- copies from physical address `at` on.
+abbrev pub Painted : queue-Queues → ℕ → Io → Type 0
+Painted s at io =
+  (s.linked ≡ io.panel.linked) × (s.turn ≡ (io.queues 2).queued) × ((io.queues 2).popped ≡ (io.queues 2).queued) × ((h : ℕ) → (io.queues 2).out h ≡ None)
+  × (io.panel.linked ≡ true → ((io.queues 2).live ≡ true) × (io.panel.backing ≡ Some at))
+
+-- Before the kernel starts it.
+abbrev pub Dark : queue-Queues → Io → Type 0
+Dark s io = (io.panel.linked ≡ false) × (io.panel.told ≡ []) × (s.linked ≡ false) × (s.turn ≡ 0)
+
+-- The physical address of the screen, if the allocator's first frame is `base`.
+abbrev pub screen_at : ℕ → ℕ
+screen_at base = (base - 1000) * 4096
+
+-- What the kernel found when it started. There is no display that it can use, for this reason. Or it started it and told it what to show, up to the
+-- first command that the display did not do. The display is linked if it did all three, and otherwise the kernel goes without it.
+abbrev pub Began : ℕ → ℕ → Io → Type 0
+Began page at io =
+  (((io.queues 2).live ≡ false) × Missing (kind 2) page (io.queues 2).steps × (io.panel.linked ≡ false) × (io.panel.told ≡ []))
+  ⊎ (((io.queues 2).live ≡ true) × Woken (kind 2) page (io.queues 2).steps × ((r : ℕ)
+     × (((r ≢ okay) × (io.panel.linked ≡ false) × ((io.panel.told ≡ (Create, r) ∷ []) ⊎ (io.panel.told ≡ (Create, okay) ∷ (Attach at, r) ∷ [])))
+        ⊎ ((io.panel.linked ≡ eqb r okay) × (io.panel.told ≡ (Create, okay) ∷ (Attach at, okay) ∷ (Scan, r) ∷ [])))))
+
+-- framebuffer_flush, whose answer is r. It is 0 if the display took a copy of the screen, which is memory m from `at` on, and shows it now. It is -1 if
+-- there is no display, which then gets no command, or if it said of one of the two commands that it did not do it. These are all the commands that it
+-- gets. The kernel waits for the answer, so if none comes, the call does not return, and no other process runs.
+abbrev pub Flushes : ℕ → (ℕ → ℕ) → Io → Io → ℕ → Type 0
+Flushes at m old new r =
+  OnDisplay old new × (new.panel.linked ≡ old.panel.linked) × (new.panel.backing ≡ old.panel.backing)
+  × (((old.panel.linked ≡ false) × (new ≡ old) × Failed r)
+     ⊎ ((old.panel.linked ≡ true)
+        × (((r ≡ 0) × (new.panel.told ≡ old.panel.told ++ ((Transfer, okay) ∷ (Flush, okay) ∷ [])) × ((j : ℕ) → j < 512000 → new.panel.shown j ≡ m (at + 8 * j)))
+           ⊎ (Failed r × ((a : ℕ) × (a ≢ okay)
+              × ((new.panel.told ≡ old.panel.told ++ ((Transfer, a) ∷ [])) ⊎ (new.panel.told ≡ old.panel.told ++ ((Transfer, okay) ∷ (Flush, a) ∷ []))))))))
+
+-- The display's one request, for a command of n words: descriptor 0 is the command, and descriptor 1 the answer.
+abbrev pub order : ℕ → Chain
+order n = record { second = Some 1; from = 2560; sent = 8 * n; to = 2624; room = 24 }
 
 -- The first i pages of the screen are mapped. The free count allows for the two tables that they take: pages 0 to 511 share one, and the rest the other.
 abbrev pub Showing : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → Type 0
@@ -106,3 +155,61 @@ never_short mo m fo f r i p show un top lt two small why =
       | inr n0 ↦ elim (same_or_not i 512) [
         | inl e ↦ absurd (omega (show.4.1 (omega (e)), few, need.0, two))
         | inr n512 ↦ absurd (omega (need.1 n0 n512, few)) ] ] ] ]
+
+-- What does nothing to the display and the record of it keeps the invariant.
+pub painted_on : (s s' : queue-Queues) (at : ℕ) (old new : Io) → Painted s at old → s'.linked ≡ s.linked → s'.turn ≡ s.turn → new.panel ≡ old.panel →
+    new.queues 2 ≡ old.queues 2 → Painted s' at new
+painted_on s s' at old new was el et ep eq = rw (el, et, ep, eq) was
+
+-- The commands.
+
+pub phrase_short : (cmd : Command) → (5 ≤ length (phrase cmd)) × (length (phrase cmd) ≤ 7)
+phrase_short Create = (omega, omega)
+phrase_short (Attach at) = (omega, omega)
+phrase_short Scan = (omega, omega)
+phrase_short Transfer = (omega, omega)
+phrase_short Flush = (omega, omega)
+
+-- The descriptors that `tell` writes describe this request and no other.
+pub order_linked : (page : ℕ) (ram : ℕ → ℕ) (n : ℕ) (c : Chain) → Linked page ram 0 c → n ≤ 7 → ram 0 ≡ page + 2560 → ram 8 ≡ 8 * n + (1 * 2 ^ 32 + 1 * 2 ^ 48) →
+    ram 16 ≡ page + 2624 → ram 24 ≡ 24 + 2 * 2 ^ 32 → c ≡ order n
+order_linked page ram n c l few a0 b0 a1 b1 = elim l.5 [
+  | inl one ↦ absurd (omega (one.4, b0, l.4, few))
+  | inr two ↦
+      let is : two.0 ≡ 1 = omega (two.9, b0, two.7, few) in
+      let from : c.from ≡ 2560 = omega (two.8, a0) in
+      let sent : c.sent ≡ 8 * n = omega (two.9, b0, two.7, few) in
+      let to : c.to ≡ 2624 = omega (rw (is) at two.10, a1) in
+      let room : c.room ≡ 24 = omega (rw (is) at two.11, b1, l.4) in
+      grind only (two.1, is, from, sent, to, room) ]
+
+-- After a copy that was done, a flush that is done shows it.
+did_both : (at : ℕ) (m : ℕ → ℕ) (p q r : Panel) → p.backing ≡ Some at → p.linked ≡ true → Did ⊤ Transfer okay m p q → Did ⊤ Flush okay m q r →
+    (j : ℕ) → j < 512000 → r.shown j ≡ m (at + 8 * j)
+did_both at m p q r back on copy show j lt =
+  let linked : q.linked ≡ true = ap (λ z. z.linked) copy.0 ∙ on in
+  show.1 tt refl linked j lt ∙ copy.1 tt refl at j back lt
+
+pub on_display_trans : (a b c : Io) → OnDisplay a b → OnDisplay b c → OnDisplay a c
+on_display_trans a b c x y = (grind only (x.0, y.0), λ q ne. y.1 q ne ∙ x.1 q ne)
+
+pub on_display_none : (a b : Io) → b ≡ a → OnDisplay a b
+on_display_none a b e = rw (e) (refl, λ q ne. refl)
+
+-- The first of the two commands was not done, and so the kernel stopped.
+pub flushes_first : (at : ℕ) (m : ℕ → ℕ) (old new : Io) (a r : ℕ) → OnDisplay old new → old.panel.linked ≡ true → Did ⊤ Transfer a m old.panel new.panel →
+    a ≢ okay → Failed r → Flushes at m old new r
+flushes_first at m old new a r only on one bad fail =
+  ( only, ap (λ z. z.linked) one.0, ap (λ z. z.backing) one.0
+  , inr (on, inr (fail, (a, bad, inl (ap (λ z. z.told) one.0)))) )
+
+-- It was, and the kernel gave the second one.
+pub flushes_second : (at : ℕ) (m : ℕ → ℕ) (old mid new : Io) (b r : ℕ) → OnDisplay old mid → OnDisplay mid new → old.panel.linked ≡ true → old.panel.backing ≡ Some at →
+    Did ⊤ Transfer okay m old.panel mid.panel → Did ⊤ Flush b m mid.panel new.panel → ((b ≡ okay) × (r ≡ 0)) ⊎ ((b ≢ okay) × Failed r) → Flushes at m old new r
+flushes_second at m old mid new b r only1 only2 on back one two end =
+  let told : new.panel.told ≡ old.panel.told ++ ((Transfer, okay) ∷ (Flush, b) ∷ []) =
+    ap (λ z. z.told) two.0 ∙ (rw (ap (λ z. z.told) one.0) (append_assoc old.panel.told ((Transfer, okay) ∷ []) ((Flush, b) ∷ []))) in
+  ( on_display_trans old mid new only1 only2, ap (λ z. z.linked) two.0 ∙ ap (λ z. z.linked) one.0, ap (λ z. z.backing) two.0 ∙ ap (λ z. z.backing) one.0
+  , inr (on, elim end [
+      | inl ok ↦ inl (ok.1, rw (ok.0) at told, did_both at m old.panel mid.panel new.panel back on one (rw (ok.0) at two))
+      | inr not ↦ inr (not.1, (b, not.0, inr told)) ]) )

@@ -13,6 +13,7 @@ use crate::page_table;
 use crate::process::{self, Family};
 use crate::queue;
 use crate::sched::{self, Next, Outcome, Sched};
+use crate::screen::{self, SCREEN, SCREEN_FRAMES};
 use crate::space;
 use crate::store::{self, Store};
 use crate::sync::{self, Sync};
@@ -32,15 +33,16 @@ ghost { from Rattle.kernel.specs.Elf use LoadFails };
 ghost { from Rattle.kernel.specs.Count use free };
 ghost { from Rattle.kernel.specs.Process use Planted, Left, Tree };
 ghost { from Rattle.kernel.specs.Signal use Kills, Upon, code_of };
-ghost { from Rattle.kernel.specs.Paging use Same, Unread };
-ghost { from Rattle.kernel.specs.Space use Owned };
+ghost { from Rattle.kernel.specs.Paging use Aside, Same, Unread };
+ghost { from Rattle.kernel.specs.Space use Owned, Screen };
 ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, StartsWith, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set, take };
 ghost { from Rattle.kernel.specs.Console use Logs, LogsBeside, OnlyRead, Reading, Shows, on };
 ghost { from Rattle.kernel.specs.Virtio use Untried };
-ghost { from Rattle.kernel.specs.Queue use Asleep, Missing, Woken };
+ghost { from Rattle.kernel.specs.Queue use Asleep, Missing, Woken, kind };
 ghost { from Rattle.kernel.specs.Input use Hears, Listening, Tracks };
+ghost { from Rattle.kernel.specs.Screen use Began, Dark, Flushes, Painted, screen_at };
 ghost { from Rattle.kernel.specs.Pipe use FromPipe, Piping, Plumbed, Stirred, ToPipe };
 ghost { from Rattle.kernel.types use sync-Sync as SyncState, sync-Wait as Waiting };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later, Quiet, Waits };
@@ -151,8 +153,9 @@ fn arm_timer<H: Hal>(h: &mut H) -> u64
 /// switches to the kernel's address space. The glue calls it on `Kernel::EMPTY`, whose tasks are not
 /// live, with no TrapContext page lent (TRUST.md A3), and on a disk that nobody has touched (A24). It starts that,
 /// checks that it has a sound easy-fs image, and frees the files on it that have no name. The kernel stops if it has none, or if that has no
-/// program for the initial process. The allocator then has every frame between the end of
-/// the image and the end of memory, if the image ends in the 128 MiB from 2^31 on. The timer is set one time
+/// program for the initial process. The 1000 frames after
+/// the image are the screen, black, and the allocator then has every frame between them and the end of memory, if they end in the 128 MiB from 2^31 on. The
+/// kernel tells the display, if there is one, to show the screen, and goes on without it if the display says that it did not do that. The timer is set one time
 /// slice ahead of the clock, but the `dev` clause does not guarantee it: it can only call the reading the
 /// clock of some state of the platform, and almost any deadline is one slice after some such clock.
 pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
@@ -162,7 +165,8 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
         × Sleepless k.old.sync × Unmanned k.old.crew
         × Tabled k.old.store.table k.old.family.life × ((p fd j : ℕ) → At k.old.store.table p fd j → ⊥)
         × Plumbed k.old.store.pipes k.old.store.table × Untried (H-Hal.dev h.old).disk × Unmounted k.old.store
-        × ((q : ℕ) → q < 2 → Asleep ((H-Hal.dev h.old).queues q)) × Tracks k.old.store.queues (H-Hal.dev h.old)
+        × ((q : ℕ) → q < 3 → Asleep ((H-Hal.dev h.old).queues q)) × Tracks k.old.store.queues (H-Hal.dev h.old)
+        × Dark k.old.store.queues (H-Hal.dev h.old)
     }
     ensures { Resumable k.new.sched result × result ≡ types.Run 0 }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) }
@@ -180,18 +184,23 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures pace { get_elem? k.new.sched.prio 0 ≡ Some 16 × get_elem? k.new.sched.pass 0 ≡ Some k.new.sched.floor }
     ensures dev {
         (glue : H) × (io : specs.console.Io) × LogsBeside (H-Hal.dev h.old) io
-        × H-Hal.dev h.new ≡ specs.console.due (record io { queues = (H-Hal.dev h.new).queues }) (H-Hal.clock glue + 100000)
+        × H-Hal.dev h.new ≡ specs.console.due (record io { queues = (H-Hal.dev h.new).queues; panel = (H-Hal.dev h.new).panel }) (H-Hal.clock glue + 100000)
     }
     ensures listening { Listening k.new.store.queues (H-Hal.dev h.new) }
     ensures inputs {
         (q : ℕ) → q < 2 → ((H-Hal.dev h.new).queues q).looks ≡ []
-            × (((H-Hal.dev h.new).queues q).live ≡ false → Missing (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps)
-            × (((H-Hal.dev h.new).queues q).live ≡ true → Woken (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps)
+            × (((H-Hal.dev h.new).queues q).live ≡ false → Missing (kind q) (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps)
+            × (((H-Hal.dev h.new).queues q).live ≡ true → Woken (kind q) (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps)
     }
     ensures pool {
-        2 ^ 31 ≤ m.ekernel → m.ekernel + 4096 ≤ 557056 * 4096 →
-            k.new.frames.base ≡ (m.ekernel + 4095) / 4096 × k.new.frames.count ≡ 557056 - (m.ekernel + 4095) / 4096
+        2 ^ 31 ≤ m.ekernel → m.ekernel + 4096 + 4096000 ≤ 557056 * 4096 →
+            k.new.frames.base ≡ (m.ekernel + 4095) / 4096 + 1000 × k.new.frames.count ≡ 557056 - 1000 - (m.ekernel + 4095) / 4096
     }
+    ensures screen {
+        k.new.frames.base ≡ (m.ekernel + 4095) / 4096 + 1000 × ((a : ℕ) → Screen k.new.frames (a / 4096) → H-Hal.mem h.new a ≡ 0)
+    }
+    ensures painted { Painted k.new.store.queues (screen_at k.new.frames.base) (H-Hal.dev h.new) }
+    ensures display { Began (H-Hal.share 2) (screen_at k.new.frames.base) (H-Hal.dev h.new) }
     ensures program {
         (t : TaskState) → get_elem? k.new.tasks 0 ≡ Some t →
             (d : List ℕ) × FileAt k.new.store.volume (H-Hal.dev h.new).disk.sectors types.kernel-INITPROC d
@@ -201,7 +210,9 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     let sectors = store::start(&mut k.store, h);
     Message::new().text(b"[kernel] Hello, world! Sectors of the disk: ").hex(sectors).send(h);
     k.machine = m;
-    k.frames.init(m.ekernel.div_ceil(PAGE_SIZE), MEMORY_END / PAGE_SIZE);
+    let screen = m.ekernel.div_ceil(PAGE_SIZE);
+    screen::clear(h, screen);
+    k.frames.init(screen + SCREEN_FRAMES, MEMORY_END / PAGE_SIZE);
     match space::kernel_space(h, &mut k.frames, &m) {
         Some(root) => k.kernel_root = root,
         None => panic!("no memory for the kernel's page table"),
@@ -216,6 +227,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     process::plant(&mut k.family);
     queue::attach(&mut k.store.queues, h, 0);
     queue::attach(&mut k.store.queues, h, 1);
+    queue::link(&mut k.store.queues, h, screen * PAGE_SIZE);
     arm_timer(h);
     sched::start(&mut k.sched)
 }
@@ -256,6 +268,7 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, length: usize, sstatus
     }
     ensures reason { result ≡ false → LoadFails (take length k.old.store.program) (free k.old.frames) }
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
 {
     let Some(image) = loader::load(h, &mut k.frames, &k.store.program[..length], &k.machine) else {
         return false;
@@ -328,6 +341,7 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, size: usize, argv: 
     }
     ensures reason { result ≡ false → LoadFails (take size k.old.store.program) (free k.old.frames) }
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
 {
     let old = k.tasks[i];
     let sstatus = h.read_u64(old.trap_frame * PAGE_SIZE + 256);
@@ -396,11 +410,13 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × Procs k.old × k.old.request ≡ types.Nothing × NoLeak (H-Hal.mem h.old) k.old
         × Breaks k.old.sched.live k.old.tasks × Seated k.old × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
         × Listening k.old.store.queues (H-Hal.dev h.old)
+        × Painted k.old.store.queues (screen_at k.old.frames.base) (H-Hal.dev h.old)
     }
     ensures { Handled k.old.sched k.new.sched result }
     ensures hopes { Hopes k.new result }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × k.new.store.volume ≡ k.old.store.volume }
     ensures listening { Listening k.new.store.queues (H-Hal.dev h.new) }
+    ensures painted { Painted k.new.store.queues (screen_at k.new.frames.base) (H-Hal.dev h.new) }
     ensures files {
         (cause ≡ types.Timer → k.new.store ≡ k.old.store)
         × (cause ≢ types.Timer → cause ≢ types.UserEcall →
@@ -560,10 +576,18 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         cause ≡ types.UserEcall → get_elem? ctx.old.x 17 ≡ Some 3000 →
             (r : ℕ) × (ctx.new.x ≡ set ctx.old.x 10 r) × Hears (H-Hal.dev h.old) (H-Hal.dev h.new) r
     }
+    ensures flushes {
+        cause ≡ types.UserEcall → get_elem? ctx.old.x 17 ≡ Some 2001 →
+            (r : ℕ) × (ctx.new.x ≡ set ctx.old.x 10 r)
+            × Flushes (screen_at k.old.frames.base) (H-Hal.mem h.old) (H-Hal.dev h.old) (H-Hal.dev h.new) r
+    }
     ensures deaf {
         (cause ≡ types.UserEcall → get_elem? ctx.old.x 17 ≢ Some 3000) →
-            k.new.store.queues ≡ k.old.store.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues
+            k.new.store.queues ≡ record k.old.store.queues { turn = k.new.store.queues.turn } × ((q : ℕ) → q < 2 → (H-Hal.dev h.new).queues q ≡ (H-Hal.dev h.old).queues q)
+            × ((cause ≡ types.UserEcall → get_elem? ctx.old.x 17 ≢ Some 2001) →
+                 k.new.store.queues ≡ k.old.store.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues × (H-Hal.dev h.new).panel ≡ (H-Hal.dev h.old).panel)
     }
+    ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
     ensures registers { cause ≢ types.UserEcall → ctx.new.x ≡ ctx.old.x }
     ensures answer {
         cause ≡ types.UserEcall → (t t' : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
@@ -687,6 +711,7 @@ pub fn poll<H: Hal>(k: &mut Kernel, h: &mut H) -> Next
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
     ensures store { k.new.store ≡ k.old.store }
     ensures dev { H-Hal.dev h.new ≡ specs.console.due (H-Hal.dev h.old) (H-Hal.clock h.old + 100000) }
+    ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
     ensures sync {
         Ticked 128 k.old.sync k.new.sync (H-Hal.clock h.old)
         × (mid : types.sched-Sched) × RousedTo 128 k.old.sched mid k.new.sync.wait
@@ -718,9 +743,13 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
         × Breaks k.old.sched.live k.old.tasks × specs.stride.Paced k.old.sched × Manned k.old.sched
         × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
         × Listening k.old.store.queues (H-Hal.dev h.old)
+        × Painted k.old.store.queues (screen_at k.old.frames.base) (H-Hal.dev h.old)
+        × 1000 ≤ k.old.frames.base
     }
     ensures { Resumable k.new.sched next }
     ensures listening { Listening k.new.store.queues (H-Hal.dev h.new) × k.new.store.queues ≡ k.old.store.queues }
+    ensures painted { Painted k.new.store.queues (screen_at k.new.frames.base) (H-Hal.dev h.new) }
+    ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × k.new.store.volume ≡ k.old.store.volume × k.new.store.pipes ≡ k.old.store.pipes }
     ensures files { Follows k.old.request k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures disk { (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors }
@@ -759,6 +788,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
         (k.old.sched.reaping ≢ Some 0 → OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new))
         × (k.old.request ≡ types.Nothing → k.old.sched.reaping ≢ Some 0 → H-Hal.dev h.new ≡ H-Hal.dev h.old)
         × (k.old.request ≡ types.Fork → k.old.sched.reaping ≢ Some 0 → H-Hal.dev h.new ≡ H-Hal.dev h.old)
+        × (k.old.request ≡ types.Screen → k.old.sched.reaping ≢ Some 0 → H-Hal.dev h.new ≡ H-Hal.dev h.old)
         × (k.old.sched.reaping ≡ Some 0 → Logs (H-Hal.dev h.old) (H-Hal.dev h.new))
     }
 {
@@ -796,6 +826,7 @@ fn seat<H: Hal>(k: &mut Kernel, h: &mut H, p: usize)
             (j ≢ p → Untouched (H-Hal.mem h.old) k.old.frames (H-Hal.mem h.new) u.root)
             × Unstirred (H-Hal.mem h.old) k.old.frames (H-Hal.mem h.new) u
     }
+    ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
 {
     thread::sit(h, &mut k.crew, k.tasks[p].trap_frame, p, k.sched.thread);
 }
@@ -839,7 +870,10 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
     ensures done {
         request ≢ types.Nothing → Performed k.old.store.volume (H-Hal.dev h.old) (H-Hal.dev h.new) request (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result
     }
-    requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing × Stored k.old.store k.old.family.life (H-Hal.dev h.old) }
+    requires {
+        Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
+        × k.old.store.queues.linked ≡ (H-Hal.dev h.old).panel.linked × 1000 ≤ k.old.frames.base
+    }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × k.new.store.volume ≡ k.old.store.volume × k.new.store.pipes ≡ k.old.store.pipes }
     ensures files { Follows request k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
@@ -848,14 +882,19 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
         × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root × k.new.machine ≡ k.old.machine
         × k.new.sync ≡ k.old.sync
     }
-    ensures dev { OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) × (request ≡ types.Fork → H-Hal.dev h.new ≡ H-Hal.dev h.old) }
+    ensures dev {
+        OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) × (request ≡ types.Fork → H-Hal.dev h.new ≡ H-Hal.dev h.old)
+        × (request ≡ types.Screen → H-Hal.dev h.new ≡ H-Hal.dev h.old)
+    }
     ensures queues { k.new.store.queues ≡ k.old.store.queues }
+    ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
 {
     match request {
         Request::Nothing => FAIL,
         Request::Fork => fork(k, h),
         Request::Exec => exec(k, h),
         Request::Spawn => spawn(k, h),
+        Request::Screen => show(k, h),
     }
 }
 
@@ -896,6 +935,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     }
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
     ensures queues { k.new.store.queues ≡ k.old.store.queues }
+    ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
 {
     let me = k.sched.current;
     if !thread::alone(&k.crew, &k.sched.home, me) {
@@ -916,6 +956,25 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     process::add(&mut k.family, me, i)
 }
 
+/// framebuffer: the current process sees the screen from now on, and gets its address, if there is a display that shows it.
+fn show<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
+    ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
+    ensures done { Performed k.old.store.volume (H-Hal.dev h.old) (H-Hal.dev h.new) types.Screen (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
+    requires {
+        Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing
+        × k.old.store.queues.linked ≡ (H-Hal.dev h.old).panel.linked × 1000 ≤ k.old.frames.base
+    }
+    ensures rest { k.new ≡ record k.old { frames = k.new.frames } × H-Hal.lent h.new ≡ None × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures settled { Settled (H-Hal.mem h.new) k.new × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root }
+    ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
+{
+    if k.store.queues.linked && screen::map(h, &mut k.frames, k.tasks[k.sched.current].root) {
+        SCREEN
+    } else {
+        FAIL
+    }
+}
+
 /// spawn: adds a child that starts the program that the current process names, and returns its pid.
 fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
@@ -931,6 +990,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     }
     ensures dev { OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
     ensures queues { k.new.store.queues ≡ k.old.store.queues }
+    ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
 {
     let me = k.sched.current;
     let Some(i) = process::room(&k.family) else {
@@ -984,6 +1044,7 @@ fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     }
     ensures dev { OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
     ensures queues { k.new.store.queues ≡ k.old.store.queues }
+    ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
 {
     if !thread::alone(&k.crew, &k.sched.home, k.sched.current) {
         return FAIL;

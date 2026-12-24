@@ -18,7 +18,7 @@ from Rattle.kernel.specs.Paging use
     taken, translate, IsTable, Good, Shape, NoEmpty, NoEmptyBut, Covered, entry, slot, index, t1, t0, walk,
     Unread, unread_by, Same, SameTables, option_split, Took, Mapped, Unmapped, Others, Tracked, SameTaken,
     fresh_ok, clear_away, Held, not_free, took_pool, Writes, Loose, store, store_byte, LentTab, clear_same, down, next, valid, leaf,
-    as_leaf, ppn, perm, MapCore, LentOff, byte, byte_store_same, byte_store_other, index_below
+    as_leaf, ppn, perm, MapCore, LentOff, byte, byte_store_same, byte_store_other, index_below, Aside
 
 -- The frames that the allocator manages, whether handed out or not.
 abbrev pub InPool : frame-Frames → ℕ → Type 0
@@ -1608,8 +1608,8 @@ KernelMap m r mc =
   × IdMap m r (mc.sdata / 4096) ((mc.edata + 4095) / 4096) 3
   × IdMap m r (mc.sbss_with_stack / 4096) ((mc.ebss + 4095) / 4096) 3
   × IdMap m r (mc.ekernel / 4096) 557056 3
-  -- The registers of the keyboard and the mouse on QEMU virt, and those of the disk.
-  × IdMap m r 65541 65543 3
+  -- The registers of the keyboard, the mouse and the display on QEMU virt, and those of the disk.
+  × IdMap m r 65541 65544 3
   × IdMap m r 65544 65545 3
 
 pub kernel_map_keep : (mo mn : ℕ → ℕ) (r : ℕ) (mc : hal-Machine) → KernelMap mo r mc → Keeps mo mn r → KernelMap mn r mc
@@ -1619,3 +1619,34 @@ kernel_map_keep mo mn r mc km keep =
   , idmap_keep mo mn r _ _ 3 km.4 keep, idmap_keep mo mn r _ _ 3 km.5 keep
   , idmap_keep mo mn r _ _ 3 km.6 keep
   , idmap_keep mo mn r _ _ 3 km.7 keep )
+
+-- What writes the allocator's frames only leaves the rest of memory alone (`Aside`, Paging.antt).
+
+pub aside_refl : (fr : frame-Frames) (m mn : ℕ → ℕ) → mn ≡ m → Aside fr m mn
+aside_refl fr m mn e = rw (e) (λ a out. refl)
+
+pub aside_trans : (fr : frame-Frames) (b c : ℕ) (m0 m1 m2 : ℕ → ℕ) → b ≡ fr.base → c ≡ fr.count → Aside fr m0 m1 →
+    ((a : ℕ) → (b ≤ a / 4096 → a / 4096 < b + min c 32768 → ⊥) → m2 a ≡ m1 a) → Aside fr m0 m2
+aside_trans fr b c m0 m1 m2 eb ec x y = λ a out. (rw (eb, ec) at y) a out ∙ x a out
+
+pub writes_aside : (mo mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Good mo fr r → Writes mo fr mn r → Aside fr mo mn
+writes_aside mo mn fr r good writes = λ a out.
+  writes a (λ tab. let p = taken_pool fr (a / 4096) (good.2 (a / 4096) tab) in out p.0 p.1) (λ lo hi. absurd (out lo hi))
+
+pub local_aside : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r : ℕ) → Space mo fo r → Local mo fo mn fn r → Aside fo mo mn
+local_aside mo mn fo fn r sp loc = λ a out.
+  loc.0 a (λ own. let p = taken_pool fo (a / 4096) (owned_taken mo fo r (a / 4096) sp own) in out p.0 p.1) (λ lo hi. absurd (out lo hi))
+
+pub took_aside : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (g : ℕ) → fn.base ≡ fo.base → fn.count ≡ fo.count → Took fo fn mo mn g → Aside fo mo mn
+took_aside mo mn fo fn g eb ec took = λ a out.
+  let p = pool_move fo fn g eb ec (taken_pool fn g took.2) in
+  let far : a / 4096 ≢ g = λ e. out (rw (e) p.0) (rw (e) p.1) in
+  let low : (a < g * 4096) ⊎ (g * 4096 + 4096 ≤ a) = omega (far) in
+  grind (took.4, low)
+
+pub fresh_aside : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) → Fresh mo fo mn fn → Aside fo mo mn
+fresh_aside mo mn fo fn fresh = λ a out. fresh.0 a (λ lo hi. absurd (out lo hi))
+
+-- One frame of the allocator's.
+pub frame_aside : (mo mn : ℕ → ℕ) (fr : frame-Frames) (f : ℕ) → InPool fr f → ((a : ℕ) → a / 4096 ≢ f → mn a ≡ mo a) → Aside fr mo mn
+frame_aside mo mn fr f p only = λ a out. only a (λ e. out (rw (e) p.0) (rw (e) p.1))

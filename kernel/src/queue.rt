@@ -1,5 +1,6 @@
 //! The keyboard and the mouse (specs/Queue.antt has the devices, specs/Input.antt what is kept of them): device 0 and device 1, each with a queue of 64 buffers
 //! of one event. Nobody ever waits for an event, so the devices' interrupts stay off, and event_get looks at the queues itself.
+//! And the display (specs/Screen.antt): device 2, which gets one command at a time, and which the kernel waits for.
 
 #![dialect(Rust)]
 
@@ -7,7 +8,8 @@ use crate::hal::Hal;
 
 ghost { from Rattle.kernel.specs.Console use queue as at_queue };
 ghost { from Rattle.kernel.specs.Input use Ears, Hears, Listening, Looks, Others, Tracks, ear };
-ghost { from Rattle.kernel.specs.Queue use Asleep, Missing, Woken, holds };
+ghost { from Rattle.kernel.specs.Queue use Asleep, Command, Did, Missing, Woken, holds, kind, phrase };
+ghost { from Rattle.kernel.specs.Screen use Began, Dark, Flushes, Painted, OnDisplay };
 
 /// How many buffers a device has, one for each descriptor of its queue.
 const BUFFERS: u64 = 64;
@@ -17,34 +19,50 @@ const EVENT: u64 = 8;
 /// The flag of a descriptor that says that the device writes the buffer.
 const WRITE: u64 = 2;
 
+/// The display's one request: descriptor 0 is the command, at FIRST, and descriptor 1 the answer. NEXT says that a second one follows, number 1.
+const ANSWER: u64 = 2624;
+const HEADER: u64 = 24;
+const NEXT: u64 = (1 << 32) + (1 << 48);
+/// The flag of every command: no answer before the display is done.
+const FENCE: u64 = 1 << 32;
+/// The answer that says that it did it, OK_NODATA.
+const OKAY: u32 = 0x1100;
+/// A rectangle's width and height, 1280 by 800 pixels, and the bytes of as many pixels.
+const SIZE: u64 = 1280 + (800 << 32);
+const BYTES: u64 = 4_096_000;
+
 /// The feature that the driver accepts if the device offers it.
 const ANY_LAYOUT: u32 = 27;
 
-/// What the kernel keeps of each queue: whether the device is there, how many requests it published, and how many it took back.
+/// What the kernel keeps of the queue of the keyboard and of that of the mouse: whether the device is there, how many requests it published, and how many
+/// it took back. And of the display: whether it shows the screen, and how many commands it did.
 #[derive(Drop)]
 pub struct Queues {
     pub live: [bool; 2],
     pub queued: [u64; 2],
     pub popped: [u64; 2],
+    pub linked: bool,
+    pub turn: u64,
 }
 
 impl Queues {
     /// Before the devices are started.
-    pub const EMPTY: Queues = Queues { live: [false; 2], queued: [0; 2], popped: [0; 2] };
+    pub const EMPTY: Queues = Queues { live: [false; 2], queued: [0; 2], popped: [0; 2], linked: false, turn: 0 };
 }
 
 /// Starts device `q`, in the order that virtio 1.2 asks for (see `disk::start`). It fails if there is no such device in the slot, or it cannot be used.
 fn wake<H: Hal>(h: &mut H, q: u64) -> bool
-    requires { q < 2 × Asleep ((H-Hal.dev h.old).queues q) }
+    requires { q < 3 × Asleep ((H-Hal.dev h.old).queues q) }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures dev {
         H-Hal.dev h.new ≡ at_queue (H-Hal.dev h.old) q (record ((H-Hal.dev h.old).queues q) {
             steps = ((H-Hal.dev h.new).queues q).steps; live = result })
     }
-    ensures not { result ≡ false → Missing (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps }
-    ensures woken { result ≡ true → Woken (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps }
+    ensures not { result ≡ false → Missing (kind q) (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps }
+    ensures woken { result ≡ true → Woken (kind q) (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps }
 {
-    if h.queue_register(q, 0) != 0x7472_6976 || h.queue_register(q, 4) != 1 || h.queue_register(q, 8) != 18 {
+    let kind = if q == 2 { 16 } else { 18 };
+    if h.queue_register(q, 0) != 0x7472_6976 || h.queue_register(q, 4) != 1 || h.queue_register(q, 8) != kind {
         return false;
     }
     let base = h.page_base(q);
@@ -78,10 +96,11 @@ fn give<H: Hal>(s: &mut Queues, h: &mut H, q: usize, b: u64)
         × Others ((H-Hal.dev h.old).queues q).out b
     }
     ensures tracks { Tracks s.new (H-Hal.dev h.new) }
+    ensures beside { s.new.linked ≡ s.old.linked × s.new.turn ≡ s.old.turn }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures dev {
         H-Hal.dev h.new ≡ at_queue (H-Hal.dev h.old) q (record ((H-Hal.dev h.old).queues q) {
-            ram = ((H-Hal.dev h.new).queues q).ram; queued = ((H-Hal.dev h.old).queues q).queued + 1;
+            ram = ((H-Hal.dev h.new).queues q).ram; since = ((H-Hal.dev h.new).queues q).since; queued = ((H-Hal.dev h.old).queues q).queued + 1;
             out = holds ((H-Hal.dev h.old).queues q).out b (Some (ear b)) })
     }
 {
@@ -97,15 +116,16 @@ fn give<H: Hal>(s: &mut Queues, h: &mut H, q: usize, b: u64)
 pub fn attach<H: Hal>(s: &mut Queues, h: &mut H, q: usize)
     requires { q < 2 × Asleep ((H-Hal.dev h.old).queues q) × Tracks s.old (H-Hal.dev h.old) }
     ensures tracks { Tracks s.new (H-Hal.dev h.new) }
+    ensures beside { s.new.linked ≡ s.old.linked × s.new.turn ≡ s.old.turn }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
         × H-Hal.dev h.new ≡ at_queue (H-Hal.dev h.old) q ((H-Hal.dev h.new).queues q)
     }
     ensures ears { Ears ((H-Hal.dev h.new).queues q) × ((H-Hal.dev h.new).queues q).looks ≡ [] }
     ensures not {
-        ((H-Hal.dev h.new).queues q).live ≡ false → Missing (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps
+        ((H-Hal.dev h.new).queues q).live ≡ false → Missing (kind q) (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps
     }
-    ensures woken { ((H-Hal.dev h.new).queues q).live ≡ true → Woken (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps }
+    ensures woken { ((H-Hal.dev h.new).queues q).live ≡ true → Woken (kind q) (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps }
 {
     if !wake(h, q as u64) {
         return;
@@ -122,6 +142,7 @@ pub fn attach<H: Hal>(s: &mut Queues, h: &mut H, q: usize)
 fn take<H: Hal>(s: &mut Queues, h: &mut H, q: usize) -> Option<u64>
     requires { q < 2 × Listening s.old (H-Hal.dev h.old) }
     ensures listening { Listening s.new (H-Hal.dev h.new) }
+    ensures beside { s.new.linked ≡ s.old.linked × s.new.turn ≡ s.old.turn }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures looks { Looks q (H-Hal.dev h.old) (H-Hal.dev h.new) result }
 {
@@ -140,6 +161,7 @@ fn take<H: Hal>(s: &mut Queues, h: &mut H, q: usize) -> Option<u64>
 pub fn hear<H: Hal>(s: &mut Queues, h: &mut H) -> u64
     requires { Listening s.old (H-Hal.dev h.old) }
     ensures listening { Listening s.new (H-Hal.dev h.new) }
+    ensures beside { s.new.linked ≡ s.old.linked × s.new.turn ≡ s.old.turn }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures hears { Hears (H-Hal.dev h.old) (H-Hal.dev h.new) result }
 {
@@ -149,5 +171,84 @@ pub fn hear<H: Hal>(s: &mut Queues, h: &mut H) -> u64
     match take(s, h, 1) {
         Some(moved) => moved,
         None => 0,
+    }
+}
+
+/// Has the display do the command `cmd`, of these words, and returns what it answers. It waits until the display has done it. So if that never answers,
+/// this never returns.
+fn tell<H: Hal>(s: &mut Queues, h: &mut H, words: &[u64]) -> u32
+    ghost cmd: { Command }
+    requires {
+        words.now ≡ phrase cmd
+        × (s.old.turn ≡ ((H-Hal.dev h.old).queues 2).queued × ((H-Hal.dev h.old).queues 2).popped ≡ ((H-Hal.dev h.old).queues 2).queued
+           × ((x : ℕ) → ((H-Hal.dev h.old).queues 2).out x ≡ None))
+        × ((H-Hal.dev h.old).queues 2).live ≡ true
+    }
+    ensures record { s.new ≡ record s.old { turn = s.new.turn } }
+    ensures idle {
+        s.new.turn ≡ ((H-Hal.dev h.new).queues 2).queued × ((H-Hal.dev h.new).queues 2).popped ≡ ((H-Hal.dev h.new).queues 2).queued
+        × ((x : ℕ) → ((H-Hal.dev h.new).queues 2).out x ≡ None)
+    }
+    ensures queue {
+        ((H-Hal.dev h.new).queues 2).live ≡ true × ((H-Hal.dev h.new).queues 2).steps ≡ ((H-Hal.dev h.old).queues 2).steps
+    }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnDisplay (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures did { Did ⊤ cmd result (H-Hal.mem h.old) (H-Hal.dev h.old).panel (H-Hal.dev h.new).panel }
+{
+    let base = h.page_base(2);
+    h.page_write(2, 0, base + FIRST);
+    h.page_write(2, 8, 8 * words.len() as u64 + NEXT);
+    h.page_write(2, 16, base + ANSWER);
+    h.page_write(2, 24, HEADER + (WRITE << 32));
+    let mut i = 0;
+    while i < words.len() {
+        h.page_write(2, FIRST + 8 * i as u64, words[i]);
+        i += 1;
+    }
+    let turn = s.turn;
+    h.post(2, turn, 0);
+    s.turn = turn + 1;
+    loop {
+        if h.done(2, turn).is_some() {
+            return h.page_read(2, ANSWER) as u32;
+        }
+    }
+}
+
+/// Starts the display, and has it show the 4096000 bytes from physical address `at` on. If it is not there, or says of a command that it did not do it,
+/// the kernel goes without it.
+pub fn link<H: Hal>(s: &mut Queues, h: &mut H, at: u64)
+    requires { Asleep ((H-Hal.dev h.old).queues 2) × Dark s.old (H-Hal.dev h.old) }
+    ensures record { s.new ≡ record s.old { linked = s.new.linked; turn = s.new.turn } }
+    ensures painted { Painted s.new at (H-Hal.dev h.new) }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnDisplay (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures began { Began (H-Hal.share 2) at (H-Hal.dev h.new) }
+{
+    if !wake(h, 2) {
+        return;
+    }
+    if tell(s, h, &[257 + FENCE, 0, 0, 1 + (1 << 32), SIZE]) == OKAY
+        && tell(s, h, &[262 + FENCE, 0, 0, 1 + (1 << 32), at, BYTES]) == OKAY
+        && tell(s, h, &[259 + FENCE, 0, 0, 0, SIZE, 1 << 32]) == OKAY
+    {
+        s.linked = true;
+    }
+}
+
+/// framebuffer_flush: the display takes a copy of the screen, and shows it.
+pub fn flush<H: Hal>(s: &mut Queues, h: &mut H) -> u64
+    requires { (at : ℕ) × Painted s.old at (H-Hal.dev h.old) }
+    ensures record { s.new ≡ record s.old { turn = s.new.turn } }
+    ensures painted { (at : ℕ) → Painted s.old at (H-Hal.dev h.old) → Painted s.new at (H-Hal.dev h.new) }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures flushes { (at : ℕ) → Painted s.old at (H-Hal.dev h.old) → Flushes at (H-Hal.mem h.old) (H-Hal.dev h.old) (H-Hal.dev h.new) result }
+{
+    if s.linked
+        && tell(s, h, &[261 + FENCE, 0, 0, 0, SIZE, 0, 1]) == OKAY
+        && tell(s, h, &[260 + FENCE, 0, 0, 0, SIZE, 1]) == OKAY
+    {
+        0
+    } else {
+        u64::MAX
     }
 }

@@ -2,7 +2,7 @@
 //! through SBI, the `time` CSR, the registers of the disk, the keyboard and the mouse, and the memory shared with them.
 
 use core::arch::asm;
-use kernel::config::{DISK_REGISTERS, INPUT_REGISTERS, MEMORY_END, PAGE_SIZE};
+use kernel::config::{DISK_REGISTERS, QUEUE_REGISTERS, MEMORY_END, PAGE_SIZE};
 use kernel::hal::Hal;
 use kernel::trap::TrapContext;
 
@@ -70,7 +70,7 @@ fn word(q: u64, at: u64) -> *mut u64 {
 /// The address of the register at offset `at` of device `q`: its slot, too, is a page that is mapped to itself.
 fn queue_register(q: u64, at: u64) -> *mut u32 {
     assert!(q < 2 && at < PAGE_SIZE && at % 4 == 0);
-    core::ptr::with_exposed_provenance_mut((INPUT_REGISTERS + PAGE_SIZE * q + at) as usize)
+    core::ptr::with_exposed_provenance_mut((QUEUE_REGISTERS + PAGE_SIZE * q + at) as usize)
 }
 
 /// Orders every access to memory or a device before it before every one after it.

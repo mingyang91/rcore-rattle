@@ -1,9 +1,10 @@
--- The keyboard and the mouse (virtio-input, virtio 1.2, 5.8), each a virtio-mmio device with the legacy interface, as the driver
--- may rely on them. Like Virtio.antt, this file and the contracts of the methods in hal.rt that work on it are the transcription of
--- the specification (TRUST.md T5); that the devices and the glue behave so is TRUST.md T4. The entries are A26 to A32.
+-- The keyboard and the mouse (virtio-input, virtio 1.2, 5.8) and the display (virtio-gpu, 5.7), each a virtio-mmio device with the legacy
+-- interface, as the driver may rely on them. Like Virtio.antt, this file and the contracts of the methods in hal.rt that work on it are the transcription of
+-- the specification (TRUST.md T5); that the devices and the glue behave so is TRUST.md T4. The entries are A26 to A32, and A40 to A42 for
+-- the display.
 --
--- Device q, 0 the keyboard and 1 the mouse, has a page of the kernel image that it shares with the kernel, and one queue of 64
--- descriptors in it. It touches no other memory. The page is not among the frames that the HAL's `mem` describes. Offsets into
+-- Device q, 0 the keyboard, 1 the mouse and 2 the display, has a page of the kernel image that it shares with the kernel, and one queue of 64
+-- descriptors in it. It touches no other memory, except that the display reads the backing that it was told of (`Attach`). The page is not among the frames that the HAL's `mem` describes. Offsets into
 -- it are in bytes, and memory is the u64 at each multiple of 8:
 --      0 .. 1024   the 64 descriptors                         the device reads
 --   1024 .. 1158   the available ring                         the device reads
@@ -16,7 +17,7 @@
 
 from Prim.Native.Nat use suc, zero
 from native.List use drop, get_elem?, take
-from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, length, true, ⊤, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from std.List use ◌++◌
 from std.Path use refl
 from Rattle.kernel.specs.Virtio use Got, Put, Step, Within, rebuild
@@ -45,6 +46,8 @@ pub record Queue : Type 0 where
   -- What the kernel found each time that it looked for a request that is done, the oldest first: None, or the word that the
   -- device left at `to`.
   pub looks : List (Option ℕ)
+  -- What the HAL's `writes` was when the last request went out.
+  pub since : ℕ
 
 -- What the device reads of the request c with first descriptor h.
 abbrev pub Sends : ℕ → Chain → ℕ → Type 0
@@ -79,8 +82,8 @@ Postable page d h c = Linked page d.ram h c × ((a : ℕ) → Sends h c a ⊎ Wi
 abbrev pub holds : (ℕ → Option Chain) → ℕ → Option Chain → ℕ → Option Chain
 holds out h v x = cond (eqb x h) v (out x)
 
-abbrev pub lent : Queue → ℕ → Chain → Queue
-lent d h c = record d { queued = d.queued + 1; out = holds d.out h (Some c) }
+abbrev pub lent : Queue → ℕ → Chain → ℕ → Queue
+lent d h c w = record d { queued = d.queued + 1; out = holds d.out h (Some c); since = w }
 
 abbrev pub back : Queue → ℕ → Chain → (ℕ → ℕ) → Queue
 back d h c ram = record d { ram = ram; popped = d.popped + 1; out = holds d.out h None; looks = d.looks ++ (Some (ram c.to) ∷ []) }
@@ -88,51 +91,114 @@ back d h c ram = record d { ram = ram; popped = d.popped + 1; out = holds d.out 
 abbrev pub looked : Queue → Queue
 looked d = record d { looks = d.looks ++ (None ∷ []) }
 
--- Of the features f that the device offers, the driver accepts ANY_LAYOUT, bit 27 (6.3). A device of input has none of its own (5.8.3).
+-- Of the features f that the device offers, the driver accepts ANY_LAYOUT, bit 27 (6.3). A device of input has none of its own (5.8.3),
+-- and of the display's (5.7.3) the driver uses none.
 abbrev pub agreed : ℕ → ℕ
 agreed f = f / 2 ^ 27 % 2 * 2 ^ 27
 
--- As `starting` (Virtio.antt), but for the kind of device, 18 for one of input (5.8.1), the features, the 64 descriptors and the used
--- ring's alignment, 512. `page` is the address of the page.
-abbrev pub waking : ℕ → ℕ → ℕ → List Step
-waking page f n =
-  Got 0 1953655158 ∷ Got 4 1 ∷ Got 8 18
+-- The DeviceID that queue q's device has: 16 for the display (5.7.1), 18 for one of input (5.8.1).
+abbrev pub kind : ℕ → ℕ
+kind q = cond (eqb q 2) 16 18
+
+-- As `starting` (Virtio.antt), but for the kind k of device, the features, the 64 descriptors and the used ring's alignment, 512. `page` is the
+-- address of the page. The display has a second queue, for a mouse cursor (5.7.2), which the driver leaves alone.
+abbrev pub waking : ℕ → ℕ → ℕ → ℕ → List Step
+waking k page f n =
+  Got 0 1953655158 ∷ Got 4 1 ∷ Got 8 k
   ∷ Put 112 0 ∷ Got 112 0 ∷ Put 112 1 ∷ Put 112 3 ∷ Put 20 0 ∷ Got 16 f ∷ Put 36 0 ∷ Put 32 (agreed f)
   ∷ Put 40 4096 ∷ Put 48 0 ∷ Got 64 0 ∷ Got 52 n ∷ Put 56 64 ∷ Put 60 512 ∷ Put 64 (page / 4096)
   ∷ Put 112 7 ∷ []
 
-abbrev pub Woken : ℕ → List Step → Type 0
-Woken page steps = (f n : ℕ) × (64 ≤ n) × (steps ≡ waking page f n)
+abbrev pub Woken : ℕ → ℕ → List Step → Type 0
+Woken k page steps = (f n : ℕ) × (64 ≤ n) × (steps ≡ waking k page f n)
 
 -- After these steps, s may be the next one of those that start the device. A queue that is too short is as far as they go.
-abbrev pub Onward : ℕ → List Step → Step → Type 0
-Onward page steps s = (f n : ℕ) × (64 ≤ n) × (rest : List Step) × (waking page f n ≡ steps ++ (s ∷ rest))
+abbrev pub Onward : ℕ → ℕ → List Step → Step → Type 0
+Onward k page steps s = (f n : ℕ) × (64 ≤ n) × (rest : List Step) × (waking k page f n ≡ steps ++ (s ∷ rest))
 
 -- The answer x to a read of the register r says that there is no such device that the driver can use: no virtio device, not the
--- legacy interface, no input device, a status that is not 0 after the reset, a queue that is in use, or one with fewer than 64 descriptors.
+-- legacy interface, not of kind k, a status that is not 0 after the reset, a queue that is in use, or one with fewer than 64 descriptors.
 -- DeviceID 0 is an empty slot (4.2.2), so a machine without a keyboard is no error.
-abbrev pub Amiss : ℕ → ℕ → Type 0
-Amiss r x =
-  ((r ≡ 0) × (x ≢ 1953655158)) ⊎ (((r ≡ 4) × (x ≢ 1)) ⊎ (((r ≡ 8) × (x ≢ 18)) ⊎ (((r ≡ 112) × (x ≢ 0)) ⊎ (((r ≡ 64) × (x ≢ 0)) ⊎ ((r ≡ 52) × (x < 64))))))
+abbrev pub Amiss : ℕ → ℕ → ℕ → Type 0
+Amiss k r x =
+  ((r ≡ 0) × (x ≢ 1953655158)) ⊎ (((r ≡ 4) × (x ≢ 1)) ⊎ (((r ≡ 8) × (x ≢ k)) ⊎ (((r ≡ 112) × (x ≢ 0)) ⊎ (((r ≡ 64) × (x ≢ 0)) ⊎ ((r ≡ 52) × (x < 64))))))
 
 -- Why the driver goes without the device: for what it read last. Until then it had done what starts a device.
-abbrev pub Missing : ℕ → List Step → Type 0
-Missing page steps = (r x y : ℕ) × (before : List Step) × (steps ≡ before ++ (Got r x ∷ [])) × Onward page before (Got r y) × Amiss r x
+abbrev pub Missing : ℕ → ℕ → List Step → Type 0
+Missing k page steps = (r x y : ℕ) × (before : List Step) × (steps ≡ before ++ (Got r x ∷ [])) × Onward k page before (Got r y) × Amiss k r x
 
 -- What the driver finds before it starts a device: nothing was asked of it, so the indices of both rings are 0. That they are is the
 -- glue's part: the page is in the kernel's BSS, which it clears.
 abbrev pub Asleep : Queue → Type 0
 Asleep d = (d.steps ≡ []) × (d.live ≡ false) × (d.queued ≡ 0) × (d.popped ≡ 0) × ((h : ℕ) → d.out h ≡ None) × (d.looks ≡ [])
 
+-- What the kernel asks of the display (5.7.6.8): to make the resource (see `Panel`), to back it by the 4096000 bytes from this physical address on, to show it,
+-- to copy the backing into it, and to bring the scanout up to date.
+pub data Command : Type 0 where
+  Create : Command
+  Attach : ℕ → Command
+  Scan : Command
+  Transfer : Command
+  Flush : Command
+
+-- The display (5.7.6). The driver uses one resource, number 1, and scanout 0, each of 1280 by 800 pixels of 4 bytes, so 512000 words. Word j has the
+-- pixels 2 j and 2 j + 1, row after row. How large the display would rather be the driver does not ask, which it SHOULD (5.7.5).
+pub record Panel : Type 0 where
+  -- Where the resource's backing starts, and whether the scanout shows the resource, both as the display last said that it did.
+  pub backing : Option ℕ
+  pub linked : Bool
+  -- The words of the resource, and those that the scanout shows.
+  pub pixels : ℕ → ℕ
+  pub shown : ℕ → ℕ
+  -- The commands that the display did, each with what it answered, the oldest first.
+  pub told : List (Command × ℕ)
+
+-- The words of a command. The first three are the header (5.7.6.7): the type in the low half of the first and the flags in its high half, then fence_id, and
+-- ctx_id with ring_idx, which are 0. The flag is always FENCE, 1: without it, the device may answer before it is done, and with it, it MUST NOT (5.7.6.5).
+-- The format is 1, B8G8R8A8. A rectangle is x and y, then the width and the height.
+abbrev pub phrase : Command → List ℕ
+phrase Create = (257 + 1 * 2 ^ 32) ∷ 0 ∷ 0 ∷ (1 + 1 * 2 ^ 32) ∷ (1280 + 800 * 2 ^ 32) ∷ []
+phrase (Attach at) = (262 + 1 * 2 ^ 32) ∷ 0 ∷ 0 ∷ (1 + 1 * 2 ^ 32) ∷ at ∷ 4096000 ∷ []
+phrase Scan = (259 + 1 * 2 ^ 32) ∷ 0 ∷ 0 ∷ 0 ∷ (1280 + 800 * 2 ^ 32) ∷ (0 + 1 * 2 ^ 32) ∷ []
+phrase Transfer = (261 + 1 * 2 ^ 32) ∷ 0 ∷ 0 ∷ 0 ∷ (1280 + 800 * 2 ^ 32) ∷ 0 ∷ 1 ∷ []
+phrase Flush = (260 + 1 * 2 ^ 32) ∷ 0 ∷ 0 ∷ 0 ∷ (1280 + 800 * 2 ^ 32) ∷ 1 ∷ []
+
+-- The bytes that the device reads of the request c are the command cmd.
+abbrev pub Says : (ℕ → ℕ) → Chain → Command → Type 0
+Says ram c cmd = (c.sent ≡ 8 * length (phrase cmd)) × ((i w : ℕ) → get_elem? (phrase cmd) i ≡ Some w → ram (c.from + 8 * i) ≡ w)
+
+-- The answer is a header (24 bytes) whose type is OK_NODATA, 0x1100, if the command was done, and otherwise says what was wrong (5.7.6.7).
+abbrev pub okay : ℕ
+okay = 4352
+
+-- What the kernel knows of the display once it answered r to cmd. Nothing is said here of what it shows.
+abbrev pub taught : Command → ℕ → Panel → Panel
+taught cmd r p = record p {
+  backing = elim cmd [ | Attach at ↦ cond (eqb r okay) (Some at) p.backing | _ ↦ p.backing ];
+  linked = elim cmd [ | Scan ↦ cond (eqb r okay) true p.linked | _ ↦ p.linked ];
+  told = p.told ++ ((cmd, r) ∷ []) }
+
+-- What the display did, from p to p', if it answered that it did, and m was memory all the while. A transfer copies the backing to the resource, and
+-- a flush shows the resource if the scanout is linked to it.
+abbrev pub Obeys : Command → (ℕ → ℕ) → Panel → Panel → Type 0
+Obeys Transfer m p p' = (at j : ℕ) → p.backing ≡ Some at → j < 512000 → p'.pixels j ≡ m (at + 8 * j)
+Obeys Flush m p p' = p.linked ≡ true → (j : ℕ) → j < 512000 → p'.shown j ≡ p.pixels j
+Obeys _ m p p' = ⊤
+
+-- The display answered r to cmd. `still` is that the kernel has not written to memory since the command went out: the display may read the backing at
+-- any time until it answers.
+abbrev pub Did : Type 0 → Command → ℕ → (ℕ → ℕ) → Panel → Panel → Type 0
+Did still cmd r m p p' = (p' ≡ record (taught cmd r p) { pixels = p'.pixels; shown = p'.shown }) × (still → r ≡ okay → Obeys cmd m p p')
+
 -- Lemmas.
 
 -- Step number k comes after the first k.
-pub onward_at : (page f n k : ℕ) (steps : List Step) (s : Step) → 64 ≤ n → steps ≡ take k (waking page f n) → get_elem? (waking page f n) k ≡ Some s →
-    Onward page steps s
-onward_at page f n k steps s enough e at = (f, n, enough, drop (suc k) (waking page f n), rw (e) (rebuild (waking page f n) k s at))
+pub onward_at : (t page f n k : ℕ) (steps : List Step) (s : Step) → 64 ≤ n → steps ≡ take k (waking t page f n) → get_elem? (waking t page f n) k ≡ Some s →
+    Onward t page steps s
+onward_at t page f n k steps s enough e at = (f, n, enough, drop (suc k) (waking t page f n), rw (e) (rebuild (waking t page f n) k s at))
 
 -- The driver read x where the first k steps lead to a read of the register r, and stops for it.
-pub goes_without : (page f n k r x y : ℕ) (steps : List Step) → 64 ≤ n → steps ≡ take k (waking page f n) ++ (Got r x ∷ []) →
-    get_elem? (waking page f n) k ≡ Some (Got r y) → Amiss r x → Missing page steps
-goes_without page f n k r x y steps enough e at wrong =
-  (r, x, y, take k (waking page f n), e, onward_at page f n k _ _ enough refl at, wrong)
+pub goes_without : (t page f n k r x y : ℕ) (steps : List Step) → 64 ≤ n → steps ≡ take k (waking t page f n) ++ (Got r x ∷ []) →
+    get_elem? (waking t page f n) k ≡ Some (Got r y) → Amiss t r x → Missing t page steps
+goes_without t page f n k r x y steps enough e at wrong =
+  (r, x, y, take k (waking t page f n), e, onward_at t page f n k _ _ enough refl at, wrong)
