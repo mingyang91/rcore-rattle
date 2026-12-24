@@ -34,7 +34,7 @@ from Rattle.kernel.crate.contracts {𝓁} use
     disk-impl-Driver-RESTING-ensures-as-written, files-impl-Table-EMPTY-ensures-as-written, process-impl-Family-EMPTY-ensures-as-written,
     sched-impl-Sched-EMPTY-ensures-as-written, store-NO_BLOCKS-ensures-as-written, store-NO_BYTES-ensures-as-written, sync-impl-Sync-EMPTY-ensures-as-written, thread-impl-Crew-EMPTY-ensures-as-written
 from Rattle.kernel.types use
-    frame-Frames, kernel-Kernel, kernel-Task, hal-Machine, trap-TrapContext, trap-Cause, UserEcall, PageFault, IllegalInstruction, Timer, Other,
+    Running, frame-Frames, kernel-Kernel, kernel-Task, hal-Machine, trap-TrapContext, trap-Cause, UserEcall, PageFault, IllegalInstruction, Timer, Other,
     sched-Next, Run, Wait, Stuck, Shutdown, sched-Outcome, Block, Exit, Kill, Quit, Resume, Weigh, Yield, sched-Sched, Exited, Ready, sync-Wait, No, Lock, Sem, Until, syscall-Request, Nothing, Fork, Exec, Spawn, process-Family, process-Life, Free, Alive, Zombie, store-Store, pipe-Ring, files-Object, files-Table, File, Stdin, Stdout, Reader, Writer, Fails, Parks, sync-Sync,
     thread-Crew, trampoline-Code, trampoline-Instr
 from Rattle.kernel.specs use Judged, Switched, coupled_left, crewed_left, judged_handled, judged_hopes, matched_stays, none_ready, process_goes_on, sound_left, Fated, LiveUnlessExited, Manned, Picked, Settled, Sleepless, Resumable, Procs, AtTrap, Coupled, Dismissed, Dooms, Effect, Handled, Mild, Stripped, dooms_one, matched_left, process_ends, roused_handled, roused_trap, stripped_left, current_live, current_stays, roused_at, small_of
@@ -399,6 +399,33 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       go Yield e = e.1
       go Block e = e.3
       go Quit e = e.1
+
+  -- Whoever ends another process runs on, by the same thread. The length is that of the Rust type.
+  pub kill_runs_on : (s s1 : sched-Sched) (wait : List sync-Wait) (j : ℕ) (next : sched-Next) → length s.pass ≡ 128 → AtTrap s → Handled s s1 next →
+      Fated s s1 wait (Kill j) → (next ≡ Run s.current) × (s1.thread ≡ s.thread)
+  kill_runs_on s s1 wait j next lp at all f = (go next all.4, rw (e.3, f.1.0) refl)
+    where
+      m : sched-Sched
+      m = f.0
+      e : Effect m s1 (Kill j)
+      e = f.2
+      current : s1.current ≡ s.current
+      current = rw (e.3, f.1.0) refl
+      reaping : s1.reaping ≡ Some j
+      reaping = rw (e.3) refl
+      mine : Of m.home s.thread m.current
+      mine = rw (f.1.0) at.0.1
+      was : get_elem? m.status s.thread ≡ Some Running
+      was =
+        let p = has_some s.pass s.thread (omega (at.0.0, lp)) in
+        elim (f.1.3 s.thread p.0 Running at.0.2 p.1) [ | inl up ↦ absurd (grind (up.1.0)) | inr same ↦ same.1 ]
+      run : get_elem? s1.status s.thread ≡ Some Running
+      run = (e.2.1 s.thread at.0.0).1 (λ o. e.1 (of_one m.home s.thread j m.current o mine)) ∙ was
+      go : (n : sched-Next) → Picked s1 n → n ≡ Run s.current
+      go (Run n) p = ap Run (sym p.0 ∙ current)
+      go Wait p = absurd (p.0.1 s.thread at.0.0 run)
+      go Stuck p = absurd (p.0.1 s.thread at.0.0 run)
+      go Shutdown p = absurd (all.6 0 omega (λ r. e.0 (grind (r, reaping))) at.4 p)
 
   -- Nothing waits to be freed when a trap begins. After kill it is the memory of the process that it ended, if it ended one: of the one with that pid
   -- if it returned 0, and of the caller's own if it did not return. If it returned -1, nothing waits to be freed. What `trap` says for that process,
@@ -1008,7 +1035,8 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   pub kill_leaves : (k k' : kernel-Kernel) (h h' : H) (i j s : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) → Slays k y.cause y.ctx j s →
       Left k.family k'.family j (code_of s) × (Live k'.sched.live j → ⊥)
       × Vacated k.store.table k'.store.table j × Leaves k.store.volume k'.store.table (I.dev h).disk.sectors (I.dev h').disk.sectors
-      × (j ≢ k.sched.current → get_elem? y.ctx'.x 10 ≡ Some 0)
+      × (j ≢ k.sched.current → (get_elem? y.ctx'.x 10 ≡ Some 0)
+           × (length k.sched.pass ≡ 128 → (next ≡ Run k.sched.current) × (y.k1.sched.thread ≡ k.sched.thread)))
   kill_leaves k k' h h' i j s next rests y slays =
     let r = step_rests k k' h h' i next rests y in
     let gives = y.traps r.0 in
@@ -1026,14 +1054,25 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     ( exit_leaves k k' h h' i j (code_of s) next rests y (inr (s, slays, refl))
     , λ live. elim (at_set y.k1.sched.live j j false (rw (gone) at live)) [ | inl a ↦ absurd (grind (a.1)) | inr a ↦ absurd (a.0 refl) ]
     , rw (same) closed.0, rw (same, after) (rw (before) at closed.1)
-    , λ ne. rw (did.2 ne) (at_set_same y.ctx.x 10 0 (at_bound y.ctx.x 10 slays.2.1)) )
+    , λ ne.
+        let fated : Fated k.sched y.k1.sched y.k1.sync.wait (Kill j) = elim (gives.kills slays.0 _ s slays.1 slays.2.1 slays.3) [
+          | inl other ↦ rw (← same_entry (other.0) other.1) other.6
+          | inr r ↦ elim r [
+            | inl own ↦ absurd (ne (sym (same_entry k.sched.current own.0)))
+            | inr failed ↦ absurd (elim failed.3 [ | inl not ↦ not slays.4 | inr nobody ↦ nobody j slays.2.2 ]) ] ] in
+        (rw (did.2 ne) (at_set_same y.ctx.x 10 0 (at_bound y.ctx.x 10 slays.2.1)), λ lp. kill_runs_on k.sched y.k1.sched y.k1.sync.wait j next lp r.0.0 gives.value fated) )
+    where
+      same_entry : (q : ℕ) → Victim k.family q slays.2.0 → q ≡ j
+      same_entry q v = (step_rests k k' h h' i next rests y).0.4.0.2 q j Alive Alive slays.2.0 v.0 slays.2.2.0 v.1 slays.2.2.1
 
   -- A kill that cannot be done does nothing: no process that may be killed has the pid, or the signal is none that ends a process. The processes, their
-  -- descriptors, their threads and the disk are then as they were, and the caller, which goes on, gets -1.
+  -- descriptors, their threads and the disk are then as they were, nobody is woken but who need not wait for a pipe any longer, and the caller, which goes on,
+  -- gets -1.
   pub kill_refused : (k k' : kernel-Kernel) (h h' : H) (i a0 a1 : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
       y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≡ Some 129 → get_elem? y.ctx.x 10 ≡ Some a0 → get_elem? y.ctx.x 11 ≡ Some a1 →
       (Fatal (a1 % 2 ^ 32) → ⊥) ⊎ ((j : ℕ) → Victim k.family j a0 → ⊥) →
       (k'.family ≡ k.family) × (k'.store.table ≡ k.store.table) × ((I.dev h').disk.sectors ≡ (I.dev h).disk.sectors) × (y.k1.crew ≡ k.crew)
+      × Stirred 128 k.sync y.k1.sync y.k1.store.pipes y.k1.store.table
       × (y.ctx'.x ≡ set y.ctx.x 10 18446744073709551615) × Fated k.sched y.k1.sched y.k1.sync.wait Resume
   unfolding doomed
   kill_refused k k' h h' i a0 a1 next rests y ecall e17 e10 e11 why =
@@ -1050,9 +1089,11 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let files = (gives.files.2 ecall y.t y.at _ _ _ _ _ _ e17 (x 10 omega) (x 11 omega) (x 12 omega) (x 13 omega) (y.returns.1.5 10 omega)).2 refl in
     let kept : (y.k1.store.table ≡ k.store.table) × ((I.dev y.h2).disk ≡ (I.dev y.h1).disk) = elim (upon y.k1.sched.reaping files) [ | inl ended ↦ absurd (grind (ended.1, calm)) | inr z ↦ z.1 ] in
     let crew : y.k1.crew ≡ k.crew = elim (upon y.k1.sched.reaping ((gives.crew.2 ecall _ _ e17 e10).1 refl)) [ | inl ended ↦ absurd (grind (ended.1, calm)) | inr z ↦ z.1 ] in
+    let sync = (gives.sync.2 ecall _ e17).2 refl in
+    let mid : sync.0 ≡ k.sync = elim (upon y.k1.sched.reaping sync.1) [ | inl ended ↦ absurd (grind (ended.1, calm)) | inr z ↦ z.1 ] in
     ( (done.memory none).1 ∙ failed.1, table_kept k k' h h' i next rests y none ∙ kept.0
     , done.disk ∙ ap (λ z. z.disk.sectors) y.quiet.1 ∙ ap (λ z. z.sectors) kept.1 ∙ ap (λ z. z.disk.sectors) y.quiet.0
-    , crew, failed.0, failed.2 )
+    , crew, rw (mid) at sync.2, failed.0, failed.2 )
 
   -- What exit does to the descriptors, when the step is over. If the main thread calls it, its process has none left, and those of
   -- every other process name what they named. If another thread calls it, its process goes on, and the table is what it was.

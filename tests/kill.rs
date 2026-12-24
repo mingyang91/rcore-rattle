@@ -132,8 +132,18 @@ fn waits(way: usize, to: usize) {
     }
 }
 
-/// A process with a thread that holds a mutex and has a permit, one that waits for the mutex, one that spins and one that sleeps, all while
-/// deadlocks are looked for.
+fn sleeps(_: usize) -> ! {
+    sleep_blocking(1 << 30);
+    panic!("it is not yet time")
+}
+
+fn waits_for_byte(from: usize) -> ! {
+    read(from, &mut [0]);
+    panic!("nobody wrote")
+}
+
+/// A process with a thread that holds a mutex and has a permit and sleeps, and others that wait for the mutex, spin, sleep and wait for a pipe, all
+/// while deadlocks are looked for.
 fn busy(to: usize) {
     assert_eq!(call(DETECT, 1, 0), 0);
     assert_eq!(call(MUTEX_CREATE, 1, 0), 0);
@@ -142,6 +152,9 @@ fn busy(to: usize) {
     assert_eq!(call(SEMAPHORE_DOWN, 0, 0), 0);
     assert!(thread_create(waits_for_lock as usize, 0) > 0);
     assert!(thread_create(spins as usize, 0) > 0);
+    assert!(thread_create(sleeps as usize, 0) > 0);
+    let (from, _to) = ends();
+    assert!(thread_create(waits_for_byte as usize, from) > 0);
     begun(to);
     sleep_blocking(1 << 30);
 }
@@ -291,11 +304,52 @@ fn neighbour() {
     assert_eq!(code, 3);
 }
 
+fn killer(child: usize) -> ! {
+    ANSWER.store(kill(child, SIGFPE), SeqCst);
+    exit(4)
+}
+
+/// A thread that is not the main one kills another process, gets 0 and goes on.
+fn by_thread() {
+    let child = starts(|to| waits(0, to));
+    let mut code = 1;
+    ANSWER.store(-100, SeqCst);
+    let thread = thread_create(killer as usize, child) as usize;
+    assert_eq!(waittid(thread), 4);
+    assert_eq!(ANSWER.load(SeqCst), 0);
+    assert_eq!(wait(&mut code), child as isize);
+    assert_eq!(code, -SIGFPE);
+}
+
+/// The children of a process that is killed go on, and the initial process, this one, gets them.
+fn grandchildren() {
+    let parent = starts(|to| {
+        for code in [21, 22] {
+            if fork() == 0 {
+                sleep_blocking(100);
+                exit(code);
+            }
+        }
+        waits(1, to);
+    });
+    kills(parent, SIGKILL);
+    let mut code = 1;
+    let mut sum = 0;
+    for _ in 0..2 {
+        assert!(wait(&mut code) > 0);
+        sum += code;
+    }
+    assert_eq!(sum, 43);
+    assert_eq!(call(WAITPID, usize::MAX, &mut code as *mut i32 as usize), -1);
+}
+
 #[no_mangle]
 fn main() -> i32 {
     refusals();
     crowd();
     neighbour();
+    by_thread();
+    grandchildren();
     // Each way to wait, twice, so that the second round gets the entries that the first one left.
     for _ in 0..2 {
         for (way, signal) in [SIGINT, SIGILL, SIGABRT, SIGFPE, SIGKILL, SIGSEGV, SIGINT].iter().enumerate() {
