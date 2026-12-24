@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本仓库是主人的个人实验：用 Rattle 验证 rCore ch4，现在做到 ch5，加上 ch9 的 `sleep`、线程、锁、信号量、条件变量、死锁检测和描述符表，正在做 ch9 的磁盘和文件系统（现在能创建、写、截断、链接和删除文件）。下面的规则适用于在这里工作的所有代理和人。
+本仓库是主人的个人实验：用 Rattle 验证 rCore ch4，现在做到 ch5，加上 ch9 的 `sleep`、线程、锁、信号量、条件变量、死锁检测和描述符表，正在做 ch9 的磁盘和文件系统（现在能创建、写、截断、链接和删除文件，也有 `fstat`）。下面的规则适用于在这里工作的所有代理和人。
 
 ## 工作原则（主人 2026-12-21 定）
 
@@ -12,7 +12,7 @@
 
 内核模块分两种方言。`fmt`、`sched`、`sync`、`deadlock`、`thread`、`process`、`files`、`frame`、`page_table`、`space`、`store` 用普通 Rattle，溢出和越界都是证明目标；其余模块在文件开头写 `#![dialect(Rust)]`，溢出和越界在运行时 panic，内存安全自动证明，它们同样可以带合约（`elf`、`loader`、`syscall`、`disk`、`blocks`、`kernel` 都带）。`fs` 里只有挂载镜像的 `check` 用 Rust 方言，它只在启动时运行；写到一半停机会留下改了一半的盘，所以改盘的代码都用普通 Rattle。生成的代码因此用 `-C overflow-checks=on` 编译。
 
-规格只有一份：合约用到的 AnTT 定义写在 `kernel/specs/` 里（分页、帧分配器和 HAL 的内存模型在 `Paging.antt`，地址空间和用户内存的内容在 `Space.antt`，两个空间之间的复制在 `Copy.antt`，空闲帧和已映射页在 `Count.antt`，`fork`、`exec`、`spawn` 的结果和失败原因在 `Perform.antt`，分配器的账目在 `Account.antt`，调度在 `Stride.antt`，锁、信号量、条件变量和线程在等什么在 `Waiting.antt`，什么样的等待算等死在 `Deadlock.antt`，线程的编号、退出码和寄存器在 `Thread.antt`，进程树在 `Process.antt`，各任务之间的隔离不变式在 `Isolation.antt`，系统调用的返回值在 `Syscall.antt`，定时器和控制台在 `Console.antt`，描述符表在 `Files.antt`，打开、读、写、链接和删除文件的系统调用以及内核文件部分保持什么在 `Store.antt`，virtio 块设备的模型在 `Virtio.antt`，磁盘驱动保持什么在 `Blocks.antt`，ELF 的字段在 `Elf.antt`，跳板用到的 CPU 模型在 `Cpu.antt`，跳板的定理在 `Trampoline.antt`，模型能识别的错误在 `Mistakes.antt`；块缓存、位图和字段在 `fs/specs/Lib.antt`，文件的块在 `fs/specs/Volume.antt`，目录、文件内容和整个镜像的不变式在 `fs/specs/Store.antt`，挂载时的检查在 `fs/specs/Check.antt`，取一块和还一块在 `fs/specs/Tree.antt`，改盘的调用做什么在 `fs/specs/Write.antt`，计数在 `fs/specs/Count.antt`），引理也陈述在这同一组定义上。不另建可能与代码漂移的独立模型。`sail/` 是建在内核 crate 之上的两个 crate，没有自己的模型：`sail/step` 证明在两张指令表用到的范围内，`Cpu.antt` 的一步也是 Sail 的 RISC-V 模型的一步，`sail/whole` 证明内核的两张指令表在 Sail 的模型上从头跑到尾。内核不依赖它们。给指令表加新的指令或 CSR 时，这两个 crate 要跟着改，否则它们的构建失败。页表的每一步是一次写入，它的引理在 `Paging.antt` 里，`proofs/Lib.antt` 只把引理套到代码上。跨多次陷入的定理在 `proofs/Rounds.antt`，它引用生成的合约，而 `specs/` 在合约之前检查，所以只能放在 `proofs/`。
+规格只有一份：合约用到的 AnTT 定义写在 `kernel/specs/` 里（分页、帧分配器和 HAL 的内存模型在 `Paging.antt`，地址空间和用户内存的内容在 `Space.antt`，两个空间之间的复制在 `Copy.antt`，空闲帧和已映射页在 `Count.antt`，`fork`、`exec`、`spawn` 的结果和失败原因在 `Perform.antt`，分配器的账目在 `Account.antt`，调度在 `Stride.antt`，锁、信号量、条件变量和线程在等什么在 `Waiting.antt`，什么样的等待算等死在 `Deadlock.antt`，线程的编号、退出码和寄存器在 `Thread.antt`，进程树在 `Process.antt`，各任务之间的隔离不变式在 `Isolation.antt`，系统调用的返回值在 `Syscall.antt`，定时器和控制台在 `Console.antt`，描述符表在 `Files.antt`，打开、读、写、链接和删除文件的系统调用、`fstat` 以及内核文件部分保持什么在 `Store.antt`，virtio 块设备的模型在 `Virtio.antt`，磁盘驱动保持什么在 `Blocks.antt`，ELF 的字段在 `Elf.antt`，跳板用到的 CPU 模型在 `Cpu.antt`，跳板的定理在 `Trampoline.antt`，模型能识别的错误在 `Mistakes.antt`；块缓存、位图和字段在 `fs/specs/Lib.antt`，文件的块在 `fs/specs/Volume.antt`，目录、文件内容和整个镜像的不变式在 `fs/specs/Store.antt`，挂载时的检查在 `fs/specs/Check.antt`，取一块和还一块在 `fs/specs/Tree.antt`，改盘的调用做什么在 `fs/specs/Write.antt`，计数在 `fs/specs/Count.antt`），引理也陈述在这同一组定义上。不另建可能与代码漂移的独立模型。`sail/` 是建在内核 crate 之上的两个 crate，没有自己的模型：`sail/step` 证明在两张指令表用到的范围内，`Cpu.antt` 的一步也是 Sail 的 RISC-V 模型的一步，`sail/whole` 证明内核的两张指令表在 Sail 的模型上从头跑到尾。内核不依赖它们。给指令表加新的指令或 CSR 时，这两个 crate 要跟着改，否则它们的构建失败。页表的每一步是一次写入，它的引理在 `Paging.antt` 里，`proofs/Lib.antt` 只把引理套到代码上。跨多次陷入的定理在 `proofs/Rounds.antt`，它引用生成的合约，而 `specs/` 在合约之前检查，所以只能放在 `proofs/`。
 
 ## 可信边界
 
