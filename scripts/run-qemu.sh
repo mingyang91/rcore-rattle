@@ -9,12 +9,14 @@
 # process, and fails unless every pattern of the checker's ch5b and ch5 files matches. Those run neither
 # every test of the earlier chapters nor every pattern of their files, so it then boots with each test
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
-# system call trace, which ch5 has no more. It boots with eleven tests of ch8, whose checker also needs files that can be
-# written and pipes, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process and
+# system call trace, which ch5 has no more. It boots with eleven tests of ch8, whose checker also needs pipes,
+# and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process and
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 #
-# Every boot that runs programs gets a disk of 14000 sectors with the image packed anew. The kernel only reads from
-# it, so it must not change; one boot finds it write-protected. A kernel that finds no disk, or one that fails to read, or an
+# Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
+# read; one of those boots finds it write-protected. tests/stuck.rs writes over the start of a file, and nothing else may change. The
+# checker's ch6b and tests/writes.rs write files. They boot a second time on the disk
+# that the first run left, which the kernel accepts only if the whole image is still sound. A kernel that cannot write to its disk must stop. A kernel that finds no disk, or one that fails to read, or an
 # image that is broken (scripts/bad-images.py), must say so and stop.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -40,11 +42,10 @@ unchanged() { # <name of the boot>
 }
 
 scripts/build-kernel.sh
-# tests/files.rs and ch6b_cat read it: 200 numbers, which take three blocks.
+# tests/files.rs and ch6b_cat read it, and tests/stuck.rs writes over it: 200 numbers, which take three blocks.
 for i in $(seq 0 199); do printf '[%04d]' "$i"; done > "$work/elf/filea"
 pack
 python3 -I scripts/shell.py "$work/qemu-shell.log" "${machine[@]}" "${disk[@]}"
-unchanged shell
 
 absent() { # <name> <pattern>
   if grep -q -- "$2" "$work/qemu-$1.log"; then echo "$1: found <$2>" >&2; exit 1; fi
@@ -54,6 +55,7 @@ stops() { # <name> <what the kernel says> [<argument of QEMU>...]
   grep "$2" "$work/qemu-$1.log"
   absent "$1" "Hello, world"
 }
+pack
 stops no-disk "no disk that the kernel can use"
 stops bad-disk "the disk refuses to read a block" -blockdev "driver=raw,node-name=disk,file.driver=blkdebug,\
 file.image.driver=file,file.image.filename=$image,file.inject-error.0.event=read_aio" "${slot[@]}"
@@ -64,24 +66,45 @@ for bad in $broken; do
   stops "$(basename "$bad" .img)" "no easy-fs image that is sound" -drive "file=$bad,if=none,format=raw,id=disk" "${slot[@]}"
 done
 
-start() { # <name of the program to run as the initial process> [<argument of QEMU>...]
-  cp "$work/elf/$1.elf" "$work/elf/ch6b_initproc.elf"
-  pack
+run() { # <name of the program that is the initial process> [<argument of QEMU>...]
   # The kernel shuts the machine down through SBI SRST when the initial process exits; the timeout stops a
   # kernel that hangs.
   timeout 180 "${machine[@]}" "${disk[@]}" "${@:2}" | tee "$work/qemu-$1.log"
-  unchanged "$1"
 }
-boot() { # <name> [<argument of QEMU>...]
-  start "$@"
+ran() { # <the same> [<argument of QEMU>...]
+  run "$@"
   grep -q "the initial process exited" "$work/qemu-$1.log"
   grep -q "Sectors of the disk: 0x00000000000036b0" "$work/qemu-$1.log"
+}
+packed() { # <name of the program to run as the initial process>
+  cp "$work/elf/$1.elf" "$work/elf/ch6b_initproc.elf"
+  pack
+}
+boot() { # <the same> [<argument of QEMU>...]
+  packed "$1"
+  ran "$@"
+  unchanged "$1"
 }
 
 for chapter in ch5b ch5; do
   boot ${chapter}_usertest
   (cd "$work/check" && python3 "$chapter.py" < "$work/qemu-${chapter}_usertest.log" | tail -1)
 done
+# The checker's patterns for ch6b, on a new disk and then on the one that this leaves.
+packed ch6b_usertest
+for time in first second; do
+  ran ch6b_usertest
+  (cd "$work/check" && python3 ch6b.py < "$work/qemu-ch6b_usertest.log" | tail -1)
+done
+packed writes
+ran writes
+grep -q "the files are written as they should be" "$work/qemu-writes.log"
+ran writes
+grep -q "the disk kept every file" "$work/qemu-writes.log"
+packed writes
+timeout 60 "${machine[@]}" "${disk[@]}" -set drive.disk.readonly=on > "$work/qemu-read-only.log"
+grep "the disk refuses to write a block" "$work/qemu-read-only.log"
+unchanged read-only
 # From the checker's ch4.py: ch4_mmap1 and ch4_mmap2 go past what they may reach.
 absent ch5_usertest "Should cause error"
 for name in ch2b_bad_address ch2b_bad_instructions ch2b_bad_register; do
@@ -127,8 +150,18 @@ grep -q "lock calls test passed" "$work/qemu-locks.log"
 boot deadlock
 grep -q "deadlock calls test passed" "$work/qemu-deadlock.log"
 # Every thread waits for another. The kernel says so, once the last one that sleeps has woken, and stops the machine. It gives the
-# firmware a failure as the reason, but QEMU exits with 0 here all the same.
-start stuck
+# firmware a failure as the reason, but QEMU exits with 0 here all the same. The disk must then be as it was, but for the write that
+# returned before: 600 bytes of `w` at the start of filea.
+packed stuck
+python3 -I -c '
+import sys
+disk, file = (open(path, "rb").read() for path in sys.argv[1:3])
+for block, new in (file[:512], b"w" * 512), (file[512:1024], b"w" * 88 + file[600:1024]):
+    assert disk.count(block) == 1, "a block of filea is not on the disk once"
+    disk = disk.replace(block, new)
+open(sys.argv[3], "wb").write(disk)' "$image" "$work/elf/filea" "$work/stuck.img"
+run stuck
+cmp "$work/stuck.img" "$image"
 grep -A1 "the main thread woke" "$work/qemu-stuck.log" | grep -q "every thread waits for another; nothing can run"
 absent stuck "the initial process exited"
 absent stuck "[Pp]anicked"

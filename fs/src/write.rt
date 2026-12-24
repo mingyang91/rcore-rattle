@@ -1,0 +1,299 @@
+//! The calls that change the files. Each writes its changes back before it returns, so its contract speaks of the disk itself,
+//! before and after. A change cannot stop halfway: if the disk refuses a block, the kernel stops.
+
+use crate::bitmap;
+use crate::cache::{self, Cache};
+use crate::device::{BlockDevice, Got};
+use crate::half;
+use crate::store::{self, ENTRY, LONGEST};
+use crate::tree;
+use crate::volume::Volume;
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.fs.specs use Clean, Good, Holds, bit };
+ghost { from Rattle.fs.specs.Store use Absent, Finds, Live, Sound, byte as byte_of, size as size_of };
+ghost { from Rattle.fs.specs.Write use BadName, Changed, Cleared, Created, EntryBytes, Full, GoodName, Makes, NoEntry, NoInode, Put, SameMarks, SameStore, Stretched };
+
+/// The bytes of a block.
+const BLOCK: usize = 512;
+/// The most bytes that a file may have: 28 blocks on its inode, 128 on a list, and 128 lists of 128.
+pub const LIMIT: u32 = 16540 * 512;
+
+/// What `create` finds.
+#[derive(Clone, Copy)]
+pub enum Named {
+    Done(u32),
+    /// The name is empty, longer than 27 bytes, or has a 0 in it.
+    BadName,
+    /// The name is taken.
+    Taken,
+    /// There is no free inode, or no room in the directory.
+    Full,
+}
+
+/// Gives file `k`, of `size` bytes, more of them, up to `to` or to the end of a block, whichever comes first, and returns how many
+/// it has then. The new ones are 0. It returns None, and changes nothing, if that takes a block and there is none to have.
+fn extend<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, size: u32, to: u32) -> Option<u32>
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × k < l.now.count × size < to
+        × ((v : ℕ → ℕ → ℕ) × Holds c.old (D-BlockDevice.disk d.old) v × Sound l.now v × (size_of l.now v k ≡ size))
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → Sound l.now v → size_of l.now v k ≡ size → elim result [
+          | Some end ↦ (w : ℕ → ℕ → ℕ) × Holds c.new (D-BlockDevice.disk d.new) w × Changed l.now v w k × (size_of l.now w k ≡ end)
+              × (end ≡ min to (size / 512 * 512 + 512)) × (end ≤ 16540 * 512)
+              × ((i : ℕ) → i < size → byte_of l.now w k i ≡ byte_of l.now v k i) × ((i : ℕ) → size ≤ i → i < end → byte_of l.now w k i ≡ 0)
+          | None ↦ Holds c.new (D-BlockDevice.disk d.new) v × Full l.now v k × (size % 512 ≡ 0) ]
+    }
+{
+    let n = size / 512;
+    if size % 512 == 0 && (n == 16540 || !tree::grow(d, c, l, k, n)) {
+        return None;
+    }
+    let end = if to - n * 512 > 512 { n * 512 + 512 } else { to };
+    let start = (size % 512) as usize;
+    let b = tree::block(d, c, l, k, n);
+    let zeros = [0u8; BLOCK];
+    tree::splice(d, c, b, start, &zeros[..BLOCK - start]);
+    half::write(d, c, l.inodes + k / 4, (k % 4 * 32) as usize, end);
+    Some(end)
+}
+
+/// Makes file `k` as long as `to`, with zeros, or as long as the disk has room for, and returns its length. It does not make a
+/// file shorter.
+pub fn stretch<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, to: u32) -> u32
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Sound l.now (D-BlockDevice.disk d.old)
+        × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × Live l.now (D-BlockDevice.disk d.old) k × k ≢ 0
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures sound { Sound l.now (D-BlockDevice.disk d.new) }
+    ensures superblock { (x : ℕ) → x < 64 → D-BlockDevice.disk d.new 0 x ≡ D-BlockDevice.disk d.old 0 x }
+    ensures stretched { Stretched l.now (D-BlockDevice.disk d.old) (D-BlockDevice.disk d.new) k (max (size_of l.now (D-BlockDevice.disk d.old) k) to) result }
+{
+    let mut size = half::get(d, c, l.inodes + k / 4, (k % 4 * 32) as usize);
+    while size < to {
+        let Some(end) = extend(d, c, l, k, size, to) else {
+            break;
+        };
+        size = end;
+    }
+    cache::sync(d, c);
+    size
+}
+
+/// Writes `data` to file `k` from `at` on, inside the file and inside one block.
+pub fn write<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, at: u32, data: &[u8])
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Sound l.now (D-BlockDevice.disk d.old)
+        × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × Live l.now (D-BlockDevice.disk d.old) k × k ≢ 0
+        × at + length data.now ≤ size_of l.now (D-BlockDevice.disk d.old) k × at % 512 + length data.now ≤ 512
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures sound { Sound l.now (D-BlockDevice.disk d.new) }
+    ensures superblock { (x : ℕ) → x < 64 → D-BlockDevice.disk d.new 0 x ≡ D-BlockDevice.disk d.old 0 x }
+    ensures put { Put l.now (D-BlockDevice.disk d.old) (D-BlockDevice.disk d.new) k at data.now }
+    ensures marks { SameMarks l.now (D-BlockDevice.disk d.old) (D-BlockDevice.disk d.new) }
+{
+    if data.is_empty() {
+        return;
+    }
+    let b = tree::block(d, c, l, k, at / 512);
+    tree::splice(d, c, b, (at % 512) as usize, data);
+    cache::sync(d, c);
+}
+
+/// Takes every byte from file `k`.
+pub fn clear<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32)
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Sound l.now (D-BlockDevice.disk d.old)
+        × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × Live l.now (D-BlockDevice.disk d.old) k × k ≢ 0
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures sound { Sound l.now (D-BlockDevice.disk d.new) }
+    ensures superblock { (x : ℕ) → x < 64 → D-BlockDevice.disk d.new 0 x ≡ D-BlockDevice.disk d.old 0 x }
+    ensures cleared { Cleared l.now (D-BlockDevice.disk d.old) (D-BlockDevice.disk d.new) k }
+{
+    let size = half::get(d, c, l.inodes + k / 4, (k % 4 * 32) as usize);
+    let mut n = size / 512 + if size % 512 == 0 { 0 } else { 1 };
+    while n > 0 {
+        n -= 1;
+        tree::shrink(d, c, l, k, n);
+    }
+    half::write(d, c, l.inodes + k / 4, (k % 4 * 32) as usize, 0);
+    cache::sync(d, c);
+}
+
+/// Whether a file can have this name.
+#[total]
+fn proper(name: &[u8]) -> bool
+    ensures yes { result ≡ true → GoodName name.now }
+    ensures no { result ≡ false → BadName name.now }
+{
+    if name.is_empty() || name.len() > LONGEST {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < name.len() {
+        if name[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The directory entry with this name for inode `k`.
+#[total]
+fn entry(name: &[u8], k: u32) -> [u8; 32]
+    requires { GoodName name.now }
+    ensures { EntryBytes name.now k result }
+{
+    let mut bytes = [0u8; 32];
+    let mut i: usize = 0;
+    while i < name.len() {
+        bytes[i] = name[i];
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 4 {
+        bytes[28 + j] = ((k >> (8 * j)) % 256) as u8;
+        j += 1;
+    }
+    bytes
+}
+
+/// The first free entry of the directory, which has `entries`; or `entries` if none is free.
+fn vacant<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, entries: u32) -> u32
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old
+        × ((v : ℕ → ℕ → ℕ) × Holds c.old (D-BlockDevice.disk d.old) v × Sound l.now v × (32 * entries ≤ size_of l.now v 0))
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures range { result ≤ entries }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → Sound l.now v → 32 * entries ≤ size_of l.now v 0 → Holds c.new (D-BlockDevice.disk d.new) v
+            × (result < entries → byte_of l.now v 0 (32 * result) ≡ 0) × ((n : ℕ) → n < result → byte_of l.now v 0 (32 * n) ≢ 0)
+    }
+{
+    let mut n: u32 = 0;
+    while n < entries {
+        let b = tree::block(d, c, l, 0, n / 16);
+        if cache::get(d, c, b, (n % 16 * 4) as usize) % 256 == 0 {
+            return n;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Makes inode `k`, which is free, an empty file, and gives it the name in entry `n` of the directory, which is free too.
+fn enter<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, name: &[u8], k: u32, n: u32)
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × k < l.now.count × GoodName name.now
+        × ((v : ℕ → ℕ → ℕ) × Holds c.old (D-BlockDevice.disk d.old) v × Sound l.now v × (bit v 1 k ≡ 0) × (32 * n + 32 ≤ size_of l.now v 0))
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → Sound l.now v → Absent l.now v name.now → bit v 1 k ≡ 0 →
+            32 * n + 32 ≤ size_of l.now v 0 → byte_of l.now v 0 (32 * n) ≡ 0 →
+            (w : ℕ → ℕ → ℕ) × Holds c.new (D-BlockDevice.disk d.new) w × Sound l.now w × Created l.now v w name.now k
+                × ((x : ℕ) → w 0 x ≡ v 0 x)
+    }
+{
+    bitmap::set(d, c, 1, k);
+    half::write(d, c, l.inodes + k / 4, (k % 4 * 32 + 31) as usize, 0);
+    let b = tree::block(d, c, l, 0, n / 16);
+    tree::splice(d, c, b, (n % 16 * 32) as usize, &entry(name, k));
+}
+
+/// `create`, with the changes in the cache.
+fn make<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, name: &[u8]) -> Named
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Sound l.now (D-BlockDevice.disk d.old)
+        × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures made {
+        (w : ℕ → ℕ → ℕ) × Holds c.new (D-BlockDevice.disk d.new) w × Sound l.now w × Makes l.now (D-BlockDevice.disk d.old) w name.now result
+            × ((x : ℕ) → x < 64 → w 0 x ≡ D-BlockDevice.disk d.old 0 x)
+    }
+{
+    if !proper(name) {
+        return Named::BadName;
+    }
+    match store::find(d, c, l, name) {
+        Got::Here(Some(_)) => return Named::Taken,
+        Got::Here(None) => {}
+        Got::Refused(_) => panic!("the disk refuses to read a block"),
+    }
+    let Some(free) = bitmap::reserve(d, c, 1, l.count, 1) else {
+        return Named::Full;
+    };
+    let k = free[0];
+    let size = half::get(d, c, l.inodes, 0);
+    let n = vacant(d, c, l, size / ENTRY);
+    if n == size / ENTRY {
+        if let None = extend(d, c, l, 0, size, size + ENTRY) {
+            return Named::Full;
+        }
+    }
+    enter(d, c, l, name, k, n);
+    Named::Done(k)
+}
+
+/// Makes an empty file with this name.
+pub fn create<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, name: &[u8]) -> Named
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Sound l.now (D-BlockDevice.disk d.old)
+        × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures sound { Sound l.now (D-BlockDevice.disk d.new) }
+    ensures superblock { (x : ℕ) → x < 64 → D-BlockDevice.disk d.new 0 x ≡ D-BlockDevice.disk d.old 0 x }
+    ensures done { (k : ℕ) → result ≡ types.Done k → Created l.now (D-BlockDevice.disk d.old) (D-BlockDevice.disk d.new) name.now k }
+    ensures bad { result ≡ types.BadName → BadName name.now × SameStore l.now (D-BlockDevice.disk d.old) (D-BlockDevice.disk d.new) }
+    ensures taken {
+        result ≡ types.Taken → ((k : ℕ) × Finds l.now (D-BlockDevice.disk d.old) name.now k) × SameStore l.now (D-BlockDevice.disk d.old) (D-BlockDevice.disk d.new)
+    }
+    ensures full {
+        result ≡ types.Full → (NoInode l.now (D-BlockDevice.disk d.old) ⊎ NoEntry l.now (D-BlockDevice.disk d.old))
+            × SameStore l.now (D-BlockDevice.disk d.old) (D-BlockDevice.disk d.new)
+    }
+{
+    let made = make(d, c, l, name);
+    cache::sync(d, c);
+    made
+}

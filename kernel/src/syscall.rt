@@ -26,7 +26,7 @@ ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Barred, Goes, Later,
 ghost { from Rattle.kernel.specs.Console use OnlyRead, Prints, Reading, Shows, Takes, on };
 ghost { from Rattle.kernel.types use files-Open as Entry };
 ghost { from Rattle.kernel.specs.Files use Close, Dups, Reads, Tabled, Writes };
-ghost { from Rattle.kernel.specs.Store use Filing, FromFile, Opens, ReadsFile, Stored, answer };
+ghost { from Rattle.kernel.specs.Store use Filing, FromFile, Opens, ReadsFile, Stored, ToFile, WritesFile, answer };
 ghost { from Rattle.kernel.specs.Files use Names };
 ghost { from native.List use get_elem?, set };
 ghost { from Rattle.kernel.specs.Waiting use Absent, Called, Local, Sound, Syncing, Within };
@@ -122,7 +122,6 @@ pub fn dispatch<H: Hal>(
             × Filing store.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root store.old.table store.new.table
                 (H-Hal.dev h.old) (H-Hal.dev h.new) me id a0 a1 a2 r
     }
-    ensures disk { (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
     ensures task {
@@ -149,7 +148,7 @@ pub fn dispatch<H: Hal>(
             × (Later id → result ≡ types.Resume × ctx.new.x ≡ ctx.old.x)
             × (id ≢ 93 → id ≢ 124 → id ≢ 63 → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
                  (r : ℕ) × Goes id a0 result × (ctx.new.x ≡ set ctx.old.x 10 r)
-                 × Answer (Writes store.old.table me a0 types.Stdout) (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
+                 × Answer (Writes store.old.table me a0 types.Stdout) (ToFile store.old.table me a0) (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
     }
     ensures sync {
         (id a0 a1 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1 →
@@ -211,7 +210,7 @@ pub fn dispatch<H: Hal>(
                 return Outcome::Yield;
             }
         },
-        SYSCALL_WRITE => write(h, &store.table, me, task, a0, a1, a2),
+        SYSCALL_WRITE => write(h, store, me, task, a0, a1, a2),
         SYSCALL_GET_TIME => get_time(h, task, a0),
         SYSCALL_MMAP => status(space::mmap(h, frames, task.root, a0, a1, a2)),
         SYSCALL_MUNMAP => status(space::munmap(h, frames, task.root, a0, a1)),
@@ -383,29 +382,47 @@ fn close(table: &mut Table, me: usize, fd: u64) -> u64
     }
 }
 
-/// Prints the `len` bytes at user address `va` if descriptor `fd` is standard output, and returns `len`.
-fn write<H: Hal>(h: &mut H, table: &Table, me: usize, task: &Task, fd: u64, va: u64, len: u64) -> u64
+/// Writes the `len` bytes at user address `va` to what descriptor `fd` names, and returns how many: all of them if that is
+/// standard output, and as many as there is room for if it is a file.
+fn write<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, fd: u64, va: u64, len: u64) -> u64
     requires {
         ((fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old))
-        × ((life : List types.process-Life) × Tabled table.now life) × me < 64
+        × ((life : List types.process-Life) × Stored store.old life (H-Hal.dev h.old)) × me < 64
+    }
+    ensures store {
+        ((life : List types.process-Life) → Stored store.old life (H-Hal.dev h.old) → Stored store.new life (H-Hal.dev h.new))
+        × store.new.volume ≡ store.old.volume
     }
     ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
-    ensures disk { (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
+    ensures dev { (Writes store.old.table me fd types.Stdout → ⊥) → H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk }
+    ensures still { (ToFile store.old.table me fd → ⊥) → store.new ≡ store.old × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
+    ensures file {
+        (j : ℕ) (e : Entry) (k : ℕ) → Names store.old.table me fd j e → e.object ≡ types.File k → e.write ≡ true →
+            (got : Option ℕ) × (result ≡ answer got)
+            × WritesFile store.old.volume (H-Hal.mem h.old) task.now.root store.old.table store.new.table
+                (H-Hal.dev h.old) (H-Hal.dev h.new) j e k va len got
+    }
     ensures prints {
-        Writes table.now me fd types.Stdout → (ok : Bool) × Prints (H-Hal.mem h.old) task.now.root va len (H-Hal.dev h.old) (H-Hal.dev h.new) ok
+        Writes store.old.table me fd types.Stdout → (ok : Bool) × Prints (H-Hal.mem h.old) task.now.root va len (H-Hal.dev h.old) (H-Hal.dev h.new) ok
             × result ≡ elim ok [ | true ↦ len | false ↦ 18446744073709551615 ]
     }
     ensures answer {
-        Writes table.now me fd types.Stdout →
+        Writes store.old.table me fd types.Stdout →
             (result ≡ len × UserChecked (H-Hal.mem h.old) task.now.root va len 1)
             ⊎ (result ≡ 18446744073709551615 × (Past va len ⊎ Barred (H-Hal.mem h.old) task.now.root va len 1))
     }
-    ensures none { (Writes table.now me fd types.Stdout → ⊥) → H-Hal.dev h.new ≡ H-Hal.dev h.old × result ≡ 18446744073709551615 }
+    ensures none {
+        (Writes store.old.table me fd types.Stdout → ⊥) → (ToFile store.old.table me fd → ⊥) → H-Hal.dev h.new ≡ H-Hal.dev h.old × result ≡ 18446744073709551615
+    }
 {
-    let Some(Object::Stdout) = files::writable(table, me, fd as usize) else {
-        return FAIL;
-    };
-    if space::print_user(h, task.root, va, len) { len } else { FAIL }
+    match files::writable(&store.table, me, fd as usize) {
+        Some((_, Object::Stdout)) => if space::print_user(h, task.root, va, len) { len } else { FAIL },
+        Some((j, Object::File(k))) => match store::write(store, h, j, k, task.root, va, len) {
+            Some(n) => n,
+            None => FAIL,
+        },
+        _ => FAIL,
+    }
 }
 
 /// Reads up to `len` bytes to user address `va` from what descriptor `fd` names, and returns how many. From standard input it is
@@ -419,7 +436,6 @@ fn read<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, fd: u64, v
         ((life : List types.process-Life) → Stored store.old life (H-Hal.dev h.old) → Stored store.new life (H-Hal.dev h.new))
         × store.new.volume ≡ store.old.volume
     }
-    ensures disk { (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step {
         (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →

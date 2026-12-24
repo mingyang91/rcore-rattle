@@ -1,14 +1,11 @@
 # The fs crate: the block cache, bitmaps and fields, mounting an image and reading its files.
 fs/src/cache.rt	s/^            c.dirty\[i\] = true;/            c.dirty[i] = false;/	cache-write-returns	a change is never written back
-fs/src/cache.rt	s/d.write_block(c.block\[i\], &c.words\[i\])/d.write_block(c.block[i] % 2, \&c.words[i])/	cache-evict-returns-clause-holds	eviction writes back to another block
-fs/src/cache.rt	/^        assert!(done, .*/d	cache-evict-returns-clause-holds	a change that the disk refused is lost
+fs/src/cache.rt	s/d.write_block(c.block\[i\], &c.words\[i\])/d.write_block(c.block[i] % 2, \&c.words[i])/	cache-flush-returns	eviction writes back to another block
+fs/src/cache.rt	/^        assert!(done, .*/d	cache-flush-returns	a change that the disk refused is lost
 fs/src/cache.rt	/^    if let Some(i) = find/,/^    }/d	cache-load-returns	a block in two entries
 fs/src/cache.rt	/^    if !d.read_block/,/^    }/c\    d.read_block(block, \&mut c.words[i]);	cache-load-returns	an entry holds a block that the disk refused to read
 fs/src/cache.rt	/^pub fn sync/,/^}/s/while i < 16 {/while i < 15 {/	cache-sync-returns-clause-holds	sync leaves out the last entry
 fs/src/cache.rt	/^pub fn sync/,/^}/{s/^    let mut i: usize = 0;/    let (kept, block) = (c.used[0], c.block[0]);\n&/;s/^}/    if kept {\n        c.block[0] = block;\n        c.words[0] = [0; 64];\n        c.dirty[0] = true;\n        c.used[0] = true;\n    }\n&/}	cache-sync-returns-clause-holds	sync leaves a change behind that nobody made, and that the next eviction writes
-fs/src/bitmap.rt	s/return Some(n \* 64 + k)/return Some(n * 64 + k \/ 2 * 2)/	bitmap-alloc-returns-in-Some-clause-holds	alloc names a bit that it did not set
-fs/src/bitmap.rt	s/^        n += 1;/        n += 2;/	bitmap-alloc-loop-n-preserved	alloc misses clear bits
-fs/src/bitmap.rt	s/^    assert!((word >> k) % 2 == 1);//	bitmap-free-returns-clause-holds	free clears a bit that is clear, and so other bits
 fs/src/half.rt	s/(high << 32) + value as u64/value as u64/	half-write-returns-clause-holds	writing one field clears its neighbour
 fs/src/half.rt	s/Got::Here(if i % 2 == 0/Got::Here(if i % 2 == 1/	half-read-returns-clause-holds	reading one field returns its neighbour
 # Mounting an image and reading its files.
@@ -26,3 +23,35 @@ fs/src/check.rt	/^pub fn mount/,/^}/s/^    Some(l)$/    None/	check-mount-return
 fs/src/check.rt	/^fn layout/,/^}/s/total > capacity || //	check-layout-returns-clause-some	mount accepts an image that says it is longer than the disk
 fs/src/check.rt	/^fn names/,/^}/s/ || !must(bitmap::test(d, c, 1, k))//	check-names-loop-n-preserved	mount accepts a name that leads to a free inode
 fs/src/store.rt	/^pub fn entry</,/^}/s/while n < entries {/while n <= entries {/	store-entry-returns-then-called-clause-found	the search goes past the last entry of the directory
+# The calls that change the disk: blocks taken and given back, bytes, sizes and names.
+fs/src/bitmap.rt	s/^            found\[n\] = i;/            found[n] = i \/ 2 * 2;/	bitmap-reserve-loop-i-preserved	a block that is in use is given out
+fs/src/bitmap.rt	s/>= 64 { 64 } else { 1 };/>= 64 { 64 } else { 2 };/	bitmap-reserve-loop-i-preserved	every other free block is missed, so the disk is full too early
+fs/src/bitmap.rt	s/^    cache::write(d, c, block, w, word + (1 << (i % 64)));//	bitmap-set-returns-clause-holds	a block that is taken is not marked, so it is given out again
+fs/src/bitmap.rt	s/^    cache::write(d, c, block, w, word - (1 << (i % 64)));//	bitmap-clear-returns-clause-holds	a block that is given back stays marked
+fs/src/tree.rt	s/bitmap::reserve(d, c, l.bits, l.blocks, need)/bitmap::reserve(d, c, l.bits, l.bit_blocks * 4096, need)/	tree-grow-hang-requires	a file gets blocks that only the bitmap has: past the end of the disk
+fs/src/tree.rt	/^fn cell</,/^}/s/k % 4 \* 32 + volume::cell(s))/(k + 1) % 4 * 32 + volume::cell(s))/	tree-cell-returns-then-on_inode-clause-holds	a block of one file is listed on another file's inode
+fs/src/tree.rt	/^fn hang</,/^}/s/l.data + i)/l.data + i \/ 2)/	tree-hang-returns-clause-holds	a file lists a block that was not taken for it
+fs/src/tree.rt	/^pub fn shrink</,/^}/s/while i > 0 {/while i > 1 {/	tree-shrink-returns-clause-holds	a list that no block needs any more is lost
+fs/src/volume.rt	s/n == 156 \&\& i == 0/n == 156 \&\& i == 1/	volume-slot-returns	the first list of the list of lists is hung before the list of lists
+fs/src/volume.rt	/^pub fn needs/,/^}/s/n > 156 \&\&/n > 412 \&\&/	volume-needs-returns	the second list of the list of lists is never made
+fs/src/tree.rt	/^fn merged/,/^}/s/if i >= start/if i > start/	tree-merged-loop-j-preserved	the first byte of a write is left out
+fs/src/tree.rt	/^pub fn splice</,/^}/s/while y \* 8 < start + data.len()/while y * 8 + 8 <= start + data.len()/	tree-splice-returns-clause-holds	the end of a write that is no whole word is left out
+fs/src/write.rt	/^fn extend</,/^}/s/^    tree::splice(.*//	write-extend-returns-clause-holds	a file that gets longer shows what was in the block before
+fs/src/write.rt	/^fn extend</,/^}/s/ else { to };/ else { n * 512 + 512 };/	write-extend-returns-clause-holds	a file gets longer than it was asked to
+fs/src/write.rt	/^pub fn stretch</,/^}/s/^    while size < to {/    let to = if to > 5000 { 5000 } else { to };\n&/	stretched	a file stays short although the disk has room
+fs/src/write.rt	/^pub fn stretch</,/^}/s/^    cache::sync(d, c);//	write-stretch-returns-clause-superblock	the new size stays in the cache
+fs/src/write.rt	/^pub fn write</,/^}/s/^    cache::sync(d, c);//	write-write-returns-clause-kept	a write stays in the cache
+fs/src/write.rt	/^pub fn write</,/^}/s/^    tree::splice(.*/&\n    tree::splice(d, c, b, 0, data);/	put	a write puts its bytes at the start of the block too
+fs/src/write.rt	/^pub fn clear</,/^}/s/half::write(d, c, l.inodes + k \/ 4, (k % 4 \* 32) as usize, 0)/half::write(d, c, l.inodes + k \/ 4, ((k + 1) % 4 * 32) as usize, 0)/	cleared	emptying a file empties its neighbour
+fs/src/write.rt	/^pub fn clear</,/^}/s/size % 512 == 0 { 0 } else { 1 }/size % 512 == 0 { 0 } else { 0 }/	write-clear-loop-n-init	emptying a file loses its last block, if that is not full
+fs/src/write.rt	/^fn proper/,/^}/s/name.len() > LONGEST/name.len() > LONGEST + 1/	write-proper-returns-clause-yes	a name of 28 bytes, which leaves no room for the 0 behind it
+fs/src/write.rt	/^fn make</,/^}/s/^        Got::Here(Some(_)) => return Named::Taken,/        Got::Here(Some(_)) => {}/	looked	two files get the same name
+fs/src/write.rt	/^fn make</,/^}/s/bitmap::reserve(d, c, 1, l.count, 1)/bitmap::reserve(d, c, 1, (l.inodes - 1) * 4096, 1)/	write-make-returns-else-reserve-clause-made	a new file gets an inode that only the bitmap has
+fs/src/write.rt	/^fn make</,/^}/s/^    if n == size \/ ENTRY {/    if n == size \/ ENTRY \&\& size % 512 != 0 {\n        return Named::Full;\n    }\n&/	write-make-returns-then-size-ne0-clause-made	no file is made once the directory has no free entry
+fs/src/write.rt	/^fn enter</,/^}/s/^    half::write(.*//	marked	a new file has the type that its inode had before
+fs/src/write.rt	/^fn enter</,/^}/s/^    bitmap::set(.*//	marked	a new file has an inode that counts as free
+fs/src/write.rt	/^fn entry/,/^}/s/bytes\[28 + j\]/bytes[31 - j]/	write-entry-loop-j-preserved	the number in an entry is stored the wrong way round
+fs/src/write.rt	/^fn vacant</,/^}/s/% 256 == 0 {/% 256 != 0 {/	write-vacant-returns-then-get-ne0-clause-holds	a new file takes the entry of another
+fs/src/write.rt	/^fn make</,/^}/s/size + ENTRY)/size + 2 * ENTRY)/	room	the directory gets two entries longer at once
+fs/src/write.rt	/^pub fn stretch</,/^}/s/^    let mut size = .*/    let dir = half::get(d, c, l.inodes, 0);\n    if dir < LIMIT - 512 {\n        extend(d, c, l, 0, dir, dir + 512);\n    }\n&/	write-stretch-loop-size-init	a file that gets longer makes the directory longer first
+fs/src/cache.rt	/^fn flush</,/^}/s/^        c.dirty\[i\] = false;//	cache-flush-returns-clause-clean	an entry that is written back still counts as changed

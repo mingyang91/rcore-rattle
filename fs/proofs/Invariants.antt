@@ -1,14 +1,18 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use List, Some, length, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, false, max, true, List, Some, length, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
-from Rattle.fs.crate.given use cache-find-given, cache-sync-given, bitmap-lowest-given, bitmap-alloc-given, store-called-given, store-entry-given, store-read-given,
+from Rattle.fs.crate.given use cache-find-given, cache-sync-given, bitmap-reserve-given, store-called-given, store-entry-given, store-read-given,
+    tree-grow-given, tree-shrink-given, tree-merged-given, tree-splice-given, write-stretch-given, write-clear-given, write-proper-given, write-entry-given, write-vacant-given,
     check-mount-given, check-blocks-given, check-inodes-given, check-bits-given, check-name_of-given, check-names-given, check-has_name-given, check-kept-given
-from Rattle.fs.specs use At, Clean, Good, Holds, bit
+from Rattle.fs.specs use At, Clean, Good, Holds, bit, is_clear, octet
+from Rattle.fs.specs.Count use Found, count
 from Rattle.fs.specs.Check use KeptTo, NamesTo, ProperInode, mark_of, upto
-from Rattle.fs.specs.Store use Called, byte, number
-from Rattle.fs.specs.Volume use Marked
+from Rattle.fs.specs.Store use Called, Sound, byte, in_use, number, size
+from Rattle.fs.specs.Tree use Carried, having, needs
+from Rattle.fs.specs.Volume use Marked, Owned
+from Rattle.fs.specs.Write use Changed, Merged, Sized, SplicedTo
 from Rattle.fs.types use cache-Cache
 
 -- While a call only reads: the device is as it was at the start, and the cache clean.
@@ -29,25 +33,19 @@ cache-sync gen = record {
     × (gen.D-BlockDevice.ready now.d.old × (gen.D-BlockDevice.rest now.d.old ≡ gen.D-BlockDevice.rest now.args.d.old)
        × (gen.D-BlockDevice.capacity now.d.old ≡ gen.D-BlockDevice.capacity now.args.d.old)
        × (gen.D-BlockDevice.refused now.d.old ≡ gen.D-BlockDevice.refused now.args.d.old))
-    × ((j b : ℕ) → j < now.i → At now.c.old j b → ⊥)
+    × ((j : ℕ) → j < now.i → get_elem? now.c.old.used j ≡ Some true → get_elem? now.c.old.dirty j ≡ Some false)
     × ((v : ℕ → ℕ → ℕ) → Holds now.args.c.old (gen.D-BlockDevice.disk now.args.d.old) v → Holds now.c.old (gen.D-BlockDevice.disk now.d.old) v);
 }
 
-abbrev pub bitmap-lowest {𝓁} : bitmap-lowest-given {𝓁, _}
-bitmap-lowest = record {
-  loop-k = λ now. (now.k ≤ 64) × ((j : ℕ) → j < now.k → now.word / 2 ^ j % 2 ≡ 1);
-  loop-k-measure = λ now. 64 - now.k;
-}
-
-abbrev pub bitmap-alloc {𝓁} : (generics : _) → bitmap-alloc-given {𝓁, _} generics
-bitmap-alloc gen = record {
-  loop-n = λ now.
-    (now.n ≤ now.blocks * 64) × Good now.c.old (gen.D-BlockDevice.disk now.d.old) (gen.D-BlockDevice.capacity now.d.old)
+abbrev pub bitmap-reserve {𝓁} : (generics : _) → bitmap-reserve-given {𝓁, _} generics
+bitmap-reserve gen = record {
+  loop-i = λ now.
+    (now.i ≤ now.bits) × (now.n < now.need) × Good now.c.old (gen.D-BlockDevice.disk now.d.old) (gen.D-BlockDevice.capacity now.d.old)
     × (gen.D-BlockDevice.ready now.d.old × (gen.D-BlockDevice.rest now.d.old ≡ gen.D-BlockDevice.rest now.args.d.old)
        × (gen.D-BlockDevice.capacity now.d.old ≡ gen.D-BlockDevice.capacity now.args.d.old)
        × (gen.D-BlockDevice.refused now.d.old ≡ gen.D-BlockDevice.refused now.args.d.old))
     × ((v : ℕ → ℕ → ℕ) → Holds now.args.c.old (gen.D-BlockDevice.disk now.args.d.old) v →
-         Holds now.c.old (gen.D-BlockDevice.disk now.d.old) v × ((i : ℕ) → i < now.n * 64 → bit v now.start i ≡ 1));
+         Holds now.c.old (gen.D-BlockDevice.disk now.d.old) v × Found (is_clear v now.start) now.n now.i now.found × (count (is_clear v now.start) now.i ≡ now.n));
 }
 
 abbrev pub store-called {𝓁} : (generics : _) → store-called-given {𝓁, _} generics
@@ -121,4 +119,93 @@ check-has_name gen = record {
 abbrev pub check-kept {𝓁} : (generics : _) → check-kept-given {𝓁, _} generics
 check-kept gen = record {
   loop-k = λ now. (1 ≤ now.k) × (now.k ≤ now.l.now.count) × Steady gen.D-BlockDevice.ready gen.D-BlockDevice.rest gen.D-BlockDevice.capacity gen.D-BlockDevice.disk gen.D-BlockDevice.refused now.args.d.old now.d.old now.c.old × KeptTo now.l.now (gen.D-BlockDevice.disk now.args.d.old) now.k;
+}
+
+abbrev pub tree-grow {𝓁} : (generics : _) → tree-grow-given {𝓁, _} generics
+tree-grow gen = record {
+  loop-i = λ now.
+    (now.i ≤ now.need) × Good now.c.old (gen.D-BlockDevice.disk now.d.old) (gen.D-BlockDevice.capacity now.d.old)
+    × (gen.D-BlockDevice.ready now.d.old × (gen.D-BlockDevice.rest now.d.old ≡ gen.D-BlockDevice.rest now.args.d.old)
+       × (gen.D-BlockDevice.capacity now.d.old ≡ gen.D-BlockDevice.capacity now.args.d.old)
+       × (gen.D-BlockDevice.refused now.d.old ≡ gen.D-BlockDevice.refused now.args.d.old))
+    × ((v : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) → Holds now.args.c.old (gen.D-BlockDevice.disk now.args.d.old) v → Owned now.l.now v (having u now.k now.n 0) →
+         (w : ℕ → ℕ → ℕ) × Holds now.c.old (gen.D-BlockDevice.disk now.d.old) w × Owned now.l.now w (having u now.k now.n now.i) × Carried now.l.now v w (having u now.k now.n 0)
+         × ((a x : ℕ) → now.i ≤ a → a < now.need → get_elem? now.free a ≡ Some x → bit w now.l.now.bits x ≡ 0));
+}
+
+abbrev pub tree-shrink {𝓁} : (generics : _) → tree-shrink-given {𝓁, _} generics
+tree-shrink gen = record {
+  loop-i = λ now.
+    (now.i ≤ needs now.n) × Good now.c.old (gen.D-BlockDevice.disk now.d.old) (gen.D-BlockDevice.capacity now.d.old)
+    × (gen.D-BlockDevice.ready now.d.old × (gen.D-BlockDevice.rest now.d.old ≡ gen.D-BlockDevice.rest now.args.d.old)
+       × (gen.D-BlockDevice.capacity now.d.old ≡ gen.D-BlockDevice.capacity now.args.d.old)
+       × (gen.D-BlockDevice.refused now.d.old ≡ gen.D-BlockDevice.refused now.args.d.old))
+    × ((v : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) → Holds now.args.c.old (gen.D-BlockDevice.disk now.args.d.old) v → Owned now.l.now v (having u now.k (now.n + 1) 0) →
+         (w : ℕ → ℕ → ℕ) × Holds now.c.old (gen.D-BlockDevice.disk now.d.old) w × Owned now.l.now w (having u now.k now.n now.i) × Carried now.l.now v w (having u now.k now.n now.i));
+}
+
+abbrev pub tree-merged {𝓁} : tree-merged-given {𝓁, _}
+tree-merged = record {
+  loop-j = λ now. (now.j ≤ 8) × (now.new < 2 ^ (8 * (8 - now.j))) × Merged now.word now.at now.start now.data.now now.j now.new;
+  loop-j-measure = λ now. now.j;
+}
+
+abbrev pub tree-splice {𝓁} : (generics : _) → tree-splice-given {𝓁, _} generics
+tree-splice gen = record {
+  loop-y = λ now.
+    (now.start / 8 ≤ now.y) × (now.y ≤ 64) × Good now.c.old (gen.D-BlockDevice.disk now.d.old) (gen.D-BlockDevice.capacity now.d.old)
+    × (gen.D-BlockDevice.ready now.d.old × (gen.D-BlockDevice.rest now.d.old ≡ gen.D-BlockDevice.rest now.args.d.old)
+       × (gen.D-BlockDevice.capacity now.d.old ≡ gen.D-BlockDevice.capacity now.args.d.old)
+       × (gen.D-BlockDevice.refused now.d.old ≡ gen.D-BlockDevice.refused now.args.d.old))
+    × ((v : ℕ → ℕ → ℕ) → Holds now.args.c.old (gen.D-BlockDevice.disk now.args.d.old) v → 
+         (w : ℕ → ℕ → ℕ) × Holds now.c.old (gen.D-BlockDevice.disk now.d.old) w × SplicedTo v w now.block now.start now.data.now (8 * now.y));
+}
+
+abbrev pub write-stretch {𝓁} : (generics : _) → write-stretch-given {𝓁, _} generics
+write-stretch gen = record {
+  loop-size = λ now.
+    (now.size ≤ max (size now.l.now (gen.D-BlockDevice.disk now.args.d.old) now.k) now.to) × Good now.c.old (gen.D-BlockDevice.disk now.d.old) (gen.D-BlockDevice.capacity now.d.old)
+    × (gen.D-BlockDevice.ready now.d.old × (gen.D-BlockDevice.rest now.d.old ≡ gen.D-BlockDevice.rest now.args.d.old)
+       × (gen.D-BlockDevice.capacity now.d.old ≡ gen.D-BlockDevice.capacity now.args.d.old)
+       × (gen.D-BlockDevice.refused now.d.old ≡ gen.D-BlockDevice.refused now.args.d.old))
+    × ((w : ℕ → ℕ → ℕ) × Holds now.c.old (gen.D-BlockDevice.disk now.d.old) w × Changed now.l.now (gen.D-BlockDevice.disk now.args.d.old) w now.k
+       × Sized now.l.now (gen.D-BlockDevice.disk now.args.d.old) w now.k now.size × (now.size ≤ 16540 * 512));
+}
+
+abbrev pub write-clear {𝓁} : (generics : _) → write-clear-given {𝓁, _} generics
+write-clear gen = record {
+  loop-n = λ now.
+    (now.n ≤ 16540) × Good now.c.old (gen.D-BlockDevice.disk now.d.old) (gen.D-BlockDevice.capacity now.d.old)
+    × (gen.D-BlockDevice.ready now.d.old × (gen.D-BlockDevice.rest now.d.old ≡ gen.D-BlockDevice.rest now.args.d.old)
+       × (gen.D-BlockDevice.capacity now.d.old ≡ gen.D-BlockDevice.capacity now.args.d.old)
+       × (gen.D-BlockDevice.refused now.d.old ≡ gen.D-BlockDevice.refused now.args.d.old))
+    × ((w : ℕ → ℕ → ℕ) × Holds now.c.old (gen.D-BlockDevice.disk now.d.old) w × Owned now.l.now w (having (in_use now.l.now (gen.D-BlockDevice.disk now.args.d.old)) now.k now.n 0)
+       × Carried now.l.now (gen.D-BlockDevice.disk now.args.d.old) w (having (in_use now.l.now (gen.D-BlockDevice.disk now.args.d.old)) now.k now.n 0));
+}
+
+abbrev pub write-proper {𝓁} : write-proper-given {𝓁, _}
+write-proper = record {
+  loop-i = λ now. (now.i ≤ length now.name.now) × ((j x : ℕ) → j < now.i → get_elem? now.name.now j ≡ Some x → x ≢ 0);
+  loop-i-measure = λ now. length now.name - now.i;
+}
+
+abbrev pub write-entry {𝓁} : write-entry-given {𝓁, _}
+write-entry = record {
+  loop-i = λ now. (now.i ≤ length now.name.now) × ((j x : ℕ) → j < now.i → get_elem? now.name.now j ≡ Some x → get_elem? now.bytes j ≡ Some x)
+    × ((j : ℕ) → now.i ≤ j → j < 32 → get_elem? now.bytes j ≡ Some 0);
+  loop-i-measure = λ now. length now.name - now.i;
+  loop-j = λ now. (now.j ≤ 4) × ((j x : ℕ) → get_elem? now.name.now j ≡ Some x → get_elem? now.bytes j ≡ Some x)
+    × (get_elem? now.bytes (length now.name.now) ≡ Some 0) × ((i : ℕ) → i < now.j → get_elem? now.bytes (28 + i) ≡ Some (octet now.k i));
+  loop-j-measure = λ now. 4 - now.j;
+}
+
+abbrev pub write-vacant {𝓁} : (generics : _) → write-vacant-given {𝓁, _} generics
+write-vacant gen = record {
+  loop-n = λ now.
+    (now.n ≤ now.entries) × Good now.c.old (gen.D-BlockDevice.disk now.d.old) (gen.D-BlockDevice.capacity now.d.old)
+    × (gen.D-BlockDevice.ready now.d.old × (gen.D-BlockDevice.rest now.d.old ≡ gen.D-BlockDevice.rest now.args.d.old)
+       × (gen.D-BlockDevice.capacity now.d.old ≡ gen.D-BlockDevice.capacity now.args.d.old)
+       × (gen.D-BlockDevice.refused now.d.old ≡ gen.D-BlockDevice.refused now.args.d.old))
+    × ((v : ℕ → ℕ → ℕ) → Holds now.args.c.old (gen.D-BlockDevice.disk now.args.d.old) v → Sound now.l.now v → 32 * now.entries ≤ size now.l.now v 0 →
+         Holds now.c.old (gen.D-BlockDevice.disk now.d.old) v × ((m : ℕ) → m < now.n → byte now.l.now v 0 (32 * m) ≢ 0));
 }

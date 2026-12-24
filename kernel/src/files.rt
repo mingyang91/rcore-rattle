@@ -85,15 +85,16 @@ pub fn readable(t: &Table, p: usize, fd: usize) -> Option<(usize, Object)>
     if entry.read { Some((j, entry.object)) } else { None }
 }
 
-/// What process `p` may write through descriptor `fd`.
+/// What process `p` may write through descriptor `fd`, likewise.
 #[total]
-pub fn writable(t: &Table, p: usize, fd: usize) -> Option<Object>
+pub fn writable(t: &Table, p: usize, fd: usize) -> Option<(usize, Object)>
     requires { ((life : List types.process-Life) × Tabled t.now life) × p < 64 }
-    ensures some { (x : types.files-Object) → result ≡ Some x → Writes t.now p fd x }
+    ensures some { (j : ℕ) (x : types.files-Object) → result ≡ Some (j, x) → (e : Entry) × Names t.now p fd j e × e.object ≡ x × e.write ≡ true }
     ensures none { result ≡ None → (x : types.files-Object) → Writes t.now p fd x → ⊥ }
 {
-    let entry = t.opens[named(t, p, fd)?];
-    if entry.write { Some(entry.object) } else { None }
+    let j = named(t, p, fd)?;
+    let entry = t.opens[j];
+    if entry.write { Some((j, entry.object)) } else { None }
 }
 
 /// The least descriptor that process `p` does not use.
@@ -137,31 +138,33 @@ pub fn give(t: &mut Table, p: usize, j: usize) -> Option<usize>
     Some(fd)
 }
 
-/// Opens an object: a free entry, and the least free descriptor of process `p` for it.
+/// What process `p` needs to open something: the least descriptor that it does not use, and a free entry.
 #[total]
-pub fn open(t: &mut Table, p: usize, object: Object, read: bool, write: bool) -> Option<usize>
-    requires { ((life : List types.process-Life) × Tabled t.old life) × p < 64 }
-    ensures table { (life : List types.process-Life) → Tabled t.old life → get_elem? life p ≡ Some types.Alive → Tabled t.new life }
-    ensures some {
-        (fd : ℕ) → result ≡ Some fd → Least t.old p fd
-            × ((j : ℕ) × Fresh t.old t.new p fd j (record { object = object; refs = 1; offset = 0; read = read; write = write }))
-    }
-    ensures none {
-        result ≡ None → t.new ≡ t.old
-            × (((fd : ℕ) → fd < 16 → Vacant t.old p fd → ⊥) ⊎ ((j : ℕ) → j < 128 → Free t.old j → ⊥))
-    }
+pub fn room(t: &Table, p: usize) -> Option<(usize, usize)>
+    requires { p < 64 }
+    ensures some { (fd j : ℕ) → result ≡ Some (fd, j) → Least t.now p fd × Free t.now j × j < 128 }
+    ensures none { result ≡ None → ((fd : ℕ) → fd < 16 → Vacant t.now p fd → ⊥) ⊎ ((j : ℕ) → j < 128 → Free t.now j → ⊥) }
 {
     let fd = vacant(t, p)?;
     let mut j: usize = 0;
     while j < OPENS {
         if t.opens[j].refs == 0 {
-            t.slots[p][fd] = Some(j);
-            t.opens[j] = Open { object, refs: 1, offset: 0, read, write };
-            return Some(fd);
+            return Some((fd, j));
         }
         j += 1;
     }
     None
+}
+
+/// Opens an object: descriptor `fd` of process `p`, which named nothing, names entry `j`, which was free.
+#[total]
+pub fn open(t: &mut Table, p: usize, fd: usize, j: usize, object: Object, read: bool, write: bool)
+    requires { ((life : List types.process-Life) × Tabled t.old life) × Vacant t.old p fd × Free t.old j × p < 64 × fd < 16 × j < 128 }
+    ensures table { (life : List types.process-Life) → Tabled t.old life → get_elem? life p ≡ Some types.Alive → Tabled t.new life }
+    ensures fresh { Fresh t.old t.new p fd j (record { object = object; refs = 1; offset = 0; read = read; write = write }) }
+{
+    t.slots[p][fd] = Some(j);
+    t.opens[j] = Open { object, refs: 1, offset: 0, read, write };
 }
 
 /// Takes descriptor `fd` from process `p`.

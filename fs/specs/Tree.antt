@@ -1,0 +1,604 @@
+-- Taking a block for a file, and giving it back. A block that is taken goes into a slot (`hook`), and one that is given back
+-- leaves it (`unhook`); every other slot keeps its block, and what the files hold stays.
+from RattleGenerated.Prelude use Bool, cond, ◌||◌, eqb, false, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.fs.types use volume-Volume
+from Rattle.fs.specs use bit, bool_split, flip, flip_clear, flip_set, half, half_put, put_half, put_word
+from Rattle.fs.specs.Volume use Laid, Marked, Owned, Reached, Taken, block, block_list, cell, field, marked_as, on_inode, parent, reach, uses, with
+
+-- Where the cell of slot s is, once the list that it is on has its block: the disk's block, and the number of the u32.
+abbrev pub holder : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+holder l v k s = cond (on_inode s) (l.inodes + k / 4) (block l v k (parent s))
+
+abbrev pub place : ℕ → ℕ → ℕ
+place k s = cond (on_inode s) (k % 4 * 32 + cell s) (cell s)
+
+-- What a disk becomes when data block i goes into slot s of file k: its bit is set, and the slot's cell says so.
+abbrev pub hang : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+hang l v k s i = put_half (flip v l.bits i true) (holder l v k s) (place k s) (l.data + i)
+
+-- And when that slot's block is given back: its bit is clear.
+abbrev pub drop : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ
+drop l v k s = flip v l.bits (block l v k s - l.data) false
+
+abbrev pub without : (ℕ → ℕ → Bool) → ℕ → ℕ → ℕ → ℕ → Bool
+without u k s j t = cond (eqb j k && eqb t s) false (u j t)
+
+pub without_was : (u : ℕ → ℕ → Bool) (k s j t : ℕ) → without u k s j t ≡ true → (u j t ≡ true) × ((j ≡ k) × (t ≡ s) → ⊥)
+without_was u k s j t on = elim (same_or_not j k) [
+  | inl a ↦ elim (same_or_not t s) [ | inl c ↦ absurd (grind (on, a, c)) | inr c ↦ (grind (on, c), λ e. c e.1) ]
+  | inr a ↦ (grind (on, a), λ e. a e.0) ]
+
+-- The disk went from v to w, and for the slots that u says are in use nothing moved: each has the block that it had, with what was
+-- in it if it is a data block. The sizes and types of the files are the same, and which inodes are in use, and the superblock.
+pub record Carried (l : volume-Volume) (v w : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) : Type 0 where
+  pub first : (x : ℕ) → w 0 x ≡ v 0 x
+  pub fields : (j i : ℕ) → j < l.count → (i ≡ 0) ⊎ (i ≡ 31) → field l w j i ≡ field l v j i
+  pub bits : (j : ℕ) → j < l.count → bit w 1 j ≡ bit v 1 j
+  pub blocks : (j t : ℕ) → j < l.count → u j t ≡ true → block l w j t ≡ block l v j t
+  pub words : (j t x : ℕ) → j < l.count → u j t ≡ true → t < 16540 → w (block l v j t) x ≡ v (block l v j t) x
+
+pub carried_same : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) → Carried l v v u
+carried_same l v u = record { first = λ _. refl; fields = λ _ _ _ _. refl; bits = λ _ _. refl; blocks = λ _ _ _ _. refl; words = λ _ _ _ _ _ _. refl }
+
+pub carried_trans : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (u u' : ℕ → ℕ → Bool) → Carried l v w u → Carried l w z u' →
+    ((j t : ℕ) → j < l.count → u j t ≡ true → u' j t ≡ true) → Carried l v z u
+carried_trans l v w z u u' a b wide = record {
+  first = λ x. b.first x ∙ a.first x;
+  fields = λ j i jc e. b.fields j i jc e ∙ a.fields j i jc e;
+  bits = λ j jc. b.bits j jc ∙ a.bits j jc;
+  blocks = λ j t jc on. b.blocks j t jc (wide j t jc on) ∙ a.blocks j t jc on;
+  words = λ j t x jc on lt. (rw (a.blocks j t jc on) at (b.words j t x jc (wide j t jc on) lt)) ∙ a.words j t x jc on lt }
+
+pub block_inode : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k s : ℕ) → on_inode s ≡ true → block l v k s ≡ field l v k (cell s)
+block_inode l v k s on = rw (on) refl
+
+pub parent_range : (s : ℕ) → s < 16670 → on_inode s ≡ false → (28 ≤ s) × (16540 ≤ parent s) × (parent s < 16670) × (cell s < 128)
+parent_range s lt off = grind (lt, off)
+
+pub cell_inode : (s t : ℕ) → on_inode s ≡ true → on_inode t ≡ true → cell s ≡ cell t → s ≡ t
+cell_inode s t a b e = grind (a, b, e)
+
+pub cell_small : (s : ℕ) → on_inode s ≡ true → (cell s < 31) × (1 ≤ cell s)
+cell_small s a = grind (a)
+
+pub cell_list : (s t : ℕ) → s < 16670 → t < 16670 → on_inode s ≡ false → on_inode t ≡ false → parent s ≡ parent t → cell s ≡ cell t → s ≡ t
+cell_list s t ls lt a b p e = grind (ls, lt, a, b, p, e)
+
+pub parent_twice : (s : ℕ) → s < 16670 → on_inode s ≡ false → on_inode (parent s) ≡ false → on_inode (parent (parent s)) ≡ true
+parent_twice s lt a b = grind (lt, a, b)
+
+pub block_half : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k s : ℕ) → s < 16670 → block l v k s ≡ half v (holder l v k s) (place k s)
+block_half l v k s lt = elim (bool_split (on_inode s)) [
+  | inl on ↦ rw (block_inode l v k s on) (rw (on) refl)
+  | inr off ↦ rw (block_list l v k s lt off) (rw (off) refl) ]
+
+mod _ (l : volume-Volume) (laid : Laid l) where
+  pub inode_low : (k : ℕ) → k < l.count → (1 ≤ l.inodes + k / 4) × (l.inodes + k / 4 < l.bits) × (l.inodes + k / 4 < l.data)
+  inode_low k lt = omega (lt, laid.0, laid.1, laid.2, laid.3)
+
+  pub half_same : (v w : ℕ → ℕ → ℕ) (b i : ℕ) → w b (i / 2) ≡ v b (i / 2) → half w b i ≡ half v b i
+  half_same v w b i e = rw (e) refl
+
+  -- Two disks that agree on the inodes and on the lists in use have the same block in each slot in use, and what is Owned stays
+  -- so if the bits agree too.
+  mod _ (v w : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) (own : Owned l v u)
+      (inodes : (k s : ℕ) → k < l.count → on_inode s ≡ true → field l w k (cell s) ≡ field l v k (cell s))
+      (lists : (k s i : ℕ) → k < l.count → u k s ≡ true → 16540 ≤ s → i < 128 → half w (block l v k s) i ≡ half v (block l v k s) i) where
+    pub same_inode : (k s : ℕ) → k < l.count → on_inode s ≡ true → block l w k s ≡ block l v k s
+    same_inode k s kc on = rw (block_inode l w k s on, block_inode l v k s on) (inodes k s kc on)
+
+    pub same_step : (k s : ℕ) → k < l.count → u k s ≡ true → on_inode s ≡ false → block l w k (parent s) ≡ block l v k (parent s) →
+        block l w k s ≡ block l v k s
+    same_step k s kc on off up =
+      let lt = (own.above k s kc on).0 in
+      let r = parent_range s lt off in
+      rw (block_list l w k s lt off, block_list l v k s lt off, up) (lists k (parent s) (cell s) kc ((own.above k s kc on).1 off) r.1 r.3)
+
+    pub same_block : (k s : ℕ) → k < l.count → u k s ≡ true → block l w k s ≡ block l v k s
+    same_block k s kc on = elim (bool_split (on_inode s)) [
+      | inl a ↦ same_inode k s kc a
+      | inr a ↦
+          let p = (own.above k s kc on).1 a in
+          same_step k s kc on a (elim (bool_split (on_inode (parent s))) [
+            | inl b ↦ same_inode k (parent s) kc b
+            | inr b ↦ same_step k (parent s) kc p b (same_inode k (parent (parent s)) kc (parent_twice s (own.above k s kc on).0 a b)) ]) ]
+
+    pub owned_same : ((i : ℕ) → i < l.blocks → bit w l.bits i ≡ bit v l.bits i) → Owned l w u
+    owned_same bits = record {
+      file = own.file; slot = own.slot; above = own.above;
+      mine = λ k s kc on. let m = own.mine k s kc on in
+        rw (same_block k s kc on) ((m.0.0, m.0.1, bits (block l v k s - l.data) (omega (m.0.0, m.0.1)) ∙ m.0.2), m.1, m.2);
+      found = λ b tk.
+        let f = own.found b (tk.0, tk.1, sym (bits (b - l.data) (omega (tk.0, tk.1))) ∙ tk.2) in
+        (f.0, f.1, same_block (own.file b) (own.slot b) f.0 f.1 ∙ f.2) }
+
+  -- Slot s of file k, which is free, gets the block b, whose bit i is clear. Everything else stays where it is.
+  mod _ (v : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) (k s i : ℕ) (own : Owned l v u) (kc : k < l.count) (ls : s < 16670) (il : i < l.blocks)
+      (fresh : u k s ≡ false) (clear : bit v l.bits i ≡ 0) (up : on_inode s ≡ false → u k (parent s) ≡ true) where
+    abbrev pub b : ℕ
+    b = l.data + i
+    abbrev pub at : ℕ
+    at = holder l v k s
+    abbrev pub marked : ℕ → ℕ → ℕ
+    marked = flip v l.bits i true
+    abbrev pub hung : ℕ → ℕ → ℕ
+    hung = hang l v k s i
+
+    pub small : b < 2 ^ 32
+    small = omega (il, laid.5)
+
+    -- The cell is in an inode, or in a list in use; so it is outside the bitmap.
+    pub at_out : (at < l.bits) ⊎ (l.data ≤ at)
+    at_out = elim (bool_split (on_inode s)) [
+      | inl on ↦ inl (rw (on) (inode_low k kc).1)
+      | inr off ↦ inr (rw (off) (own.mine k (parent s) kc (up off)).0.0) ]
+
+    pub place_small : place k s < 128
+    place_small = elim (bool_split (on_inode s)) [
+      | inl on ↦ rw (on) (omega ((cell_small s on).0))
+      | inr off ↦ rw (off) (parent_range s ls off).3 ]
+
+    pub marked_out : (x y : ℕ) → (x < l.bits) ⊎ (l.data ≤ x) → marked x y ≡ v x y
+    marked_out x y out =
+      let ne : x ≢ l.bits + i / 4096 = λ e. elim out [ | inl a ↦ omega (e, a) | inr a ↦ omega (e, a, il, laid.3, laid.4) ] in grind only (ne)
+
+    pub hung_half : (x j : ℕ) → (x < l.bits) ⊎ (l.data ≤ x) → half hung x j ≡ cond (eqb x at && eqb j (place k s)) b (half v x j)
+    hung_half x j out = half_put marked at (place k s) b x j small ∙ (rw (marked_out x (j / 2) out) refl)
+
+    pub hung_bit : (j : ℕ) → j < l.blocks → bit hung l.bits j ≡ cond (eqb j i) 1 (bit v l.bits j)
+    hung_bit j lt =
+      let ne : l.bits + j / 4096 ≢ at = λ e. elim at_out [ | inl a ↦ omega (e, a) | inr a ↦ omega (e, a, lt, laid.3, laid.4) ] in
+      let e : bit hung l.bits j ≡ bit marked l.bits j = grind only (ne) in e ∙ flip_set v l.bits i j clear
+
+    -- No slot in use has the cell of s.
+    pub cell_free : (j t : ℕ) → j < l.count → u j t ≡ true → holder l v j t ≡ at → place j t ≡ place k s → ⊥
+    cell_free j t jc on eh ep =
+      let lt = (own.above j t jc on).0 in
+      elim (bool_split (on_inode t)) [
+      | inl a ↦ elim (bool_split (on_inode s)) [
+          | inl c ↦
+              let h : l.inodes + j / 4 ≡ l.inodes + k / 4 = rw (a, c) at eh in
+              let p : j % 4 * 32 + cell t ≡ k % 4 * 32 + cell s = rw (a, c) at ep in
+              let st = (cell_small t a).0 in let ss = (cell_small s c).0 in
+              let jk : j ≡ k = omega (h, p, st, ss) in
+              let ts : t ≡ s = cell_inode t s a c (omega (h, p, st, ss)) in
+              absurd (grind only (jk, ts, on, fresh))
+          | inr c ↦
+              let h : l.inodes + j / 4 ≡ block l v k (parent s) = rw (a, c) at eh in
+              omega (h, (inode_low j jc).2, (own.mine k (parent s) kc (up c)).0.0) ]
+      | inr a ↦
+          let pt = (own.above j t jc on).1 a in
+          elim (bool_split (on_inode s)) [
+          | inl c ↦
+              let h : block l v j (parent t) ≡ l.inodes + k / 4 = rw (a, c) at eh in
+              omega (h, (inode_low k kc).2, (own.mine j (parent t) jc pt).0.0)
+          | inr c ↦
+              let h : block l v j (parent t) ≡ block l v k (parent s) = rw (a, c) at eh in
+              let p : cell t ≡ cell s = rw (a, c) at ep in
+              let mt = own.mine j (parent t) jc pt in
+              let ms = own.mine k (parent s) kc (up c) in
+              let jk : j ≡ k = sym mt.1 ∙ (rw (h) ms.1) in
+              let q : parent t ≡ parent s = sym mt.2 ∙ (rw (h) ms.2) in
+              absurd (grind only (jk, cell_list t s lt ls a c q p, on, fresh)) ] ]
+
+    pub hung_same : (j t : ℕ) → j < l.count → u j t ≡ true → block l hung j t ≡ block l v j t
+    hung_same j t jc on = elim (bool_split (on_inode t)) [
+      | inl a ↦ top j t jc on a
+      | inr a ↦
+          let p = (own.above j t jc on).1 a in
+          step j t jc on a (elim (bool_split (on_inode (parent t))) [
+            | inl c ↦ top j (parent t) jc p c
+            | inr c ↦
+                let pp = (own.above j (parent t) jc p).1 c in
+                step j (parent t) jc p c (top j (parent (parent t)) jc pp (parent_twice t (own.above j t jc on).0 a c)) ]) ]
+      where
+        other : (x y : ℕ) → (x ≡ at → y ≡ place k s → ⊥) → cond (eqb x at && eqb y (place k s)) b (half v x y) ≡ half v x y
+        other x y off = elim (same_or_not x at) [ | inl e ↦ elim (same_or_not y (place k s)) [ | inl f ↦ absurd (off e f) | inr f ↦ grind only (f) ] | inr e ↦ grind only (e) ]
+        top : (j t : ℕ) → j < l.count → u j t ≡ true → on_inode t ≡ true → block l hung j t ≡ block l v j t
+        top j t jc on a =
+          rw (block_inode l hung j t a, block_inode l v j t a)
+            (hung_half (l.inodes + j / 4) (j % 4 * 32 + cell t) (inl (inode_low j jc).1)
+              ∙ other (l.inodes + j / 4) (j % 4 * 32 + cell t) (λ e f. cell_free j t jc on (rw (a) e) (rw (a) f)))
+        step : (j t : ℕ) → j < l.count → u j t ≡ true → on_inode t ≡ false → block l hung j (parent t) ≡ block l v j (parent t) →
+            block l hung j t ≡ block l v j t
+        step j t jc on a same =
+          let lt = (own.above j t jc on).0 in
+          rw (block_list l hung j t lt a, block_list l v j t lt a, same)
+            (hung_half (block l v j (parent t)) (cell t) (inr (own.mine j (parent t) jc ((own.above j t jc on).1 a)).0.0)
+              ∙ other (block l v j (parent t)) (cell t) (λ e f. cell_free j t jc on (rw (a) e) (rw (a) f)))
+
+    pub hung_here : block l hung k s ≡ b
+    hung_here = elim (bool_split (on_inode s)) [
+      | inl on ↦ rw (block_inode l hung k s on) (hung_half (l.inodes + k / 4) (k % 4 * 32 + cell s) (inl (inode_low k kc).1) ∙ (rw (on) (grind only)))
+      | inr off ↦
+          rw (block_list l hung k s ls off, hung_same k (parent s) kc (up off))
+            (hung_half (block l v k (parent s)) (cell s) (inr (own.mine k (parent s) kc (up off)).0.0) ∙ (rw (off) (grind only))) ]
+
+    -- A block in use is not b.
+    pub not_b : (j t : ℕ) → j < l.count → u j t ≡ true → block l v j t ≢ b
+    not_b j t jc on e =
+      let h : bit v l.bits (b - l.data) ≡ 1 = rw (e) at (own.mine j t jc on).0.2 in
+      let back : b - l.data ≡ i = omega in
+      absurd (grind only (rw (back) at h, clear))
+
+    pub new_bit : bit hung l.bits (b - l.data) ≡ 1
+    new_bit = let back : b - l.data ≡ i = omega in rw (back) (hung_bit i il ∙ (grind only))
+
+    pub hook : Owned l hung (with u k s)
+    hook = record {
+      file = λ x. cond (eqb x b) k (own.file x);
+      slot = λ x. cond (eqb x b) s (own.slot x);
+      mine = λ j t jc on. elim (which j t on) [
+        | inl m ↦ rw (m.0, m.1, hung_here) ((omega, omega (il), new_bit), (grind only), (grind only))
+        | inr o ↦
+            let m = own.mine j t jc o in
+            let ne = not_b j t jc o in
+            rw (hung_same j t jc o)
+              ( (m.0.0, m.0.1, rw (hung_bit (block l v j t - l.data) (omega (m.0.0, m.0.1))) (elim (same_or_not (block l v j t - l.data) i) [
+                  | inl e ↦ grind only (e)
+                  | inr n ↦ grind only (n, m.0.2) ]))
+              , grind only (ne, m.1), grind only (ne, m.2) ) ];
+      above = λ j t jc on. elim (which j t on) [
+        | inl m ↦ rw (m.0, m.1) (ls, λ off. widen k (parent s) (up off))
+        | inr o ↦ let a = own.above j t jc o in (a.0, λ off. widen j (parent t) (a.1 off)) ];
+      found = λ x tk. elim (same_or_not x b) [
+        | inl e ↦ rw (e) (rw (self b) (kc, rw (self k, self s) refl, hung_here))
+        | inr ne ↦
+            let old : bit v l.bits (x - l.data) ≡ 1 =
+              let h = hung_bit (x - l.data) (omega (tk.0, tk.1)) in
+              let n : x - l.data ≢ i = λ e. ne (omega (e, tk.0)) in
+              grind only (h, n, tk.2) in
+            let f = own.found x (tk.0, tk.1, old) in
+            rw (else_b x ne) (f.0, widen (own.file x) (own.slot x) f.1, hung_same (own.file x) (own.slot x) f.0 f.1 ∙ f.2) ] }
+      where
+        self : (x : ℕ) → eqb x x ≡ true
+        self x = grind
+        else_b : (x : ℕ) → x ≢ b → eqb x b ≡ false
+        else_b x ne = grind (ne)
+        widen : (j t : ℕ) → u j t ≡ true → with u k s j t ≡ true
+        widen j t on = grind (on)
+        which : (j t : ℕ) → with u k s j t ≡ true → ((j ≡ k) × (t ≡ s)) ⊎ (u j t ≡ true)
+        which j t on = elim (same_or_not j k) [
+          | inl a ↦ elim (same_or_not t s) [ | inl c ↦ inl (a, c) | inr c ↦ inr (grind (on, c)) ]
+          | inr a ↦ inr (grind (on, a)) ]
+
+    -- What stands in the blocks that files have, but for the list that got a new entry, is as it was.
+    pub hung_kept : (x w : ℕ) → l.data ≤ x → x ≢ at → hung x w ≡ v x w
+    hung_kept x w lo ne =
+      let e : hung x w ≡ marked x w = grind only (ne) in e ∙ marked_out x w (inr lo)
+
+    pub data_kept : (j t w : ℕ) → j < l.count → u j t ≡ true → t < 16540 → hung (block l hung j t) w ≡ v (block l v j t) w
+    data_kept j t w jc on lt =
+      let m = own.mine j t jc on in
+      let ne : block l v j t ≢ at = λ e. elim (bool_split (on_inode s)) [
+        | inl a ↦ let h : block l v j t ≡ l.inodes + k / 4 = e ∙ (rw (a) refl) in omega (h, m.0.0, (inode_low k kc).2)
+        | inr a ↦
+            let h : block l v j t ≡ block l v k (parent s) = e ∙ (rw (a) refl) in
+            let q : t ≡ parent s = sym m.2 ∙ (rw (h) (own.mine k (parent s) kc (up a)).2) in
+            omega (q, lt, (parent_range s ls a).1) ] in
+      rw (hung_same j t jc on) (hung_kept (block l v j t) w m.0.0 ne)
+
+    pub hook_carried : l.count ≤ (l.inodes - 1) * 4096 → Carried l v hung u
+    hook_carried low = record {
+      first = λ x.
+        let ne : 0 ≢ at = λ e. elim (bool_split (on_inode s)) [
+          | inl on ↦ omega (rw (on) at e, laid.0)
+          | inr off ↦ omega (rw (off) at e, (own.mine k (parent s) kc (up off)).0.0, laid.0, laid.2, laid.3) ] in
+        let word : hung 0 x ≡ marked 0 x = grind only (ne) in word ∙ marked_out 0 x (inl (omega (laid.0, laid.2)));
+      fields = λ j i jc which. hung_half (l.inodes + j / 4) (j % 4 * 32 + i) (inl (inode_low j jc).1) ∙ (elim (bool_split (on_inode s)) [
+        | inl on ↦ let ne : j % 4 * 32 + i ≢ place k s = λ e. elim which [
+              | inl z ↦ omega (rw (on) at e, z, cell_small s on) | inr z ↦ omega (rw (on) at e, z, cell_small s on) ] in grind only (ne)
+        | inr off ↦ let ne : l.inodes + j / 4 ≢ at = λ e. omega (rw (off) at e, (own.mine k (parent s) kc (up off)).0.0, (inode_low j jc).2) in grind only (ne) ]);
+      bits = λ j jc.
+        let x : 1 + j / 4096 < l.inodes = omega (jc, low) in
+        let ne : 1 + j / 4096 ≢ at = λ e. elim (bool_split (on_inode s)) [
+          | inl on ↦ omega (rw (on) at e, x)
+          | inr off ↦ omega (rw (off) at e, x, (own.mine k (parent s) kc (up off)).0.0, (inode_low j jc).2) ] in
+        let word : hung (1 + j / 4096) (j / 64 % 64) ≡ marked (1 + j / 4096) (j / 64 % 64) = grind only (ne) in
+        rw (word, marked_out (1 + j / 4096) (j / 64 % 64) (inl (omega (x, laid.2)))) refl;
+      blocks = hung_same;
+      words = λ j t x jc on lt. rw (hung_same j t jc on) at (data_kept j t x jc on lt) }
+
+  -- Only blocks of the bitmap changed.
+  pub outside : (v w : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) → Owned l v u → l.count ≤ (l.inodes - 1) * 4096 →
+      ((x y : ℕ) → (x < l.bits) ⊎ (l.data ≤ x) → w x y ≡ v x y) → Carried l v w u
+  outside v w u own low out = record {
+    first = λ x. out 0 x (inl (omega (laid.0, laid.2)));
+    fields = λ j i jc _. half_same v w (l.inodes + j / 4) (j % 4 * 32 + i) (out (l.inodes + j / 4) ((j % 4 * 32 + i) / 2) (inl (inode_low j jc).1));
+    bits = λ j jc. rw (out (1 + j / 4096) (j / 64 % 64) (inl (omega (jc, low, laid.2)))) refl;
+    blocks = same_block v w u own
+      (λ j t jc _. half_same v w (l.inodes + j / 4) (j % 4 * 32 + cell t) (out (l.inodes + j / 4) ((j % 4 * 32 + cell t) / 2) (inl (inode_low j jc).1)))
+      (λ j t x jc o _ _. half_same v w (block l v j t) x (out (block l v j t) (x / 2) (inr (own.mine j t jc o).0.0)));
+    words = λ j t x jc on _. out (block l v j t) x (inr (own.mine j t jc on).0.0) }
+
+  -- Slot s of file k is given up, with no list on it: its bit is cleared, and nobody else had the block.
+  pub unhook : (v : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) (k s : ℕ) → Owned l v u → l.count ≤ (l.inodes - 1) * 4096 → k < l.count → u k s ≡ true →
+      ((t : ℕ) → u k t ≡ true → on_inode t ≡ false → parent t ≢ s) →
+      Owned l (drop l v k s) (without u k s) × Carried l v (drop l v k s) u
+  unhook v u k s own low kc on leaf =
+    let gone = own.mine k s kc on in
+    let i : ℕ = block l v k s - l.data in
+    let il : i < l.blocks = omega (gone.0.0, gone.0.1) in
+    let w = flip v l.bits i false in
+    let out : (x y : ℕ) → (x < l.bits) ⊎ (l.data ≤ x) → w x y ≡ v x y = λ x y o.
+      let ne : x ≢ l.bits + i / 4096 = λ e. elim o [ | inl a ↦ omega (e, a) | inr a ↦ omega (e, a, il, laid.3, laid.4) ] in grind only (ne) in
+    let bits : (j : ℕ) → bit w l.bits j ≡ cond (eqb j i) 0 (bit v l.bits j) = λ j. flip_clear v l.bits i j gone.0.2 in
+    let carried = outside v w u own low out in
+    let same = carried.blocks in
+    let was = without_was u k s in
+    (record {
+      file = own.file; slot = own.slot;
+      mine = λ j t jc o.
+        let x = was j t o in
+        let m = own.mine j t jc x.0 in
+        let ne : block l v j t - l.data ≢ i = λ e.
+          let q : block l v j t ≡ block l v k s = omega (e, m.0.0, gone.0.0) in
+          x.1 (sym m.1 ∙ (rw (q) gone.1), sym m.2 ∙ (rw (q) gone.2)) in
+        rw (same j t jc x.0) ((m.0.0, m.0.1, rw (bits (block l v j t - l.data)) (grind only (ne, m.0.2))), m.1, m.2);
+      above = λ j t jc o.
+        let x = was j t o in
+        let a = own.above j t jc x.0 in
+        (a.0, λ off. elim (same_or_not j k) [
+          | inl c ↦
+              let up : u k (parent t) ≡ true = grind only (c, a.1 off) in
+              let ne : parent t ≢ s = leaf t (grind only (c, x.0)) off in grind only (c, ne, up)
+          | inr c ↦ let up = a.1 off in grind only (c, up) ]);
+      found = λ x tk.
+        let h = bits (x - l.data) in
+        let n : x - l.data ≢ i = λ e. absurd (grind only (h, tk.2, e)) in
+        let f = own.found x (tk.0, tk.1, grind only (h, tk.2, n)) in
+        let other : (own.file x ≡ k) × (own.slot x ≡ s) → ⊥ = λ e. n (rw (sym f.2, e.0, e.1) refl) in
+        (f.0, elim (same_or_not (own.file x) k) [
+          | inl a ↦ elim (same_or_not (own.slot x) s) [ | inl c ↦ absurd (other (a, c)) | inr c ↦ let y = f.1 in grind only (c, y) ]
+          | inr a ↦ let y = f.1 in grind only (a, y) ], same (own.file x) (own.slot x) f.0 f.1 ∙ f.2) }, carried)
+
+  -- The size of inode k, or its type, becomes x.
+  mod _ (v : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) (k n x : ℕ) (own : Owned l v u) (kc : k < l.count) (which : (n ≡ 0) ⊎ (n ≡ 31)) (small : x < 2 ^ 32) where
+    abbrev pub marked_as_field : ℕ → ℕ → ℕ
+    marked_as_field = put_half v (l.inodes + k / 4) (k % 4 * 32 + n) x
+
+    low_field : n < 32
+    low_field = elim which [ | inl e ↦ omega (e) | inr e ↦ omega (e) ]
+
+    away : (b y : ℕ) → b ≢ l.inodes + k / 4 → marked_as_field b y ≡ v b y
+    away b y ne = grind only (ne)
+
+    pub field_set : (j i : ℕ) → j < l.count → i < 32 → field l marked_as_field j i ≡ cond (eqb j k && eqb i n) x (field l v j i)
+    field_set j i jc li =
+      let e = half_put v (l.inodes + k / 4) (k % 4 * 32 + n) x (l.inodes + j / 4) (j % 4 * 32 + i) small in
+      elim (same_or_not j k) [
+      | inl s ↦ elim (same_or_not i n) [
+          | inl t ↦ rw (e) (grind (s, t))
+          | inr t ↦ let d : j % 4 * 32 + i ≢ k % 4 * 32 + n = λ z. t (omega (s, z)) in rw (e) (grind (s, t, d)) ]
+      | inr s ↦ elim (same_or_not (j / 4) (k / 4)) [
+          | inl q ↦ let d : j % 4 * 32 + i ≢ k % 4 * 32 + n = λ z. s (omega (q, z, low_field, li)) in rw (e) (grind (s, d))
+          | inr q ↦ let d : l.inodes + j / 4 ≢ l.inodes + k / 4 = λ z. q (omega (z)) in rw (e) (grind (s, d)) ] ]
+
+    cells : (j t : ℕ) → j < l.count → on_inode t ≡ true → field l marked_as_field j (cell t) ≡ field l v j (cell t)
+    cells j t jc on =
+      let c = cell_small t on in
+      let ne : cell t ≢ n = λ e. elim which [ | inl z ↦ omega (e, z, c) | inr z ↦ omega (e, z, c) ] in
+      field_set j (cell t) jc (omega (c.0)) ∙ (grind only (ne))
+
+    lists : (j t i : ℕ) → j < l.count → u j t ≡ true → 16540 ≤ t → i < 128 → half marked_as_field (block l v j t) i ≡ half v (block l v j t) i
+    lists j t i jc on _ _ = half_same v marked_as_field (block l v j t) i (away (block l v j t) (i / 2) (λ e. omega (e, (own.mine j t jc on).0.0, (inode_low k kc).2)))
+
+    pub field_first : (x : ℕ) → marked_as_field 0 x ≡ v 0 x
+    field_first x = away 0 x (λ e. omega (e, laid.0))
+
+    pub field_owned : Owned l marked_as_field u
+    field_owned = owned_same v marked_as_field u own cells lists
+      (λ i il. let ne : l.bits + i / 4096 ≢ l.inodes + k / 4 = λ e. omega (e, (inode_low k kc).1) in grind only (ne))
+
+    pub field_blocks : (j t : ℕ) → j < l.count → u j t ≡ true → block l marked_as_field j t ≡ block l v j t
+    field_blocks = same_block v marked_as_field u own cells lists
+
+    pub field_words : (j t y : ℕ) → j < l.count → u j t ≡ true → marked_as_field (block l v j t) y ≡ v (block l v j t) y
+    field_words j t y jc on = away (block l v j t) y (λ e. omega (e, (own.mine j t jc on).0.0, (inode_low k kc).2))
+
+    pub field_bits : (j : ℕ) → j < l.count → l.count ≤ (l.inodes - 1) * 4096 → bit marked_as_field 1 j ≡ bit v 1 j
+    field_bits j jc low = rw (away (1 + j / 4096) (j / 64 % 64) (λ e. omega (e, jc, low))) refl
+
+-- One block more or less. A file of n blocks uses the slots of `uses n`. To have one more it needs a block for `slot n i` for each i
+-- below `needs n`: first for the lists that block n is the first to need, the list of lists before the list on it, and then
+-- for block n itself. To have one less, it gives them back from the last to the first.
+abbrev pub needs : ℕ → ℕ
+needs n = 1 + cond (eqb n 28) 1 0 + cond (eqb n 156) 1 0 + cond (ltb 155 n && eqb ((n - 156) % 128) 0) 1 0
+
+abbrev pub slot : ℕ → ℕ → ℕ
+slot n i = cond (eqb (i + 1) (needs n)) n (cond (eqb n 28) 16540 (cond (eqb n 156 && eqb i 0) 16541 (16542 + (n - 156) / 128)))
+
+abbrev pub added : ℕ → ℕ → ℕ → Bool
+added n i t = (ltb 0 i && eqb t (slot n 0)) || ((ltb 1 i && eqb t (slot n 1)) || (ltb 2 i && eqb t (slot n 2)))
+
+-- u's slots, but file k uses those of n blocks, and the first i that one more needs.
+abbrev pub having : (ℕ → ℕ → Bool) → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+having u k n i j t = cond (eqb j k) (uses n t || added n i t) (u j t)
+
+-- What n is, and with it `needs` and `slot`.
+Shape : ℕ → Type 0
+Shape n =
+  ((needs n ≡ 1) × (slot n 0 ≡ n) × (n ≢ 28) × ((n < 156) ⊎ ((n - 156) % 128 ≢ 0)))
+  ⊎ (((n ≡ 28) × (needs n ≡ 2) × (slot n 0 ≡ 16540) × (slot n 1 ≡ 28))
+  ⊎ (((n ≡ 156) × (needs n ≡ 3) × (slot n 0 ≡ 16541) × (slot n 1 ≡ 16542) × (slot n 2 ≡ 156))
+  ⊎ ((156 < n) × (needs n ≡ 2) × (slot n 0 ≡ 16542 + (n - 156) / 128) × (slot n 1 ≡ n) × ((n - 156) % 128 ≡ 0))))
+
+shape : (n : ℕ) → Shape n
+unfolding Shape
+shape n = elim (same_or_not n 28) [
+  | inl e ↦ inr (inl (rw (e) (refl, refl, refl, refl)))
+  | inr a ↦ elim (same_or_not n 156) [
+    | inl e ↦ inr (inr (inl (rw (e) (refl, refl, refl, refl, refl))))
+    | inr b ↦ elim (order n) [
+      | inl low ↦ let l : ltb 155 n ≡ false = grind (low) in inl (grind only (a, b, l), grind only (a, b, l), a, inl low)
+      | inr high ↦ let h : ltb 155 n ≡ true = grind (high) in elim (same_or_not ((n - 156) % 128) 0) [
+        | inl z ↦ inr (inr (inr (omega (high, b), grind only (a, b, h, z), grind only (a, b, h, z), grind only (a, b, h, z), z)))
+        | inr z ↦ inl (grind only (a, b, h, z), grind only (a, b, h, z), a, inr z) ] ] ] ]
+  where
+    order : (n : ℕ) → (n < 156) ⊎ (156 ≤ n)
+    order n = omega
+
+-- What holds for each i below `needs n` holds for the slots by name.
+each_slot : (P : ℕ → ℕ → Type 0) (n i : ℕ) → i < needs n → (n ≢ 28 → (n < 156) ⊎ ((n - 156) % 128 ≢ 0) → P 0 n) →
+    (n ≡ 28 → P 0 16540 × P 1 28) → (n ≡ 156 → P 0 16541 × (P 1 16542 × P 2 156)) →
+    (156 < n → (n - 156) % 128 ≡ 0 → P 0 (16542 + (n - 156) / 128) × P 1 n) → P i (slot n i)
+unfolding Shape
+each_slot P n i lt one small middle large = elim (shape n) [
+  | inl s ↦ let e : i ≡ 0 = omega (lt, s.0) in rw (e, s.1) (one s.2 s.3)
+  | inr r ↦ elim r [
+    | inl s ↦ let p = small s.0 in elim (first i) [ | inl e ↦ rw (e, s.2) p.0 | inr ne ↦ let e : i ≡ 1 = omega (lt, s.1, ne) in rw (e, s.3) p.1 ]
+    | inr r ↦ elim r [
+      | inl s ↦ let p = middle s.0 in elim (first i) [
+        | inl e ↦ rw (e, s.2) p.0
+        | inr ne ↦ elim (same_or_not i 1) [ | inl e ↦ rw (e, s.3) p.1.0 | inr nf ↦ let e : i ≡ 2 = omega (lt, s.1, ne, nf) in rw (e, s.4) p.1.1 ] ]
+      | inr s ↦ let p = large s.0 s.4 in elim (first i) [ | inl e ↦ rw (e, s.2) p.0 | inr ne ↦ let e : i ≡ 1 = omega (lt, s.1, ne) in rw (e, s.3) p.1 ] ] ] ]
+  where
+    first : (i : ℕ) → (i ≡ 0) ⊎ (i ≢ 0)
+    first i = same_or_not i 0
+
+pub slot_low : (n i : ℕ) → n < 16540 → i < needs n → slot n i < 16670
+slot_low n i ln lt = each_slot (λ _ s. s < 16670) n i lt (λ _ _. omega (ln)) (λ _. (omega, omega)) (λ _. (omega, (omega, omega))) (λ _ _. (omega (ln), omega (ln)))
+
+pub added_next : (n i t : ℕ) → i < 3 → added n (i + 1) t ≡ (added n i t || eqb t (slot n i))
+added_next n zero t lt = grind only
+added_next n (suc zero) t lt = grind only
+added_next n (suc (suc zero)) t lt = grind only
+added_next n (suc (suc (suc i))) t lt = absurd (omega (lt))
+
+-- After all of them, the slots are those of n + 1 blocks.
+pub added_all : (n t : ℕ) → n < 16540 → (uses n t || added n (needs n) t) ≡ uses (n + 1) t
+unfolding Shape
+added_all n t ln = elim (shape n) [
+  | inl s ↦ rw (s.0) (plain s.2 s.3)
+  | inr r ↦ elim r [
+    | inl s ↦ rw (s.0) (grind)
+    | inr r ↦ elim r [
+      | inl s ↦ rw (s.0) (grind)
+      | inr s ↦
+          let a : eqb n 28 ≡ false = grind only (s.0) in
+          let b : eqb n 156 ≡ false = grind only (s.0) in
+          rw (s.1, a, b) (list s.0 s.4) ] ] ]
+  where
+    plain : n ≢ 28 → (n < 156) ⊎ ((n - 156) % 128 ≢ 0) → (uses n t || (eqb t n || false)) ≡ uses (n + 1) t
+    plain ne which = grind (ln, ne, which)
+    list : 156 < n → (n - 156) % 128 ≡ 0 → (uses n t || (eqb t (16542 + (n - 156) / 128) || (eqb t n || false))) ≡ uses (n + 1) t
+    list lo z = grind (ln, lo, z)
+
+-- Slot i of them is free before it is taken, the list that it is on is in use then, and no slot that is on it is, so blocks can be
+-- given back in the opposite order.
+pub slot_fresh : (n i : ℕ) → n < 16540 → i < needs n → (uses n (slot n i) || added n i (slot n i)) ≡ false
+slot_fresh n i ln lt = each_slot (λ i s. (uses n s || added n i s) ≡ false) n i lt (λ _ _. grind (ln)) (λ e. rw (e) (refl, refl)) (λ e. rw (e) (refl, (refl, refl)))
+  (λ lo z. (grind (ln, lo, z), grind (ln, lo, z)))
+
+pub slot_up : (n i : ℕ) → n < 16540 → i < needs n → on_inode (slot n i) ≡ false → (uses n (parent (slot n i)) || added n i (parent (slot n i))) ≡ true
+slot_up n i ln lt = each_slot (λ i s. on_inode s ≡ false → (uses n (parent s) || added n i (parent s)) ≡ true) n i lt
+  (λ ne which off. grind (ln, ne, which, off)) (λ e. rw (e) (λ off. absurd (grind (off)), λ _. refl))
+  (λ e. rw (e) (λ off. absurd (grind (off)), (λ _. refl, λ _. refl))) (λ lo z. (λ off. grind (ln, lo, z, off), λ off. grind (ln, lo, z, off)))
+
+pub slot_leaf : (n i t : ℕ) → n < 16540 → i < needs n → (uses n t || added n (i + 1) t) ≡ true → on_inode t ≡ false → parent t ≢ slot n i
+slot_leaf n i t ln lt = each_slot (λ i s. (uses n t || added n (i + 1) t) ≡ true → on_inode t ≡ false → parent t ≢ s) n i lt
+  (λ ne which on off e. absurd (grind (ln, ne, which, on, off, e)))
+  (λ q. rw (q) (λ on off e. absurd (grind (on, off, e)), λ on off e. absurd (grind (on, off, e))))
+  (λ q. rw (q) (λ on off e. absurd (grind (on, off, e)), (λ on off e. absurd (grind (on, off, e)), λ on off e. absurd (grind (on, off, e)))))
+  (λ lo z. (λ on off e. absurd (grind (ln, lo, z, on, off, e)), λ on off e. absurd (grind (ln, lo, z, on, off, e))))
+
+-- Taking the i-th of these blocks, and giving it back.
+mod _ (l : volume-Volume) (laid : Laid l) (low : l.count ≤ (l.inodes - 1) * 4096) (w : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) (k n i : ℕ)
+    (kc : k < l.count) (ln : n < 16540) (lt : i < needs n) where
+  few : i < 3
+  few = each_slot (λ i _. i < 3) n i lt (λ _ _. omega) (λ _. (omega, omega)) (λ _. (omega, (omega, omega))) (λ _ _. (omega, omega))
+
+  same_with : (j t : ℕ) → having u k n (i + 1) j t ≡ with (having u k n i) k (slot n i) j t
+  same_with j t = elim (same_or_not j k) [
+    | inr ne ↦ grind only (ne)
+    | inl e ↦ rw (e, added_next n i t few) (either (uses n t) (added n i t) (eqb t (slot n i))) ]
+    where
+      either : (a b c : Bool) → cond (eqb k k) (a || (b || c)) (u k t) ≡ cond (eqb k k && c) true (cond (eqb k k) (a || b) (u k t))
+      either a b c = grind
+
+  own_one : (s : ℕ) (i' : ℕ) → having u k n i' k s ≡ (uses n s || added n i' s)
+  own_one s i' = grind
+
+  same_without : (j t : ℕ) → having u k n i j t ≡ without (having u k n (i + 1)) k (slot n i) j t
+  same_without j t = elim (same_or_not j k) [
+    | inr ne ↦ grind only (ne)
+    | inl e ↦ elim (same_or_not t (slot n i)) [
+      | inl f ↦ rw (e, f) (own_one (slot n i) i ∙ (slot_fresh n i ln lt ∙ gone (having u k n (i + 1) k (slot n i)) (slot n i)))
+      | inr ne ↦ let c : eqb t (slot n i) ≡ false = grind only (ne) in rw (e, added_next n i t few, c) (rest (uses n t) (added n i t)) ] ]
+    where
+      gone : (x : Bool) (s : ℕ) → false ≡ cond (eqb k k && eqb s s) false x
+      gone x s = grind
+      rest : (a b : Bool) → cond (eqb k k) (a || b) (u k t) ≡ cond (eqb k k && false) false (cond (eqb k k) (a || (b || false)) (u k t))
+      rest a b = grind
+
+  pub having_less : (j t : ℕ) → having u k n i j t ≡ true → having u k n (i + 1) j t ≡ true
+  having_less j t on = (without_was (having u k n (i + 1)) k (slot n i) j t (sym (same_without j t) ∙ on)).0
+
+  pub slot_on : having u k n (i + 1) k (slot n i) ≡ true
+  slot_on = same_with k (slot n i) ∙ grind
+
+  pub slot_reached : (m : ℕ) → Owned l w (having u k n i) → l.data + l.blocks ≤ m → Reached l w k (slot n i) m
+  slot_reached m own fits =
+    reach l w (bit w l.bits) (having u k n i) k (slot n i) m own kc (slot_low n i ln lt) (λ off. own_one (parent (slot n i)) i ∙ slot_up n i ln lt off) fits
+
+  pub taken_reached : (m : ℕ) → Owned l w (having u k n (i + 1)) → l.data + l.blocks ≤ m → Reached l w k (slot n i) m
+  taken_reached m own fits =
+    reach l w (bit w l.bits) (having u k n (i + 1)) k (slot n i) m own kc (slot_low n i ln lt) (own.above k (slot n i) kc slot_on).1 fits
+
+  pub take_one : (b : ℕ) → Owned l w (having u k n i) → b < l.blocks → bit w l.bits b ≡ 0 →
+      Owned l (hang l w k (slot n i) b) (having u k n (i + 1)) × Carried l w (hang l w k (slot n i) b) (having u k n i)
+      × ((j : ℕ) → j < l.blocks → bit (hang l w k (slot n i) b) l.bits j ≡ cond (eqb j b) 1 (bit w l.bits j))
+      × (block l (hang l w k (slot n i) b) k (slot n i) ≡ l.data + b)
+  take_one b own lb clear =
+    let s = slot n i in let u' = having u k n i in
+    let ls = slot_low n i ln lt in
+    let fresh = own_one s i ∙ slot_fresh n i ln lt in
+    let up : on_inode s ≡ false → u' k (parent s) ≡ true = λ off. own_one (parent s) i ∙ slot_up n i ln lt off in
+    ( marked_as l (hang l w k s b) (bit (hang l w k s b) l.bits) (bit (hang l w k s b) l.bits) (with u' k s) (having u k n (i + 1))
+        (hook l laid w u' k s b own kc ls lb fresh clear up) (λ _ _. refl) (λ j t _. same_with j t)
+    , hook_carried l laid w u' k s b own kc ls lb fresh clear up low
+    , hung_bit l laid w u' k s b own kc ls lb fresh clear up
+    , hung_here l laid w u' k s b own kc ls lb fresh clear up )
+
+  pub give_one : Owned l w (having u k n (i + 1)) →
+      Owned l (drop l w k (slot n i)) (having u k n i) × Carried l w (drop l w k (slot n i)) (having u k n (i + 1))
+  give_one own =
+    let s = slot n i in let u' = having u k n (i + 1) in
+    let done = unhook l laid w u' k s own low kc slot_on (λ t at off. slot_leaf n i t ln lt (sym (own_one t (i + 1)) ∙ at) off) in
+    ( marked_as l (drop l w k s) (bit (drop l w k s) l.bits) (bit (drop l w k s) l.bits) (without u' k s) (having u k n i) done.0 (λ _ _. refl) (λ j t _. same_without j t)
+    , done.1 )
+
+pub having_all : (l : volume-Volume) (w : ℕ → ℕ → ℕ) (u : ℕ → ℕ → Bool) (k n : ℕ) → n < 16540 →
+    (Owned l w (having u k n (needs n)) → Owned l w (having u k (n + 1) 0)) × (Owned l w (having u k (n + 1) 0) → Owned l w (having u k n (needs n)))
+having_all l w u k n ln =
+  let same : (j t : ℕ) → having u k (n + 1) 0 j t ≡ having u k n (needs n) j t = λ j t. rw (added_all n t ln) (last (uses (n + 1) t) j t) in
+  ( λ own. marked_as l w (bit w l.bits) (bit w l.bits) (having u k n (needs n)) (having u k (n + 1) 0) own (λ _ _. refl) (λ j t _. same j t)
+  , λ own. marked_as l w (bit w l.bits) (bit w l.bits) (having u k (n + 1) 0) (having u k n (needs n)) own (λ _ _. refl) (λ j t _. sym (same j t)) )
+  where
+    last : (a : Bool) (j t : ℕ) → cond (eqb j k) (a || false) (u j t) ≡ cond (eqb j k) a (u j t)
+    last a j t = grind
+
+-- The cell of a slot is within the disk.
+pub holder_low : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k s m : ℕ) → Laid l → k < l.count → l.data ≤ m → Reached l v k s m → (holder l v k s < m) × (place k s < 128)
+holder_low l v k s m laid kc fits at = elim (bool_split (on_inode s)) [
+  | inl on ↦ (rw (on) (omega ((inode_low l laid k kc).2, fits)), rw (on) (omega (cell_small s on)))
+  | inr off ↦ (rw (off) (at.1 off).0, rw (off) (parent_range s at.0 off).3) ]
+
+pub having_first : (u : ℕ → ℕ → Bool) (k n i j t : ℕ) → having u k n 0 j t ≡ true → having u k n i j t ≡ true
+having_first u k n i j t = go (uses n t) (added n i t) (eqb j k) (u j t)
+  where
+    go : (a b c d : Bool) → cond c (a || false) d ≡ true → cond c (a || b) d ≡ true
+    go a b c d on = grind (on)
+
+pub having_more : (u : ℕ → ℕ → Bool) (k n m j t : ℕ) → n ≤ m → having u k n 0 j t ≡ true → having u k m 0 j t ≡ true
+having_more u k n m j t le = go (uses n t) (uses m t) (eqb j k) (u j t) (more n m t le)
+  where
+    more : (n m t : ℕ) → n ≤ m → uses n t ≡ true → uses m t ≡ true
+    more n m t le on = grind (le, on)
+    go : (a b c d : Bool) → (a ≡ true → b ≡ true) → cond c (a || false) d ≡ true → cond c (b || false) d ≡ true
+    go true b c d up on = grind (up refl, on)
+    go false b c d up on = grind (on)

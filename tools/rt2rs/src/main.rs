@@ -22,7 +22,8 @@
 //!   (calls pass no ghost argument in code, so a call has nothing to erase);
 //! - models: an `impl Model for T { .. }` (with generics too) and a `use` of `..::marker::Model;`;
 //! - `Drop` in a `#[derive(..)]`, with one comma beside it, or the whole attribute if it derives
-//!   only `Drop`: Rust types may be dropped without it.
+//!   only `Drop`, and `+ Drop` at the end of a type parameter's bounds in the list `<..>` of a `fn`
+//!   or an `impl`: Rust types may be dropped without it.
 //! Any other use of `ghost` is refused, as is an annotation that does not have one of these forms.
 
 use std::process::ExitCode;
@@ -169,9 +170,15 @@ fn group_end(tokens: &[Token], open: usize) -> Result<usize, String> {
 /// The annotations of a file, as ranges of token indices `[first, past)`, in order.
 fn annotations(tokens: &[Token]) -> Result<Vec<(usize, usize)>, String> {
     let mut found = Vec::new();
+    let mut drops = Vec::new();
     let mut at = 0;
     while at < tokens.len() {
         let token = &tokens[at];
+        if is(tokens, at, Kind::Ident, "fn") && tokens.get(at + 1).is_some_and(|t| t.kind == Kind::Ident) && punct(tokens, at + 2, "<") {
+            drops.extend(drop_bounds(tokens, at + 2));
+        } else if is(tokens, at, Kind::Ident, "impl") && punct(tokens, at + 1, "<") {
+            drops.extend(drop_bounds(tokens, at + 1));
+        }
         let span = if punct(tokens, at, "#") {
             let open = if punct(tokens, at + 1, "!") { at + 2 } else { at + 1 };
             let named = tokens.get(open + 1).filter(|t| t.kind == Kind::Ident).map(|t| t.text.as_str());
@@ -200,6 +207,8 @@ fn annotations(tokens: &[Token]) -> Result<Vec<(usize, usize)>, String> {
             model_use(tokens, at)
         } else if is(tokens, at, Kind::Ident, "derive") && punct(tokens, at + 1, "(") && at >= 2 && punct(tokens, at - 1, "[") {
             derive_drop(tokens, at)?
+        } else if drops.contains(&at) {
+            Some((at, at + 2))
         } else {
             None
         };
@@ -212,6 +221,25 @@ fn annotations(tokens: &[Token]) -> Result<Vec<(usize, usize)>, String> {
         }
     }
     Ok(found)
+}
+
+/// Where `+ Drop` ends the bounds of a type parameter, in the list that opens at `open` with `<`.
+fn drop_bounds(tokens: &[Token], open: usize) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut depth = 0;
+    for at in open..tokens.len() {
+        if ["<", "(", "[", "{"].iter().any(|left| punct(tokens, at, left)) {
+            depth += 1;
+        } else if [")", "]", "}"].iter().any(|right| punct(tokens, at, right)) || punct(tokens, at, ">") && !punct(tokens, at - 1, "-") {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        } else if depth == 1 && punct(tokens, at, "+") && is(tokens, at + 1, Kind::Ident, "Drop") && (punct(tokens, at + 2, ">") || punct(tokens, at + 2, ",")) {
+            found.push(at);
+        }
+    }
+    found
 }
 
 /// The ghost item that starts at `at`, with a `pub` before it.
@@ -414,6 +442,25 @@ mod tests {
     fn erases_ghost_items() {
         let source = "ghost { from native.List use get_elem? };\nstruct S {\n    n: u8,\n    ghost even: { n % 2 ≡ 0 },\n}\n";
         assert_eq!(erased(source), "struct S {\n    n: u8,\n}\n");
+    }
+
+    #[test]
+    fn erases_drop_bounds() {
+        assert_eq!(erased("fn f<H: Hal + Drop, T: A + Drop + B>(h: H) {}\n"), "fn f<H: Hal , T: A + Drop + B>(h: H) {}\n");
+        assert_eq!(erased("impl<F: Fn(u8) -> u8 + Drop> S<F> {}\n"), "impl<F: Fn(u8) -> u8 > S<F> {}\n");
+    }
+
+    #[test]
+    fn keeps_drop_elsewhere() {
+        for source in ["fn f<T: A>() { g(a + Drop, b); let c = a < b + Drop; }", "fn f<T: Into<dyn A + Drop>>() {}", "struct S<T: A + Drop>(T);"] {
+            assert_eq!(erased(source), source);
+        }
+    }
+
+    #[test]
+    fn keeps_drop_after_a_function_pointer() {
+        let source = "fn f(g: fn(<dyn A + Drop>::X) -> u8) {}";
+        assert_eq!(erased(source), source);
     }
 
     #[test]
