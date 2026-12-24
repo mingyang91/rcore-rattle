@@ -1,0 +1,108 @@
+-- framebuffer: how a process gets the screen, all of it or nothing (`Seen` and `Unseen`, Space.antt).
+
+from RattleGenerated.Prelude use None, Option, Some, false, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌%◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from std.Logic use inl, inr
+from std.Path use refl, subst, ◌∙◌
+from Rattle.kernel.types use frame-Frames
+from Rattle.kernel.specs.Count use free
+from Rattle.kernel.specs.Paging use BadLeaf, IsTable, Mapped, down, index, lacks, option_split, t1, translate
+from Rattle.kernel.specs.Space use
+    Framed, Grows, InPool, InRange, Local, Outside, Seen, Shown, Space, Unseen, Upper, keeps_map, local_map_foreign, local_trans, outside_step, pool_back, pool_move,
+    range_split, translate_same
+
+-- The first i pages of the screen are mapped. The free count allows for the two tables that they take: pages 0 to 511 share one, and the rest the other.
+abbrev pub Showing : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → frame-Frames → ℕ → ℕ → Type 0
+Showing mo fo m f r i =
+  Local mo fo m f r
+  × Outside mo m r 4503599627368448 (4503599627368448 + i)
+  × ((v : ℕ) → 4503599627368448 ≤ v → v < 4503599627368448 + i → translate m r v ≡ Some (fo.base + v - 4503599627369448, 11))
+  × Grows mo fo m r
+  × ((i ≡ 0 → free fo ≤ free f) × (i ≤ 512 → free fo ≤ free f + 1) × (free fo ≤ free f + 2))
+
+-- A page that is mapped has its tables, so a page beside it lacks none, and one farther away under the same slot of the root lacks at most one.
+pub lacks_one : (m : ℕ → ℕ) (r v w : ℕ) → translate m r w ≢ None → index 2 v ≡ index 2 w → lacks m r v ≤ 1
+lacks_one m r v w there same = elim (option_split (t1 m r (index 2 v))) [
+  | inl none ↦ absurd (there (grind (none, same)))
+  | inr p ↦ elim (option_split (down m p.0 (index 1 v))) [ | inl none ↦ grind (p.1, none) | inr g ↦ grind (p.1, g.1) ] ]
+
+pub lacks_no : (m : ℕ → ℕ) (r v w : ℕ) → translate m r w ≢ None → index 2 v ≡ index 2 w → index 1 v ≡ index 1 w → lacks m r v ≡ 0
+lacks_no m r v w there same1 same2 = elim (option_split (t1 m r (index 2 v))) [
+  | inl none ↦ absurd (there (grind (none, same1)))
+  | inr p ↦ elim (option_split (down m p.0 (index 1 v))) [ | inl none ↦ absurd (there (grind (p.1, none, same1, same2))) | inr g ↦ grind (p.1, g.1) ] ]
+
+-- What page number i lacks at most: a table if it is the first one under its slot.
+pub lacks_for : (mo m : ℕ → ℕ) (fo f : frame-Frames) (r i : ℕ) → Showing mo fo m f r i → translate mo r 4503599627370494 ≢ None → i < 1000 →
+    (lacks m r (4503599627368448 + i) ≤ 1) × (i ≢ 0 → i ≢ 512 → lacks m r (4503599627368448 + i) ≡ 0)
+lacks_for mo m fo f r i show top lt =
+  ( lacks_one m r (4503599627368448 + i) 4503599627370494
+      (λ none. top (grind (show.1 4503599627370494 (λ w. absurd (omega (w.1, w.2, w.3, lt))), none))) (omega (lt))
+  , λ n0 n512. lacks_no m r (4503599627368448 + i) (4503599627368448 + (i - 1))
+      (λ none. absurd (grind (none, show.2 (4503599627368448 + (i - 1)) omega (omega (n0))))) (omega (lt, n0)) (omega (lt, n0, n512)) )
+
+pub grows_map : (mo m1 m2 : ℕ → ℕ) (fo f1 f2 : frame-Frames) (r v p fl : ℕ) → Grows mo fo m1 r → Space m1 f1 r → f1.base ≡ fo.base → f1.count ≡ fo.count →
+    Mapped m1 f1 m2 f2 r v p fl true → Grows mo fo m2 r
+grows_map mo m1 m2 fo f1 f2 r v p fl gr sp eb ec mp = λ b f q e pool.
+  let g = gr b f q e pool in
+  let pool1 = pool_back fo f1 f eb ec pool in
+  ( keeps_map m1 m2 f1 f2 r v p fl mp.0 b f q g.0
+  , λ a af. mp.1 a (λ t. sp.2 b f q g.0 pool1 (subst (λ y. IsTable m1 r y) af t)) (rw (af) (λ _ _. sp.1 b f q g.0 pool1)) ∙ g.1 a af )
+
+pub showing_step : (mo m1 m2 : ℕ → ℕ) (fo f1 f2 : frame-Frames) (r i p : ℕ) → Showing mo fo m1 f1 r i → translate mo r 4503599627370494 ≢ None →
+    1000 ≤ fo.base → i < 1000 → p ≡ fo.base - 1000 + i → Mapped m1 f1 m2 f2 r (4503599627368448 + i) p 11 true → f2.base ≡ f1.base → f2.count ≡ f1.count →
+    free f1 ≡ free f2 + lacks m1 r (4503599627368448 + i) → Showing mo fo m2 f2 r (i + 1)
+showing_step mo m1 m2 fo f1 f2 r i p show top low lt at mp eb ec used =
+  let v : ℕ = 4503599627368448 + i in
+  let away : InPool f1 p → ⊥ = λ pool. absurd (omega (pool.0, at, low, lt, show.0.3)) in
+  let next : 4503599627368448 + (i + 1) ≡ v + 1 = omega in
+  let need = lacks_for mo m1 fo f1 r i show top lt in
+  ( local_trans mo m1 m2 fo f1 f2 r show.0 (local_map_foreign m1 m2 f1 f2 r v p 11 show.0.5 away (omega (lt)) mp eb ec)
+  , rw (next) (outside_step mo m1 m2 r 4503599627368448 v omega show.1 mp.0.2)
+  , λ w lo hi. elim (same_or_not w v) [
+      | inl e ↦ rw (e) ((mp.0.3 refl).0 ∙ (let q : p ≡ fo.base + v - 4503599627369448 = omega (at, low) in rw (q) refl))
+      | inr ne ↦ keeps_map m1 m2 f1 f2 r v p 11 mp.0 w (fo.base + w - 4503599627369448) 11 (show.2 w lo (omega (hi, ne))) ]
+  , grows_map mo m1 m2 fo f1 f2 r v p 11 show.3 show.0.5 show.0.3 show.0.4 mp
+  , elim (same_or_not i 0) [
+    | inl e ↦ (λ z. absurd (omega (z)), λ _. omega (show.4.0 e, used, need.0), omega (show.4.0 e, used, need.0))
+    | inr n0 ↦ elim (same_or_not i 512) [
+      | inl e ↦ (λ z. absurd (omega (z)), λ z. absurd (omega (z, e)), omega (show.4.1 (omega (e)), used, need.0))
+      | inr n512 ↦
+          let none = need.1 n0 n512 in
+          (λ z. absurd (omega (z)), λ z. omega (show.4.1 (omega (z)), used, none), omega (show.4.2, used, none)) ] ] )
+
+pub showing_none : (m : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Local m fr m fr r → Showing m fr m fr r 0
+showing_none m fr r same =
+  ( same, λ b _. refl, λ v lo hi. absurd (omega (lo, hi)), λ b f p e pool. (e, λ a af. refl)
+  , (λ _. omega, λ _. omega, omega) )
+
+-- With all of it mapped, what the space maps above user memory is what it may.
+pub upper_seen : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r : ℕ) → Upper mo fo r → Outside mo mn r 4503599627368448 4503599627369448 → Seen mn fn r →
+    fn.base ≡ fo.base → 1000 ≤ fo.base → Upper mn fn r
+upper_seen mo mn fo fn r u out seen eb low =
+  ( λ b f p e up. elim (range_split b 4503599627368448 4503599627369448) [
+      | inr away ↦ rw (eb) (u.0 b f p (grind (out b away, e)) up)
+      | inl w ↦
+          let is : translate mn r b ≡ Some (fn.base + w.0 - 4503599627369448, 11) = translate_same mn r b w.0 w.3 ∙ seen w.0 (w.1, w.2) in
+          let at : f ≡ fn.base + w.0 - 4503599627369448 = grind (e, is) in
+          inr (grind (e, is), (omega (w.1, w.2, w.3), omega (w.1, w.2, w.3), omega (at, w.1, w.2, w.3, low, eb))) ]
+  , inr seen )
+
+pub unseen_by : (m : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Upper m fr r → translate m r 4503599627368448 ≡ None → Unseen m r
+unseen_by m fr r u none = elim u.1 [ | inl un ↦ un | inr seen ↦ absurd (grind (none, seen 4503599627368448 (omega, omega))) ]
+
+-- With two frames free at the start, no page fails.
+pub never_short : (mo m : ℕ → ℕ) (fo f : frame-Frames) (r i p : ℕ) → Showing mo fo m f r i → Unseen mo r → translate mo r 4503599627370494 ≢ None → i < 1000 →
+    2 ≤ free fo → p < 2 ^ 44 →
+    (translate m r (4503599627368448 + i) ≢ None) ⊎ (BadLeaf p 11 ⊎ (free f < lacks m r (4503599627368448 + i))) → ⊥
+never_short mo m fo f r i p show un top lt two small why =
+  let v : ℕ = 4503599627368448 + i in
+  let need = lacks_for mo m fo f r i show top lt in
+  elim why [
+  | inl some ↦ some (show.1 v (λ w. absurd (omega (w.1, w.2, w.3, lt))) ∙ un v (omega, omega (lt)))
+  | inr rest ↦ elim rest [
+    | inl bad ↦ elim bad [ | inl big ↦ absurd (omega (big, small)) | inr flags ↦ elim flags [ | inl a ↦ absurd (omega (a)) | inr b ↦ absurd (omega (b)) ] ]
+    | inr few ↦ elim (same_or_not i 0) [
+      | inl e ↦ absurd (omega (show.4.0 e, few, need.0, two))
+      | inr n0 ↦ elim (same_or_not i 512) [
+        | inl e ↦ absurd (omega (show.4.1 (omega (e)), few, need.0, two))
+        | inr n512 ↦ absurd (omega (need.1 n0 n512, few)) ] ] ] ]

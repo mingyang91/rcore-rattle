@@ -1,0 +1,55 @@
+//! The screen: the 1000 frames before the allocator's first one, 1280 by 800 pixels of 4 bytes. A process that asks for them sees them in its space, and
+//! asks again for the display to show what is in them.
+
+#![dialect(Rust)]
+
+use crate::frame::Frames;
+use crate::hal::Hal;
+use crate::page_table::{self, PERM_R as R, PERM_U as U, PERM_W as W};
+
+ghost { from Rattle.kernel.specs.Space use Grows, Local, Outside, Seen, Space, Unseen, Upper };
+ghost { from Rattle.kernel.specs.Isolation use Topped };
+ghost { from Rattle.kernel.specs.Paging use translate };
+ghost { from Rattle.kernel.specs.Count use free };
+
+/// Where a process sees the screen, 8 MiB below the end of the address space.
+pub const SCREEN: u64 = 0xffff_ffff_ff80_0000;
+const FIRST: u64 = SCREEN / 4096;
+/// How many frames it has.
+pub const SCREEN_FRAMES: u64 = 1000;
+
+/// Maps the screen for user mode, to read and write, if the space does not show it yet. It takes two frames, for tables. If they are not there, it fails
+/// and changes nothing.
+pub fn map<H: Hal>(h: &mut H, frames: &mut Frames, root: u64) -> bool
+    requires {
+        Space (H-Hal.mem h.old) frames.old root × Upper (H-Hal.mem h.old) frames.old root × H-Hal.lent h.old ≡ None × 1000 ≤ frames.old.base
+        × translate (H-Hal.mem h.old) root 4503599627370494 ≢ None
+    }
+    ensures space { Local (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new root × H-Hal.lent h.new ≡ None }
+    ensures top { Topped (H-Hal.mem h.old) (H-Hal.mem h.new) frames.new root }
+    ensures seen { result ≡ true → Seen (H-Hal.mem h.new) frames.new root }
+    ensures again {
+        Seen (H-Hal.mem h.old) frames.old root ⊎ result ≡ false → H-Hal.mem h.new ≡ H-Hal.mem h.old × frames.new ≡ frames.old
+    }
+    ensures others { Outside (H-Hal.mem h.old) (H-Hal.mem h.new) root 4503599627368448 4503599627369448 }
+    ensures grows { Grows (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) root }
+    ensures used { free frames.old ≤ free frames.new + 2 }
+    ensures fails { result ≡ false → Unseen (H-Hal.mem h.old) root × free frames.old < 2 }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
+{
+    if page_table::translate(h, root, FIRST).is_some() {
+        return true;
+    }
+    if frames.left() < 2 {
+        return false;
+    }
+    let first = frames.first() - SCREEN_FRAMES;
+    let mut i: u64 = 0;
+    while i < SCREEN_FRAMES {
+        if !page_table::map(h, frames, root, FIRST + i, first + i, R + W + U) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

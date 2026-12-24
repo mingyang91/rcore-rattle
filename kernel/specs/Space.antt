@@ -1121,23 +1121,48 @@ Screen fr f = (fr.base ≤ f + 1000) × (f < fr.base)
 abbrev pub Shown : frame-Frames → ℕ → ℕ → Type 0
 Shown fr b f = (2 ^ 27 - 2048 ≤ b % 2 ^ 27) × (b % 2 ^ 27 < 2 ^ 27 - 1048) × (f + 1000 ≡ fr.base + (b % 2 ^ 27 - (2 ^ 27 - 2048)))
 
--- At or above 2^26 a space maps at most the top two pages, for the kernel only, and the screen, which user mode may read and write
--- but not run.
+-- Page v is one of those 1000, which are 4503599627368448 and on.
+abbrev pub Framed : ℕ → Type 0
+Framed v = (4503599627368448 ≤ v) × (v < 4503599627369448)
+
+-- The space shows the whole screen, to read and write but not to run, or none of it.
+abbrev pub Seen : (ℕ → ℕ) → frame-Frames → ℕ → Type 0
+Seen mem fr r = (v : ℕ) → Framed v → translate mem r v ≡ Some (fr.base + v - 4503599627369448, 11)
+
+abbrev pub Unseen : (ℕ → ℕ) → ℕ → Type 0
+Unseen mem r = (v : ℕ) → Framed v → translate mem r v ≡ None
+
+-- At or above 2^26 a space maps at most the top two pages, for the kernel only, and the screen, all of it or nothing.
 abbrev pub Upper : (ℕ → ℕ) → frame-Frames → ℕ → Type 0
-Upper mem fr r = (b f p : ℕ) → translate mem r b ≡ Some (f, p) → 2 ^ 26 ≤ b % 2 ^ 27 →
-  ((p < 8) × (2 ^ 27 - 2 ≤ b % 2 ^ 27)) ⊎ ((p ≡ 11) × Shown fr b f)
+Upper mem fr r =
+  ((b f p : ℕ) → translate mem r b ≡ Some (f, p) → 2 ^ 26 ≤ b % 2 ^ 27 →
+    ((p < 8) × (2 ^ 27 - 2 ≤ b % 2 ^ 27)) ⊎ ((p ≡ 11) × Shown fr b f))
+  × (Unseen mem r ⊎ Seen mem fr r)
 
 pub shown_screen : (fr : frame-Frames) (b f : ℕ) → Shown fr b f → Screen fr f
 shown_screen fr b f s = (omega (s), omega (s))
 
+pub mapped_or_not : (m : ℕ → ℕ) (r v : ℕ) → (translate m r v ≡ None) ⊎ ((f : ℕ) × (p : ℕ) × (translate m r v ≡ Some (f, p)))
+mapped_or_not m r v = go (translate m r v) refl where
+  go : (o : Option (ℕ × ℕ)) → translate m r v ≡ o → (translate m r v ≡ None) ⊎ ((f : ℕ) × (p : ℕ) × (translate m r v ≡ Some (f, p)))
+  go None e = inl e
+  go (Some (f, p)) e = inr (f, p, e)
+
 pub upper_plain : (mem : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → HighKernel mem r → Upper mem fr r
-upper_plain mem fr r hk = λ b f p e up. inl (hk b f p e up)
+upper_plain mem fr r hk =
+  ( λ b f p e up. inl (hk b f p e up)
+  , inl (λ v at. elim (mapped_or_not mem r v) [
+      | inl none ↦ none
+      | inr is ↦ absurd (omega ((hk v is.0 is.1 is.2 (omega (at.0, at.1))).1, at.0, at.1)) ]) )
 
 pub upper_high : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r : ℕ) → Upper mo fo r → High mo mn r → fn.base ≡ fo.base → Upper mn fn r
-upper_high mo mn fo fn r u high eb = λ b f p e up. rw (eb) (u b f p (grind (high b up, e)) up)
+upper_high mo mn fo fn r u high eb =
+  let same : (v : ℕ) → Framed v → translate mn r v ≡ translate mo r v = λ v at. high v (omega (at.0, at.1)) in
+  ( λ b f p e up. rw (eb) (u.0 b f p (grind (high b up, e)) up)
+  , elim u.1 [ | inl none ↦ inl (λ v at. same v at ∙ none v at) | inr all ↦ inr (λ v at. rw (eb) (same v at ∙ all v at)) ] )
 
 pub upper_same : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r : ℕ) → Upper mo fo r → Same mo mn r → fn.base ≡ fo.base → Upper mn fn r
-upper_same mo mn fo fn r u same eb = λ b f p e up. rw (eb) (u b f p (grind (same b, e)) up)
+upper_same mo mn fo fn r u same eb = upper_high mo mn fo fn r u (λ b _. same b) eb
 
 -- Mapping one of those two for the kernel only keeps it.
 pub high_kernel_fill : (mo mn : ℕ → ℕ) (r s e fl : ℕ) (ok : Bool) → HighKernel mo r → Outside mo mn r s e →
