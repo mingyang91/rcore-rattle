@@ -33,7 +33,7 @@
 | `boots` | `boot` 之后的状态满足 `Rests`：可以运行一个任务、等中断或关机，各个不变式成立，没有留下的请求，跳板在原位。`boot` 的合约另外说明，接着运行的就是初始进程 |
 | `step_rests` | 从 `Rests` 出发的一步里，`trap` 和 `reap` 的每一条前提都成立，走完仍是 `Rests` |
 | `poll_rests` | 从 `Rests` 出发、没有任务可运行时，`poll` 的每一条前提都成立，走完仍是 `Rests` |
-| `after_rests` | 任意多步之后仍是 `Rests`。所以在每个还要运行任务或等中断的时刻，进程内存互相隔离，每一帧都有主，TrapContext 页都能回到内核。进程表只会变老：旧 pid 还在原来那一项，僵尸仍是僵尸，退出码不变 |
+| `after_rests` | 任意多步之后仍是 `Rests`。所以在每个还要运行任务或等中断的时刻，进程内存互相隔离，每一帧都有主，TrapContext 页都能回到内核，描述符表的计数都对，只有活着的进程有描述符。进程表只会变老：旧 pid 还在原来那一项，僵尸仍是僵尸，退出码不变 |
 | `never_again` | 退出的进程不再运行。陈述是：一个已经发出的 pid，如果此刻没有活着的进程持有它，以后要运行的进程就都不是它。不论父进程有没有回收它，也不论它在表里的那一项后来给了谁 |
 | `same_process` | pid 不重复。以后带着一个旧 pid 的进程，在表里还是当时那一项 |
 | `exit_reaches` | 进程以退出码 c 结束（主线程调用 `exit`，或被内核结束），任意多步之后 `waitpid` 返回它的 pid 时，写给父进程的四个字节就是 c |
@@ -42,8 +42,9 @@
 | `thread_waits` | 同样这些步子之后，它的寄存器和 `pc` 不变，不论同一进程的线程做了什么，也不论它们存在页里还是表里 |
 | `unnoticed` | 时钟中断不被寄存器察觉。被中断的线程下次开始运行时，x1 到 x31 与陷入那一刻相同，`pc` 是陷入那一刻的 `pc` 清掉最低位。中间隔了多少步都可以，同一进程的别的线程也可以运行 |
 | `undisturbed` | 中断之后整个进程都没有运行过时，它的内存也没有变：当时能访问的每个地址，仍以同样的权限通到同样的字节。同一进程的线程共用内存，所以这一条要求它们都没有运行 |
-| `boot_ready` | 调度器、进程表、线程表和等待表取 `Sched::EMPTY`、`Family::EMPTY`、`Crew::EMPTY` 和 `Sync::EMPTY`、没有请求的内核对象，满足 `boot` 的前提。四个常量的值直接取自代码 |
+| `boot_ready` | 调度器、进程表、描述符表、线程表和等待表取 `Sched::EMPTY`、`Family::EMPTY`、`Table::EMPTY`、`Crew::EMPTY` 和 `Sync::EMPTY`、没有请求的内核对象，满足 `boot` 的前提。五个常量的值直接取自代码 |
 | `turn_exists`、`step_open` | hart 和胶水层的假设与合约的前提相容，见下一节 |
+| `filing_open` | `trap` 的合约允许 `dup`、`close` 对描述符表做的每一种改动，都与 `trap` 的其余子句相容，见 `docs/descriptors-report.md` |
 
 `trap` 要求的前提由哪里来：
 
@@ -53,6 +54,7 @@
 | `Inv`、`Entry` | `boot`、`reap`、`poll` 的 `isolated`、`entry`，再由 `turned` 带过用户态，它用的是 `Round` |
 | `NoLeak` | `boot`、`reap`、`poll` 的 `frames`，再由 `turned` 带过用户态 |
 | `Procs`、没有请求、`Breaks` | `boot`、`reap`、`poll` 的 `procs`、`breaks` |
+| 描述符表的 `Tabled` | `boot`、`reap` 的 `store`；`poll` 的 `store` 说它不改描述符表。它只说内核对象，用户态和胶水层不改 |
 | `LentCurrent` | `lends` |
 | `Seated` | `boot` 的 `procs`，`reap`、`poll` 的 `seat` |
 
@@ -63,6 +65,7 @@
 | `Picked`、`LiveUnlessExited`、`Reapable`、`Swept`、`Paced`、`Manned` | `trap` 的无名子句 |
 | `Inv`、`Entry`、`NoLeak` | `trap` 的 `entry` 和 `frames`，用在归还之后的内存上。它要的四个字段由 `context` 和 `returns` 给出 |
 | `Procs`、`Breaks`、有请求则 `AtTrap` 和 `Seated` | `trap` 的 `procs`、`breaks`、`request` |
+| 描述符表的 `Tabled` | `trap` 的 `store` |
 | 没有借出的页 | `returns` |
 
 ## 假设会不会互相冲突
@@ -91,7 +94,7 @@
 
 内核在 QEMU 上启动、运行测例和关机，每次调用都返回了，这是旁证。
 
-`boot` 的前提里，关于内核对象的几条由 `boot_ready` 证明。`Kernel::EMPTY` 确实由那四个常量和 `Request::Nothing` 组成，这一点靠读代码（`TRUST.md` 的转写清单）；写错时没有检查会发现。
+`boot` 的前提里，关于内核对象的几条由 `boot_ready` 证明。`Kernel::EMPTY` 确实由那五个常量和 `Request::Nothing` 组成，这一点靠读代码（`TRUST.md` 的转写清单）；写错时没有检查会发现。
 
 ## 没有说的
 
