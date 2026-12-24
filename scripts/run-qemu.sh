@@ -9,8 +9,8 @@
 # process, and fails unless every pattern of the checker's ch5b and ch5 files matches. Those run neither
 # every test of the earlier chapters nor every pattern of their files, so it then boots with each test
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
-# system call trace, which ch5 has no more. It boots with eleven tests of ch8, whose checker needs a file system, and
-# with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process and
+# system call trace, which ch5 has no more. It boots with eleven tests of ch8, whose checker also needs files that can be
+# written and pipes, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process and
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew. The kernel only reads from
