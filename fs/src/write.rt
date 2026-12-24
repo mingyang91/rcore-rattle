@@ -13,7 +13,7 @@ ghost { from native.List use get_elem? };
 ghost { from Rattle.fs.specs use Clean, Good, Holds, bit };
 ghost { from Rattle.fs.specs.Store use Absent, Finds, Live, Sound, byte as byte_of, links, size as size_of };
 ghost { from Rattle.fs.specs.Volume use block as block_of };
-ghost { from Rattle.fs.specs.Write use BadName, Changed, Cleared, Created, EntryBytes, Freed, Full, GoodName, Grown, Linked, Makes, NoEntry, NoInode, Put, SameFile, SameLinks, SameMarks, SameStore, Spliced, Stretched, Unlinked, taken };
+ghost { from Rattle.fs.specs.Write use BadName, Changed, Cleared, Created, EntryBytes, Freed, Full, GoodName, Grown, Linked, Makes, NoEntry, NoInode, Purged, Put, SameFile, SameLinks, SameMarks, SameStore, Spliced, Stretched, Unlinked, taken };
 
 /// The bytes of a block.
 const BLOCK: usize = 512;
@@ -457,4 +457,26 @@ pub fn close<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32)
     clear(d, c, l, k);
     bitmap::clear(d, c, 1, k);
     cache::sync(d, c);
+}
+
+/// Frees every file that has no name, when nobody has any open.
+pub fn purge<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume)
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Sound l.now (D-BlockDevice.disk d.old)
+        × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures sound { Sound l.now (D-BlockDevice.disk d.new) }
+    ensures purged { Purged l.now (λ _. false) (D-BlockDevice.disk d.old) (D-BlockDevice.disk d.new) }
+{
+    let mut k: u32 = 1;
+    while k < l.count {
+        if must(bitmap::test(d, c, 1, k)) {
+            close(d, c, l, k);
+        }
+        k += 1;
+    }
 }
