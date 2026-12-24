@@ -3,7 +3,8 @@
 
 Usage: python3 -I scripts/input.py DEVICES LOG QEMU [ARGUMENT]...
 
-DEVICES is `both`, `mouse` or `none`: which of the two devices the machine has. QEMU with its arguments boots a kernel whose initial process is the program;
+DEVICES is `both`, `keyboard`, `mouse` or `none`: which of the two devices the machine has; or `other`: it has the mouse, and in the slot of the keyboard a device
+that is no keyboard. QEMU with its arguments boots a kernel whose initial process is the program;
 the script adds the devices, in the slots where the kernel looks for them, and a QMP monitor. QEMU answers the QMP command input-send-event only after it has
 put the events into the queue of the device, so the program is asked to look when they are there, and nothing here depends on how fast the machine is.
 The serial output goes to LOG.
@@ -18,8 +19,14 @@ import threading
 import time
 from typing import Any, NoReturn
 
-SLOTS = {"keyboard": 4, "mouse": 5}
-DEVICES = {"both": ["keyboard", "mouse"], "mouse": ["mouse"], "none": []}
+# The devices of each machine, by their slots.
+DEVICES = {
+    "both": {4: "keyboard", 5: "mouse"},
+    "keyboard": {4: "keyboard"},
+    "mouse": {5: "mouse"},
+    "none": {},
+    "other": {4: "rng", 5: "mouse"},
+}
 # The names that QEMU has for some keys, and the codes that Linux has for them, which the device uses.
 KEYS = {name: 30 + i for i, name in enumerate("asdfghjkl")} | {name: 16 + i for i, name in enumerate("qwertyuiop")}
 BUFFERS = 64
@@ -46,13 +53,13 @@ def button(down: bool) -> dict[str, Any]:
 
 
 class Machine:
-    def __init__(self, arguments: list[str], devices: list[str]) -> None:
+    def __init__(self, arguments: list[str], devices: dict[int, str]) -> None:
         self.monitor, theirs = socket.socketpair()
         self.monitor.settimeout(60)
         with theirs:
             command = [*arguments, "-chardev", f"socket,id=qmp,fd={theirs.fileno()}", "-mon", "chardev=qmp,mode=control"]
-            for device in devices:
-                command += ["-device", f"virtio-{device}-device,bus=virtio-mmio-bus.{SLOTS[device]}"]
+            for slot, device in devices.items():
+                command += ["-device", f"virtio-{device}-device,bus=virtio-mmio-bus.{slot}"]
             self.qemu = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=[theirs.fileno()]
             )
@@ -198,9 +205,9 @@ def main() -> None:
         machine.answers.readline()
         machine.ask("qmp_capabilities")
         machine.look("before any event", ZERO, ZERO)
-        if "keyboard" in devices:
+        if "keyboard" in devices.values():
             keyboard(machine)
-        if "mouse" in devices:
+        if "mouse" in devices.values():
             mouse(machine)
         if devices == DEVICES["both"]:
             both(machine)

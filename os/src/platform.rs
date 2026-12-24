@@ -50,14 +50,21 @@ fn register(at: u64) -> *mut u32 {
 #[repr(C, align(4096))]
 struct Page([u64; PAGE_SIZE as usize / 8]);
 static mut PAGES: [Page; 2] = [const { Page([0; PAGE_SIZE as usize / 8]) }; 2];
-/// The two rings in it.
+/// The two rings in it, and the buffers behind them. The 64 descriptors come before.
 const QUEUE_AVAILABLE: u64 = 1024;
 const QUEUE_USED: u64 = 1536;
+const QUEUE_BUFFERS: u64 = 2560;
 
 /// The address of byte `at` of the page of device `q`.
 fn page<T>(q: u64, at: u64) -> *mut T {
     assert!(q < 2 && at < PAGE_SIZE && at % size_of::<T>() as u64 == 0);
     (&raw mut PAGES).cast::<u8>().wrapping_add((PAGE_SIZE * q + at) as usize).cast()
+}
+
+/// The address of the word at offset `at` of it, which lies in neither ring.
+fn word(q: u64, at: u64) -> *mut u64 {
+    assert!(at < QUEUE_AVAILABLE || at >= QUEUE_BUFFERS);
+    page(q, at)
 }
 
 /// The address of the register at offset `at` of device `q`: its slot, too, is a page that is mapped to itself.
@@ -240,12 +247,12 @@ impl Hal for Platform {
 
     fn page_read(&mut self, q: u64, at: u64) -> u64 {
         // SAFETY: a word of the page.
-        unsafe { page::<u64>(q, at).read_volatile() }
+        unsafe { word(q, at).read_volatile() }
     }
 
     fn page_write(&mut self, q: u64, at: u64, value: u64) {
         // SAFETY: a word of the page.
-        unsafe { page::<u64>(q, at).write_volatile(value) }
+        unsafe { word(q, at).write_volatile(value) }
     }
 
     fn post(&mut self, q: u64, turn: u64, head: u64) {
@@ -270,6 +277,8 @@ impl Hal for Platform {
         // What the device wrote for the request is read after the index that says that it is there.
         fence();
         // SAFETY: the id in an entry of the used ring, after its flags and its index.
-        Some(unsafe { page::<u32>(q, QUEUE_USED + 4 + 8 * (turn % 64)).read_volatile() })
+        let id = unsafe { page::<u32>(q, QUEUE_USED + 4 + 8 * (turn % 64)).read_volatile() };
+        assert!(id < 64, "an input device returned a descriptor that its queue does not have");
+        Some(id)
     }
 }

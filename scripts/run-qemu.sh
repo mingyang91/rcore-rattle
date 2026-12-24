@@ -188,9 +188,10 @@ boot locks
 grep -q "lock calls test passed" "$work/qemu-locks.log"
 boot deadlock
 grep -q "deadlock calls test passed" "$work/qemu-deadlock.log"
-# event_get on a machine with a keyboard and a mouse, on one with the mouse alone, and on one with neither, like all other boots here.
+# event_get on a machine with a keyboard and a mouse, on one with either alone, on one with neither, like all other boots here, and on one with another device
+# in the slot of the keyboard.
 packed input
-for devices in both mouse none; do
+for devices in both keyboard mouse none other; do
   python3 -I scripts/input.py $devices "$work/qemu-input-$devices.log" "${machine[@]}" "${disk[@]}"
   unchanged "input-$devices"
 done

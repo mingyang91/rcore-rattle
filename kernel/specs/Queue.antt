@@ -12,14 +12,14 @@
 --
 -- Ownership is as for the disk. Between `post` and `done` a request's memory is on loan to the device (`Kept`): the kernel neither
 -- writes any of it nor reads what the device may be writing. `ram` holds what the kernel wrote there last. When the loan ends, it
--- takes what the device left (`Left`).
+-- takes what the page holds then, and nothing more is known of it: the kernel writes a descriptor again before it lends it again.
 
 from Prim.Native.Nat use suc, zero
 from native.List use drop, get_elem?, take
 from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from std.List use ◌++◌
 from std.Path use refl
-from Rattle.kernel.specs.Virtio use Got, Put, Step, Within, accepted, rebuild
+from Rattle.kernel.specs.Virtio use Got, Put, Step, Within, rebuild
 
 -- A request: its second descriptor, if it has one, then the bytes that the device reads, from `from` on, and after them those that it
 -- writes, from `to` on. A request of one descriptor has nothing for the device to read.
@@ -62,22 +62,19 @@ Cell a = (a % 8 ≡ 0) × (a < 4096) × ((a < 1024) ⊎ (2560 ≤ a))
 
 -- The descriptors from h on describe the request c, and the device would touch nothing but c's parts: one that it writes (flag 2), or
 -- before it one that it reads, which names the other (flag 1). `page` is the page's physical address. A descriptor is the address,
--- and then the length, the flags and the next descriptor. There is only one such c.
+-- and then the length, the flags and the next descriptor. Neither part is empty: QEMU gives a device up for a descriptor of length 0
+-- (`virtqueue_map_desc`), and virtio 1.2 does not say what one means. There is only one such c.
 abbrev pub Linked : ℕ → (ℕ → ℕ) → ℕ → Chain → Type 0
 Linked page ram h c =
-  (h < 64) × (c.to % 8 ≡ 0) × (2560 ≤ c.to) × (c.to + c.room ≤ 4096)
+  (h < 64) × (c.to % 8 ≡ 0) × (2560 ≤ c.to) × (0 < c.room) × (c.to + c.room ≤ 4096)
   × (((c.second ≡ None) × (c.from ≡ 0) × (c.sent ≡ 0) × (ram (16 * h) ≡ page + c.to) × (ram (16 * h + 8) ≡ c.room + 2 * 2 ^ 32))
-     ⊎ ((s : ℕ) × (c.second ≡ Some s) × (s < 64) × (s ≢ h) × (c.from % 8 ≡ 0) × (2560 ≤ c.from) × (c.from + c.sent ≤ 4096)
+     ⊎ ((s : ℕ) × (c.second ≡ Some s) × (s < 64) × (s ≢ h) × (c.from % 8 ≡ 0) × (2560 ≤ c.from) × (0 < c.sent) × (c.from + c.sent ≤ 4096)
         × (ram (16 * h) ≡ page + c.from) × (ram (16 * h + 8) ≡ c.sent + 1 * 2 ^ 32 + s * 2 ^ 48)
         × (ram (16 * s) ≡ page + c.to) × (ram (16 * s + 8) ≡ c.room + 2 * 2 ^ 32)))
 
 -- The descriptors from h on describe a request that may go: none of its memory is on loan.
 abbrev pub Postable : ℕ → Queue → ℕ → Chain → Type 0
 Postable page d h c = Linked page d.ram h c × ((a : ℕ) → Sends h c a ⊎ Within c.to c.room a → Kept d.out a → ⊥)
-
--- The device wrote only what the request lets it write.
-abbrev pub Left : Queue → Chain → (ℕ → ℕ) → Type 0
-Left d c ram = (a : ℕ) → (Within c.to c.room a → ⊥) → ram a ≡ d.ram a
 
 abbrev pub holds : (ℕ → Option Chain) → ℕ → Option Chain → ℕ → Option Chain
 holds out h v x = cond (eqb x h) v (out x)
@@ -91,12 +88,16 @@ back d h c ram = record d { ram = ram; popped = d.popped + 1; out = holds d.out 
 abbrev pub looked : Queue → Queue
 looked d = record d { looks = d.looks ++ (None ∷ []) }
 
--- As `starting` (Virtio.antt), but for the kind of device, 18 for one of input (5.8.1), the 64 descriptors and the used ring's
--- alignment, 512. `page` is the address of the page.
+-- Of the features f that the device offers, the driver accepts ANY_LAYOUT, bit 27 (6.3). A device of input has none of its own (5.8.3).
+abbrev pub agreed : ℕ → ℕ
+agreed f = f / 2 ^ 27 % 2 * 2 ^ 27
+
+-- As `starting` (Virtio.antt), but for the kind of device, 18 for one of input (5.8.1), the features, the 64 descriptors and the used
+-- ring's alignment, 512. `page` is the address of the page.
 abbrev pub waking : ℕ → ℕ → ℕ → List Step
 waking page f n =
   Got 0 1953655158 ∷ Got 4 1 ∷ Got 8 18
-  ∷ Put 112 0 ∷ Got 112 0 ∷ Put 112 1 ∷ Put 112 3 ∷ Put 20 0 ∷ Got 16 f ∷ Put 36 0 ∷ Put 32 (accepted f)
+  ∷ Put 112 0 ∷ Got 112 0 ∷ Put 112 1 ∷ Put 112 3 ∷ Put 20 0 ∷ Got 16 f ∷ Put 36 0 ∷ Put 32 (agreed f)
   ∷ Put 40 4096 ∷ Put 48 0 ∷ Got 64 0 ∷ Got 52 n ∷ Put 56 64 ∷ Put 60 512 ∷ Put 64 (page / 4096)
   ∷ Put 112 7 ∷ []
 
