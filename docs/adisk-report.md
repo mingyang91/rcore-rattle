@@ -86,7 +86,7 @@
 | `interrupt_open`、`filing_open`、`hearing_open`、`killing_open`、`waiting_open` | 多前提 `Awake`。`flushing_open` 也多这个前提，见“与显存合在一起” |
 | `waiting_open`、`made_again` | 推广到读文件；`made_again` 的陈述通过 `Halting` 改变 |
 
-`TRUST.md` 新增 A50 到 A52，改 A3、A4、A32、A34、A35。
+`TRUST.md` 新增 A50 到 A52，改 A3、A4、A32、A34、A35。A50 引的 QEMU v10.2.1 源码（`include/hw/riscv/virt.h`、`hw/riscv/virt.c`、`hw/virtio/virtio-mmio.c`）、A51 引的 virtio 1.2 各节和表 4.2，以及 PLIC 规范 1.0.0 的两节，都逐条对过原文。A51 把规范说的和 QEMU 实测的分开写：两个中断寄存器和通知的机制在 legacy 接口下不变，是规范 4.2.4 说的；先应答后收取可以用，依据是 QEMU 的源码和启动。
 
 ### 文字不变而意思变了的
 
@@ -101,7 +101,7 @@
 
 ## 与显存合在一起
 
-磁盘的一边是 `bf246fe`，显存的一边是 `7dccc44`，共同祖先是 `ec37121`。把 `specs/` 的声明、`src/` 的合约和类型、`Rounds.antt` 的声明，按共同祖先、两边和合并结果四份逐个比较，合并后共 3,805 项。只由一边改过的 456 项里，454 项与那一边的文字相同。另外两项是显存一边新加的 `flushing_open` 和它不公开的引理 `queues_open`，都多了前提 `Awake`。
+磁盘的一边是 `bf246fe`，显存的一边是 `7dccc44`，共同祖先是 `ec37121`；之后又合入显存的 `c6e9f03`，它与 `7dccc44` 相比只改了文档、注释，并加了两条反例，下面的比较结果不变。把 `specs/` 的声明、`src/` 的合约和类型、`Rounds.antt` 的声明，按共同祖先、两边和合并结果四份逐个比较，合并后共 3,805 项。只由一边改过的 456 项里，454 项与那一边的文字相同。另外两项是显存一边新加的 `flushing_open` 和它不公开的引理 `queues_open`，都多了前提 `Awake`。
 
 | `flushing_open` | 陈述 |
 | --- | --- |
