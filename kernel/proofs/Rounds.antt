@@ -36,13 +36,13 @@ from Rattle.kernel.crate.contracts {𝓁} use
 from Rattle.kernel.types use
     frame-Frames, kernel-Kernel, kernel-Task, hal-Machine, trap-TrapContext, trap-Cause, UserEcall, PageFault, IllegalInstruction, Timer, Other,
     sched-Next, Run, Wait, Stuck, Shutdown, sched-Outcome, Block, Exit, Kill, Quit, Resume, Weigh, Yield, sched-Sched, Exited, Ready, sync-Wait, No, Lock, Sem, Until, syscall-Request, Nothing, Fork, Exec, Spawn, process-Family, process-Life, Free, Alive, Zombie, store-Store, pipe-Ring, files-Object, files-Table, File, Stdin, Stdout, Reader, Writer, Fails, Parks, sync-Sync,
-    thread-Crew, trampoline-Code, trampoline-Instr
+    queue-Queues, thread-Crew, trampoline-Code, trampoline-Instr
 from Rattle.kernel.specs use Judged, Switched, coupled_left, crewed_left, judged_handled, judged_hopes, matched_stays, none_ready, process_goes_on, sound_left, Fated, LiveUnlessExited, Manned, Picked, Settled, Sleepless, Resumable, Procs, AtTrap, Coupled, Dismissed, Dooms, Effect, Handled, Mild, Stripped, dooms_one, matched_left, process_ends, roused_handled, roused_trap, stripped_left, current_live, current_stays, roused_at, small_of
-from Rattle.kernel.specs.Store use filing_ends, Alters, Filing, Leaves, Removes, Spares, Stays, Stored, ToFile, Touches, filing_spares, filing_still, leaves_spares, leaves_still, spares_same, stored_on
+from Rattle.kernel.specs.Store use filing_ends, filing_other, queues_stored, Alters, Filing, Leaves, Removes, Spares, Stays, Stored, ToFile, Touches, filing_spares, filing_still, leaves_spares, leaves_still, spares_same, stored_on
 from Rattle.kernel.specs.Stride use Admitted, Of, Passed, Reaped, RousedTo, of_one
 from Rattle.kernel.specs.Thread use Disbanded, Files, RegsAt, Sat, Unstirred, mild, files_born, files_creates, files_disbanded, files_joins, files_quits, files_same, sat_keeps
 from Rattle.kernel.specs.Account use Breaks, NoLeak, accounted_page
-from Rattle.kernel.specs.Console use Io, on, user_span
+from Rattle.kernel.specs.Console use Io, Logs, OnlyRead, on, user_span
 from Rattle.kernel.specs.Cpu use Cpu, Ran, WritesFor, run, trap
 from Rattle.kernel.specs.Files use Reads, Standing, Vacated, Writes, every_one, Shaped, holder_of, reads_one, tabled_empty, writes_one
 from Rattle.kernel.specs.Pipe use FromPipe, Parked, Plumbed, ToPipe, from_or_not, Piping, Stirred, Ripe, parked_put, piping_as, Sizes, piping_halts, piping_waits, reader_one, ring_length, stirred_freed, stirred_quiet, to_or_not, writer_one
@@ -65,7 +65,7 @@ from Rattle.kernel.specs.Stride use RousedTo
 from Rattle.kernel.specs.Syscall use Later, OnFiles
 from Rattle.kernel.specs.Virtio use Untried
 from Rattle.kernel.specs.Queue use Asleep
-from Rattle.kernel.specs.Input use Listening, listening_on
+from Rattle.kernel.specs.Input use Hears, Listening, hears_rest, listening_on
 from RattleDescriptions.Calls use ThisCall
 from RattleOwnership.Formula.Binders {0, 𝓁} use Raised
 from RattleOwnership.Formula.Forms {𝓁} use Trivial
@@ -755,6 +755,43 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let polled = y.polls (poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y).0 in
     let same : (I.dev h').disk.sectors ≡ (I.dev h).disk.sectors = ap (λ z. z.sectors) polled.disk ∙ ap (λ z. z.disk.sectors) y.quiet in
     rw (same) (ap (λ z. z.volume) polled.store ∙ so.0, so.1, so.2, so.3)
+
+  -- What becomes of the events of the keyboard and the mouse in one step. If the trap is an event_get, the program gets in a0 what `Hears` says, and if
+  -- not, nothing is taken from the two devices. After the trap nothing is either.
+  pub step_events : (k k' : kernel-Kernel) (h h' : H) (i : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      (y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≡ Some 3000 → (r : ℕ) × (y.ctx'.x ≡ set y.ctx.x 10 r) × Hears (I.dev h) (I.dev y.h2) r)
+      × ((y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≢ Some 3000) → (I.dev y.h2).queues ≡ (I.dev h).queues)
+      × ((I.dev h').queues ≡ (I.dev y.h2).queues)
+  step_events k k' h h' i next rests y =
+    let r = step_rests k k' h h' i next rests y in
+    let gives = y.traps r.0 in
+    let done = y.reaps r.1 in
+    ( λ call e. rw (y.quiet.0) at (gives.hears call e)
+    , λ other. (gives.deaf other).1 ∙ ap (λ z. z.queues) y.quiet.0
+    , reaped y.k1.sched.reaping (I.dev y.h3) (I.dev h') done.dev.0 done.dev.3 ∙ ap (λ z. z.queues) y.quiet.1 )
+    where
+      reaped : (o : Option ℕ) (old new : Io) → (o ≢ Some 0 → OnlyRead old new) → (o ≡ Some 0 → Logs old new) → new.queues ≡ old.queues
+      reaped None old new read logs = ap (λ z. z.queues) (read (λ q. absurd (grind (q)))).0
+      reaped (Some zero) old new read logs = ap (λ z. z.queues) (logs refl).2
+      reaped (Some (suc n)) old new read logs = ap (λ z. z.queues) (read (λ q. absurd (grind (q)))).0
+
+  abbrev pub ToHear : kernel-Kernel → H → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+  ToHear k h r id a0 a1 a2 = id ≡ 3000
+
+  -- So an event waits, for any number of steps, until a program makes the call.
+  pub after_events : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) →
+      Rests h0 k0 next0 → (run : After k0 h0 next0 n k h next) → Never ToHear run → (I.dev h).queues ≡ (I.dev h0).queues
+  unfolding Never
+  after_events k0 h0 next0 _ _ _ _ rests Here _ = refl
+  after_events k0 h0 next0 _ _ _ _ rests (Then n i k k' h h' next run y) never =
+    let s = step_events k k' h h' i next (after_rests k0 h0 next0 n k h (Run i) rests run).0 y in
+    let x = y.lends.1.5 in
+    let other : y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≢ Some 3000 = λ call e.
+      never.1 call 3000 _ _ _ e (x 10 omega) (x 11 omega) (x 12 omega) refl in
+    s.2 ∙ (s.1 other ∙ after_events k0 h0 next0 n k h (Run i) rests run never.0)
+  after_events k0 h0 next0 _ _ _ _ rests (Else n k k' h h' next run y) never =
+    let polled = y.polls (poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y).0 in
+    ap (λ z. z.queues) polled.dev ∙ (ap (λ z. z.queues) y.quiet ∙ after_events k0 h0 next0 n k h Wait rests run never)
 
   -- What a step writes to pipe q, and what it reads from it. The trap is a system call, id with the arguments a0 to a2, and it is done with the answer
   -- n: the caller goes on after its ecall. (One that waits makes the call again.)
@@ -2213,6 +2250,105 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       -- Nobody has to be woken for a pipe either.
       still : Stirred 128 k.sync k.sync s'.pipes s'.table
       still = stirred_quiet 128 k.sync s'.pipes s'.table parked
+
+  -- And so it is for event_get. From every state in which trap may be called for it, for every record q' of the two queues, answer r and state h' of
+  -- the platform, with the same memory and lent page, that `Hears` and `Listening` allow, there is an outcome of trap that its whole contract
+  -- allows and that has them: the caller runs on past its ecall with r in a0, and the kernel object is as it was but for q'.
+  pub hearing_open : (k : kernel-Kernel) (h h' : H) (ctx : trap-TrapContext) (stval r : ℕ) (q' : queue-Queues) →
+      get_elem? ctx.x 17 ≡ Some 3000 → I.mem h' ≡ I.mem h → I.lent h' ≡ I.lent h → Hears (I.dev h) (I.dev h') r → Listening q' (I.dev h') →
+      TrapNeeds (both k k) (both h h) (both ctx ctx) UserEcall stval →
+      let k1 : kernel-Kernel = record k { store = record k.store { queues = q' } } in
+      let ctx' : trap-TrapContext = record ctx { x = set ctx.x 10 r; sepc = ctx.sepc + 4 } in
+      TrapGives (both k k1) (both h h') (both ctx ctx') UserEcall stval (Run k.sched.current)
+  hearing_open k h h' ctx stval r q' e17 mem lent hears listening needs =
+    let s = needs.0 in
+    let c = k.sched.current in
+    let live = current_live k.sched s in
+    let rest = hears_rest (I.dev h) (I.dev h') r hears in
+    let disk : (I.dev h').disk ≡ (I.dev h).disk = ap (λ z. z.disk) rest in
+    let not : (n : ℕ) → n ≢ 3000 → (i : ℕ) → get_elem? ctx.x 17 ≡ Some i → i ≢ n = λ n far i ei e. far (sym e ∙ grind only (ei, e17)) in
+    let asleep : RousedTo 128 k.sched k.sched k.sync.wait =
+      ( refl, refl, refl, λ i x st at' p. inr
+          ( elim (inside i 128) [
+              | inl lt ↦ inr (λ freed. (needs.4.2 i lt).0 (grind (at', freed.0)) freed.1)
+              | inr ge ↦ inl ge ]
+          , at', p ) ) in
+    let later : (i : ℕ) → get_elem? ctx.x 17 ≡ Some i → Later i → ⊥ = λ i ei l. let e : i ≡ 3000 = grind only (ei, e17) in omega (l, e) in
+    let syncs : (i : ℕ) → get_elem? ctx.x 17 ≡ Some i → Syncing i → ⊥ = λ i ei x. let e : i ≡ 3000 = grind only (ei, e17) in omega (x, e) in
+    record {
+      hopes = (λ x. absurd (elim x [ | inl a ↦ grind (a) | inr a ↦ grind (a) ]), λ x. absurd (grind (x)), λ x. absurd (grind (x)));
+      value = ((λ _ _ e. e), refl, s.1, rw (s.2) tt, (refl, s.0, s.4), s.3, (λ _ _ _ a. a), s.5, s.6, λ _ _ _ of alive _. (of, alive));
+      store = (queues_stored k.store q' k.family.life (I.dev h) (I.dev h') needs.9 disk, refl);
+      listening = listening;
+      hears = λ _ _. (r, refl, hears);
+      deaf = λ other. absurd (other refl e17);
+      disk = λ e. absurd (grind (e));
+      pipes =
+        ( λ ne. absurd (ne refl)
+        , λ _ u au i b0 b1 b2 ei eb0 eb1 eb2.
+            (λ x. absurd (not 59 omega i ei x), λ x. absurd (not 63 omega i ei x), λ x. absurd (not 64 omega i ei x), λ _ _ _. refl) );
+      files =
+        ( λ e. absurd (grind (e)), λ _ ne. absurd (ne refl)
+        , λ _ u au i b0 b1 b2 b3 q ei eb0 eb1 eb2 eb3 eq.
+            (λ x. absurd (not 93 omega i ei x), λ x. absurd (not 93 omega i ei x), λ x. absurd (not 129 omega i ei x)
+            , filing_other k.store.volume (I.mem h) (I.mem h') u.root k.store.table k.store.table (I.dev h) (I.dev h') c i b0 b1 b2 b3 q
+                (λ on. let e : i ≡ 3000 = grind only (ei, e17) in omega (on, e)) (not 63 omega i ei) (not 64 omega i ei) refl disk) );
+      dev =
+        ( λ e. absurd (grind (e)), λ _ ne. absurd (ne refl)
+        , λ _ u _ i b0 b1 b2 ei eb _ _. (λ x _. absurd (not 64 omega i ei x), λ _ _ n. absurd (n (grind only (ei, e17)))) );
+      pool = (refl, refl);
+      still = ((λ _ _. refl), (λ ne. absurd (ne refl)), (λ _ _ _ _. (mem, refl, refl)), (λ _ _ _ _. refl));
+      procs = needs.4;
+      family =
+        ( λ e. absurd (grind (e)), λ e. absurd (grind (e)), λ e. absurd (elim e [ | inl x ↦ grind (x) | inr x ↦ grind (x) ])
+        , λ _ i b ei _. (λ x. absurd (not 93 omega i ei x), λ _ _ _. refl) );
+      kills = λ _ _ _ ei _ _. absurd (not 129 omega 129 ei refl);
+      waits = λ _ u _ b0 b1 ei _ _. absurd (not 260 omega 260 ei refl);
+      breaks = needs.7;
+      request =
+        ( λ _ i ei. (λ x. absurd (later i ei (inl x)), λ x. absurd (later i ei (inr (inl x))), λ x. absurd (later i ei (inr (inr x))), λ _. needs.5)
+        , λ ne. absurd (ne refl), λ some. absurd (some needs.5) );
+      fate =
+        ( λ e. absurd (grind (e)), λ _ ne. absurd (ne refl)
+        , λ _ i ei.
+            ( λ x. absurd (not 93 omega i ei x), λ x. absurd (not 93 omega i ei x), λ x. absurd (not 124 omega i ei x), λ _ _ _ _ _ _ _ _. (k.sched, asleep, refl)
+            , λ x. absurd (not 140 omega i ei x), λ x. absurd (syncs i ei x) ) );
+      detects = λ _ i b ei _ which. absurd (elim which [ | inl x ↦ not 464 omega i ei x | inr x ↦ not 470 omega i ei x ]);
+      sync = (λ e. absurd (grind (e)), λ _ ne. absurd (ne refl), λ _ i ei. (λ _ _ _. (k.sync, inl refl, still), λ x. absurd (not 93 omega i ei x), λ x. absurd (not 129 omega i ei x), λ x. absurd (not 93 omega i ei x)));
+      crew =
+        ( λ e. absurd (grind (e)), λ _ ne. absurd (ne refl)
+        , λ _ i _ ei _. (λ _ _ _ _. refl, λ x. absurd (not 129 omega i ei x), λ x. absurd (not 93 omega i ei x), λ x. absurd (not 93 omega i ei x)) );
+      threads = λ _ _ _ i _ _ ei _ _ x. absurd (elim x [
+        | inl a ↦ not 178 omega i ei a
+        | inr y ↦ elim y [ | inl a ↦ not 460 omega i ei a | inr a ↦ not 462 omega i ei a ] ]);
+      isolated = rw (mem) (needs.1, lent, refl, unread_refl (I.mem h) k.kernel_root needs.1.0.0);
+      others = λ _ _ _ _ _ _. rw (mem) refl;
+      bytes = λ _ _ _ _ _ _ _. rw (mem) refl;
+      context = (refl, refl, refl, refl, refl);
+      resume = ((λ _ _ _ _ _. refl), λ ne. absurd (ne refl));
+      reads = λ _ u _ b0 b1 b2 ei _ _ _ _. absurd (not 63 omega 63 ei refl);
+      registers = λ ne. absurd (ne refl);
+      answer = λ _ u u' _ _ i b0 b1 b2 pid ei eb _ _ _.
+        ( λ x. absurd (not 124 omega i ei x), λ x. absurd (later i ei x)
+        , λ _ _ _ _ _ _ _ _ _.
+            ( r, refl
+            , ( λ x _. absurd (not 64 omega i ei x), λ x _ _. absurd (not 64 omega i ei x), λ x. absurd (not 169 omega i ei x), λ x. absurd (not 169 omega i ei x)
+              , λ x. absurd (not 222 omega i ei x), λ x. absurd (not 215 omega i ei x), λ x. absurd (not 214 omega i ei x)
+              , λ x. absurd (elim x [ | inl y ↦ not 222 omega i ei y | inr y ↦ elim y [ | inl z ↦ not 215 omega i ei z | inr z ↦ not 214 omega i ei z ] ])
+              , λ x. absurd (not 172 omega i ei x), λ x. absurd (not 140 omega i ei x)
+              , λ _ _ _ _ _ _ _ _ _ other _. absurd (other (grind only (ei, e17))) ) ) );
+      entry = λ u eu m only saved.
+        let end = trap_entry UserMode (I.mem h) (I.mem h) m k.frames k.frames k.kernel_root k.machine k.machine.kernel_stack_top k.machine.trap_handler c
+          k.sched.live k.tasks k.tasks u u needs.1 needs.1 needs.3 live eu eu refl (λ _ _. refl) (λ _ _ _ _ _ _ _. refl) (rw (mem) at only) saved in
+        (end.0, end.1);
+      frames = λ u eu m only saved.
+        accounted_page (I.mem h) m k.frames k.kernel_root k.machine c k.sched.live k.tasks u needs.1 live eu (rw (mem) at only) needs.6 }
+
+    where
+      inside : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
+      inside i n = omega
+      still : Stirred 128 k.sync k.sync k.store.pipes k.store.table
+      still = stirred_quiet 128 k.sync k.store.pipes k.store.table needs.4.8
 
   -- And so it is for a read or a write of a pipe that has to wait. From every state in which trap may be called for one, in which it has to wait by
   -- `Piping`, for w, and for every state s2 of the scheduler, with the next thread `next`, that switch allows then, and what the kernel makes of
