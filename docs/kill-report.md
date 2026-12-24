@@ -85,7 +85,7 @@
 
 ## 反例
 
-`mutants/kill.tsv` 有 50 条。前 36 条改代码，后 14 条改弱合约或结论：`trap` 的 `kills`、`files`、`sync`、`crew` 和 `family`，`Kills`，`Effect`，`Idles`。结束进程的几步合成 `end_process` 之后，`kernel.tsv` 的 11 条和 `pipes.tsv` 的 1 条照新的代码重写，坏处不变。
+`mutants/kill.tsv` 有 50 条。前 36 条改代码，后 14 条改弱合约或结论：`trap` 的 `kills`、`files`、`sync`、`crew` 和 `family`，`Kills`，`Effect`，`Idles`。结束进程的几步合成 `end_process` 之后，`kernel.tsv` 的 11 条和 `pipes.tsv` 的 1 条照新的代码重写，坏处不变。另有三条因为 `trap` 和调度引理的改动不再在写明的目标上失败，也改了写法：`disk.tsv` 和 `kernel.tsv` 各一条把改动移到 `trap` 的末尾，`kernel.tsv` 的一条改弱合约时多改一处引理。
 
 改代码的每一条，除了证明失败，还有两种直接证据。
 
