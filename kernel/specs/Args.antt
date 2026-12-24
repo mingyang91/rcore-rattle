@@ -1,0 +1,477 @@
+-- exec's arguments on their way from the old space to the stack of the new one (`Args` and `Argued`, Perform.antt). `loader::arrange` reads the
+-- one and writes the other. The two have no frame in common, so writing leaves what is still to be read as it was, and what it has
+-- written lies below or above what it writes next.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use [], List, Some, false, length, true, ℕ, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, take, take-length, take_of_length-le, length-append, length-take_of_le, get_elem?-eq-none
+from native.Nat use pow-add
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_take, has_some, same_or_not
+from Rattle.fs.specs use octet, octet_first, octet_next, octet_push, octet_zero
+from Rattle.kernel.types use frame-Frames, hal-Machine, kernel-Task
+from Rattle.kernel.specs.Paging use Same, byte, byte_store_same, store, store_byte, taken, translate
+from Rattle.kernel.specs.Space use Fresh, Kept, Local, Owned, Space, UserAt, UserByte, UserChecked, UserOk, Within, Writable, byte_of_words, high_kernel_same, owned_taken, within_byte, within_local, within_misses, within_then, within_wide, within_word
+from Rattle.kernel.specs.Isolation use Apart, Home, Untouched
+from Rattle.kernel.specs.Copy use apart_kept
+from Rattle.kernel.specs.Elf use Image, ImageTo, Stack, seg_end
+from Rattle.kernel.specs.Perform use Args, Argued, Laid, Listed, Reads, ReadsWord, UserString, place, reads_same, room_for, string_same
+
+-- A word is what its bytes are, so what stands at an address is one word.
+pub word_same : (n a b : ℕ) → a < 2 ^ (8 * n) → b < 2 ^ (8 * n) → ((k : ℕ) → k < n → octet a k ≡ octet b k) → a ≡ b
+word_same zero a b la lb same = omega (la, lb)
+word_same (suc n) a b la lb same =
+  let first : a % 2 ^ 8 ≡ b % 2 ^ 8 = octet_first a ∙ (same 0 omega ∙ sym (octet_first b)) in
+  let wide : 2 ^ (8 * suc n) ≡ 2 ^ (8 * n) * 256 = let e : 8 * suc n ≡ 8 * n + 8 = omega in rw (e) (pow-add 2 (8 * n) 8) in
+  let rest : a / 2 ^ 8 ≡ b / 2 ^ 8 = word_same n (a / 2 ^ 8) (b / 2 ^ 8) (omega (la, wide)) (omega (lb, wide))
+    (λ k lt. octet_next a k ∙ (same (k + 1) (omega (lt)) ∙ sym (octet_next b k))) in
+  omega (first, rest)
+
+pub reads_word_same : (m : ℕ → ℕ) (r va a b : ℕ) → ReadsWord m r va a → ReadsWord m r va b → a ≡ b
+reads_word_same m r va a b x y = word_same 8 a b x.0 y.0 (λ k lt. reads_same m r (va + k) (octet a k) (octet b k) (x.1 k lt) (y.1 k lt))
+
+pub same_strings : (xs ys : List (List ℕ)) → ((i : ℕ) → get_elem? xs i ≡ get_elem? ys i) → xs ≡ ys
+same_strings [] [] _ = refl
+same_strings [] (y ∷ ys) h = absurd (grind (h 0))
+same_strings (x ∷ xs) [] h = absurd (grind (h 0))
+same_strings (x ∷ xs) (y ∷ ys) h = grind (h 0, same_strings xs ys (λ i. h (suc i)))
+
+-- Arguments begin with the strings that were found.
+pub listed_first : (m : ℕ → ℕ) (r va : ℕ) (xs ss : List (List ℕ)) → Listed m r va xs → Args m r va ss → (length xs ≤ length ss) × (take (length xs) ss ≡ xs)
+listed_first m r va xs ss found args =
+  let long : length xs ≤ length ss = elim (order (length ss) (length xs)) [
+    | inl lt ↦
+        let x = has_some xs (length ss) lt in
+        let f = found (length ss) x.0 x.1 in
+        absurd (f.1 (reads_word_same m r (va + 8 * length ss) f.0 0 f.2 args.3))
+    | inr le ↦ le ] in
+  ( long
+  , same_strings (take (length xs) ss) xs (λ i. elim (order i (length xs)) [
+      | inl lt ↦
+          let x = has_some xs i lt in
+          let s = has_some ss i (omega (lt, long)) in
+          let f = found i x.0 x.1 in
+          let a = args.2 i s.0 s.1 in
+          let at : a.0 ≡ f.0 = reads_word_same m r (va + 8 * i) a.0 f.0 a.2 f.2 in
+          at_take ss (length xs) i lt ∙ (s.1 ∙ (rw (string_same m r f.0 s.0 x.0 (rw (at) at a.3) f.3) (sym x.1)))
+      | inr ge ↦
+          grind (get_elem?-eq-none (take (length xs) ss) {n = i} (grind (length-take_of_le (length xs) ss long, ge)), get_elem?-eq-none xs {n = i} ge) ]) )
+  where
+    order : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    order a b = omega
+
+-- What stands in memory determines the arguments. So exec has no choice of them, and one that refuses good ones breaks its contract.
+pub args_same : (m : ℕ → ℕ) (r va : ℕ) (ss ts : List (List ℕ)) → Args m r va ss → Args m r va ts → ss ≡ ts
+args_same m r va ss ts a b =
+  let x = listed_first m r va ss ts a.2 b in
+  let y = listed_first m r va ts ss b.2 a in
+  let len : length ts ≡ length ss = omega (x.0, y.0) in
+  sym (rw (← len, take-length ts) at x.1)
+
+-- Bytes that stay readable, or that turn up elsewhere, take their words and strings along.
+pub word_moves : (m mn : ℕ → ℕ) (r q va vb w : ℕ) → ((j c : ℕ) → j < 8 → Reads m r (va + j) c → Reads mn q (vb + j) c) →
+    ReadsWord m r va w → ReadsWord mn q vb w
+word_moves m mn r q va vb w to at = (at.0, λ k lt. to k (octet w k) lt (at.1 k lt))
+
+pub string_moves : (m mn : ℕ → ℕ) (r q va vb : ℕ) (s : List ℕ) → ((j c : ℕ) → j < length s + 1 → Reads m r (va + j) c → Reads mn q (vb + j) c) →
+    UserString m r va s → UserString mn q vb s
+string_moves m mn r q va vb s to str =
+  ( λ j c e. let t = str.0 j c e in (t.0, to j c (omega (at_bound s j e)) t.1)
+  , to (length s) 0 omega str.1 )
+
+pub reads_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Space m fr r → Kept m fr mn r → (x c : ℕ) → Reads m r x c → Reads mn r x c
+reads_kept m mn fr r sp kept x c rd =
+  let at = rd.1 in
+  let low : x / 4096 % 2 ^ 27 < 2 ^ 26 = omega (at.4) in
+  let k = kept (x / 4096) at.0 at.1 low at.2 (sp.4 (x / 4096) at.0 at.1 at.2 low) in
+  (rd.0, (at.0, at.1, k.0, at.3, at.4, at.5), grind (k.1 (x % 4096) omega, at.5, rd.2))
+
+pub untouched_kept : (mo mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Untouched mo fr mn r → Kept mo fr mn r
+untouched_kept mo mn fr r un b f p low at pool =
+  (grind (un.0 b, at), λ k lt. byte_of_words mo mn f k lt (λ a e. un.1 a (inr (b, p, grind (at, e), rw (e) pool))))
+
+pub args_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r va : ℕ) (ss : List (List ℕ)) → Space m fr r → Kept m fr mn r → Args m r va ss → Args mn r va ss
+args_kept m mn fr r va ss sp kept args =
+  let to = reads_kept m mn fr r sp kept in
+  ( args.0, args.1
+  , λ i s e. let a = args.2 i s e in
+      ( a.0, a.1, word_moves m mn r r (va + 8 * i) (va + 8 * i) a.0 (λ j c _. to (va + 8 * i + j) c) a.2
+      , string_moves m mn r r a.0 a.0 s (λ j c _. to (a.0 + j) c) a.3 )
+  , word_moves m mn r r (va + 8 * length ss) (va + 8 * length ss) 0 (λ j c _. to (va + 8 * length ss + j) c) args.3 )
+
+pub argued_kept : (m mn : ℕ → ℕ) (fr : frame-Frames) (r top sp argv : ℕ) (ss : List (List ℕ)) → Space m fr r → Kept m fr mn r →
+    Argued m r top sp argv ss → Argued mn r top sp argv ss
+argued_kept m mn fr r top sp argv ss space kept a =
+  let to = reads_kept m mn fr r space kept in
+  ( a.0, a.1
+  , λ i s lt e. let l = a.2 i s lt e in
+      ( word_moves m mn r r (argv + 8 * i) (argv + 8 * i) (place argv ss i) (λ j c _. to (argv + 8 * i + j) c) l.0
+      , string_moves m mn r r (place argv ss i) (place argv ss i) s (λ j c _. to (place argv ss i + j) c) l.1 )
+  , word_moves m mn r r (argv + 8 * length ss) (argv + 8 * length ss) 0 (λ j c _. to (argv + 8 * length ss + j) c) a.3
+  , λ x lo hi. to x 0 (a.4 x lo hi) )
+
+-- The program below the arguments is untouched by them.
+pub image_args : (m mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) (d : List ℕ) (top sp : ℕ) → Space m fr r → Within m mn r sp top →
+    sp ≤ top → top ≤ sp + 4096 → Image m r d top → ImageTo mn r d top sp
+image_args m mn fr r d top sp space w le near im =
+  let same = (within_local m mn fr r sp top space w).1 in
+  let keep : (x c : ℕ) → x < sp → UserByte m r x c → UserByte mn r x c = λ x c lt ub.
+    let k = within_misses m mn fr r sp top space w x ub.0 ub.1 (inl lt) ub.2 (omega (lt, le, im.5)) in
+    (ub.0, ub.1, k.0, k.1 ∙ ub.3) in
+  let map : (v f p : ℕ) → translate m r v ≡ Some (f, p) → translate mn r v ≡ Some (f, p) = λ v f p e. grind (same v, e) in
+  ( im.0
+  , λ i s lt at.
+      let b = im.1 i s lt at in
+      let below : seg_end s ≤ im.2 = im.3.0 i s lt at in
+      ( b.0, b.1
+      , λ j jl. keep (s.vaddr + j) _ (omega (below, im.4, near, jl, b.1)) (b.2 j jl)
+      , λ x lo hi out. keep x 0 (omega (below, im.4, near, hi)) (b.3 x lo hi out)
+      , λ v lo hi. let f = b.4 v lo hi in (f.0, map v f.0 _ f.1) )
+  , im.2, im.3, im.4, im.5
+  , ( λ v lo hi. let f = im.6.0 v lo hi in (f.0, map v f.0 11 f.1)
+    , λ x lo hi. keep x 0 hi (im.6.1 x lo (omega (hi, le))) )
+  , λ v lt some. im.7 v lt (λ none. some (grind (same v, none))) )
+
+-- The room that the first strings take.
+pub room_next : (ss : List (List ℕ)) (i : ℕ) (s : List ℕ) → get_elem? ss i ≡ Some s → room_for (take (i + 1) ss) ≡ room_for (take i ss) + (length s + 1)
+unfolding room_for
+room_next ss i s e = let one : suc i ≡ i + 1 = omega in rw (one) at (go ss i s e)
+  where
+    go : (ss : List (List ℕ)) (i : ℕ) (s : List ℕ) → get_elem? ss i ≡ Some s → room_for (take (suc i) ss) ≡ room_for (take i ss) + (length s + 1)
+    go [] i s e = absurd (grind (e))
+    go (x ∷ xs) zero s e = grind (e)
+    go (x ∷ xs) (suc i) s e = let r = go xs i s (grind (e)) in omega (r)
+
+pub room_more : (ss : List (List ℕ)) (i j : ℕ) → i ≤ j → room_for (take i ss) ≤ room_for (take j ss)
+unfolding room_for
+room_more ss zero j le = omega
+room_more [] (suc i) j le = grind
+room_more (x ∷ xs) (suc i) zero le = absurd (omega (le))
+room_more (x ∷ xs) (suc i) (suc j) le = let r = room_more xs i j (omega (le)) in omega (r)
+
+pub room_within : (ss : List (List ℕ)) (i : ℕ) → room_for (take i ss) ≤ room_for ss
+room_within ss i = elim (order i (length ss)) [
+  | inl le ↦ rw (take-length ss) at (room_more ss i (length ss) le)
+  | inr ge ↦ rw (take_of_length-le ss {i = i} ge) omega ]
+  where
+    order : (a b : ℕ) → (a ≤ b) ⊎ (b ≤ a)
+    order a b = omega
+
+-- Argument i, as the loop finds it.
+abbrev pub Next : (ℕ → ℕ) → ℕ → ℕ → List (List ℕ) → ℕ → Type 0
+Next m r va ss i = (s : List ℕ) × (get_elem? ss i ≡ Some s) × (length s < 2048) × ((at : ℕ) × ReadsWord m r (va + 8 * i) at × UserString m r at s)
+
+pub next_arg : (m : ℕ → ℕ) (r va : ℕ) (ss : List (List ℕ)) (i : ℕ) → Args m r va ss → i < length ss → Next m r va ss i
+next_arg m r va ss i args lt =
+  let s = has_some ss i lt in
+  let a = args.2 i s.0 s.1 in
+  let small : length s.0 < 2048 = omega (room_next ss i s.0 s.1, room_within ss (i + 1), args.1) in
+  (s.0, s.1, small, (a.0, a.2, a.3))
+
+-- User mode can read a string with the 0 after it.
+pub string_checked : (m : ℕ → ℕ) (r at : ℕ) (s : List ℕ) → UserString m r at s → UserChecked m r at (length s + 1) 1
+string_checked m r at s str x lo hi = elim (order (x - at) (length s)) [
+  | inl lt ↦ let c = has_some s (x - at) lt in open_at (str.0 (x - at) c.0 c.1).1 (omega (lo))
+  | inr e ↦ open_at str.1 (omega (e, lo, hi)) ]
+  where
+    order : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    order a b = omega
+    open_at : {y c : ℕ} → Reads m r y c → y ≡ x → (f : ℕ) × (p : ℕ) × (translate m r (x / 4096) ≡ Some (f, p)) × UserOk p 1 × (x / 4096 < 2 ^ 26)
+    open_at rd e = (rd.1.0, rd.1.1, rw (e) at rd.1.2, rd.1.3, rw (e) at rd.1.4)
+
+-- The loop has put the first i arguments on the stack `to`: the strings from low up to argv, and their addresses from argv up. Every byte that
+-- it wrote lies there. mo is the memory before the loop.
+abbrev pub Placing : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Placing mo m from va to argv i low =
+  Within mo m to low (argv + 8 * i) × ((ss : List (List ℕ)) → Args mo from va ss → (low ≡ argv - room_for (take i ss)) × Laid m to argv ss i)
+
+pub placing_none : (mo : ℕ → ℕ) (from va to argv : ℕ) → Placing mo mo from va to argv 0 argv
+unfolding room_for
+placing_none mo from va to argv = ((λ _ _. refl, λ _ _. refl), λ ss _. (grind, λ i s lt _. absurd (omega (lt))))
+
+-- What `arrange` starts from: two spaces without a common frame, a fresh stack in the second and the arguments in the first.
+abbrev pub Ready : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → List (List ℕ) → Type 0
+Ready mo from va to top ss = (fr : frame-Frames) × Space mo fr from × Space mo fr to × Apart mo fr from to × Stack mo to top × Args mo from va ss
+  × (8192 ≤ top) × (top ≤ 2 ^ 38) × (top % 4096 ≡ 0)
+
+mod _ (mo : ℕ → ℕ) (from va to top : ℕ) (ss : List (List ℕ)) (ready : Ready mo from va to top ss) where
+  abbrev fr : frame-Frames
+  fr = ready.0
+  abbrev sf : Space mo fr from
+  sf = ready.1
+  abbrev st : Space mo fr to
+  st = ready.2
+  abbrev apart : Apart mo fr from to
+  apart = ready.3
+  abbrev stack : Stack mo to top
+  stack = ready.4
+  abbrev args : Args mo from va ss
+  args = ready.5
+  abbrev big : 8192 ≤ top
+  big = ready.6
+  abbrev small : top ≤ 2 ^ 38
+  small = ready.7
+  abbrev paged : top % 4096 ≡ 0
+  paged = ready.8
+  abbrev argv : ℕ
+  argv = top - 8 * (length ss + 1)
+
+  -- Where the loop is, in numbers.
+  pub low_bounds : (m : ℕ → ℕ) (i low : ℕ) → Placing mo m from va to argv i low → (low + room_for (take i ss) ≡ argv) × (top ≤ low + 2312) × (argv ≤ top)
+  low_bounds m i low p =
+    let l = (p.1 ss args).0 in
+    let r = room_within ss i in
+    (omega (l, r, args.1, args.0, big), omega (l, r, args.1, args.0, big), omega)
+
+  -- One more string still fits in the page below the top.
+  pub low_after : (m : ℕ → ℕ) (i low : ℕ) → Placing mo m from va to argv i low → (s : List ℕ) → get_elem? ss i ≡ Some s → top + length s + 1 ≤ low + 4096
+  low_after m i low p s e =
+    let l = (p.1 ss args).0 in
+    omega (l, room_next ss i s e, room_within ss (i + 1), args.1, args.0, big)
+
+  pub stack_open : (m : ℕ → ℕ) → Same mo m to → (x n : ℕ) → top ≤ x + 4096 → x + n ≤ top → Writable m to x n
+  stack_open m same x n lo hi y a b =
+    let f = stack.0 (y / 4096) (omega (a, lo)) (omega (b, hi, paged)) in
+    (omega (b, hi, small), (f.0, grind (same (y / 4096), f.1)))
+
+  mod _ (m : ℕ → ℕ) (i low : ℕ) (p : Placing mo m from va to argv i low) (more : i ≤ length ss) where
+    pub written : Same mo m to
+    written = (within_local mo m fr to low (argv + 8 * i) st p.0).1
+
+    pub still_apart : Space m fr from × Untouched mo fr m from × Apart m fr from to
+    still_apart = apart_kept mo m fr fr from to sf apart (within_local mo m fr to low (argv + 8 * i) st p.0).0
+
+    pub still_there : Args m from va ss
+    still_there = args_kept mo m fr from va ss sf (untouched_kept mo m fr from still_apart.1) args
+
+    pub space_there : Space m fr to
+    space_there = (within_local mo m fr to low (argv + 8 * i) st p.0).0.5
+
+    -- What is still zero: the stack below the strings and the last words.
+    pub zero_there : (x : ℕ) → top ≤ x + 4096 → x < top → (x < low) ⊎ (argv + 8 * i ≤ x) → Reads m to x 0
+    zero_there x lo hi out =
+      let f = stack_open mo (λ _. refl) x 1 lo (omega (hi)) x omega omega in
+      let k = within_misses mo m fr to low (argv + 8 * i) st p.0 x f.1.0 11 out f.1.1 f.0 in
+      let z = stack.1 x (omega (lo)) hi in
+      (f.1.0 * 4096 + x % 4096, (f.1.0, 11, k.0, (λ e. absurd (grind (e)), refl), f.0, refl), k.1 ∙ grind (z.2, z.3, f.1.1))
+
+    -- The strings of the loop end, at sp.
+    pub placed_all : i ≡ length ss → Argued m to top (low / 16 * 16) argv ss
+    placed_all e =
+      let b = low_bounds m i low p in
+      let all : room_for (take i ss) ≡ room_for ss = rw (e, take-length ss) refl in
+      let is : low ≡ argv - room_for ss = omega (b.0, all) in
+      ( omega (args.0, big), rw (← is) refl, rw (e) at (p.1 ss args).1
+      , (omega, λ k lt. rw (octet_zero k) (zero_there (argv + 8 * length ss + k) (omega (args.0)) (omega (lt, args.0, big)) (inr (omega (e)))))
+      , λ x lo hi. zero_there x (omega (lo, b.1)) (omega (hi, is, b.2)) (inl (omega (hi, is))) )
+
+    -- One more: the string s went to `next`, right below low, which gave m1, and its address into the next word, which gave m2.
+    pub place_next : (s : List ℕ) (m1 m2 : ℕ → ℕ) (at next pa : ℕ) → get_elem? ss i ≡ Some s → next + (length s + 1) ≡ low →
+        Within m m1 to next (next + (length s + 1)) → ((j c : ℕ) → j < length s + 1 → Reads m from (at + j) c → Reads m1 to (next + j) c) →
+        UserAt m1 to (argv + 8 * i) 2 pa → m2 ≡ store m1 pa next → UserString m from at s → Placing mo m2 from va to argv (i + 1) next
+    place_next s m1 m2 at next pa si below w1 copied slot eq str =
+      let b = low_bounds m i low p in
+      let in_table : i < length ss = at_bound ss i si in
+      let sum : next ≤ low = omega (below) in
+      let end : argv + 8 * (length ss + 1) ≡ top = omega (args.0, big) in
+      let even : (argv + 8 * i) % 8 ≡ 0 = omega (end, paged) in
+      let w2 = within_word m1 m2 to (argv + 8 * i) pa next slot even eq in
+      let sp1 = within_local m m1 fr to next (next + (length s + 1)) space_there w1 in
+      let e1 : next + (length s + 1) ≤ argv + 8 * (i + 1) = omega (below, b.0) in
+      let o0 = within_wide mo m to low (argv + 8 * i) next (argv + 8 * (i + 1)) sum (omega) p.0 in
+      let o1 = within_wide m m1 to next (next + (length s + 1)) next (argv + 8 * (i + 1)) (omega) e1 w1 in
+      let o2 = within_wide m1 m2 to (argv + 8 * i) (argv + 8 * i + 8) next (argv + 8 * (i + 1)) (omega (sum, b.0)) (omega) w2.0 in
+      let o01 = within_then mo m fr to next (argv + 8 * (i + 1)) st o0 m1 o1 in
+      -- A byte that the string misses, and one that the address misses.
+      let keep1 : (x c : ℕ) → low ≤ x → Reads m to x c → Reads m1 to x c = λ x c lo rd.
+        let k = within_misses m m1 fr to next (next + (length s + 1)) space_there w1 x rd.1.0 rd.1.1 (inr (omega (lo, below))) rd.1.2 rd.1.4 in
+        (rd.0, (rd.1.0, rd.1.1, k.0, rd.1.3, rd.1.4, rd.1.5), grind (k.1, rd.1.5, rd.2)) in
+      let keep2 : (x c : ℕ) → x < argv + 8 * i → Reads m1 to x c → Reads m2 to x c = λ x c hi rd.
+        let k = within_misses m1 m2 fr to (argv + 8 * i) (argv + 8 * i + 8) sp1.0.5 w2.0 x rd.1.0 rd.1.1 (inl hi) rd.1.2 rd.1.4 in
+        (rd.0, (rd.1.0, rd.1.1, k.0, rd.1.3, rd.1.4, rd.1.5), grind (k.1, rd.1.5, rd.2)) in
+      let word : ReadsWord m2 to (argv + 8 * i) next =
+        let f = stack_open m1 (λ b. grind (sp1.1 b, written b)) (argv + 8 * i) 8 (omega (b.1, b.0, end, in_table)) (omega (end, in_table)) in
+        ( omega (b.2, sum, b.0, small)
+        , λ k lt.
+            let g = f (argv + 8 * i + k) omega (omega (lt)) in
+            let page : (argv + 8 * i + k) / 4096 ≡ (argv + 8 * i) / 4096 = omega (even, lt) in
+            let there : translate m1 to ((argv + 8 * i) / 4096) ≡ Some (g.1.0, 11) = rw (page) at g.1.1 in
+            let sp2 = within_local m1 m2 fr to (argv + 8 * i) (argv + 8 * i + 8) sp1.0.5 w2.0 in
+            ( pa + k
+            , ( g.1.0, 11, grind (sp2.1 ((argv + 8 * i + k) / 4096), g.1.1), (λ e. absurd (grind (e)), refl), g.0
+              , let one : slot.0 ≡ g.1.0 = grind (slot.2, there) in omega (slot.5, one, even, lt) )
+            , w2.1 k lt ) ) in
+      ( within_then mo m1 fr to next (argv + 8 * (i + 1)) st o01 m2 o2
+      , λ ts ta. rw (args_same mo from va ts ss ta args)
+          ( omega (room_next ss i s si, below, b.0)
+          , λ j u lt uj. elim (same_or_not j i) [
+              | inl e ↦
+                  let us : u ≡ s = grind (e, uj, si) in
+                  let at_next : place argv ss i ≡ next = omega (room_next ss i s si, below, b.0) in
+                  rw (e, us, at_next)
+                    ( word
+                    , string_moves m m2 from to at next s (λ k c kl rd. keep2 (next + k) c (omega (kl, below, b.0)) (copied k c kl rd)) str )
+              | inr ne ↦
+                  let old = (p.1 ss args).1 j u (omega (lt, ne)) uj in
+                  let over = room_more ss (j + 1) i (omega (lt, ne)) in
+                  let mine = room_next ss j u uj in
+                  let far = room_within ss (j + 1) in
+                  ( word_moves m m2 to to (argv + 8 * j) (argv + 8 * j) (place argv ss j) (λ k c kl rd.
+                      keep2 (argv + 8 * j + k) c (omega (kl, lt, ne)) (keep1 (argv + 8 * j + k) c (omega (b.0)) rd)) old.0
+                  , string_moves m m2 to to (place argv ss j) (place argv ss j) u (λ k c kl rd.
+                      keep2 (place argv ss j + k) c (omega (kl, mine, far, args.1, b.0, b.1, big)) (keep1 (place argv ss j + k) c (omega (over, b.0)) rd)) old.1 ) ] ) )
+
+-- read_word goes from the last byte down: w is what stands from byte i on.
+abbrev pub WordFrom : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Type 0
+WordFrom m r va i w = (i ≤ 8) × (w < 2 ^ (8 * (8 - i))) × ((k : ℕ) → k < 8 - i → Reads m r (va + i + k) (octet w k))
+
+pub word_down : (m : ℕ → ℕ) (r va i w b : ℕ) → WordFrom m r va (i + 1) w → b < 256 → Reads m r (va + i) b → WordFrom m r va i (w * 256 + b)
+word_down m r va i w b from small here =
+  let wide : 2 ^ (8 * (8 - i)) ≡ 2 ^ (8 * (8 - (i + 1))) * 256 =
+    let e : 8 * (8 - i) ≡ 8 * (8 - (i + 1)) + 8 = omega (from.0) in rw (e) (pow-add 2 (8 * (8 - (i + 1))) 8) in
+  let push = octet_push w b small in
+  ( omega (from.0), omega (from.1, wide, small)
+  , λ k. elim k as (λ k. k < 8 - i → Reads m r (va + i + k) (octet (w * 256 + b) k)) [
+      | zero ↦ λ _. let e : va + i + 0 ≡ va + i = omega in rw (e, push.0) here
+      | suc k ↦ λ lt. let e : va + i + suc k ≡ va + (i + 1) + k = omega in rw (e, push.1 k) (from.2 k (omega (lt))) ] )
+
+-- The n bytes at va can be read and are not 0.
+abbrev pub NoEnd : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+NoEnd m r va n = (j : ℕ) → j < n → (c : ℕ) × (c ≢ 0) × Reads m r (va + j) c
+
+pub string_ends : (m : ℕ → ℕ) (r n va : ℕ) → NoEnd m r va n → Reads m r (va + n) 0 → (s : List ℕ) × UserString m r va s × (n ≡ length s)
+string_ends m r zero va some end = ([], ((λ j c e. absurd (grind (e))), end), refl)
+string_ends m r (suc n) va some end =
+  let first = some 0 omega in
+  let rest = string_ends m r n (va + 1)
+      (λ j lt. let e : va + suc j ≡ va + 1 + j = omega in rw (e) at (some (suc j) (omega (lt))))
+      (let e : va + suc n ≡ va + 1 + n = omega in rw (e) at end) in
+  ( first.0 ∷ rest.0
+  , ( λ j. elim j as (λ j. (c : ℕ) → get_elem? (first.0 ∷ rest.0) j ≡ Some c → (c ≢ 0) × Reads m r (va + j) c) [
+        | zero ↦ λ c e. let same : c ≡ first.0 = grind only (e) in rw (same) (first.1, first.2)
+        | suc j ↦ λ c e. let to : va + suc j ≡ va + 1 + j = omega in rw (to) (rest.1.0 j c (grind (e))) ]
+    , let to : va + length (first.0 ∷ rest.0) ≡ va + 1 + length rest.0 = omega in rw (to) rest.1.1 )
+  , omega (rest.2) )
+
+pub string_beyond : (m : ℕ → ℕ) (r va n : ℕ) (s : List ℕ) → NoEnd m r va n → UserString m r va s → (n ≤ length s) × ((c : ℕ) × Reads m r (va + n) c)
+string_beyond m r va n s some str =
+  let long : n ≤ length s = elim (order (length s) n) [
+    | inl short ↦ let c = some (length s) short in absurd (c.1 (reads_same m r (va + length s) c.0 0 c.2 str.1))
+    | inr ge ↦ ge ] in
+  ( long
+  , elim (order n (length s)) [
+      | inl inside ↦ let c = has_some s n inside in (c.0, (str.0 n c.0 c.1).1)
+      | inr end ↦ (0, let e : length s ≡ n = omega (long, end) in rw (e) at str.1) ] )
+  where
+    order : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    order a b = omega
+
+-- arguments has found the first n strings, which take `used` bytes.
+abbrev pub Counted : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Type 0
+Counted m r va n used = (used ≤ 2048) × ((xs : List (List ℕ)) × (n ≡ length xs) × (used ≡ room_for xs) × Listed m r va xs)
+
+at_last : (xs : List (List ℕ)) (x : List ℕ) (i : ℕ) (y : List ℕ) → get_elem? (xs ++ (x ∷ [])) i ≡ Some y →
+    (get_elem? xs i ≡ Some y) ⊎ ((i ≡ length xs) × (y ≡ x))
+at_last [] x zero y e = inr (refl, grind (e))
+at_last [] x (suc i) y e = absurd (grind (e))
+at_last (z ∷ xs) x zero y e = inl (grind (e))
+at_last (z ∷ xs) x (suc i) y e = elim (at_last xs x i y (grind (e))) [
+  | inl old ↦ inl (grind (old))
+  | inr new ↦ inr (omega (new.0), new.1) ]
+
+room_last : (xs : List (List ℕ)) (x : List ℕ) → room_for (xs ++ (x ∷ [])) ≡ room_for xs + (length x + 1)
+unfolding room_for
+room_last [] x = omega
+room_last (z ∷ xs) x = let r = room_last xs x in omega (r)
+
+pub counted_none : (m : ℕ → ℕ) (r va : ℕ) → Counted m r va 0 0
+unfolding room_for
+counted_none m r va = (omega, ([], refl, refl, λ i s e. absurd (grind (e))))
+
+pub counted_next : (m : ℕ → ℕ) (r va n used at : ℕ) (s : List ℕ) → Counted m r va n used → at ≢ 0 → ReadsWord m r (va + 8 * n) at →
+    UserString m r at s → length s < 2048 - used → Counted m r va (n + 1) (used + (length s + 1))
+counted_next m r va n used at s c some word str small =
+  ( omega (small)
+  , ( c.1.0 ++ (s ∷ []), omega (c.1.1, length-append c.1.0 (s ∷ [])), omega (c.1.2, room_last c.1.0 s)
+  , λ i t e. elim (at_last c.1.0 s i t e) [
+      | inl old ↦ c.1.3 i t old
+      | inr new ↦ let here : i ≡ n = omega (new.0, c.1.1) in rw (here, new.1) (at, some, word, str) ] ) )
+
+-- Whatever the arguments are, these strings are the first ones, and a word follows: 0, or the address of one that still has room.
+pub counted_more : (m : ℕ → ℕ) (r va n used : ℕ) (ss : List (List ℕ)) → Counted m r va n used → Args m r va ss →
+    (n ≤ 32) × ((w : ℕ) × ReadsWord m r (va + 8 * n) w × (w ≢ 0 → (s : List ℕ) × UserString m r w s × (length s < 2048 - used)))
+counted_more m r va n used ss c args =
+  let l = listed_first m r va c.1.0 ss c.1.3 args in
+  ( omega (l.0, args.0, c.1.1)
+  , elim (order n (length ss)) [
+      | inl lt ↦
+          let s = has_some ss n lt in
+          let a = args.2 n s.0 s.1 in
+          let first : take n ss ≡ c.1.0 = rw (c.1.1) l.1 in
+          (a.0, a.2, λ _. (s.0, a.3, omega (rw (first) at (room_next ss n s.0 s.1), room_within ss (n + 1), args.1, c.1.2)))
+      | inr ge ↦
+          let e : length ss ≡ n = omega (ge, l.0, c.1.1) in
+          (0, rw (e) at args.3, λ some. absurd (some refl)) ] )
+  where
+    order : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    order a b = omega
+
+-- copy_between has copied the first j bytes.
+abbrev pub Copying : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Copying mo m from at to to_at n j =
+  Within mo m to to_at (to_at + n) × ((i c : ℕ) → i < j → Reads mo from (at + i) c → Reads m to (to_at + i) c)
+
+mod _ (mo : ℕ → ℕ) (fr : frame-Frames) (from at to to_at n : ℕ) (sf : Space mo fr from) (st : Space mo fr to) (apart : Apart mo fr from to)
+    (checked : UserChecked mo from at n 1) (writable : Writable mo to to_at n) (m : ℕ → ℕ) (j : ℕ) (c : Copying mo m from at to to_at n j) (more : j < n) where
+  into : Local mo fr m fr to × Same mo m to
+  into = within_local mo m fr to to_at (to_at + n) st c.0
+  source : Space m fr from × Untouched mo fr m from × Apart m fr from to
+  source = apart_kept mo m fr fr from to sf apart into.0
+
+  pub source_there : (pa : ℕ) × UserAt m from (at + j) 1 pa
+  source_there =
+    let u = checked (at + j) omega (omega (more)) in
+    (u.0 * 4096 + (at + j) % 4096, (u.0, u.1, grind (source.1.0 ((at + j) / 4096), u.2), u.3, u.4, refl))
+
+  pub target_there : (pa : ℕ) × UserAt m to (to_at + j) 2 pa
+  target_there =
+    let u = writable (to_at + j) omega (omega (more)) in
+    (u.1.0 * 4096 + (to_at + j) % 4096, (u.1.0, 11, grind (into.1 ((to_at + j) / 4096), u.1.1), (λ e. absurd (grind (e)), refl), u.0, refl))
+
+  pub copied_next : (mn : ℕ → ℕ) (pa qa : ℕ) → UserAt m from (at + j) 1 pa → UserAt m to (to_at + j) 2 qa → byte m pa < 256 →
+      mn ≡ store_byte m qa (byte m pa) → Copying mo mn from at to to_at n (j + 1)
+  copied_next mn pa qa read write small eq =
+    let one = within_byte m mn to (to_at + j) qa (byte m pa) write small eq in
+    let wide = within_wide m mn to (to_at + j) (to_at + j + 1) to_at (to_at + n) omega (omega (more)) one in
+    let next = within_local m mn fr to (to_at + j) (to_at + j + 1) into.0.5 one in
+    ( within_then mo m fr to to_at (to_at + n) st c.0 mn wide
+    , λ i x lt rd. elim (same_or_not i j) [
+        | inl e ↦
+            let was : x ≡ byte m pa =
+              reads_same m from (at + j) x (byte m pa) (reads_kept mo m fr from sf (untouched_kept mo m fr from source.1) (at + j) x (rw (e) at rd)) (pa, read, refl) in
+            let u = writable (to_at + j) omega (omega (more)) in
+            let f : write.0 ≡ u.1.0 = grind (into.1 ((to_at + j) / 4096), u.1.1, write.2) in
+            rw (e, was)
+              ( qa, (u.1.0, 11, grind (next.1 ((to_at + j) / 4096), into.1 ((to_at + j) / 4096), u.1.1), (λ z. absurd (grind (z)), refl), u.0, omega (write.5, f))
+              , grind (eq, byte_store_same m qa (byte m pa) small) )
+        | inr ne ↦
+            let old = c.1 i x (omega (lt, ne)) rd in
+            let k = within_misses m mn fr to (to_at + j) (to_at + j + 1) into.0.5 one (to_at + i) old.1.0 old.1.1 (inl (omega (lt, ne))) old.1.2 old.1.4 in
+            (old.0, (old.1.0, old.1.1, k.0, old.1.3, old.1.4, old.1.5), grind (k.1, old.1.5, old.2)) ] )
+
+-- Arguments on the new stack change nothing that the load promised: the frames taken before are as they were, and the new space has its own.
+pub arranged : (m0 m1 ma : ℕ → ℕ) (fo f1 : frame-Frames) (mc : hal-Machine) (t : kernel-Task) (a b : ℕ) → Fresh m0 fo m1 f1 → Home m1 f1 mc t →
+    ((f : ℕ) → Owned m1 f1 t.root f → taken fo f ≡ false) → ((f : ℕ) → taken fo f ≡ false → taken f1 f ≡ true → Owned m1 f1 t.root f) →
+    Within m1 ma t.root a b →
+    Fresh m0 fo ma f1 × Home ma f1 mc t × ((f : ℕ) → Owned ma f1 t.root f → taken fo f ≡ false)
+      × ((f : ℕ) → taken fo f ≡ false → taken f1 f ≡ true → Owned ma f1 t.root f)
+arranged m0 m1 ma fo f1 mc t a b fresh home only grown w =
+  let loc = within_local m1 ma f1 t.root a b home.0 w in
+  ( (λ x held. loc.0.0 x (λ own. absurd (grind (only (x / 4096) own, held))) (fresh.1 (x / 4096) held) ∙ fresh.0 x held, fresh.1, fresh.2, fresh.3)
+  , (loc.0.5, grind (loc.1 4503599627370494, home.1), home.2, high_kernel_same m1 ma t.root home.3 loc.1, grind (loc.1 4503599627370495, home.4))
+  , λ f own. elim (loc.0.2 f own) [
+      | inl o ↦ only f o
+      | inr free ↦ absurd (grind (free, owned_taken ma f1 t.root f loc.0.5 own)) ]
+  , λ f free held. elim (loc.0.6.0 f (grown f free held)) [ | inl o ↦ o | inr gone ↦ absurd (grind (gone, held)) ] )

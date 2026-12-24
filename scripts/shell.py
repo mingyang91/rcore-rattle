@@ -3,7 +3,7 @@
 
 Usage: python3 -I scripts/shell.py LOG QEMU [ARGUMENT]...
 
-QEMU with its arguments boots a kernel whose initial process starts the shell (ch6b_initproc), on a disk that
+QEMU with its arguments boots a kernel whose initial process starts the shell (ch7b_initproc), on a disk that
 has filea as scripts/run-qemu.sh makes it. The shell
 never exits, so the script stops QEMU once it has seen everything. The serial output goes to LOG.
 """
@@ -32,12 +32,20 @@ STEPS = [
     (b"descriptors\n", [b"descriptor 3 still prints", b"the child has descriptor 3", b"the parent kept it", HELLO,
                         b"the descriptors are as they should be", b"exited with code 0"]),
     (b"ch6b_cat\n", [NUMBERS, b"exited with code 0"]),
+    # Programs with arguments. Two spaces in a row make an empty one.
+    (b"ch7b_cat filea\n", [NUMBERS, b"exited with code 0"]),
+    (b"cmdline_args one  three\n", [b"argc = 4", b"argv[0] = cmdline_args\r\n", b"argv[1] = one\r\n", b"argv[2] = \r\n", b"argv[3] = three\r\n",
+                                    b"exited with code 0"]),
+    (b"cmdline_args\n", [b"argc = 1", b"argv[0] = cmdline_args\r\n", b"exited with code 0"]),
     # tests/files.rs: what openat, read, dup, fork and close do to files of the disk.
     (b"files\n", [b"the files are as they should be", b"exited with code 0"]),
     # The reference tests of openat and write; the second writes over filea.
     (b"ch6_file0\n", [b"Test file0 OK", b"exited with code 0"]),
     (b"ch6b_filetest_simple\n", [b"file_test passed", b"exited with code 0"]),
-    (b"ch6b_cat\n", [b"Hello, world!", b"exited with code 0"]),
+    (b"ch7b_cat filea\n", [b"Hello, world!", b"exited with code 0"]),
+    # The shell puts the output of a program into a file.
+    (b"cmdline_args to a file > said\n", [b"exited with code 0"]),
+    (b"ch7b_cat said\n", [b"argc = 4", b"argv[3] = file\r\n", b"exited with code 0"]),
     # Typed at once, so most of it comes while the programs run. None of it may be lost.
     (b"ch3_sleep\n" + b"ch2b_hello_world\n" * 12, [b"exited with code 0"] + [HELLO, b"exited with code 0"] * 12),
 ]
