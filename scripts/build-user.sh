@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the user tests up to ch6, three programs of ch7, eleven of ch8 and the checker from the reference repositories, at pinned commits.
+# Build the user tests up to ch6, six programs of ch7, those of ch8 but the coroutines, and the checker from the reference repositories, at pinned commits.
 #
 # Usage: scripts/build-user.sh WORKDIR
 #
@@ -7,9 +7,9 @@
 # they are missing and checks out the pinned commits. It then builds the tests offline, with the
 # crates and Cargo.lock that the checker ships, and leaves:
 #   WORKDIR/elf/NAME.elf   the ch2 to ch6 tests, which the checker's `make test CHAPTER=6` builds; of ch7 the initial process, the
-#                          shell and cat, which take arguments; and those of ch8 that its ch8.py looks for, with
-#                          ch8b_race_adder_atomic
-#   WORKDIR/check/         the checker's patterns, with ch5b.py and ch5.py the ones for this chapter
+#                          shell and cat, which take arguments, and the three tests of pipes; and those of ch8 that its ch8b.py and
+#                          ch8.py look for, with ch8b_race_adder_atomic and the shell of ch8
+#   WORKDIR/check/         the checker's patterns, one file for each chapter
 # It builds this repository's own tests, tests/*.rs, beside them.
 # As the checker does, every "OK" and "passed" in the tests and patterns gets a random suffix, so
 # that a kernel cannot print them itself.
@@ -51,7 +51,7 @@ find "$build/src/bin" "$work/check" -type f \( -name '*.rs' -o -name '*.py' \) \
 
 (cd "$build" && cargo "+$TOOLCHAIN" build --quiet --release --offline)
 
-for source in "$build"/src/bin/{ch[23456]*,ch7b_{initproc,user_shell,cat},ch8b_{threads,threads_arg,race_adder_atomic,race_adder_mutex_spin,mpsc_sem,sync_sem,test_condvar,phil_din_mutex},ch8_deadlock_{mutex1,sem1,sem2}}.rs tests/*.rs; do
+for source in "$build"/src/bin/{ch[23456]*,ch7b_{initproc,user_shell,cat,pipetest,pipe_large_test,run_pipe_test},ch8b_{threads,threads_arg,race_adder_atomic,race_adder_mutex_spin,mpsc_sem,sync_sem,test_condvar,phil_din_mutex,user_shell,usertest},ch8_deadlock_{mutex1,sem1,sem2}}.rs tests/*.rs; do
   name=$(basename "$source" .rs)
   cp "$build/target/$TARGET/release/$name" "$work/elf/$name.elf"
 done

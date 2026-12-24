@@ -1,21 +1,24 @@
 //! What the descriptors of the processes stand for. A descriptor is a number below 16 that names an open object, and an open
-//! object is an entry of one table: standard input, standard output, or a file with the place where the next read starts.
+//! object is an entry of one table: standard input, standard output, a file with the place where the next read starts, or an end of a pipe.
 //! Descriptors that came from one another by dup or fork share the entry, so they share that place. An entry counts the descriptors that name it, and is free when none does (`specs.files.Tabled`).
 
 ghost { from native.List use get_elem?, set };
 ghost { from Rattle.kernel.types use files-Open as Entry };
-ghost { from Rattle.kernel.specs.Files use At, Closes, Copied, Free, Fresh, Given, Least, Names, Reads, Standard, Tabled, Vacant, Writes, opened };
+ghost { from Rattle.kernel.specs.Files use At, Closes, Copied, Free, Fresh, Given, Least, Names, Reads, Standard, Standing, Tabled, TwoFree, TwoVacant, Vacant, Writes, opened };
 
 pub const DESCRIPTORS: usize = 16;
 const OPENS: usize = 128;
 
-/// Pipes, the keyboard and the screen will be cases of this.
+/// The keyboard and the screen will be cases of this.
 #[derive(Clone, Copy)]
 pub enum Object {
     Stdin,
     Stdout,
     /// The file with this inode.
     File(u32),
+    /// The end of this pipe that is read, and the one that is written.
+    Reader(usize),
+    Writer(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -128,14 +131,41 @@ pub fn opens(t: &Table, k: u32) -> bool
     false
 }
 
-/// The least descriptor that process `p` does not use.
 #[total]
-fn vacant(t: &Table, p: usize) -> Option<usize>
-    requires { p < 64 }
-    ensures some { (fd : ℕ) → result ≡ Some fd → Least t.now p fd }
-    ensures none { result ≡ None → (fd : ℕ) → fd < 16 → Vacant t.now p fd → ⊥ }
+fn same(x: Object, y: Object) -> bool
+    ensures { (result ≡ true → x ≡ y) × (result ≡ false → x ≢ y) }
 {
-    let mut fd: usize = 0;
+    match (x, y) {
+        (Object::Stdin, Object::Stdin) | (Object::Stdout, Object::Stdout) => true,
+        (Object::File(a), Object::File(b)) => a == b,
+        (Object::Reader(a), Object::Reader(b)) | (Object::Writer(a), Object::Writer(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether some descriptor names an entry that is the object `x`, which is an end of a pipe.
+#[total]
+pub fn standing(t: &Table, x: Object) -> bool
+    ensures { (result ≡ true → Standing t.now x) × (result ≡ false → Standing t.now x → ⊥) }
+{
+    let mut j: usize = 0;
+    while j < OPENS {
+        if t.opens[j].refs > 0 && same(t.opens[j].object, x) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// The least descriptor from `from` on that process `p` does not use.
+#[total]
+fn vacant(t: &Table, p: usize, from: usize) -> Option<usize>
+    requires { p < 64 }
+    ensures some { (fd : ℕ) → result ≡ Some fd → fd < 16 × from ≤ fd × Vacant t.now p fd × ((i : ℕ) → from ≤ i → i < fd → Vacant t.now p i → ⊥) }
+    ensures none { result ≡ None → (fd : ℕ) → from ≤ fd → fd < 16 → Vacant t.now p fd → ⊥ }
+{
+    let mut fd = from;
     while fd < DESCRIPTORS {
         if let None = t.slots[p][fd] {
             return Some(fd);
@@ -164,9 +194,25 @@ pub fn give(t: &mut Table, p: usize, j: usize) -> Option<usize>
     ensures some { (fd : ℕ) → result ≡ Some fd → Least t.old p fd × Given t.old t.new p fd j }
     ensures none { result ≡ None → t.new ≡ t.old × ((fd : ℕ) → fd < 16 → Vacant t.old p fd → ⊥) }
 {
-    let fd = vacant(t, p)?;
+    let fd = vacant(t, p, 0)?;
     point(t, p, fd, j);
     Some(fd)
+}
+
+/// The first entry from `from` on that is free.
+#[total]
+fn spare(t: &Table, from: usize) -> Option<usize>
+    ensures some { (j : ℕ) → result ≡ Some j → j < 128 × from ≤ j × Free t.now j × ((i : ℕ) → from ≤ i → i < j → Free t.now i → ⊥) }
+    ensures none { result ≡ None → (j : ℕ) → from ≤ j → j < 128 → Free t.now j → ⊥ }
+{
+    let mut j = from;
+    while j < OPENS {
+        if t.opens[j].refs == 0 {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
 }
 
 /// What process `p` needs to open something: the least descriptor that it does not use, and a free entry.
@@ -176,15 +222,27 @@ pub fn room(t: &Table, p: usize) -> Option<(usize, usize)>
     ensures some { (fd j : ℕ) → result ≡ Some (fd, j) → Least t.now p fd × Free t.now j × j < 128 }
     ensures none { result ≡ None → ((fd : ℕ) → fd < 16 → Vacant t.now p fd → ⊥) ⊎ ((j : ℕ) → j < 128 → Free t.now j → ⊥) }
 {
-    let fd = vacant(t, p)?;
-    let mut j: usize = 0;
-    while j < OPENS {
-        if t.opens[j].refs == 0 {
-            return Some((fd, j));
-        }
-        j += 1;
+    let fd = vacant(t, p, 0)?;
+    let j = spare(t, 0)?;
+    Some((fd, j))
+}
+
+/// What process `p` needs to make a pipe: its two least descriptors that it does not use, and two free entries.
+#[total]
+pub fn pair(t: &Table, p: usize) -> Option<(usize, usize, usize, usize)>
+    requires { p < 64 }
+    ensures some {
+        (fd gd i j : ℕ) → result ≡ Some (fd, gd, i, j) →
+            Least t.now p fd × fd < gd × gd < 16 × Vacant t.now p gd × ((n : ℕ) → fd < n → n < gd → Vacant t.now p n → ⊥)
+            × Free t.now i × Free t.now j × i ≢ j × i < 128 × j < 128
     }
-    None
+    ensures none { result ≡ None → (TwoVacant t.now p → ⊥) ⊎ (TwoFree t.now → ⊥) }
+{
+    let fd = vacant(t, p, 0)?;
+    let gd = vacant(t, p, fd + 1)?;
+    let i = spare(t, 0)?;
+    let j = spare(t, i + 1)?;
+    Some((fd, gd, i, j))
 }
 
 /// Opens an object: descriptor `fd` of process `p`, which named nothing, names entry `j`, which was free.

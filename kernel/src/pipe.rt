@@ -1,0 +1,146 @@
+//! Pipes: rings of 4096 bytes. Each byte that is written is read once, in the order of writing. A pipe has two ends, which are open
+//! objects (files.rt), and nothing here counts them: an end is there while an entry of the table that some descriptor names is that end.
+
+use crate::files::{self, Object, Table};
+use crate::hal::Hal;
+use crate::page_table::{PERM_R, PERM_W};
+use crate::space;
+
+ghost { from Rattle.kernel.types use frame-Frames as Allocator };
+ghost { from Rattle.kernel.specs.Space use Lent, Space, Step };
+ghost { from Rattle.kernel.specs.Pipe use Fits, Idle, Put, ReadsPipe, Taken, WritesPipe, need };
+
+/// How many pipes there are, and how many bytes each holds. The reference programs write 3000 bytes in one call and expect that
+/// one read finds them all.
+pub const PIPES: usize = 16;
+pub const SIZE: usize = 4096;
+
+#[derive(Clone, Copy)]
+pub struct Ring {
+    pub bytes: [u8; 4096],
+    /// Where the oldest byte is, and how many there are from there on.
+    pub head: usize,
+    pub len: usize,
+}
+
+/// What a read or a write of a pipe comes to: how many bytes, or that it fails, or that the caller has to wait.
+#[derive(Clone, Copy)]
+pub enum Flow {
+    Moved(u64),
+    Fails,
+    Parks,
+}
+
+/// Adds a byte, unless the pipe is full.
+#[total]
+pub fn put(p: &mut Ring, byte: u8) -> bool
+    requires { Fits p.old }
+    ensures { Put p.old p.new byte result × Fits p.new }
+{
+    if p.len == 4096 {
+        return false;
+    }
+    p.bytes[(p.head + p.len) % 4096] = byte;
+    p.len += 1;
+    true
+}
+
+/// Takes the oldest byte, if there is one.
+#[total]
+pub fn take(p: &mut Ring) -> Option<u8>
+    requires { Fits p.old }
+    ensures { Taken p.old p.new result × Fits p.new }
+{
+    if p.len == 0 {
+        return None;
+    }
+    let byte = p.bytes[p.head];
+    p.head = (p.head + 1) % 4096;
+    p.len -= 1;
+    Some(byte)
+}
+
+/// A pipe of which neither end is open.
+#[total]
+pub fn idle(t: &Table) -> Option<usize>
+    ensures some { (q : ℕ) → result ≡ Some q → q < 16 × Idle t.now q }
+    ensures none { result ≡ None → (q : ℕ) → q < 16 → Idle t.now q → ⊥ }
+{
+    let mut q: usize = 0;
+    while q < PIPES {
+        if !files::standing(t, Object::Reader(q)) && !files::standing(t, Object::Writer(q)) {
+            return Some(q);
+        }
+        q += 1;
+    }
+    None
+}
+
+/// read, of `len` bytes to user address `va`, from the pipe `p`: as many as there are, but no more than `len`. If there are none, the
+/// caller waits, unless no writer is left. It makes sure first that user mode may write all of the buffer.
+pub fn read<H: Hal>(p: &mut Ring, h: &mut H, writer: bool, root: u64, va: u64, len: u64) -> Flow
+    requires {
+        Fits p.old × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+    }
+    ensures fits { Fits p.new }
+    ensures reads { ReadsPipe (writer ≡ true) p.old p.new (H-Hal.mem h.old) (H-Hal.mem h.new) root va len result }
+    ensures same { H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr root → Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr root (H-Hal.lent h.old)
+    }
+{
+    if !space::check_user(h, root, va, len, PERM_W) {
+        return Flow::Fails;
+    }
+    let there = p.len as u64;
+    if there == 0 && len > 0 && writer {
+        return Flow::Parks;
+    }
+    let n = if len < there { len } else { there };
+    let mut i: u64 = 0;
+    while i < n {
+        if let Some(byte) = take(p) {
+            space::write_user(h, root, va + i, &[byte]);
+        }
+        i += 1;
+    }
+    Flow::Moved(n)
+}
+
+/// write, of the `len` bytes at user address `va`, to the pipe `p`: all of them at once if a pipe can hold them, and else as many as there is
+/// room for. The caller waits while there is no room for that, and the call fails if no reader is left.
+pub fn write<H: Hal>(p: &mut Ring, h: &mut H, reader: bool, root: u64, va: u64, len: u64) -> Flow
+    requires {
+        Fits p.old × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+    }
+    ensures fits { Fits p.new }
+    ensures writes { WritesPipe (reader ≡ true) p.old p.new (H-Hal.mem h.old) root va len result }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+{
+    if !reader || !space::check_user(h, root, va, len, PERM_R) {
+        return Flow::Fails;
+    }
+    let room = (SIZE - p.len) as u64;
+    if room < needed(len) as u64 {
+        return Flow::Parks;
+    }
+    let n = if len < room { len } else { room };
+    let mut i: u64 = 0;
+    while i < n {
+        if let Some(pa) = space::user_pa(h, root, va + i, PERM_R) {
+            let byte = h.read_u8(pa);
+            put(p, byte);
+        }
+        i += 1;
+    }
+    Flow::Moved(n)
+}
+
+/// How much room a write of `len` bytes waits for.
+#[total]
+pub fn needed(len: u64) -> usize
+    ensures { result ≡ need len }
+{
+    if len <= 4096 { len as usize } else { 1 }
+}

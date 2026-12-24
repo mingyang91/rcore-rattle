@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the user tests and the kernel, boot it on QEMU's virt machine with the system OpenSBI, and
-# check the serial output with the reference checker's patterns for ch5 and ch6.
+# check the serial output with the reference checker's patterns for ch5, ch6 and ch8.
 #
 # Usage: scripts/run-qemu.sh WORKDIR   (WORKDIR as for scripts/build-user.sh)
 # The programs are files of an easy-fs image on the disk (scripts/build-image.sh), and the kernel loads them
@@ -9,12 +9,12 @@
 # process, and fails unless every pattern of the checker's ch5b and ch5 files matches. Those run neither
 # every test of the earlier chapters nor every pattern of their files, so it then boots with each test
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
-# system call trace, which ch5 has no more. It boots with eleven tests of ch8, whose checker also needs pipes,
-# and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process and
-# types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
+# system call trace, which ch5 has no more. It boots with ch8b_race_adder_atomic, which ch8 leaves out, with two tests of
+# pipes of ch7, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process, whose shell is that of ch7, and
+# with the shell of ch8 and types commands into both shells (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
-# read; one of those boots finds it write-protected. The checker's ch6b and ch6, ch6_file3, tests/writes.rs and tests/links.rs write
+# read; one of those boots finds it write-protected. The checker's ch6b, ch6 and ch8b, ch6_file3, tests/writes.rs and tests/links.rs write
 # files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound.
 # tests/stuck.rs writes over the start of a file, and nothing else may change; it boots twice more. A kernel that cannot write to its disk
 # must stop. A kernel that finds no disk, or one that fails to read, or an image that is broken (scripts/bad-images.py), must say so and
@@ -46,7 +46,13 @@ scripts/build-kernel.sh
 # tests/files.rs and ch6b_cat read it, and tests/stuck.rs writes over it: 200 numbers, which take three blocks.
 for i in $(seq 0 199); do printf '[%04d]' "$i"; done > "$work/elf/filea"
 pack
-python3 -I scripts/shell.py "$work/qemu-shell.log" "${machine[@]}" "${disk[@]}"
+python3 -I scripts/shell.py files "$work/qemu-shell.log" "${machine[@]}" "${disk[@]}"
+packed() { # <name of the program to run as the initial process>
+  cp "$work/elf/$1.elf" "$work/elf/ch7b_initproc.elf"
+  pack
+}
+packed ch8b_user_shell
+python3 -I scripts/shell.py pipes "$work/qemu-shell-pipes.log" "${machine[@]}" "${disk[@]}"
 
 absent() { # <name> <pattern>
   if grep -q -- "$2" "$work/qemu-$1.log"; then echo "$1: found <$2>" >&2; exit 1; fi
@@ -79,10 +85,6 @@ ran() { # <the same> [<argument of QEMU>...]
   grep -q "the initial process exited" "$work/qemu-$1.log"
   grep -q "Sectors of the disk: 0x00000000000036b0" "$work/qemu-$1.log"
 }
-packed() { # <name of the program to run as the initial process>
-  cp "$work/elf/$1.elf" "$work/elf/ch7b_initproc.elf"
-  pack
-}
 boot() { # <the same> [<argument of QEMU>...]
   packed "$1"
   ran "$@"
@@ -93,8 +95,8 @@ for chapter in ch5b ch5; do
   boot ${chapter}_usertest
   (cd "$work/check" && python3 "$chapter.py" < "$work/qemu-${chapter}_usertest.log" | tail -1)
 done
-# The checker's patterns for ch6b and ch6, on a new disk and then on the one that this leaves.
-for chapter in ch6b ch6; do
+# The checker's patterns for ch6b, ch6 and ch8b, on a new disk and then on the one that this leaves.
+for chapter in ch6b ch6 ch8b; do
   packed ${chapter}_usertest
   for time in first second; do
     ran ${chapter}_usertest
@@ -149,22 +151,26 @@ boot ch5b_forktree
 boot sleep
 grep -q "sleep test passed" "$work/qemu-sleep.log"
 [ "$(grep -oE 'woke after [0-9]+' "$work/qemu-sleep.log" | tr -dc '0-9\n' | tr '\n' ' ')" = "300 600 900 " ]
-# Threads, mutexes, semaphores, condition variables and deadlocks. All patterns but the one about atomic are from the checker's ch8.py.
-ch8() { # <name> <pattern>
-  boot "$1"
-  grep -q "$2" "$work/qemu-$1.log"
-}
-ch8 ch8b_threads "threads test passed"
-ch8 ch8b_threads_arg "threads with arg test passed"
-ch8 ch8b_race_adder_atomic "race adder using atomic test passed"
-ch8 ch8b_race_adder_mutex_spin "race adder using spin mutex test passed"
-ch8 ch8b_mpsc_sem "mpsc_sem passed"
-ch8 ch8b_sync_sem "sync_sem passed"
-ch8 ch8b_test_condvar "test_condvar passed"
-ch8 ch8b_phil_din_mutex "philosopher dining problem with mutex test passed"
-ch8 ch8_deadlock_mutex1 "deadlock test mutex 1 OK"
-ch8 ch8_deadlock_sem1 "deadlock test semaphore 1 OK"
-ch8 ch8_deadlock_sem2 "deadlock test semaphore 2 OK"
+# ch8_usertest itself fails here: it may have 97 processes at once, 70 of them children of ch5b_forktest and ch5b_forktest2, and the
+# kernel has room for 64, so fork returns -1. Beyond the patterns of ch8b.py those of ch8.py are of three tests, which boot alone here.
+# scripts/ch8.py looks for all patterns in the four outputs together, says which boot gives each, and fails if one of the boots went wrong.
+for name in ch8_deadlock_mutex1 ch8_deadlock_sem1 ch8_deadlock_sem2; do
+  boot $name
+done
+python3 -I scripts/ch8.py "$work/check" "$work"/qemu-ch8b_usertest.log "$work"/qemu-ch8_deadlock_{mutex1,sem1,sem2}.log
+# Two of the tests that ch8_usertest runs, alone: one with 40 children at once, and the one of pipes.
+boot ch5b_forktest
+grep -q "forktest pass." "$work/qemu-ch5b_forktest.log"
+boot ch7b_pipetest
+grep -q "pipetest passed" "$work/qemu-ch7b_pipetest.log"
+# Two tests that the checker's ch8 leaves out. The second one runs ch7b_pipe_large_test a thousand times.
+boot ch8b_race_adder_atomic
+grep -q "race adder using atomic test passed" "$work/qemu-ch8b_race_adder_atomic.log"
+boot ch7b_run_pipe_test
+[ "$(grep -c "pipe_large_test passed" "$work/qemu-ch7b_run_pipe_test.log")" -eq 1000 ]
+grep -q "Iter 999 OK" "$work/qemu-ch7b_run_pipe_test.log"
+boot pipes
+grep -q "the pipes are as they should be" "$work/qemu-pipes.log"
 boot threads
 grep -q "thread calls test passed" "$work/qemu-threads.log"
 # The process ends with its main thread, whatever its other threads do.
@@ -179,6 +185,13 @@ boot locks
 grep -q "lock calls test passed" "$work/qemu-locks.log"
 boot deadlock
 grep -q "deadlock calls test passed" "$work/qemu-deadlock.log"
+# Two processes read each other's empty pipes. A third one sleeps, and until it ends the kernel must not give up.
+packed crossed
+run crossed
+grep -A1 "the third process woke" "$work/qemu-crossed.log" | grep -q "every thread waits for another; nothing can run"
+absent crossed "the initial process exited"
+absent crossed "[Pp]anicked"
+unchanged crossed
 # Every thread waits for another. The kernel says so, once the last one that sleeps has woken, and stops the machine. It gives the
 # firmware a failure as the reason, but QEMU exits with 0 here all the same.
 waits_for_ever() {

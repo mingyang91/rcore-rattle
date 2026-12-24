@@ -1,0 +1,766 @@
+-- Pipes (src/pipe.rt), whose ends are open (src/files.rt), and whom a change of one wakes (src/sync.rt).
+
+from RattleGenerated.Prelude use ThisTarget
+mod Pipe ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Some, [], false, length, min, true, ℕ, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Nat use add-zero
+from Rattle.kernel.specs.Paging use translate
+from Rattle.kernel.specs.Syscall use Barred, Past, barred_past
+from native.List use get_elem?, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
+from std.List use append-nil, append_assoc, ◌++◌
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌∙◌, ap
+from Rattle.kernel.types use Reader, Writer, files-Object, files-Open, files-Table, pipe-Ring, File
+from Rattle.kernel.specs.Console use length_more, span_length, span_more, span_none, user_byte, user_byte_at, user_span
+from Rattle.kernel.specs.Files use Free, Fresh, Least, Reads, Standing, Vacant, Writes, is_file, opened, opened_same, reads_one, writes_one, Shaped, before_points, closes_recounted, given_recounted
+from Rattle.kernel.specs.Pipe use Plumbed, Sizes, held, need, none_held, put_ok, ring_length, take_ok, NoNewEnd, reader_one, writer_one, MakesPipe, plumbed_less, standing_before, reads_stand, writes_stand, bytes_sized, room_sized, need_cases
+from Rattle.kernel.specs.Store use anchored_as, FromFile, Moved, from_file_or_not, to_file_or_not, filing_ends
+from Rattle.kernel.specs.Space use UserOk, bool_split, byte_stays, local_of_low, low_of_user, lent_high, lent_off, only_more, step_refl, step_user, user_not_lent, writes_more
+from Rattle.kernel.specs.Waiting use Piped, syncing_one
+from Rattle.kernel.specs use current_stays
+from Rattle.kernel.crate.proofs use whole
+from Rattle.kernel.crate.proofs.Store use as_read, as_write, some_one
+from Rattle.kernel.crate.needs use
+    files-pair-returns-in_err-fd-clause-none-goal,
+    files-pair-returns-in_err-gd-clause-none-goal,
+    files-pair-returns-in_err-i-clause-none-goal,
+    files-pair-returns-in_err-j-clause-none-goal,
+    files-standing-returns-goal,
+    pipe-put-returns-goal,
+    pipe-put-returns-then-len-eq4096-goal,
+    pipe-read-returns-clause-reads-goal,
+    pipe-read-returns-clause-step-goal,
+    pipe-read-returns-then-writer-clause-reads-goal,
+    pipe-read-take-requires-goal,
+    pipe-read-write_user-requires-goal,
+    pipe-read-loop-i-init-goal,
+    pipe-read-loop-i-preserved-goal,
+    pipe-take-returns-goal,
+    pipe-take-returns-then-len-eq0-goal,
+    pipe-write-returns-clause-writes-goal,
+    pipe-write-returns-then-room-needed-clause-writes-goal,
+    pipe-write-at-loop-i-init,
+    pipe-write-loop-i-init-goal,
+    pipe-write-loop-i-preserved-goal,
+    pipe-write-user_pa-requires-goal,
+    pipe-write-read_u8-byte-requires-goal,
+    sync-ripe-returns-goal,
+    sync-stir-ripe-requires-goal,
+    syscall-dispatch-at-returns-in-Some-clause-pipes,
+    syscall-dispatch-transfer-flow-requires-goal,
+    syscall-dispatch-returns-in-Some-clause-step-goal,
+    syscall-dispatch-returns-in-Some-clause-still-goal,
+    syscall-dispatch-returns-in-Some-clause-files-goal,
+    syscall-dispatch-returns-in-Some-clause-answer-goal,
+    syscall-dispatch-returns-in-Some-clause-sync-goal,
+    syscall-dispatch-returns-in-Some-clause-detects-goal,
+    syscall-dispatch-returns-in-Some-clause-request-goal,
+    syscall-dispatch-returns-in-Some-clause-pipes-goal,
+    syscall-dispatch-returns-in-None-clause-plumbed-goal,
+    syscall-dispatch-returns-in-None-clause-pipes-goal,
+    syscall-dispatch-at-returns-clause-pipes,
+    syscall-dispatch-returns-clause-pipes-goal,
+    syscall-dispatch-returns-clause-plumbed-goal,
+    syscall-pipe_end-returns-clause-none-goal,
+    syscall-transfer-returns-clause-step-goal,
+    syscall-pipe-open-2-requires-goal,
+    syscall-pipe-at-returns-clause-makes,
+    syscall-pipe-returns-clause-makes-goal,
+    syscall-pipe-returns-clause-plumbed-goal,
+    syscall-pipe-returns-clause-step-goal,
+    syscall-pipe-returns-clause-store-goal,
+    syscall-pipe-returns-then-not-check_user-clause-makes-goal
+
+-- A list with one more element.
+at_more : (xs : List ℕ) (b i x : ℕ) → get_elem? (xs ++ (b ∷ [])) i ≡ Some x → (get_elem? xs i ≡ Some x) ⊎ ((i ≡ length xs) × (x ≡ b))
+at_more [] b zero x e = inr (refl, grind (e))
+at_more [] b (suc i) x e = absurd (grind (e))
+at_more (y ∷ xs) b zero x e = inl (grind (e))
+at_more (y ∷ xs) b (suc i) x e = elim (at_more xs b i x (grind (e))) [ | inl a ↦ inl (grind (a)) | inr a ↦ inr (grind (a.0), a.1) ]
+
+pub held_length : (p : pipe-Ring) → length (held p) ≡ p.len
+held_length p = ring_length p.bytes p.head p.len
+
+-- A byte that user mode may access is within user memory and not barred.
+open_byte : (m : ℕ → ℕ) (r va need f p : ℕ) → translate m r (va / 4096) ≡ Some (f, p) → UserOk p need → va / 4096 < 2 ^ 26 → Past va 1 ⊎ Barred m r va 1 need → ⊥
+open_byte m r va need f p at ok low why = elim why [
+  | inl past ↦ absurd (elim past [ | inl a ↦ omega (a, low) | inr b ↦ elim b [ | inl c ↦ omega (c) | inr c ↦ omega (c, low) ] ])
+  | inr barred ↦ let e : barred.0 ≡ va = omega (barred.1, barred.2) in
+      barred.3 (f * 4096 + barred.0 % 4096) (f, p, rw (e) at, ok, rw (e) low, refl) ]
+
+pub files-pair-returns-in_err-fd-clause-none {𝓁} : files-pair-returns-in_err-fd-clause-none-goal {𝓁}
+files-pair-returns-in_err-fd-clause-none known _ = inl (λ two. known.vacant-fd.ensures.none known.in_err-fd.is two.0 omega (omega (two.2, two.3)) two.4)
+
+pub files-pair-returns-in_err-gd-clause-none {𝓁} : files-pair-returns-in_err-gd-clause-none-goal {𝓁}
+files-pair-returns-in_err-gd-clause-none known _ = inl (λ two.
+  let fd = known.in_ok-fd.field-0 in
+  let first = known.vacant-fd.ensures.some fd known.in_ok-fd.is in
+  let low : fd ≤ two.0 = elim (either two.0 fd) [ | inl lt ↦ absurd (first.3 two.0 omega lt two.4) | inr ge ↦ ge ] in
+  known.vacant-gd.ensures.none known.in_err-gd.is two.1 (omega (low, two.2)) two.3 two.5)
+  where
+    either : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    either a b = omega
+
+pub files-pair-returns-in_err-i-clause-none {𝓁} : files-pair-returns-in_err-i-clause-none-goal {𝓁}
+files-pair-returns-in_err-i-clause-none known _ = inr (λ two. known.spare-i.ensures.none known.in_err-i.is two.0 omega (omega (two.2, two.3)) two.4)
+
+-- The first entry that is free is not the only one, so there is another behind it.
+pub files-pair-returns-in_err-j-clause-none {𝓁} : files-pair-returns-in_err-j-clause-none-goal {𝓁}
+files-pair-returns-in_err-j-clause-none known _ = inr (λ two.
+  let i = known.in_ok-i.field-0 in
+  let first = known.spare-i.ensures.some i known.in_ok-i.is in
+  let low : i ≤ two.0 = elim (either two.0 i) [ | inl lt ↦ absurd (first.3 two.0 omega lt two.4) | inr ge ↦ ge ] in
+  known.spare-j.ensures.none known.in_err-j.is two.1 (omega (low, two.2)) two.3 two.5)
+  where
+    either : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    either a b = omega
+
+pub files-standing-returns {𝓁} : files-standing-returns-goal {𝓁}
+files-standing-returns known =
+  ( λ e. absurd (grind (e))
+  , λ _ s. known.loop-j.invariant s.0 s.1 (omega (at_bound known.args.t.now.opens s.0 s.2, known.ranges.t-opens-length, known.loop-j-test.is)) s.2 s.3 s.4 )
+
+pub pipe-put-returns-then-len-eq4096 {𝓁} : pipe-put-returns-then-len-eq4096-goal {𝓁}
+pipe-put-returns-then-len-eq4096 known =
+  rw (known.end-p) ((λ e. absurd (grind (e)), λ _. (refl, held_length known.args.p.old ∙ known.if-len-eq4096.is)), known.requires)
+
+pub pipe-put-returns {𝓁} : pipe-put-returns-goal {𝓁}
+pipe-put-returns known =
+  let p = known.args.p.old in
+  let lt : p.len < 4096 = omega (known.requires.1, known.if-len-eq4096.is) in
+  ( (λ _. put_ok p known.args.p.new known.args.byte known.ranges.p-bytes-length lt known.end-p, λ e. absurd (grind (e)))
+  , rw (known.end-p) (known.requires.0, omega (lt)) )
+
+pub pipe-take-returns-then-len-eq0 {𝓁} : pipe-take-returns-then-len-eq0-goal {𝓁}
+pipe-take-returns-then-len-eq0 known = rw (known.end-p) ((refl, none_held known.args.p.old known.if-len-eq0.is), known.requires)
+
+pub pipe-take-returns {𝓁} : pipe-take-returns-goal {𝓁}
+pipe-take-returns known =
+  let p = known.args.p.old in
+  ( take_ok p known.args.p.new known.element-p-bytes.value known.requires.0 known.if-len-eq0.is known.element-p-bytes.is known.end-p
+  , rw (known.end-p) (omega, omega (known.requires.1)) )
+
+pub sync-ripe-returns {𝓁} : sync-ripe-returns-goal {𝓁}
+sync-ripe-returns known = elim known.match-w.branch [
+  | inl way ↦
+      let r = way.element-rings.value in
+      let q : known.match-w.value-field-0 ≡ way.in-Bytes.field-0 = way.value-field-0-is in
+      let some : (known.match-w.value-field-1 ≡ true → held r ≢ []) × (known.match-w.value-field-1 ≡ false → held r ≡ []) =
+        ( λ e n. absurd (let l = held_length r in let z : length (held r) ≡ 0 = rw (n) refl in grind (way.value-field-1-is, e, l, z))
+        , λ e. none_held r (let z = way.value-field-1-is in grind (z, e)) ) in
+      rw (way.in-Bytes.is) (elim known.after-if-ready.branch [
+      | inl yes_ ↦ (λ _. (r, way.element-rings.is, elim yes_.after-if-ready-2.branch [
+          | inl x ↦ elim x.after-if-ready-3.branch [
+              | inl y ↦ inl (some.0 y.if-ready.is)
+              | inr y ↦ inr (inl (rw (q) at y.standing.ensures.value.1 y.if-not-standing.is)) ]
+          | inr y ↦ inr (inr (rw (q) at y.standing-else-not-standing.ensures.value.1 y.if-not-standing-else-not-standing.is)) ])
+        , λ e. absurd (grind (e, yes_.value-is)))
+      | inr no_ ↦ (λ e. absurd (grind (e, no_.value-is))
+        , λ _ ripe. let same : ripe.0 ≡ r = grind (ripe.1, way.element-rings.is) in elim ripe.2 [
+          | inl full ↦ full (rw (same) (some.1 no_.if-ready.is))
+          | inr cut ↦ elim cut [
+              | inl gone ↦ gone (rw (q) at no_.standing.ensures.value.0 no_.if-not-standing.is)
+              | inr gone ↦ gone (rw (q) at no_.standing-else-not-standing.ensures.value.0 no_.if-not-standing-else-not-standing.is) ] ]) ])
+  | inr way ↦
+      let r = way.element-rings.value in
+      let n = way.in-Room.field-1 in
+      let q : known.match-w.value-field-0 ≡ way.in-Room.field-0 = way.value-field-0-is in
+      let some : (known.match-w.value-field-1 ≡ true → length (held r) + n ≤ 4096) × (known.match-w.value-field-1 ≡ false → length (held r) + n ≤ 4096 → ⊥) =
+        let l = held_length r in let z = way.value-field-1-is in
+        (λ e. rw (l) (grind (z, e)), λ e le. absurd (grind (z, e, rw (l) at le))) in
+      rw (way.in-Room.is) (elim known.after-if-ready.branch [
+      | inl yes_ ↦ (λ _. (r, way.element-rings.is, elim yes_.after-if-ready-2.branch [
+          | inl x ↦ elim x.after-if-ready-3.branch [
+              | inl y ↦ inl (some.0 y.if-ready.is)
+              | inr y ↦ inr (inl (rw (q) at y.standing.ensures.value.1 y.if-not-standing.is)) ]
+          | inr y ↦ inr (inr (rw (q) at y.standing-else-not-standing.ensures.value.1 y.if-not-standing-else-not-standing.is)) ])
+        , λ e. absurd (grind (e, yes_.value-is)))
+      | inr no_ ↦ (λ e. absurd (grind (e, no_.value-is))
+        , λ _ ripe. let same : ripe.0 ≡ r = grind (ripe.1, way.element-rings.is) in elim ripe.2 [
+          | inl full ↦ some.1 no_.if-ready.is (rw (same) at full)
+          | inr cut ↦ elim cut [
+              | inl gone ↦ gone (rw (q) at no_.standing.ensures.value.0 no_.if-not-standing.is)
+              | inr gone ↦ gone (rw (q) at no_.standing-else-not-standing.ensures.value.0 no_.if-not-standing-else-not-standing.is) ] ]) ]) ]
+
+-- stir has not come to entry i yet, so it is as it was.
+pub sync-stir-ripe-requires {𝓁} : sync-stir-ripe-requires-goal {𝓁}
+sync-stir-ripe-requires known =
+  let done = known.loop-i.invariant.1 in
+  let i = known.loop-i.i in
+  let was = has_some known.args.s.old.wait i (rw (← done.1) (at_bound known.loop-i.s-wait i known.element-s-wait.is)) in
+  let same : was.0 ≡ known.element-s-wait.value = elim (done.2 i was.0 was.1) [
+    | inl up ↦ absurd (omega (up.0)) | inr stay ↦ grind (stay.1, known.element-s-wait.is) ] in
+  (known.requires.0, rw (← same) (known.requires.1 i was.0 was.1))
+
+-- read.
+pub pipe-read-returns-then-writer-clause-reads {𝓁} : pipe-read-returns-then-writer-clause-reads-goal {𝓁}
+pipe-read-returns-then-writer-clause-reads gen known =
+  let cu = known.check_user.ensures in
+  rw (known.end-p, known.end-h, cu.memory.0)
+    (inr (inl ( refl, refl, refl, none_held known.args.p.old (sym known.there.is ∙ known.if-there-eq0.is), known.if-writer.is, known.if-len-gt0.is
+              , (cu.checked known.if-not-check_user.is).2 )))
+
+pub pipe-read-loop-i-init {𝓁} : pipe-read-loop-i-init-goal {𝓁}
+pipe-read-loop-i-init gen known =
+  let cu = known.check_user.ensures in
+  ( known.requires.0, omega, cu.memory.1, cu.dev, λ a nouse. rw (cu.memory.0) refl, λ q miss. rw (cu.memory.0) refl
+  , ([], refl, refl, λ i x e. absurd (grind (e))) )
+
+pub pipe-read-take-requires {𝓁} : pipe-read-take-requires-goal {𝓁}
+pipe-read-take-requires gen known = known.loop-i.invariant.0
+
+pub pipe-read-write_user-requires {𝓁} : pipe-read-write_user-requires-goal {𝓁}
+pipe-read-write_user-requires gen known =
+  let w = known.requires.1 in
+  let inv = known.loop-i.invariant in
+  let step = step_user (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.loop-i.h) w.0 known.args.root known.args.va known.loop-i.i (gen.H-Hal.lent known.args.h.old) w.1 w.2 inv.4 in
+  (w.0, step.0.5, rw (inv.2) step.1)
+
+pub pipe-read-loop-i-preserved {𝓁} : pipe-read-loop-i-preserved-goal {𝓁}
+pipe-read-loop-i-preserved gen known =
+  let w = known.requires.1 in
+  let inv = known.loop-i.invariant in
+  let p = known.args.p.old in
+  let i = known.loop-i.i in
+  let r = known.args.root in let va = known.args.va in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let mh = gen.H-Hal.mem known.loop-i.h in
+  let xs = inv.6.0 in
+  let checked = (known.check_user.ensures.checked known.if-not-check_user.is).2 in
+  let most : (known.if-len-there.n ≤ p.len) × (known.if-len-there.n ≤ known.args.len) = elim known.if-len-there.branch [
+    | inl x ↦ (omega (x.n-is, x.if-len-there.is, known.there.is), omega (x.n-is)) | inr x ↦ (omega (x.n-is, known.there.is), omega (x.n-is, x.if-len-there.is)) ] in
+  let count : length xs + length (held known.loop-i.p) ≡ p.len = sym (length_more xs (held known.loop-i.p)) ∙ (rw (← inv.6.2) (held_length p)) in
+  elim known.after-match-take.branch [
+  | inr none ↦ absurd (
+      let t = rw (none.in-None.is) at known.take.ensures.value.0 in
+      let none_left : length (held known.loop-i.p) ≡ 0 = rw (t.1) refl in
+      omega (count, none_left, inv.6.1, known.loop-i-test.is, most.0))
+  | inl way ↦
+      let b = way.in-Some.field-0 in
+      let t = rw (way.in-Some.is) at known.take.ensures.value.0 in
+      let u = way.write_user.ensures in
+      let mn = gen.H-Hal.mem way.borrow-write_user.new in
+      let next : i + 1 ≡ known.i.result = omega (known.i.is) in
+      let one = checked (va + i) omega (omega (known.loop-i-test.is, most.1)) in
+      let same = (local_of_low mo mh w.0 r w.1 (low_of_user mo mh r va i inv.4)).1 in
+      let ok : way.write_user.result ≡ true = elim (bool_split way.write_user.result) [
+        | inl y ↦ y
+        | inr n ↦ absurd (open_byte mh r (va + i) 2 one.0 one.1 (same ((va + i) / 4096) ∙ one.2) one.3 one.4 (u.reason n)) ] in
+      let bytes = u.wrote ok in
+      rw (← next, way.h-is)
+        ( known.take.ensures.value.1, omega (known.loop-i-test.is), u.lent ∙ inv.2, u.dev ∙ inv.3
+        , writes_more mo mh mn w.0 r va i 1 w.1 inv.4 u.writes
+        , only_more mo mh mn w.0 r va i 1 w.1 inv.4 u.writes inv.5 u.only
+        , ( xs ++ (b ∷ []), length_more xs (b ∷ []) ∙ rw (inv.6.1) refl
+          , inv.6.2 ∙ (rw (t) (sym (append_assoc xs (b ∷ []) (held known.borrow-take.new))))
+          , λ j x at. elim (at_more xs b j x at) [
+              | inl old ↦
+                  let lt : j < i = rw (inv.6.1) at (at_bound xs j old) in
+                  byte_stays mo mh mn w.0 r va i 1 w.1 inv.4 u.writes j x lt (checked (va + j) omega (omega (lt, known.loop-i-test.is, most.1))).4 (inv.6.3 j x old) u.only
+              | inr new ↦ rw (new.0, inv.6.1, new.1) (rw (add-zero (va + i)) at (bytes 0 b refl)) ] ) ) ]
+
+pub pipe-read-returns-clause-reads {𝓁} : pipe-read-returns-clause-reads-goal {𝓁}
+pipe-read-returns-clause-reads gen known =
+  let inv = known.loop-i.invariant in
+  let p = known.args.p.old in
+  let cu = (known.check_user.ensures.checked known.if-not-check_user.is).2 in
+  let n = known.if-len-there.n in
+  let all : known.loop-i.i ≡ n = omega (inv.1, known.loop-i-test.is) in
+  let xs = inv.6.0 in
+  let long : length xs ≡ n = inv.6.1 ∙ all in
+  let is : n ≡ min known.args.len (length (held p)) = rw (held_length p) (elim known.if-len-there.branch [
+    | inl x ↦ omega (x.n-is, x.if-len-there.is, known.there.is) | inr x ↦ omega (x.n-is, x.if-len-there.is, known.there.is) ]) in
+  rw (known.end-p, known.end-h)
+    (inl ( xs, rw (long) refl, inv.6.2, long ∙ is, inv.6.3, rw (inv.6.1) inv.5, cu
+         , λ none. elim known.not-then-there-eq0.branch [
+             | inl x ↦ elim known.if-len-there.branch [ | inl y ↦ inl (omega (y.n-is, long, none)) | inr y ↦ absurd (x.if-there-eq0.is (sym y.n-is ∙ (sym long ∙ none))) ]
+             | inr x ↦ elim x [ | inl y ↦ inl (omega (y.if-len-gt0.is)) | inr y ↦ inr (λ e. absurd (grind (e, y.if-writer.is))) ] ] ))
+
+pub pipe-read-returns-clause-step {𝓁} : pipe-read-returns-clause-step-goal {𝓁}
+pipe-read-returns-clause-step gen known fr sp le =
+  step_user (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) fr known.args.root known.args.va known.loop-i.i (gen.H-Hal.lent known.args.h.old) sp le
+    (rw (known.end-h) known.loop-i.invariant.4)
+
+-- write.
+pub pipe-write-returns-then-room-needed-clause-writes {𝓁} : pipe-write-returns-then-room-needed-clause-writes-goal {𝓁}
+pipe-write-returns-then-room-needed-clause-writes gen known =
+  let cu = known.check_user.ensures in
+  let p = known.args.p.old in
+  let short : 4096 - p.len < need known.args.len = rw (← known.room.is, ← known.needed.ensures.value) known.if-room-needed.is in
+  rw (known.end-p)
+    (inr (inl (refl, refl, known.if-not-reader.is, (cu.checked known.if-not-check_user.is).2, rw (held_length p) (omega (short)))))
+
+pub pipe-write-loop-i-init {𝓁} : pipe-write-loop-i-init-goal {𝓁}
+pipe-write-loop-i-init gen known =
+  let cu = known.check_user.ensures in
+  (known.requires.0, (cu.memory.0, cu.memory.1, cu.dev), omega, rw (span_none (gen.H-Hal.mem known.args.h.old) known.args.root known.args.va) (sym (append-nil (held known.args.p.old))))
+
+pub pipe-write-user_pa-requires {𝓁} : pipe-write-user_pa-requires-goal {𝓁}
+pipe-write-user_pa-requires gen known =
+  let w = known.requires.1 in let same = known.loop-i.invariant.1 in
+  rw (same.0, same.1) (w.1.0.0.0, lent_off (gen.H-Hal.mem known.args.h.old) w.0 known.args.root _ w.2)
+
+pub pipe-write-read_u8-byte-requires {𝓁} : pipe-write-read_u8-byte-requires-goal {𝓁}
+pipe-write-read_u8-byte-requires gen known =
+  let w = known.requires.1 in let same = known.loop-i.invariant.1 in
+  let u = known.user_pa.ensures in
+  let at = rw (same.0) at (u.found known.in-Some.field-0 known.in-Some.is) in
+  rw (u.memory.1, same.1) (user_not_lent (gen.H-Hal.mem known.args.h.old) known.args.root (known.args.va + known.loop-i.i) 1 known.in-Some.field-0 _
+    (lent_high (gen.H-Hal.mem known.args.h.old) w.0 known.args.root _ w.2) at)
+
+-- How many bytes go in, and that there is room for them.
+pub goes_in {𝓁} : (gen : _) (known : pipe-write-at-loop-i-init {𝓁} gen) → let n = known.if-len-room.n in let p = known.args.p.old in
+    (n ≤ known.args.len) × (p.len + n ≤ 4096) × (((n ≡ known.args.len) × (p.len + known.args.len ≤ 4096)) ⊎ ((4096 < known.args.len) × (1 ≤ n) × (p.len + n ≡ 4096)))
+goes_in gen known =
+  let p = known.args.p.old in let len = known.args.len in
+  let fits = known.requires.0.1 in
+  let room : known.room.result ≡ 4096 - p.len = known.room.is in
+  let enough : need len ≤ known.room.result = rw (← known.needed.ensures.value) known.if-room-needed.is in
+  elim known.if-len-room.branch [
+  | inl x ↦ (omega (x.n-is), omega (x.n-is, x.if-len-room.is, room, fits), inl (x.n-is, omega (x.if-len-room.is, room, fits)))
+  | inr x ↦ ( omega (x.n-is, x.if-len-room.is), omega (x.n-is, room, fits), elim (need_cases len) [
+      | inl c ↦ let all : len ≡ known.room.result = omega (rw (c.1) at enough, x.if-len-room.is) in inl (x.n-is ∙ sym all, omega (all, room, fits))
+      | inr c ↦ inr (c.0, omega (rw (c.1) at enough, x.n-is), omega (x.n-is, room, fits)) ] ) ]
+
+pub pipe-write-loop-i-preserved {𝓁} : pipe-write-loop-i-preserved-goal {𝓁}
+pipe-write-loop-i-preserved gen known =
+  let inv = known.loop-i.invariant in
+  let same = inv.1 in
+  let p = known.args.p.old in
+  let i = known.loop-i.i in
+  let r = known.args.root in let va = known.args.va in
+  let mo = gen.H-Hal.mem known.args.h.old in
+  let some = goes_in gen known.at-loop-i-init in
+  let u = known.user_pa.ensures in
+  let checked = (known.check_user.ensures.checked known.if-not-check_user.is).2 in
+  let next : i + 1 ≡ known.i.result = omega (known.i.is) in
+  elim known.after-match-user_pa.branch [
+  | inr none ↦ absurd (
+      let one = checked (va + i) omega (omega (known.loop-i-test.is, some.0)) in
+      (rw (same.0) at (u.none none.in-None.is)) (one.0 * 4096 + (va + i) % 4096) (one.0, one.1, one.2, one.3, one.4, refl))
+  | inl way ↦
+      let b = way.read_u8-byte.result in
+      let v = way.read_u8-byte.ensures.value in
+      let at = rw (same.0) at (u.found way.in-Some.field-0 way.in-Some.is) in
+      let is : b ≡ user_byte mo r (va + i) = v.0 ∙ (rw (u.memory.0, same.0) (sym (user_byte_at mo r (va + i) way.in-Some.field-0 at))) in
+      let t = way.put.ensures.value in
+      let long : length (held known.loop-i.p) ≡ p.len + i = rw (inv.3) (length_more (held p) (user_span mo r va i) ∙ rw (held_length p, span_length mo r va i) refl) in
+      let ok : way.put.result ≡ true = elim (bool_split way.put.result) [
+        | inl y ↦ y
+        | inr n ↦ absurd (omega ((t.0.1 n).1, long, known.loop-i-test.is, some.1)) ] in
+      rw (← next, way.p-is, way.h-is)
+        ( t.1, (v.1 ∙ (u.memory.0 ∙ same.0), v.2 ∙ (u.memory.1 ∙ same.1), v.3 ∙ (u.dev ∙ same.2)), omega (known.loop-i-test.is)
+        , t.0.0 ok ∙ (rw (inv.3, is, span_more mo r va i) (append_assoc (held p) (user_span mo r va i) (user_byte mo r (va + i) ∷ []))) ) ]
+pub pipe-write-returns-clause-writes {𝓁} : pipe-write-returns-clause-writes-goal {𝓁}
+pipe-write-returns-clause-writes gen known =
+  let inv = known.loop-i.invariant in
+  let some = goes_in gen known.at-loop-i-init in
+  let n = known.if-len-room.n in
+  let all : known.loop-i.i ≡ n = omega (inv.2, known.loop-i-test.is) in
+  rw (known.end-p, held_length known.args.p.old)
+    (inl (n, refl, known.if-not-reader.is, rw (all) at inv.3, (known.check_user.ensures.checked known.if-not-check_user.is).2, some.2))
+
+-- The calls.
+
+pub syscall-pipe_end-returns-clause-none {𝓁} : syscall-pipe_end-returns-clause-none-goal {𝓁}
+syscall-pipe_end-returns-clause-none known none =
+  let t = known.args.table.now in let me = known.args.me in let fd = known.args.fd in
+  elim known.match-id.branch [
+  | inl way ↦
+      ( λ _ from. elim way.after-match-readable.branch [
+          | inl x ↦ absurd (grind only (none, way.value-is, x.value-is))
+          | inr x ↦ elim x.not-in-Some.branch [
+              | inl n ↦ way.readable.ensures.none n.in-None.is (Reader from.0) (rw (sym (whole known.target known.args.fd known.wide_words.address_space known.ranges.fd)) at from.1)
+              | inr y ↦
+                  let r = way.readable.ensures.some y.in-Some.field-0.0 y.in-Some.field-0.1 y.in-Some.is in
+                  let same = reads_one t me fd (Reader from.0) y.in-Some.field-0.1 from.1 (as_read {t = t} {p = me} {fd = fd} (rw (whole known.target known.args.fd known.wide_words.address_space known.ranges.fd) at r)) in
+                  elim y.in_default.is [ | inl d ↦ absurd (grind only (same, d.is)) | inr q ↦ elim q [ | inl d ↦ absurd (grind only (same, d.is))
+                    | inr q ↦ elim q [ | inl d ↦ absurd (grind only (same, d.is)) | inr d ↦ absurd (grind only (same, d.is)) ] ] ] ] ]
+      , λ e. absurd (omega (e, way.in_63.is)) )
+  | inr rest ↦ elim rest [
+    | inl way ↦
+        ( λ e. absurd (omega (e, way.in_64.is))
+        , λ _ to. elim way.after-match-writable.branch [
+          | inl x ↦ absurd (grind only (none, way.value-is, x.value-is))
+          | inr x ↦ elim x.not-in-Some-in_64.branch [
+              | inl n ↦ way.writable.ensures.none n.in-None-writable.is (Writer to.0) (rw (sym (whole known.target known.args.fd known.wide_words.address_space known.ranges.fd)) at to.1)
+              | inr y ↦
+                  let r = way.writable.ensures.some y.in-Some-writable.field-0.0 y.in-Some-writable.field-0.1 y.in-Some-writable.is in
+                  let same = writes_one t me fd (Writer to.0) y.in-Some-writable.field-0.1 to.1 (as_write {t = t} {p = me} {fd = fd} (rw (whole known.target known.args.fd known.wide_words.address_space known.ranges.fd) at r)) in
+                  elim y.in_default-writable.is [ | inl d ↦ absurd (grind only (same, d.is)) | inr q ↦ elim q [ | inl d ↦ absurd (grind only (same, d.is))
+                    | inr q ↦ elim q [ | inl d ↦ absurd (grind only (same, d.is)) | inr d ↦ absurd (grind only (same, d.is)) ] ] ] ] ] )
+    | inr way ↦ (λ e. absurd (grind (e, way.in_default-id.is)), λ e. absurd (grind (e, way.in_default-id.is))) ] ]
+
+pub syscall-transfer-returns-clause-step {𝓁} : syscall-transfer-returns-clause-step-goal {𝓁}
+syscall-transfer-returns-clause-step gen known fr sp le =
+  elim known.match-end.branch [
+  | inl way ↦ way.read.ensures.step fr sp le
+  | inr rest ↦ elim rest [
+    | inl way ↦ rw (way.write.ensures.same.0) (step_refl (gen.H-Hal.mem known.args.h.old) fr known.args.task.now.root (gen.H-Hal.lent known.args.h.old) sp le)
+    | inr way ↦ rw (way.end-h) (step_refl (gen.H-Hal.mem known.args.h.old) fr known.args.task.now.root (gen.H-Hal.lent known.args.h.old) sp le) ] ]
+
+pub syscall-pipe-returns-then-not-check_user-clause-makes {𝓁} : syscall-pipe-returns-then-not-check_user-clause-makes-goal {𝓁}
+syscall-pipe-returns-then-not-check_user-clause-makes gen known =
+  let cu = known.check_user.ensures in
+  rw (known.end-store, known.end-h, cu.memory.0)
+    (inr (refl, refl, refl, refl, inl (barred_past (gen.H-Hal.mem known.args.h.old) known.args.task.now.root known.args.va 16 2 omega omega (cu.reason known.if-not-check_user.is))))
+
+-- What a fresh descriptor leaves: every other one that was free, and every other entry.
+vacant_still : (t t' : files-Table) (p fd j gd : ℕ) (e : files-Open) → Fresh t t' p fd j e → Vacant t p gd → gd ≢ fd → Vacant t' p gd
+vacant_still t t' p fd j gd e f free ne =
+  let row = f.0.0 in
+  let same : row ≡ free.0 = grind (f.0.1, free.1) in
+  ( set row fd (Some j), rw (f.0.2) (at_set_same t.slots p (set row fd (Some j)) (at_bound t.slots p f.0.1))
+  , at_set_other row fd gd (Some j) ne ∙ (rw (same) free.2) )
+
+taken_still : (t t' : files-Table) (p fd j n : ℕ) (e : files-Open) → Fresh t t' p fd j e → Vacant t' p n → Vacant t p n
+taken_still t t' p fd j n e f free =
+  let row = f.0.0 in
+  let new = at_set_same t.slots p (set row fd (Some j)) (at_bound t.slots p f.0.1) in
+  let same : free.0 ≡ set row fd (Some j) = grind (rw (f.0.2) at free.1, new) in
+  (row, f.0.1, elim (at_set row fd n (Some j) (rw (same) at free.2)) [ | inl here ↦ absurd (grind (here.1)) | inr far ↦ far.1 ])
+
+unused_still : (t t' : files-Table) (p fd i j : ℕ) (e : files-Open) → Fresh t t' p fd i e → Free t j → j ≢ i → Free t' j
+unused_still t t' p fd i j e f free ne = (free.0, rw (f.2) (at_set_other t.opens i j e ne ∙ free.1), free.2)
+
+-- An end of a pipe is no file.
+no_file_more : (t t' : files-Table) (p fd j : ℕ) (e : files-Open) → Fresh t t' p fd j e → ((k : ℕ) → is_file k e.object ≡ false) → (k : ℕ) → opened t' k ≡ opened t k
+no_file_more t t' p fd j e f none k = opened_same t t' k (λ i. elim (same_or_not i j) [
+  | inl q ↦
+      let old = f.1 in
+      rw (q, f.2, at_set_same t.opens j e (at_bound t.opens j old.1), old.1, none k, old.2) (grind only)
+  | inr ne ↦ rw (f.2, at_set_other t.opens j i e ne) refl ])
+
+-- What stands is what stood, or the fresh entry.
+stands_more : (t t' : files-Table) (p fd j : ℕ) (e : files-Open) (x : files-Object) → Fresh t t' p fd j e → Standing t' x → Standing t x ⊎ (x ≡ e.object)
+stands_more t t' p fd j e x f s = elim (at_set t.opens j s.0 e (rw (f.2) at s.2)) [
+  | inl here ↦ inr (let a = here.1 in let b = s.4 in grind only (a, b))
+  | inr far ↦ inl (s.0, s.1, far.1, s.3, s.4) ]
+
+pub syscall-pipe-open-2-requires {𝓁} : syscall-pipe-open-2-requires-goal {𝓁}
+syscall-pipe-open-2-requires gen known =
+  let some = known.pair-fd.ensures.some known.in-Some.field-0.0 known.in-Some.field-0.1 known.in-Some.field-0.2 known.in-Some.field-0.3 known.in-Some.is in
+  let t = known.args.store.old.table in let mid = known.borrow-open.new in
+  let f = known.«open».ensures.fresh in
+  let life = known.requires.1 in
+  ( (life.0, known.«open».ensures.table life.0 life.1.table life.2)
+  , vacant_still t mid known.args.me known.in-Some.field-0.0 known.in-Some.field-0.2 known.in-Some.field-0.1 _ f some.3 (omega (some.1))
+  , unused_still t mid known.args.me known.in-Some.field-0.0 known.in-Some.field-0.2 known.in-Some.field-0.3 _ f some.6 (λ e. some.7 (sym e))
+  , known.requires.2, some.2, some.9 )
+
+pub syscall-pipe-returns-clause-plumbed {𝓁} : syscall-pipe-returns-clause-plumbed-goal {𝓁}
+syscall-pipe-returns-clause-plumbed gen known =
+  let t = known.args.store.old.table in let mid = known.borrow-open.new in let t' = known.borrow-open-2.new in
+  let old = known.requires.3 in
+  let q = known.in-Some-idle.field-0 in
+  let few = (known.idle-q.ensures.some q known.in-Some-idle.is).0 in
+  let first = known.«open».ensures.fresh in let second = known.open-2.ensures.fresh in
+  let ends : (x : files-Object) → Standing t' x → Standing t x ⊎ ((x ≡ Reader q) ⊎ (x ≡ Writer q)) = λ x s.
+    elim (stands_more mid t' known.args.me known.in-Some.field-0.1 known.in-Some.field-0.3 _ x second s) [
+    | inr w ↦ inr (inr w)
+    | inl m ↦ elim (stands_more t mid known.args.me known.in-Some.field-0.0 known.in-Some.field-0.2 _ x first m) [ | inr r ↦ inr (inl r) | inl o ↦ inl o ] ] in
+  rw (known.end-store)
+    ( λ i r at. elim (at_set known.args.store.old.pipes q i _ at) [
+      | inl here ↦ rw (here.1) ((old.0 q known.element-store-pipes.value known.element-store-pipes.is).0, omega)
+      | inr far ↦ old.0 i r far.1 ]
+    , λ i s. elim s [
+      | inl a ↦ elim (ends (Reader i) a) [ | inl o ↦ old.1 i (inl o) | inr n ↦ elim n [ | inl e ↦ let same : i ≡ q = grind only (e) in rw (same) few | inr e ↦ absurd (grind only (e)) ] ]
+      | inr a ↦ elim (ends (Writer i) a) [ | inl o ↦ old.1 i (inr o) | inr n ↦ elim n [ | inl e ↦ absurd (grind only (e)) | inr e ↦ let same : i ≡ q = grind only (e) in rw (same) few ] ] ] )
+
+pub syscall-pipe-returns-clause-store {𝓁} : syscall-pipe-returns-clause-store-goal {𝓁}
+syscall-pipe-returns-clause-store gen known =
+  let s = known.args.store.old in
+  let t = s.table in let mid = known.borrow-open.new in let t' = known.borrow-open-2.new in
+  let first = known.«open».ensures in let second = known.open-2.ensures in
+  let same : (k : ℕ) → opened t' k ≡ opened t k = λ k.
+    no_file_more mid t' known.args.me known.in-Some.field-0.1 known.in-Some.field-0.3 _ second.fresh (λ _. refl) k
+    ∙ no_file_more t mid known.args.me known.in-Some.field-0.0 known.in-Some.field-0.2 _ first.fresh (λ _. refl) k in
+  let still : gen.H-Hal.dev known.args.h.new ≡ gen.H-Hal.dev known.args.h.old = known.write_user.ensures.dev ∙ known.check_user.ensures.dev in
+  rw (known.end-store, still)
+    ( λ life was alive. record {
+        table = second.table life (first.table life was.table alive) alive; ready = was.ready;
+        anchored = anchored_as s.volume (gen.H-Hal.dev known.args.h.old).disk.sectors (opened t) (opened t') was.anchored (λ k on. sym (same k) ∙ on) (λ k on. same k ∙ on) }
+    , refl )
+
+pub syscall-pipe-returns-clause-step {𝓁} : syscall-pipe-returns-clause-step-goal {𝓁}
+syscall-pipe-returns-clause-step gen known fr sp le =
+  step_user (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) fr known.args.task.now.root known.args.va (length known.two_words.result) (gen.H-Hal.lent known.args.h.old) sp le
+    (rw (known.check_user.ensures.memory.0) at known.write_user.ensures.writes)
+
+-- The buffer was looked at first, so the two numbers are written.
+both_wrote {𝓁} : (gen : _) (known : syscall-pipe-at-returns-clause-makes {𝓁} gen) → known.write_user.result ≡ true
+both_wrote gen known =
+  let cu = known.check_user.ensures in
+  let was = cu.checked known.if-not-check_user.is in
+  elim (bool_split known.write_user.result) [
+  | inl did ↦ did
+  | inr not ↦ absurd (elim (rw (cu.memory.0, known.two_words.range-length) at (known.write_user.ensures.reason not)) [
+      | inl past ↦
+          let last = was.2 (known.args.va + 15) omega omega in
+          elim past [ | inl a ↦ omega (a, was.0) | inr r ↦ elim r [ | inl a ↦ omega (a) | inr a ↦ omega (a, last.4) ] ]
+      | inr barred ↦ let c = was.2 barred.0 barred.1 barred.2 in barred.3 _ (c.0, c.1, c.2, c.3, c.4, refl) ]) ]
+
+pub syscall-pipe-returns-clause-makes {𝓁} : syscall-pipe-returns-clause-makes-goal {𝓁}
+syscall-pipe-returns-clause-makes gen known =
+  let cu = known.check_user.ensures in
+  let was = cu.checked known.if-not-check_user.is in
+  let fd = known.in-Some.field-0.0 in let gd = known.in-Some.field-0.1 in let i = known.in-Some.field-0.2 in let j = known.in-Some.field-0.3 in
+  let some = known.pair-fd.ensures.some fd gd i j known.in-Some.is in
+  let t = known.args.store.old.table in let mid = known.borrow-open.new in
+  let me = known.args.me in
+  let q = known.in-Some-idle.field-0 in
+  let free = known.idle-q.ensures.some q known.in-Some-idle.is in
+  let first = known.«open».ensures.fresh in let second = known.open-2.ensures.fresh in
+  let w = known.write_user.ensures in
+  let put = w.wrote (both_wrote gen known) in
+  let least : Least mid me gd =
+    ( some.2, vacant_still t mid me fd i gd _ first some.3 (omega (some.1))
+    , λ n lt v. let o = taken_still t mid me fd i n _ first v in
+        elim (same_or_not n fd) [
+        | inl e ↦ absurd (filled t mid me fd i _ first (rw (e) at v))
+        | inr ne ↦ elim (below n fd) [ | inl lo ↦ some.0.2 n lo o | inr hi ↦ some.4 n (omega (hi, ne)) lt o ] ] ) in
+  rw (known.end-store)
+    (inl ( q, fd, gd, i, j, mid, record known.element-store-pipes.value { len = 0 }, refl, free.0, free.1, some.0, first, least, second, refl, none_held (record known.element-store-pipes.value { len = 0 }) refl
+         , λ k lt. put k _ (known.two_words.ensures.value k lt).0
+         , λ k lt. let e : known.args.va + (8 + k) ≡ known.args.va + 8 + k = omega in rw (e) at (put (8 + k) _ (known.two_words.ensures.value k lt).1)
+         , rw (known.two_words.range-length, cu.memory.0) at w.only
+         , was.2 ))
+  where
+    below : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    below a b = omega
+    filled : (t t' : files-Table) (p fd j : ℕ) (e : files-Open) → Fresh t t' p fd j e → Vacant t' p fd → ⊥
+    filled t t' p fd j e f free =
+      let row = f.0.0 in
+      let new = at_set_same t.slots p (set row fd (Some j)) (at_bound t.slots p f.0.1) in
+      let same : free.0 ≡ set row fd (Some j) = grind (rw (f.0.2) at free.1, new) in
+      let v = rw (same) at free.2 in
+      elim (at_set row fd fd (Some j) v) [ | inl here ↦ grind (here.1) | inr far ↦ far.0 refl ]
+
+-- What dispatch makes of them.
+
+-- What a read or a write moves in the table is only the place.
+moved_less : (t t' : files-Table) (j at : ℕ) (e : files-Open) → get_elem? t.opens j ≡ Some e → Moved t t' j e at → NoNewEnd t t'
+moved_less t t' j at e is moved x _ _ s = elim (at_set t.opens j s.0 (record e { offset = at }) (rw (moved.1) at s.2)) [
+  | inl here ↦ (j, e, is, rw (here.1) at s.3, rw (here.1) at s.4)
+  | inr far ↦ (s.0, s.1, far.1, s.3, s.4) ]
+
+-- What openat adds is a file.
+opened_plumbed : (rs : List pipe-Ring) (t t' : files-Table) (p fd j k : ℕ) (e : files-Open) → Fresh t t' p fd j e → e.object ≡ File k → Plumbed rs t → Plumbed rs t'
+opened_plumbed rs t t' p fd j k e f is old = (old.0, λ q s. old.1 q (elim s [
+  | inl a ↦ elim (stands_more t t' p fd j e (Reader q) f a) [ | inl o ↦ inl o | inr n ↦ absurd (grind only (n, is)) ]
+  | inr a ↦ elim (stands_more t t' p fd j e (Writer q) f a) [ | inl o ↦ inr o | inr n ↦ absurd (grind only (n, is)) ] ]))
+
+-- Which end the call is about.
+the_end {𝓁} : (gen : _) (known : syscall-dispatch-at-returns-in-Some-clause-pipes {𝓁} gen) → let t = known.args.store.old.table in let fd = known.element-ctx-x-2.value in
+    ((known.element-ctx-x.value ≡ 63) × ((q : ℕ) × (known.in-Some.field-0 ≡ Reader q) × Reads t known.args.me fd (Reader q)))
+    ⊎ ((known.element-ctx-x.value ≡ 64) × ((q : ℕ) × (known.in-Some.field-0 ≡ Writer q) × Writes t known.args.me fd (Writer q)))
+the_end gen known = elim (known.pipe_end.ensures.some known.in-Some.field-0 known.in-Some.is) [
+  | inl r ↦ inl (r.0, (r.1.0, r.1.1, rw (r.1.1) at r.1.2))
+  | inr w ↦ inr (w.0, (w.1.0, w.1.1, rw (w.1.1) at w.1.2)) ]
+
+which_call {𝓁} : (gen : _) (known : syscall-dispatch-at-returns-in-Some-clause-pipes {𝓁} gen) (id : ℕ) → get_elem? known.args.ctx.old.x 17 ≡ Some id →
+    (id ≡ known.element-ctx-x.value) × ((id ≡ 63) ⊎ (id ≡ 64))
+which_call gen known id e17 =
+  let ev : id ≡ known.element-ctx-x.value = grind only (e17, known.element-ctx-x.is) in
+  (ev, elim (the_end gen known) [ | inl r ↦ inl (ev ∙ r.0) | inr w ↦ inr (ev ∙ w.0) ])
+
+pub syscall-dispatch-transfer-flow-requires {𝓁} : syscall-dispatch-transfer-flow-requires-goal {𝓁}
+syscall-dispatch-transfer-flow-requires gen known =
+  let t = known.args.store.old.table in let life = known.args.family.old.life in
+  let lp : known.args.me < 64 = rw (known.requires.6) (current_stays known.args.sched.old known.requires.5).0 in
+  let shape : Shaped t = (known.ranges.store-table-slots-length, known.ranges.store-table-slots-items-length, known.ranges.store-table-opens-length) in
+  let tabled = known.requires.11.table in
+  ( (known.args.frames.old, known.requires.0, known.requires.1), known.requires.13
+  , elim (known.pipe_end.ensures.some known.in-Some.field-0 known.in-Some.is) [
+    | inl r ↦ (r.1.0, known.requires.13.1 r.1.0 (inl (reads_stand t life known.args.me _ (Reader r.1.0) tabled lp shape (rw (r.1.1) at r.1.2))), inl r.1.1)
+    | inr w ↦ (w.1.0, known.requires.13.1 w.1.0 (inr (writes_stand t life known.args.me _ (Writer w.1.0) tabled lp shape (rw (w.1.1) at w.1.2))), inr w.1.1) ] )
+
+pub syscall-dispatch-returns-in-Some-clause-step {𝓁} : syscall-dispatch-returns-in-Some-clause-step-goal {𝓁}
+syscall-dispatch-returns-in-Some-clause-step gen known = rw (known.end-frames) (known.transfer-flow.ensures.step known.args.frames.old known.requires.0 known.requires.1)
+
+pub syscall-dispatch-returns-in-Some-clause-still {𝓁} : syscall-dispatch-returns-in-Some-clause-still-goal {𝓁}
+syscall-dispatch-returns-in-Some-clause-still gen known id e17 quiet =
+  let c = which_call gen known id e17 in
+  ( elim (the_end gen known) [
+    | inl r ↦ absurd (quiet.1 (c.0 ∙ r.0))
+    | inr w ↦ (known.transfer-flow.ensures.writes w.1.0 w.1.1).5 ]
+  , known.end-task, known.end-frames )
+
+pub syscall-dispatch-returns-in-Some-clause-files {𝓁} : syscall-dispatch-returns-in-Some-clause-files-goal {𝓁}
+syscall-dispatch-returns-in-Some-clause-files gen known =
+  ( λ exit. let c = which_call gen known 93 exit in absurd (elim c.1 [ | inl x ↦ omega (x) | inr x ↦ omega (x) ])
+  , λ id a0 a1 a2 a3 r e17 e10 e11 e12 e13 er.
+      let c = which_call gen known id e17 in
+      let e0 : known.element-ctx-x-2.value ≡ a0 = grind only (e10, known.element-ctx-x-2.is) in
+      filing_ends known.args.store.old.volume (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) known.args.task.old.root known.args.store.old.table
+        known.args.store.new.table (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.new) known.args.me id a0 a1 a2 a3 r
+        (elim (the_end gen known) [ | inl x ↦ inl (c.0 ∙ x.0, (x.1.0, rw (e0) at x.1.2)) | inr x ↦ inr (c.0 ∙ x.0, (x.1.0, rw (e0) at x.1.2)) ])
+        (rw (known.end-store) refl) (rw (known.transfer-flow.ensures.same.1) refl) )
+
+pub syscall-dispatch-returns-in-Some-clause-answer {𝓁} : syscall-dispatch-returns-in-Some-clause-answer-goal {𝓁}
+syscall-dispatch-returns-in-Some-clause-answer gen known id a0 a1 a2 pid e17 e10 e11 e12 ep =
+  let c = which_call gen known id e17 in
+  let e0 : known.element-ctx-x-2.value ≡ a0 = grind only (e10, known.element-ctx-x-2.is) in
+  ( λ e. absurd (omega (e, c.1)), λ e. absurd (omega (e, c.1)), λ e. absurd (omega (e, c.1))
+  , λ _ _ nr _ nw _ _ _. absurd (elim (the_end gen known) [
+      | inl x ↦ nr (c.0 ∙ x.0)
+      | inr x ↦ nw (c.0 ∙ x.0) (x.1.0, rw (e0) at x.1.2) ]) )
+
+pub syscall-dispatch-returns-in-Some-clause-sync {𝓁} : syscall-dispatch-returns-in-Some-clause-sync-goal {𝓁}
+syscall-dispatch-returns-in-Some-clause-sync gen known id a0 a1 e17 e10 e11 =
+  let c = which_call gen known id e17 in
+  let t = known.args.store.old.table in let life = known.args.family.old.life in
+  let lp : known.args.me < 64 = rw (known.requires.6) (current_stays known.args.sched.old known.requires.5).0 in
+  let shape : Shaped t = (known.ranges.store-table-slots-length, known.ranges.store-table-slots-items-length, known.ranges.store-table-opens-length) in
+  let tabled = known.requires.11.table in
+  let w = known.transfer-flow.result.1 in
+  let fits : Piped w × Sizes w = elim (the_end gen known) [
+    | inl x ↦
+        let few = known.requires.13.1 x.1.0 (inl (reads_stand t life known.args.me _ (Reader x.1.0) tabled lp shape x.1.2)) in
+        rw ((known.transfer-flow.ensures.reads x.1.0 x.1.1).4) (tt, bytes_sized x.1.0 few)
+    | inr x ↦
+        let few = known.requires.13.1 x.1.0 (inr (writes_stand t life known.args.me _ (Writer x.1.0) tabled lp shape x.1.2)) in
+        rw ((known.transfer-flow.ensures.writes x.1.0 x.1.1).4) (tt, room_sized x.1.0 known.element-ctx-x-4.value few) ] in
+  ( λ _. elim known.settle.ensures.sync [
+      | inl on ↦ inl (on.0, λ e. absurd (grind only (e, on.1)))
+      | inr halts ↦ inr (c.1, (w, fits.0, fits.1, halts.1, halts.2)) ]
+  , λ s. absurd (omega (s, c.1)) )
+
+pub syscall-dispatch-returns-in-Some-clause-detects {𝓁} : syscall-dispatch-returns-in-Some-clause-detects-goal {𝓁}
+syscall-dispatch-returns-in-Some-clause-detects gen known id a0 e17 e10 which = absurd (omega (which, (which_call gen known id e17).1))
+
+pub syscall-dispatch-returns-in-Some-clause-request {𝓁} : syscall-dispatch-returns-in-Some-clause-request-goal {𝓁}
+syscall-dispatch-returns-in-Some-clause-request gen known id e17 =
+  let c = (which_call gen known id e17).1 in
+  (λ e. absurd (omega (e, c)), λ e. absurd (omega (e, c)), λ e. absurd (omega (e, c)), λ _. known.end-request)
+
+pub syscall-dispatch-returns-in-Some-clause-pipes {𝓁} : syscall-dispatch-returns-in-Some-clause-pipes-goal {𝓁}
+syscall-dispatch-returns-in-Some-clause-pipes gen known id a0 a1 a2 e17 e10 e11 e12 =
+  let c = which_call gen known id e17 in
+  let t = known.args.store.old.table in let me = known.args.me in
+  let e0 : known.element-ctx-x-2.value ≡ a0 = grind only (e10, known.element-ctx-x-2.is) in
+  let e1 : known.element-ctx-x-3.value ≡ a1 = grind only (e11, known.element-ctx-x-3.is) in
+  let e2 : known.element-ctx-x-4.value ≡ a2 = grind only (e12, known.element-ctx-x-4.is) in
+  let f = known.transfer-flow.ensures in
+  rw (known.end-store)
+  ( λ e. absurd (omega (e, c.1))
+  , λ e q reads. elim (the_end gen known) [
+      | inr x ↦ absurd (omega (e, c.0, x.0))
+      | inl x ↦
+          let same : x.1.0 ≡ q = reader_one (reads_one t me a0 (Reader x.1.0) (Reader q) (rw (e0) at x.1.2) reads) in
+          let y = rw (same, e1, e2) at (f.reads x.1.0 x.1.1) in
+          (y.0, y.1, known.transfer-flow.result.0, y.2, y.3, f.same.1, y.5, rw (y.4) at known.settle.ensures.settles) ]
+  , λ e q writes. elim (the_end gen known) [
+      | inl x ↦ absurd (omega (e, c.0, x.0))
+      | inr x ↦
+          let same : x.1.0 ≡ q = writer_one (writes_one t me a0 (Writer x.1.0) (Writer q) (rw (e0) at x.1.2) writes) in
+          let y = rw (same, e1, e2) at (f.writes x.1.0 x.1.1) in
+          (y.0, y.1, known.transfer-flow.result.0, y.2, y.3, f.same.1, y.6, rw (y.4) at known.settle.ensures.settles) ]
+  , λ _ nr nw. absurd (elim (the_end gen known) [
+      | inl x ↦ nr (c.0 ∙ x.0) (x.1.0, rw (e0) at x.1.2)
+      | inr x ↦ nw (c.0 ∙ x.0) (x.1.0, rw (e0) at x.1.2) ]) )
+
+-- A read that waits for the console is of no file and no pipe.
+pub syscall-dispatch-returns-in-None-clause-plumbed {𝓁} : syscall-dispatch-returns-in-None-clause-plumbed-goal {𝓁}
+syscall-dispatch-returns-in-None-clause-plumbed gen known =
+  let none : FromFile known.args.store.old.table known.args.me known.element-ctx-x-2.value → ⊥ = λ f.
+    let y = known.read.ensures.file f.1.0 f.1.1 f.0 f.1.2 f.1.3 f.1.4 in absurd (grind only (y.1, known.in-None-read.is)) in
+  rw ((known.read.ensures.takes none).1) known.requires.13
+
+pub syscall-dispatch-returns-in-None-clause-pipes {𝓁} : syscall-dispatch-returns-in-None-clause-pipes-goal {𝓁}
+syscall-dispatch-returns-in-None-clause-pipes gen known id a0 a1 a2 e17 e10 e11 e12 =
+  let ev : id ≡ 63 = grind only (e17, known.element-ctx-x.is, known.in_63.is) in
+  let e0 : known.element-ctx-x-2.value ≡ a0 = grind only (e10, known.element-ctx-x-2.is) in
+  ( λ e. absurd (omega (e, ev)), λ _ q reads. absurd (rw (e0) at ((known.pipe_end.ensures.none known.in-None.is).0 known.in_63.is) (q, reads))
+  , λ e. absurd (omega (e, ev)), λ _ _ _. known.read.ensures.store.2 )
+
+-- The calls one by one, in the order of the match: pipe, and those that leave the pipes, and the ends that there are.
+other_call {𝓁} : (gen : _) (known : syscall-dispatch-at-returns-clause-pipes {𝓁} gen) →
+    ((known.element-ctx-x.value ≡ 59) × Plumbed known.args.store.new.pipes known.args.store.new.table
+       × MakesPipe (gen.H-Hal.mem known.args.h.old) (gen.H-Hal.mem known.args.h.new) known.args.task.old.root known.args.store.old.table known.args.store.new.table
+           known.args.store.old.pipes known.args.store.new.pipes known.args.me known.element-ctx-x-2.value known.match-id.result)
+    ⊎ ((known.element-ctx-x.value ≢ 59) × (known.args.store.new.pipes ≡ known.args.store.old.pipes) × Plumbed known.args.store.old.pipes known.args.store.new.table)
+other_call gen known =
+  let s = known.args.store.old in let t = s.table in let t' = known.args.store.new.table in let me = known.args.me in
+  let life = known.args.family.old.life in
+  let old = known.requires.13 in
+  let was = known.requires.11 in
+  let shape : Shaped t = (known.ranges.store-table-slots-length, known.ranges.store-table-slots-items-length, known.ranges.store-table-opens-length) in
+  let same : t' ≡ t → Plumbed s.pipes t' = λ e. rw (e) old in
+  elim known.match-id.branch [
+  | inl way ↦ 
+      let now = way.dup-result.ensures.table life was.table known.requires.12 in
+      inr ( omega (way.in_24.is), ap (λ z. z.pipes) way.end-store, rw (way.end-store) (elim way.dup-result.ensures.dups [
+        | inl y ↦ plumbed_less s.pipes t way.borrow-dup.new (standing_before t way.borrow-dup.new life life was.table now shape (given_recounted t way.borrow-dup.new me way.dup-result.result y.0 y.3)
+            (before_points t way.borrow-dup.new me way.dup-result.result (Some y.0) y.3.0 (λ i e. (known.element-ctx-x-2.value, rw (some_one y.0 i e) at y.1)))) old
+        | inr y ↦ rw (y.1) old ]) )
+  | inr r0 ↦ elim r0 [
+  | inl way ↦ inr (omega (way.in_56.is), way.«open».ensures.stored.2, elim way.«open».ensures.opens [
+      | inl y ↦ opened_plumbed s.pipes t t' me y.2 y.3 y.1 _ y.8 refl old
+      | inr y ↦ same y.1 ])
+  | inr r1 ↦ elim r1 [
+  | inl way ↦ inr (omega (way.in_57.is), way.close.ensures.stored.2, elim (bool_split way.close.result) [
+      | inr not ↦ same (ap (λ z. z.table) (way.close.ensures.no not).0)
+      | inl did ↦
+          let c = (way.close.ensures.yes did).0 in
+          plumbed_less s.pipes t t' (standing_before t t' life life was.table (way.close.ensures.stored.0 life was).table shape (closes_recounted t t' me _ c.0 c.1 c.2) (before_points t t' me _ None c.2.1 (λ i q. absurd (grind (q))))) old ])
+  | inr r2 ↦ elim r2 [
+  | inl way ↦ inr (omega (way.in_35.is), way.unlink.ensures.stored.2, same way.unlink.ensures.table)
+  | inr r3 ↦ elim r3 [
+  | inl way ↦ inr (omega (way.in_37.is), way.link.ensures.stored.2, same way.link.ensures.table)
+  | inr r4 ↦ elim r4 [
+  | inl way ↦ inr (omega (way.in_80.is), way.stat.ensures.stored.2, same way.stat.ensures.table)
+  | inr r5 ↦ elim r5 [
+  | inl way ↦ inr (omega (way.in_63.is), way.read.ensures.store.2, elim (from_file_or_not t me known.element-ctx-x-2.value) [
+      | inr none ↦ same (ap (λ z. z.table) (way.read.ensures.takes none).1)
+      | inl f ↦ elim (way.read.ensures.file f.1.0 f.1.1 f.0 f.1.2 f.1.3 f.1.4).2.1 [
+        | inl y ↦ plumbed_less s.pipes t t' (moved_less t t' f.1.0 _ f.1.1 f.1.2.1 y.7) old
+        | inr y ↦ same y.2 ] ])
+  | inr r6 ↦ elim r6 [
+  | inl way ↦ inr (omega (way.in_64.is), way.write-result.ensures.store.2, elim (to_file_or_not t me known.element-ctx-x-2.value) [
+      | inr none ↦ same (ap (λ z. z.table) (way.write-result.ensures.still none).0)
+      | inl f ↦ elim (way.write-result.ensures.file f.1.0 f.1.1 f.0 f.1.2 f.1.3 f.1.4).2.1 [
+        | inl y ↦ plumbed_less s.pipes t t' (moved_less t t' f.1.0 _ f.1.1 f.1.2.1 y.11) old
+        | inr y ↦ same y.1 ] ])
+  | inr r7 ↦ elim r7 [
+  | inl way ↦ inr (omega (way.in_169.is), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
+  | inr r8 ↦ elim r8 [
+  | inl way ↦ inr (omega (way.in_222.is), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
+  | inr r9 ↦ elim r9 [
+  | inl way ↦ inr (omega (way.in_215.is), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
+  | inr r10 ↦ elim r10 [
+  | inl way ↦ inr (omega (way.in_214.is), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
+  | inr r11 ↦ elim r11 [
+  | inl way ↦ inr (omega (way.in_260.is), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
+  | inr r12 ↦ elim r12 [
+  | inl way ↦ inr (omega (way.in_172.is), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
+  | inr r13 ↦ elim r13 [
+  | inl way ↦ inr (omega (way.in_140.is), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
+  | inr r14 ↦ elim r14 [
+  | inl way ↦ inr (λ e. absurd (omega (e, syncing_one _ way.in_101.is)), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
+  | inr r15 ↦ elim r15 [
+  | inl way ↦ inr (omega (way.in_178.is), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
+  | inr r16 ↦ elim r16 [
+  | inl way ↦ inr (omega (way.in_460.is), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
+  | inr r17 ↦ elim r17 [
+  | inl way ↦ inr (omega (way.in_462.is), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
+  | inr r18 ↦ elim r18 [
+  | inl way ↦ inl (way.in_59.is, way.pipe-result.ensures.plumbed, rw (way.result-is) way.pipe-result.ensures.makes)
+  | inr way ↦ inr (λ e. absurd (grind (e, way.in_default.is)), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store)) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
+
+pub syscall-dispatch-returns-clause-plumbed {𝓁} : syscall-dispatch-returns-clause-plumbed-goal {𝓁}
+syscall-dispatch-returns-clause-plumbed gen known = elim (other_call gen known) [ | inl y ↦ y.1 | inr y ↦ rw (y.1) y.2 ]
+
+pub syscall-dispatch-returns-clause-pipes {𝓁} : syscall-dispatch-returns-clause-pipes-goal {𝓁}
+syscall-dispatch-returns-clause-pipes gen known id a0 a1 a2 e17 e10 e11 e12 =
+  let ev : id ≡ known.element-ctx-x.value = grind only (e17, known.element-ctx-x.is) in
+  let e0 : known.element-ctx-x-2.value ≡ a0 = grind only (e10, known.element-ctx-x-2.is) in
+  let dry = rw (← ev, e0) at (known.pipe_end.ensures.none known.in-None.is) in
+  ( λ e. elim (other_call gen known) [
+      | inl y ↦ (known.match-id.result, rw (e0) at y.2, refl, rw (known.end-ctx) refl)
+      | inr y ↦ absurd (y.0 (sym ev ∙ e)) ]
+  , λ e q reads. absurd (dry.0 e (q, reads)), λ e q writes. absurd (dry.1 e (q, writes))
+  , λ ne _ _. elim (other_call gen known) [ | inl y ↦ absurd (ne (ev ∙ y.0)) | inr y ↦ y.1 ] )
