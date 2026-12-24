@@ -52,7 +52,7 @@ fn fence() {
     unsafe { asm!("fence iorw, iorw", options(nostack)) }
 }
 
-/// The registers of the PLIC (PLIC specification, "Memory Map"). Context 1 is the S-mode of hart 0 (TRUST.md A27). Only the page
+/// The registers of the PLIC (PLIC specification, "Memory Map"). Context 1 is the S-mode of hart 0 (TRUST.md A34). Only the page
 /// PLIC_CLAIM is mapped once paging is on; the others are used before.
 const PRIORITIES: u64 = 0x0c00_0000;
 const ENABLES: u64 = 0x0c00_2080;
@@ -235,7 +235,7 @@ impl Hal for Platform {
         write_plic(PRIORITIES + 4 * source as u64, 1);
         write_plic(ENABLES, read_plic(ENABLES) | 1 << source);
         write_plic(THRESHOLD, 0);
-        // SAFETY: a register of the UART, which OpenSBI has set up and does not write again (TRUST.md A28).
+        // SAFETY: a register of the UART, which OpenSBI has set up and does not write again (TRUST.md A35).
         unsafe { core::ptr::with_exposed_provenance_mut::<u8>(UART_INTERRUPTS as usize).write_volatile(UART_RECEIVES) };
         fence();
     }

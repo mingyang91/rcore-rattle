@@ -136,7 +136,7 @@ extern "C" fn rust_main(hart: usize) -> ! {
     if !sbi::has_all() {
         sbi::shutdown(true);
     }
-    // The PLIC's registers that the platform and KernelMap name are those of this hart's S-mode (TRUST.md A27).
+    // The PLIC's registers that the platform and KernelMap name are those of this hart's S-mode (TRUST.md A34).
     assert!(hart == 0, "the kernel runs on hart 0 alone");
     platform::hush();
     // The trampoline's code must fill its page from the start: stvec in user mode is TRAMPOLINE,
