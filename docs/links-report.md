@@ -112,4 +112,4 @@
 
 `scripts/run-qemu.sh` 的各次启动都通过，内核栈用过的最大深度是 2,032 字节。
 
-`mutants/kernel.tsv` 增加“Threads, and files that go”一节四条：`trap` 不说主线程退出时哪些文件归还；`trap` 不说别的线程退出时磁盘不变；进程结束时还有别的线程就不关描述符；让线程等待的调用去掉 a1 所指的名字。前两条在 `step_files` 上失败，后两条各在 `emptied_here` 和 `dispatch` 的 `files` 上失败。合并后全表 786 条，是两边的表的并集加上这四条。
+`mutants/kernel.tsv` 增加“Threads, and files that go”一节四条：`trap` 不说主线程退出时哪些文件归还；`trap` 不说别的线程退出时磁盘不变；进程结束时还有别的线程就不关描述符；让线程等待的调用去掉 a1 所指的名字。前两条在 `step_files` 上失败，后两条各在 `emptied_here` 和 `dispatch` 的 `files` 上失败。合并后全表 786 条，是两边的表的并集加上这四条。在一台 32 线程的 Linux 机器上分四份跑，各用 8 个核、同时四条，依次用 488、516、478 和 575 秒，每条都在写明的目标上失败；`sail/mutants.tsv` 的 8 条也是。合并时改了几条旧反例：关描述符的函数搬到了 `store.rt`，六条随之改写；一条的目标从 `filing_still` 改为 `filing_quiet`；一条的替换式改成只改一处。
