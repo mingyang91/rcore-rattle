@@ -3,10 +3,10 @@ from RattleGenerated.Prelude use
     ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-set, set
 from std.Logic use inl, inr
-from std.Path use refl, subst, sym, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
 from Rattle.kernel.types use
     frame-Frames, sched-Sched, sched-Status, Ready, Running, Blocked, Exited, sched-Next, Run, Wait, Stuck, Shutdown,
-    sched-Outcome, Resume, Weigh, Yield, Block, Quit, Kill, Exit, kernel-Kernel, process-Family, process-Life, Alive, Free, Zombie, sync-Sync, sync-Wait, No, thread-Crew
+    sched-Outcome, Resume, Weigh, Yield, Block, Quit, Kill, Exit, kernel-Kernel, process-Family, process-Life, Alive, Free, Zombie, sync-Sync, sync-Wait, No, thread-Crew, store-Store
 
 -- Which task runs next.
 pub mod Stride
@@ -71,6 +71,12 @@ pub use Rattle.kernel.specs.Blocks as blocks
 pub mod Console
 pub use Rattle.kernel.specs.Console as console
 
+-- The keyboard and the mouse, and what their driver keeps.
+pub mod Queue
+pub use Rattle.kernel.specs.Queue as queue
+pub mod Input
+pub use Rattle.kernel.specs.Input as input
+
 -- Descriptors, the files on the disk, and the calls on both.
 pub mod Files
 pub use Rattle.kernel.specs.Files as files
@@ -104,9 +110,9 @@ from Rattle.kernel.specs.Account use NoLeak, Breaks
 from Rattle.kernel.specs.Stride use Paced, Reaped, Turn, Rest, Passed, Held, held_over, passed_keeps, turn_or_rest, Enlisted, Lowest, Admitted, Finished, Freed, Of, RousedTo, ahead, of_one, of_or_not, stride, paced_turn
 from Rattle.kernel.specs.Thread use
     Creates, Crewed, Disbanded, Quits, Threading, Threads, crewed_creates, crewed_disbanded, crewed_held, crewed_joins, crewed_quits
-from Rattle.kernel.specs.Pipe use Parked, Plumbed, parked_on
+from Rattle.kernel.specs.Pipe use Parked, Plumbed, Stirred, parked_on, parked_sized, stirred_freed, stirred_parked
 from Rattle.kernel.specs.Waiting use
-    Abandoned, Bare, Counts, Ended, Hopeful, Local, Sound, Ticked, abandoned_keeps, bare_counts, bare_ended, ended_keeps, local_alive, local_enlisted, local_ticked, sound_ticked, ticked_runs
+    Abandoned, Bare, Counts, Ended, Hopeful, Local, Sound, Ticked, abandoned_keeps, bare_counts, bare_ended, ended_keeps, counts_same, local_alive, local_enlisted, local_freed, local_ticked, sound_freed, sound_ticked, ticked_runs
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
 
 -- fmt: ASCII '0' to '9', then 'a' to 'f'.
@@ -706,6 +712,43 @@ mod _ (old mid : sched-Sched) (wait : List sync-Wait) (r : RousedTo 128 old mid 
   roused_crewed c home crewed = crewed_held c home old.status mid.status crewed (λ i.
     ( λ e. on i (omega (at_bound old.status i e, ls)) Exited be e
     , λ e. back i (bound i Exited e) Exited re e ))
+
+-- Whoever is blocked still waits for something, so rouse makes nobody ready.
+pub nobody_roused : (s : sched-Sched) (wait : List sync-Wait) → ((i : ℕ) → i < 128 → get_elem? s.status i ≡ Some Blocked → get_elem? wait i ≢ Some No) →
+    RousedTo 128 s s wait
+nobody_roused s wait waits =
+  ( refl, refl, refl, λ i x st at p. inr
+      ( elim (inside i) [ | inl lt ↦ inr (λ freed. waits i lt (grind (at, freed.0)) freed.1) | inr ge ↦ inl ge ]
+      , at, p ) )
+  where
+    inside : (i : ℕ) → (i < 128) ⊎ (128 ≤ i)
+    inside i = omega
+
+-- interrupt: the kernel has other bytes from the console, stir wakes threads for them, and rouse makes those ready. The tables stay as they have to be.
+mod _ (k : kernel-Kernel) (s : store-Store) (y : sync-Sync) (m : sched-Sched) (rest : s ≡ record k.store { keys = s.keys })
+    (stir : Stirred 128 k.sync y s) (r : RousedTo 128 k.sched m y.wait) (ls : length k.sched.status ≡ 128) (lp : length k.sched.pass ≡ 128)
+    (lw : length k.sync.wait ≡ 128) (small : k.sched.floor < 2 ^ 64) where
+  pub woken_ended : (t : ℕ) → get_elem? m.status t ≡ Some Exited → get_elem? k.sched.status t ≡ Some Exited
+  woken_ended t e = (roused_same k.sched m y.wait r ls lp t (omega (at_bound m.status t e, r.1, ls))).1 Exited (λ x. absurd (grind (x))) e
+
+  pub woken_stays : (AtTrap k.sched → AtTrap m) × (AtRest k.sched → AtRest m) × ((t : ℕ) → get_elem? m.status t ≡ Some Exited → get_elem? k.sched.status t ≡ Some Exited)
+  woken_stays = (roused_trap k.sched m y.wait r ls lp small, roused_rest k.sched m y.wait r ls lp small, woken_ended)
+
+  pub woken_procs : Procs k → Procs (record k { sched = m; sync = y; store = s })
+  woken_procs p =
+    let freed = stirred_freed 128 k.sync y s stir in
+    let pipes : s.pipes ≡ k.store.pipes = ap (λ z. z.pipes) rest in
+    let table : s.table ≡ k.store.table = ap (λ z. z.table) rest in
+    let home : m.home ≡ k.sched.home = grind (r.0) in
+    ( p.0
+    , roused_matched k.sched m y.wait r ls lp small k.family.life p.1
+    , λ i lt. roused_coupled k.sched m y.wait r ls lp small k.sync.wait 128 p.2 (λ j _ _ at. elim (freed.2 j No at) [ | inl stay ↦ stay | inr up ↦ up.1 ]) i lt (omega (lt))
+    , sound_freed k.sync y freed p.3
+    , rw (home) (local_alive k.sched.home k.sched.status m.status y woken_ended (local_freed k.sched.home k.sched.status k.sync y freed p.4))
+    , rw (home) (roused_crewed k.sched m y.wait r ls lp small k.crew k.sched.home p.5)
+    , λ q lt dead. bare_counts k.sync y q (counts_same k.sync y q (grind (freed.0)) (grind (freed.0)) (grind (freed.0)) (grind (freed.0))) (p.6 q lt dead)
+    , rw (pipes, table) p.7
+    , stirred_parked 128 k.sync y s (omega (lw)) (parked_sized k.store k.sync.wait p.8) stir )
 
 -- sched: the states that the outcome o leaves, before another thread is picked.
 abbrev pub Leaves : sched-Sched → sched-Outcome → List sched-Status → Type 0

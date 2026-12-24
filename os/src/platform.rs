@@ -1,8 +1,8 @@
 //! The kernel's HAL on QEMU virt: physical memory through raw pointers, the console and timer
-//! through SBI, the `time` CSR, the disk's registers and the memory shared with it, the PLIC, and the UART's interrupt.
+//! through SBI, the `time` CSR, the registers of the disk, the keyboard and the mouse, the memory shared with them, the PLIC, and the UART's interrupt.
 
 use core::arch::asm;
-use kernel::config::{DISK_REGISTERS, MEMORY_END, PAGE_SIZE, PLIC_CLAIM};
+use kernel::config::{DISK_REGISTERS, INPUT_REGISTERS, MEMORY_END, PAGE_SIZE, PLIC_CLAIM};
 use kernel::hal::Hal;
 use kernel::trap::TrapContext;
 
@@ -44,6 +44,33 @@ fn area<T>(at: u64) -> *mut T {
 fn register(at: u64) -> *mut u32 {
     assert!(at < PAGE_SIZE && at % 4 == 0);
     core::ptr::with_exposed_provenance_mut((DISK_REGISTERS + at) as usize)
+}
+
+/// The page that each of the keyboard and the mouse shares with the kernel (kernel/specs/Queue.antt), in the BSS like the DMA area, and used like it.
+#[repr(C, align(4096))]
+struct Page([u64; PAGE_SIZE as usize / 8]);
+static mut PAGES: [Page; 2] = [const { Page([0; PAGE_SIZE as usize / 8]) }; 2];
+/// The two rings in it, and the buffers behind them. The 64 descriptors come before.
+const QUEUE_AVAILABLE: u64 = 1024;
+const QUEUE_USED: u64 = 1536;
+const QUEUE_BUFFERS: u64 = 2560;
+
+/// The address of byte `at` of the page of device `q`.
+fn page<T>(q: u64, at: u64) -> *mut T {
+    assert!(q < 2 && at < PAGE_SIZE && at % size_of::<T>() as u64 == 0);
+    (&raw mut PAGES).cast::<u8>().wrapping_add((PAGE_SIZE * q + at) as usize).cast()
+}
+
+/// The address of the word at offset `at` of it, which lies in neither ring.
+fn word(q: u64, at: u64) -> *mut u64 {
+    assert!(at < QUEUE_AVAILABLE || at >= QUEUE_BUFFERS);
+    page(q, at)
+}
+
+/// The address of the register at offset `at` of device `q`: its slot, too, is a page that is mapped to itself.
+fn queue_register(q: u64, at: u64) -> *mut u32 {
+    assert!(q < 2 && at < PAGE_SIZE && at % 4 == 0);
+    core::ptr::with_exposed_provenance_mut((INPUT_REGISTERS + PAGE_SIZE * q + at) as usize)
 }
 
 /// Orders every access to memory or a device before it before every one after it.
@@ -246,5 +273,63 @@ impl Hal for Platform {
 
     fn complete(&mut self, source: u32) {
         write_plic(CLAIM, source)
+    }
+
+    fn page_base(&self, q: u64) -> u64 {
+        // As for the DMA area.
+        page::<u8>(q, 0).expose_provenance() as u64
+    }
+
+    fn queue_register(&mut self, q: u64, at: u64) -> u32 {
+        fence();
+        // SAFETY: a register of the device.
+        let value = unsafe { queue_register(q, at).read_volatile() };
+        fence();
+        value
+    }
+
+    fn set_queue_register(&mut self, q: u64, at: u64, value: u32) {
+        fence();
+        // SAFETY: a register of the device. This method's contract allows only the steps of specs.queue.waking, in their order, so
+        // the queue lies nowhere but in the device's page.
+        unsafe { queue_register(q, at).write_volatile(value) };
+        fence();
+    }
+
+    fn page_read(&mut self, q: u64, at: u64) -> u64 {
+        // SAFETY: a word of the page.
+        unsafe { word(q, at).read_volatile() }
+    }
+
+    fn page_write(&mut self, q: u64, at: u64, value: u64) {
+        // SAFETY: a word of the page.
+        unsafe { word(q, at).write_volatile(value) }
+    }
+
+    fn post(&mut self, q: u64, turn: u64, head: u64) {
+        // SAFETY: an entry of the available ring, after its flags and its index.
+        unsafe { page::<u16>(q, QUEUE_AVAILABLE + 4 + 2 * (turn % 64)).write_volatile(head as u16) };
+        // The device may take the request as soon as it sees the index, so all that the hart read and wrote for it comes before.
+        fence();
+        // SAFETY: the index of the available ring.
+        unsafe { page::<u16>(q, QUEUE_AVAILABLE + 2).write_volatile((turn + 1) as u16) };
+        fence();
+        // SAFETY: the register QueueNotify; 0 is the one queue that is used.
+        unsafe { queue_register(q, 0x50).write_volatile(0) }
+    }
+
+    fn done(&mut self, q: u64, turn: u64) -> Option<u32> {
+        // SAFETY: the index of the used ring.
+        let index = unsafe { page::<u16>(q, QUEUE_USED + 2).read_volatile() };
+        // The device is at most 64 requests ahead of `turn`, so the 16 bits tell whether it is ahead at all.
+        if index == turn as u16 {
+            return None;
+        }
+        // What the device wrote for the request is read after the index that says that it is there.
+        fence();
+        // SAFETY: the id in an entry of the used ring, after its flags and its index.
+        let id = unsafe { page::<u32>(q, QUEUE_USED + 4 + 8 * (turn % 64)).read_volatile() };
+        assert!(id < 64, "an input device returned a descriptor that its queue does not have");
+        Some(id)
     }
 }
