@@ -1,0 +1,96 @@
+//! Reading without waiting: which block a read would have to ask the disk for, and what to do with the block once it has come from
+//! elsewhere. Neither has a disk to ask, so neither can wait. Both are for a cache that has nothing that the disk lacks, d with its n blocks.
+
+use crate::cache::{self, Cache};
+use crate::volume::{self, Volume};
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.fs.specs use At, Clean, Inside, half as half_of };
+ghost { from Rattle.fs.specs.Store use Live, Sound };
+ghost { from Rattle.fs.specs.Volume use Laid, Needs, Reached, Way, block as block_of };
+
+/// u32 number `i` of `block`, or Err with the block if the cache does not have it.
+#[total]
+fn look(c: &Cache, block: u32, i: u32) -> Result<u32, u32>
+    requires { i < 128 }
+    ensures here { (x : ℕ) → result ≡ Ok x → Inside c.now block × ((d : ℕ → ℕ → ℕ) (n : ℕ) → Clean c.now d n → x ≡ half_of d block i) }
+    ensures lacks { (b : ℕ) → result ≡ Err b → b ≡ block × (Inside c.now block → ⊥) }
+{
+    match cache::find(c, block) {
+        Some(e) => {
+            let word = c.words[e][i as usize / 2];
+            Ok(if i % 2 == 0 { (word % (1 << 32)) as u32 } else { (word >> 32) as u32 })
+        }
+        None => Err(block),
+    }
+}
+
+/// The block in slot `s` of file `k`, or Err with the first block on the way there that the cache does not have.
+fn slot(c: &Cache, l: &Volume, k: u32, s: u32) -> Result<u32, u32>
+    requires { (d : ℕ → ℕ → ℕ) × (n : ℕ) × Clean c.now d n × Laid l.now × k < l.now.count × s < 16670 }
+    ensures here {
+        (b : ℕ) → result ≡ Ok b → (d : ℕ → ℕ → ℕ) (n : ℕ) → Clean c.now d n →
+            b ≡ block_of l.now d k s × ((t : ℕ) → Way s t → t ≢ s → Inside c.now (block_of l.now d k t))
+    }
+    ensures lacks {
+        (b : ℕ) → result ≡ Err b → (d : ℕ → ℕ → ℕ) (n : ℕ) → Clean c.now d n →
+            (b ≡ l.now.inodes + k / 4 ⊎ ((t : ℕ) × Way s t × t ≢ s × b ≡ block_of l.now d k t)) × (Inside c.now b → ⊥)
+    }
+{
+    if volume::on_inode(s) {
+        return look(c, l.inodes + k / 4, k % 4 * 32 + volume::cell(s));
+    }
+    match slot(c, l, k, volume::parent(s)) {
+        Ok(list) => look(c, list, volume::cell(s)),
+        Err(b) => Err(b),
+    }
+}
+
+/// A block that `store::read` needs for byte `at` of file `k` and that the cache does not have. If it is None, the cache has them all.
+pub fn lacks(c: &Cache, l: &Volume, k: u32, at: u32) -> Option<u32>
+    requires { (d : ℕ → ℕ → ℕ) × (n : ℕ) × Clean c.now d n × Sound l.now d × (l.now.data + l.now.blocks ≤ n) × Live l.now d k }
+    ensures some {
+        (b : ℕ) → result ≡ Some b → (d : ℕ → ℕ → ℕ) (n : ℕ) → Clean c.now d n → Sound l.now d → l.now.data + l.now.blocks ≤ n → Live l.now d k →
+            Needs l.now d k at b × b < n × (Inside c.now b → ⊥)
+    }
+    ensures none {
+        result ≡ None → (d : ℕ → ℕ → ℕ) (n : ℕ) → Clean c.now d n → Sound l.now d → l.now.data + l.now.blocks ≤ n → Live l.now d k →
+            (b : ℕ) → Needs l.now d k at b → Inside c.now b
+    }
+{
+    let size = match look(c, l.inodes + k / 4, k % 4 * 32) {
+        Ok(size) => size,
+        Err(b) => return Some(b),
+    };
+    if at >= size {
+        return None;
+    }
+    let block = match slot(c, l, k, at / 512) {
+        Ok(block) => block,
+        Err(b) => return Some(b),
+    };
+    match cache::find(c, block) {
+        Some(_) => None,
+        None => Some(block),
+    }
+}
+
+/// Puts `block`, whose words are `words`, in the place of the entry that is next to go, unless it is there already. No entry has a
+/// change to write back.
+pub fn adopt(c: &mut Cache, block: u32, words: &[u64; 64])
+    ensures {
+        (d : ℕ → ℕ → ℕ) (n : ℕ) → Clean c.old d n → block < n → ((w : ℕ) → w < 64 → get_elem? words.now w ≡ Some (d block w)) → Clean c.new d n
+    }
+    ensures here { Inside c.new block }
+    ensures others { (b : ℕ) → Inside c.new b → b ≡ block ⊎ Inside c.old b }
+{
+    if let Some(_) = cache::find(c, block) {
+        return;
+    }
+    let i = c.hand % 16;
+    c.hand = (i + 1) % 16;
+    c.words[i] = *words;
+    c.block[i] = block;
+    c.dirty[i] = false;
+    c.used[i] = true;
+}
