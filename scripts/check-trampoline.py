@@ -11,6 +11,10 @@ tables, the trap entries lie where __alltraps expects them and jump to the glue'
 other code uses gp or tp (x3 and x4), which hold the user's values after a trap. Code that the
 disassembler does not know could use them, so there must be none. Zero bytes are the exception: a
 disassembler prints a run of them as `...`, with no address, and they are no legal instruction.
+
+Last, it looks for the store-conditional that ends the hart's load reservation on the way to user mode (TRUST.md A25).
+Only trap_return in the glue executes fence.i, and wherever the compiler put a copy of it, the next two instructions
+must be the sc.d and the jump to __restore. It does not check which address the sc.d and the jump use.
 """
 
 import os
@@ -94,9 +98,17 @@ def main() -> None:
     for at, (text, _) in found.items():
         if at not in expected and re.search(r"^$|^\.|\bx[34]\b", text):
             wrong.append(f"{at:#x}: {text or 'an unknown instruction'} uses gp or tp outside the trampoline, or may")
+    order = sorted(found)
+    returns = [n for n, at in enumerate(order) if found[at][0].startswith("fence.i")]
+    if not returns:
+        wrong.append("no fence.i, so no trap_return")
+    for n in returns:
+        after = " ; ".join(found[at][0] for at in order[n + 1 : n + 3])
+        if not re.fullmatch(r"sc\.d x0,x0,\(x\d+\) ; (jalr x0,0\(x\d+\)|c\.jr x\d+)", after):
+            wrong.append(f"{order[n]:#x}: after fence.i come <{after}>, not an sc.d and the jump to __restore")
     if wrong:
         sys.exit("\n".join(wrong))
-    print(f"the image holds the {len(alltraps)} + {len(restore)} instructions of the tables")
+    print(f"the image holds the {len(alltraps)} + {len(restore)} instructions of the tables, and an sc.d before each return to user mode")
 
 
 if __name__ == "__main__":

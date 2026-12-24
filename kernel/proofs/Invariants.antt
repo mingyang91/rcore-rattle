@@ -1,12 +1,19 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+from Rattle.kernel.crate.given use blocks-impl-BlockDevice-for-Device-a-H-read_block-given, blocks-impl-BlockDevice-for-Device-a-H-write_block-given, disk-claimed-given, disk-transfer-given
+from Rattle.kernel.specs.Blocks use Has, Mine, Tied, job
+from Rattle.kernel.specs.Console use on
+from Rattle.kernel.types use disk-Job
+from native.List use set
+
 from Rattle.kernel.crate.given use
     fmt-push_hex-given, fmt-push_bytes-given, frame-impl-Frames-alloc-given, frame-impl-Frames-in_use-given,
     syscall-get_time-given, elf-le-given, page_table-is_empty-given, page_table-map-given, page_table-map_top-given,
     page_table-map_mid-given, page_table-map_leaf-given, page_table-unmap_leaf-given, page_table-prune-given, page_table-destroy-given, space-print_user-given, space-write_user-given, space-map_fresh-given, space-unmap_fresh-given, space-munmap-given, space-identity-given, loader-map_segments-given, loader-copy_segment-given, loader-same-given, loader-find-given,
     sched-rouse-given, sched-finish-given, sync-first-given, sync-tick-given, sync-timeless-given, sync-abandon-given, sync-forget-given, sync-end-given, deadlock-held-given, deadlock-sieve-given, deadlock-jammed-given, thread-alone-given, thread-find-given, thread-unused-given, thread-vacant-given,
-    thread-disband-given, thread-file-given, thread-fetch-given, sched-pick-given, sched-lowest-given, process-room-given, process-disown-given, process-look-given, space-copy_page-given, space-copy_user-given, space-read_name-given
+    thread-disband-given, thread-file-given, thread-fetch-given, sched-pick-given, sched-lowest-given, process-room-given, process-disown-given, process-look-given, space-copy_page-given, space-copy_user-given, space-read_name-given,
+    files-vacant-given, files-open-given, files-copy-given, files-vacate-given
 from Rattle.kernel.specs use hex_digit
 from Rattle.kernel.specs.Console use say, user_span
 from Rattle.kernel.specs.Paging use entry, index, valid, t1, t0
@@ -15,7 +22,8 @@ from Rattle.kernel.specs.Paging use Good, octet, translate
 from Rattle.kernel.specs.Elf use le as specs-le, SegmentAt, Loaded, Highest, InSegment, Pages
 from Rattle.kernel.types use elf-Segment
 from native.List use length
-from Rattle.kernel.types use Free, No, Until
+from Rattle.kernel.types use Alive, Free, No, Until, process-Life
+from Rattle.kernel.specs.Files use Became, Tabled, Vacant, Free as Unused
 from Rattle.kernel.specs.Stride use FinishedTo, LowestTo, Of, RousedTo, Sought, Up
 from Rattle.kernel.specs.Process use Looked
 from Rattle.kernel.specs.Copy use PageCopy, CopyInv, NoUser
@@ -24,8 +32,8 @@ from Rattle.kernel.specs.Count use free, pages
 from Rattle.kernel.specs.Deadlock use Closed, Finds, In, Left, size
 from Rattle.kernel.specs.Waiting use Forgot, Found, Ticked, share
 from Rattle.kernel.specs.Thread use Beside, Unnamed
-from RattleGenerated.Prelude use Bool, None, Option, Some, false, length, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.List use get_elem?, get_or
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, length, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, set
 
 -- The digits before i are written, and every byte outside them is the line's on entry.
 abbrev pub fmt-push_hex {𝓁} : fmt-push_hex-given {𝓁, _}
@@ -373,6 +381,48 @@ sync-abandon = record {
   loop-m-measure = λ now. 512 - now.m;
 }
 
+abbrev pub disk-claimed {𝓁} : disk-claimed-given {𝓁, _}
+disk-claimed = record {
+  loop-s = λ now. (now.v ≡ now.args.v) × ((s : ℕ) (j : disk-Job) → s < now.s → Has now.args.v.now.jobs s j →
+    (j.buffer ≢ now.args.buffer) × (j.sector ≡ now.args.sector → (j.write ≡ false) × (now.args.write ≡ false)));
+}
+
+-- The request is on its way, through slot 0.
+abbrev pub disk-transfer {𝓁} : (generics : _) → disk-transfer-given {𝓁, _} generics
+disk-transfer gen = record {
+  loop-v = λ now.
+    let was = (gen.H-Hal.dev now.args.h.old).disk in
+    let is = (gen.H-Hal.dev now.h.old).disk in
+    Tied now.v.old is
+    × (now.v.old.jobs ≡ set now.args.v.old.jobs 0 (job now.args.write now.args.sector 0))
+    × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × (gen.H-Hal.dev now.h.old ≡ on (gen.H-Hal.dev now.args.h.old) is)
+    × (is.live ≡ true) × (is.capacity ≡ was.capacity) × (is.refused ≡ was.refused)
+    × ((n i : ℕ) → (now.args.write ≡ false) ⊎ (n ≢ now.args.sector) → is.sectors n i ≡ was.sectors n i)
+    × ((a : ℕ) → (Mine 0 a → ⊥) → is.ram a ≡ was.ram a);
+}
+
+-- blocks::Device: the words copied so far, out of buffer 0 of the DMA area or into it.
+abbrev pub blocks-impl-BlockDevice-for-Device-a-H-read_block {𝓁} : (generics : _) → blocks-impl-BlockDevice-for-Device-a-H-read_block-given {𝓁, _} generics
+blocks-impl-BlockDevice-for-Device-a-H-read_block gen = record {
+  loop-i = λ now.
+    (gen.H-Hal.mem now.self.old.h.old ≡ gen.H-Hal.mem now.self-initial.old.h.old) × (gen.H-Hal.lent now.self.old.h.old ≡ gen.H-Hal.lent now.self-initial.old.h.old)
+    × (gen.H-Hal.dev now.self.old.h.old ≡ gen.H-Hal.dev now.self-initial.old.h.old) × (now.self.old.v ≡ now.self-initial.old.v)
+    × (now.self.old.h.new ≡ now.self-initial.old.h.new)
+    × ((w : ℕ) → w < now.i → get_elem? now.buffer.old w ≡ Some ((gen.H-Hal.dev now.self.old.h.old).disk.ram (8192 + 8 * w)));
+}
+
+abbrev pub blocks-impl-BlockDevice-for-Device-a-H-write_block {𝓁} : (generics : _) → blocks-impl-BlockDevice-for-Device-a-H-write_block-given {𝓁, _} generics
+blocks-impl-BlockDevice-for-Device-a-H-write_block gen = record {
+  loop-i = λ now.
+    let was = (gen.H-Hal.dev now.args.self.old.h.old) in
+    let is = (gen.H-Hal.dev now.self.old.h.old) in
+    (gen.H-Hal.mem now.self.old.h.old ≡ gen.H-Hal.mem now.args.self.old.h.old) × (gen.H-Hal.lent now.self.old.h.old ≡ gen.H-Hal.lent now.args.self.old.h.old)
+    × (is ≡ on was (record was.disk { ram = is.disk.ram; fenced = is.disk.fenced })) × (now.self.old.v ≡ now.args.self.old.v)
+    × (now.self.old.h.new ≡ now.args.self.old.h.new)
+    × ((w : ℕ) → w < now.i → get_elem? now.args.buffer.now w ≡ Some (is.disk.ram (8192 + 8 * w)));
+}
+
 abbrev pub sync-tick {𝓁} : sync-tick-given {𝓁, _}
 sync-tick = record {
   loop-i = λ now. (now.i ≤ 128) × Ticked now.i now.args.s.old now.s.old now.now;
@@ -483,4 +533,37 @@ thread-fetch gen = record {
     (gen.H-Hal.lent now.h.old ≡ None) × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old)
     × ((j : ℕ) → j < now.r → get_elem? now.x.now j ≡ Some (gen.H-Hal.mem now.h.old (now.f * 4096 + 8 * j)))
     × ((a : ℕ) → Beside now.f a → gen.H-Hal.mem now.h.old a ≡ gen.H-Hal.mem now.args.h.old a);
+}
+
+-- vacant: every descriptor before fd names something.
+abbrev pub files-vacant {𝓁} : files-vacant-given {𝓁, _}
+files-vacant = record {
+  loop-fd = λ now. (i : ℕ) → i < now.fd → Vacant now.t.now now.p i → ⊥;
+  loop-fd-measure = λ now. 16 - now.fd;
+}
+
+-- open: no entry before j is free.
+abbrev pub files-open {𝓁} : files-open-given {𝓁, _}
+files-open = record {
+  loop-j = λ now. (i : ℕ) → i < now.j → Unused now.t.old i → ⊥;
+  loop-j-measure = λ now. 128 - now.j;
+}
+
+-- copy: q has p's descriptors before fd, and none from fd on.
+abbrev pub files-copy {𝓁} : files-copy-given {𝓁, _}
+files-copy = record {
+  loop-fd = λ now.
+    ((life : List process-Life) → Tabled now.args.t.old life → get_elem? life now.q ≢ Some Alive → length life ≡ 64 → Tabled now.t.old (set life now.q Alive))
+    × ((row : List (Option ℕ)) × Became now.args.t.old now.t.old now.q row
+       × ((i : ℕ) → i < now.fd → get_elem? row i ≡ get_elem? now.row i) × ((i : ℕ) → now.fd ≤ i → i < 16 → get_elem? row i ≡ Some None));
+  loop-fd-measure = λ now. 16 - now.fd;
+}
+
+-- vacate: p has no descriptor before fd.
+abbrev pub files-vacate {𝓁} : files-vacate-given {𝓁, _}
+files-vacate = record {
+  loop-fd = λ now.
+    ((life : List process-Life) → Tabled now.args.t.old life → Tabled now.t.old life)
+    × ((row : List (Option ℕ)) × Became now.args.t.old now.t.old now.p row × ((i : ℕ) → i < now.fd → get_elem? row i ≡ Some None));
+  loop-fd-measure = λ now. 16 - now.fd;
 }

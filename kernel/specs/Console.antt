@@ -9,6 +9,7 @@ from std.Logic use inl, inr
 from std.Path use ap, refl
 from Rattle.kernel.specs.Paging use byte, translate
 from Rattle.kernel.specs.Space use OnlyBytes, UserAt, UserByte, UserChecked
+from Rattle.kernel.specs.Virtio use Disk
 from Rattle.kernel.types use sched-Outcome, Resume, Yield
 
 pub record Io : Type 0 where
@@ -19,6 +20,8 @@ pub record Io : Type 0 where
   -- What the console answered each time that the kernel asked for a byte, the oldest answer first: a byte, or that it
   -- had none yet.
   pub input : List (Option ℕ)
+  -- The disk and the memory that it shares with the kernel (Virtio.antt).
+  pub disk : Disk
 
 abbrev pub say : Io → List ℕ → Io
 say io bytes = record io { console = io.console ++ bytes }
@@ -29,10 +32,17 @@ heard io answer = record io { input = io.input ++ (answer ∷ []) }
 abbrev pub due : Io → ℕ → Io
 due io deadline = record io { timer = deadline }
 
+abbrev pub on : Io → Disk → Io
+on io d = record io { disk = d }
+
 -- Where the kernel may print a message of its own: at most 128 bytes more. What they say is not stated, nor that there
 -- are any, so a message may be missing, and a short one may come twice.
 abbrev pub Logs : Io → Io → Type 0
 Logs old new = (line : List ℕ) × (length line ≤ 128) × (new ≡ say old line)
+
+-- The same, and the disk may differ.
+abbrev pub LogsBeside : Io → Io → Type 0
+LogsBeside old new = (io : Io) × Logs old io × (new ≡ on io new.disk)
 
 -- The n bytes of memory from physical address pa on.
 pub span : (ℕ → ℕ) → ℕ → ℕ → List ℕ
@@ -56,46 +66,46 @@ Prints m r va len old new ok =
   × (ok ≡ true → (n ≡ len) × (va < 2 ^ 38) × (len < 2 ^ 38))
   × (ok ≡ false → ((va < 2 ^ 38) × (len < 2 ^ 38) × (n < len) × ((pa : ℕ) → UserAt m r (va + n) 1 pa → ⊥)) ⊎ ((n ≡ 0) × ((2 ^ 38 ≤ va) ⊎ (2 ^ 38 ≤ len))))
 
--- read, of len bytes from descriptor fd to user address va, in memory mo. It fails if fd is not standard input, if len is
--- not 1, or if user mode cannot write to va; then it changes nothing and does not ask the console. Otherwise it asks
+-- read, of len bytes to user address va, in memory mo. `input` is that the descriptor is standard input (`Reads`,
+-- Files.antt). It fails if it is not, if len is not 1, or if user mode cannot write to va; then it changes nothing and does not ask the console. Otherwise it asks
 -- once. If the console gives a byte b, then b is at va afterwards, no other byte of memory changed, and the call returns
 -- 1. If it has none yet, memory stays as it is and the call does not return (None). So every byte that the console gives
 -- reaches the caller, and a read waits only because there was nothing.
-abbrev pub Takes : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → Option ℕ → Type 0
-Takes mo mn r old new fd va len got =
+abbrev pub Takes : Type 0 → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → Option ℕ → Type 0
+Takes input mo mn r old new va len got =
   ((got ≡ Some 18446744073709551615) × (new ≡ old) × (mn ≡ mo)
-     × ((fd ≢ 0) ⊎ ((len ≢ 1) ⊎ ((pa : ℕ) → UserAt mo r va 2 pa → ⊥))))
-  ⊎ ((fd ≡ 0) × (len ≡ 1) × ((pa : ℕ) × UserAt mo r va 2 pa)
+     × ((input → ⊥) ⊎ ((len ≢ 1) ⊎ ((pa : ℕ) → UserAt mo r va 2 pa → ⊥))))
+  ⊎ (input × (len ≡ 1) × ((pa : ℕ) × UserAt mo r va 2 pa)
      × (((got ≡ None) × (new ≡ heard old None) × (mn ≡ mo))
         ⊎ ((b : ℕ) × (got ≡ Some 1) × (new ≡ heard old (Some b)) × UserByte mn r va b × OnlyBytes mo mn r va 1)))
 
--- What a trap makes of a read with the arguments a0 to a2: once it returns, its answer goes into a0 and the process runs
+-- What a trap makes of a read of len bytes to va: once it returns, its answer goes into a0 and the process runs
 -- on after the ecall. While it waits, the registers and sepc stay as they are and the process yields, so that its next
 -- turn makes the same call again. `Goes` says what the scheduler was asked to do.
-abbrev pub Reading : (sched-Outcome → Type 0) → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
-Reading Goes mo mn r old new a0 a1 a2 x x' pc pc' =
-  (got : Option ℕ) × Takes mo mn r old new a0 a1 a2 got
+abbrev pub Reading : (sched-Outcome → Type 0) → Type 0 → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Reading Goes input mo mn r old new va len x x' pc pc' =
+  (got : Option ℕ) × Takes input mo mn r old new va len got
   × elim got [
     | Some v ↦ Goes Resume × (x' ≡ set x 10 v) × (pc' ≡ pc + 4)
     | None ↦ Goes Yield × (x' ≡ x) × (pc' ≡ pc) ]
 
-mod _ {mo mn : ℕ → ℕ} {r : ℕ} {old new : Io} {a0 a1 a2 : ℕ} {x x' : List ℕ} {pc pc' : ℕ} where
+mod _ {input : Type 0} {mo mn : ℕ → ℕ} {r : ℕ} {old new : Io} {va len : ℕ} {x x' : List ℕ} {pc pc' : ℕ} where
   pub reading_as : (F G : sched-Outcome → Type 0) → ((o : sched-Outcome) → F o → G o) →
-      Reading F mo mn r old new a0 a1 a2 x x' pc pc' → Reading G mo mn r old new a0 a1 a2 x x' pc pc'
+      Reading F input mo mn r old new va len x x' pc pc' → Reading G input mo mn r old new va len x x' pc pc'
   reading_as F G to (Some v, t, w) = (Some v, t, (to Resume w.0, w.1, w.2))
   reading_as F G to (None, t, w) = (None, t, (to Yield w.0, w.1, w.2))
 
-  pub reading_goes : (F : sched-Outcome → Type 0) → Reading F mo mn r old new a0 a1 a2 x x' pc pc' → F Resume ⊎ F Yield
+  pub reading_goes : (F : sched-Outcome → Type 0) → Reading F input mo mn r old new va len x x' pc pc' → F Resume ⊎ F Yield
   reading_goes F (Some v, t, w) = inl w.0
   reading_goes F (None, t, w) = inr w.0
 
--- What system call id does to the devices: write to standard output prints, and succeeds if a0 then holds the length.
--- What read does is in `Takes`. No other call does anything.
-abbrev pub Shows : (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → ℕ → List ℕ → Type 0
-Shows m r old new id a0 a1 a2 x' =
-  (id ≡ 64 → a0 ≡ 1 → (ok : Bool) × Prints m r a1 a2 old new ok
+-- What system call id does to the devices. `output` is that its descriptor is standard output (`Writes`, Files.antt). Then
+-- write prints, and succeeds if a0 then holds the length. What read does is in `Takes`. No other call does anything.
+abbrev pub Shows : Type 0 → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → List ℕ → Type 0
+Shows output m r old new id a1 a2 x' =
+  (id ≡ 64 → output → (ok : Bool) × Prints m r a1 a2 old new ok
      × (get_elem? x' 10 ≡ Some (elim ok [ | true ↦ a2 | false ↦ 18446744073709551615 ])))
-  × ((id ≢ 64) ⊎ (a0 ≢ 1) → id ≢ 63 → new ≡ old)
+  × ((id ≢ 64) ⊎ (output → ⊥) → id ≢ 63 → new ≡ old)
 
 -- One piece more: n bytes that lie in a row from physical address pa, on the page of va + k.
 pub user_span_piece : (m : ℕ → ℕ) (r va k pa n : ℕ) → UserAt m r (va + k) 1 pa → n ≤ 4096 - (va + k) % 4096 →
