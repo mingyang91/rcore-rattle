@@ -20,9 +20,9 @@ use crate::syscall::{self, Request, FAIL};
 use crate::thread::{self, Crew};
 use crate::trap::{Cause, TrapContext};
 
-ghost { from Rattle.kernel.specs use AtTrap, AtRest, Fated, Manned, Sleepless, Unmanned, Handled, Picked, Reapable, LiveUnlessExited, Swept, Resumable, Procs, Seated, Settled };
+ghost { from Rattle.kernel.specs use AtTrap, AtRest, Fated, Hopes, Judged, Manned, Sleepless, Unmanned, Handled, Picked, Reapable, LiveUnlessExited, Swept, Resumable, Procs, Seated, Settled };
 ghost { from Rattle.kernel.specs.Stride use Admitted, Passed, Reaped, RousedTo };
-ghost { from Rattle.kernel.specs.Waiting use Called, Ended, Syncing, Ticked };
+ghost { from Rattle.kernel.specs.Waiting use Abandoned, Called, Ended, Syncing, Ticked };
 ghost { from Rattle.kernel.specs.Stride use Of };
 ghost { from Rattle.kernel.specs.Thread use Crewed, Disbanded, Quits, Sat, Threading, Threads, Unstirred };
 ghost { from Rattle.kernel.specs.Account use NoLeak, Breaks };
@@ -345,6 +345,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × Breaks k.old.sched.live k.old.tasks × Seated k.old × Tabled k.old.store.table k.old.family.life
     }
     ensures { Handled k.old.sched k.new.sched result }
+    ensures hopes { Hopes k.new result }
     ensures store { Tabled k.new.store.table k.new.family.life }
     ensures files {
         (cause ≡ types.Timer → k.new.store ≡ k.old.store)
@@ -404,8 +405,8 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
              × (id ≡ 140 → (a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 →
                   (2 ≤ a0 → a0 < 2 ^ 63 → Fated k.old.sched k.new.sched k.new.sync.wait (types.Weigh a0))
                   × ((a0 < 2) ⊎ (2 ^ 63 ≤ a0) → Fated k.old.sched k.new.sched k.new.sync.wait types.Resume))
-             × (Syncing id → (a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 →
-                  (got : Option ℕ) × Called k.old.sync k.new.sync k.old.sched.thread a0 (H-Hal.clock h.old) got
+             × (Syncing id → (a0 a1 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1 →
+                  (got : Option ℕ) × Called k.old.sync k.new.sync k.old.sched.thread k.old.sched.current id a0 a1 (H-Hal.clock h.old) got
                   × elim got [
                     | Some r ↦ Fated k.old.sched k.new.sched k.new.sync.wait types.Resume × ctx.new.x ≡ set ctx.old.x 10 r
                     | None ↦ Fated k.old.sched k.new.sched k.new.sync.wait types.Block × ctx.new.x ≡ set ctx.old.x 10 0 ]))
@@ -414,8 +415,9 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         (cause ≡ types.Timer → Ticked 128 k.old.sync k.new.sync (H-Hal.clock h.old))
         × (cause ≢ types.Timer → cause ≢ types.UserEcall → Ended 128 k.old.sync k.new.sync k.old.sched.current k.old.sched.home)
         × (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id →
-             ((id ≢ 93) ⊎ (k.old.sched.thread ≢ k.old.sched.current) → (Syncing id → ⊥) → k.new.sync ≡ k.old.sync)
-             × (id ≡ 93 → k.old.sched.thread ≡ k.old.sched.current → Ended 128 k.old.sync k.new.sync k.old.sched.current k.old.sched.home))
+             (id ≢ 93 → (Syncing id → ⊥) → k.new.sync ≡ k.old.sync)
+             × (id ≡ 93 → k.old.sched.thread ≡ k.old.sched.current → Ended 128 k.old.sync k.new.sync k.old.sched.current k.old.sched.home)
+             × (id ≡ 93 → k.old.sched.thread ≢ k.old.sched.current → Abandoned 512 k.old.sync k.new.sync k.old.sched.thread))
     }
     ensures crew {
         (cause ≡ types.Timer → k.new.crew ≡ k.old.crew)
@@ -524,11 +526,26 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
             thread::disband(&mut k.crew, &k.sched.home, current);
             sync::end(&mut k.sync, current, &k.sched.home);
         }
-        Outcome::Quit => thread::quit(&mut k.crew, current, thread, code),
+        Outcome::Quit => {
+            thread::quit(&mut k.crew, current, thread, code);
+            sync::abandon(&mut k.sync, thread);
+        }
         _ => {}
     }
     sched::rouse(&mut k.sched, &k.sync.wait);
-    sched::switch(&mut k.sched, outcome)
+    let next = sched::switch(&mut k.sched, outcome);
+    verdict(&k.sync, next)
+}
+
+/// `next` is what the scheduler says, which knows whether a thread runs, but not what the others wait for. If none runs, one may only if the
+/// clock wakes it, since there is nobody else to do so.
+fn verdict(s: &Sync, next: Next) -> Next
+    ensures { Judged s.now.wait next result }
+{
+    match next {
+        Next::Wait | Next::Stuck => if sync::timeless(s) { Next::Stuck } else { Next::Wait },
+        _ => next,
+    }
 }
 
 /// When no thread runs, because all that have not exited wait: wakes those whose time has come, and names the process that runs
@@ -539,6 +556,7 @@ pub fn poll<H: Hal>(k: &mut Kernel, h: &mut H) -> Next
         × k.old.request ≡ types.Nothing × NoLeak (H-Hal.mem h.old) k.old × Breaks k.old.sched.live k.old.tasks
     }
     ensures { Resumable k.new.sched result }
+    ensures hopes { Hopes k.new result }
     ensures seat {
         ((n : ℕ) → result ≡ types.Run n → (t : TaskState) × get_elem? k.old.tasks n ≡ Some t ×
            Sat (H-Hal.mem h.old) (H-Hal.mem h.new) t.trap_frame k.old.crew k.new.crew n k.new.sched.thread)
@@ -567,14 +585,16 @@ pub fn poll<H: Hal>(k: &mut Kernel, h: &mut H) -> Next
     ensures dev { H-Hal.dev h.new ≡ specs.console.due (H-Hal.dev h.old) (H-Hal.clock h.old + 100000) }
     ensures sync {
         Ticked 128 k.old.sync k.new.sync (H-Hal.clock h.old)
-        × (mid : types.sched-Sched) × RousedTo 128 k.old.sched mid k.new.sync.wait × Passed mid.status mid k.new.sched result
+        × (mid : types.sched-Sched) × RousedTo 128 k.old.sched mid k.new.sync.wait
+        × (pick : types.sched-Next) × Passed mid.status mid k.new.sched pick × ((result ≡ pick) ⊎ (pick ≡ types.Wait × result ≡ types.Stuck))
     }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing }
 {
     let now = arm_timer(h);
     sync::tick(&mut k.sync, now);
     sched::rouse(&mut k.sched, &k.sync.wait);
-    let next = sched::choose(&mut k.sched);
+    let picked = sched::choose(&mut k.sched);
+    let next = verdict(&k.sync, picked);
     if let Next::Run(p) = next {
         seat(k, h, p);
     }
