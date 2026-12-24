@@ -28,7 +28,7 @@
 | 返回失败时设备确实拒绝了这一次，成功时没有拒绝 | `refused` 子句 |
 | 空闲时一定接受请求 | `submit` 的 `takes` |
 | `boot`、`trap` 和 `reap` 不改变任何扇区，之后驱动空闲、设备就绪；`poll` 不改变驱动和磁盘 | 四者的 `disk` 子句和 `Stored` |
-| 任意多次陷入和等待之后仍然如此 | `Rounds.antt` 的 `after_rests` 和 `after_files` |
+| 任意多次陷入和等待之后仍然如此 | `Rounds.antt` 的 `after_stored` 和 `after_files` |
 
 缓存的 `read` 遇到设备拒绝时返回被拒绝的块号（`Got::Refused`），缓存的内容仍然正确。`sync` 之后磁盘就是文件系统看到的内容，缓存也仍与它一致，可以接着用。改磁盘的调用用 `get` 和 `write`，遇到拒绝就停机，因为只改了一半的磁盘说不清楚。
 

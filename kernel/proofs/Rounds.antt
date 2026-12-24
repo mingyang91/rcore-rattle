@@ -357,11 +357,14 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       reap_ready k y.k1 y.h1 y.h2 y.h3 y.ctx y.ctx' y.cause y.stval next y.t k' h' needs gives y.at y.lends.1 y.returns y.quiet.1 in
     let done = y.reaps rneeds in
     let same : k'.machine ≡ k.machine = grind (done.isolated.4, gives.context.4) in
+    -- No more of `Stored` than a next step needs; at Shutdown it is `after_stored` that uses it.
+    let files : next ≢ Shutdown → Stored k'.store k'.family.life (I.dev h') = λ on. grind (done.store, on) in
     ( needs, rneeds
     , ( done.value, rw (same) rests.1
       , λ j e. let r : Resumable k'.sched (Run j) = subst (λ z. Resumable k'.sched z) e done.value in
-          ((r.0, done.isolated.0, done.entry, done.procs.0, done.frames, done.breaks, done.seat.2 j e), done.procs.1, done.store.0)
-      , λ _. (done.isolated.0, done.entry, done.procs.0, done.frames, done.breaks, done.procs.1, done.store.0) ) )
+          ((r.0, done.isolated.0, done.entry, done.procs.0, done.frames, done.breaks, done.seat.2 j e), done.procs.1, files (λ z. absurd (grind only (e, z))))
+      , λ rest. (done.isolated.0, done.entry, done.procs.0, done.frames, done.breaks, done.procs.1,
+          files (λ z. absurd (elim rest [ | inl w ↦ grind only (w, z) | inr s ↦ grind only (s, z) ]))) ) )
 
   -- trap leaves a request only for fork, exec and spawn, after which the same thread runs, and no task has changed.
   pub trap_asks : (k k1 : kernel-Kernel) (h1 h2 : H) (ctx ctx' : trap-TrapContext) (cause : trap-Cause) (stval : ℕ) (next : sched-Next) (f : ℕ) →
@@ -480,6 +483,19 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let so = after_rests k0 h0 next0 n k h Wait rests run in
     let r = poll_rests k k' h h' next so.0 y in
     (r.1, ages_trans k0.family k.family k'.family so.1 (ages_same k.family k'.family (y.polls r.0).still.2))
+
+  -- If `Stored` holds at the start, it holds after any number of steps: the disk driver is idle, the image is sound, and the
+  -- descriptor table is in order. `after_rests` says so only while the kernel goes on or finds every thread stuck. Here it is so
+  -- for every next, also when the initial process has exited and the machine is about to stop.
+  pub after_stored : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) →
+      Rests h0 k0 next0 → Stored k0.store k0.family.life (I.dev h0) → After k0 h0 next0 n k h next → Stored k.store k.family.life (I.dev h)
+  after_stored k0 h0 next0 _ _ _ _ rests stored Here = stored
+  after_stored k0 h0 next0 _ _ _ _ rests stored (Then n i k k' h h' next run y) =
+    (y.reaps (step_rests k k' h h' i next (after_rests k0 h0 next0 n k h (Run i) rests run).0 y).1).store.0
+  after_stored k0 h0 next0 _ _ _ _ rests stored (Else n k k' h h' next run y) =
+    let so = after_stored k0 h0 next0 n k h Wait rests stored run in
+    let gives = y.polls (poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y).0 in
+    rw (gives.store, gives.still.2) (stored_on k.store k.family.life (I.dev h) (I.dev h') so (gives.disk ∙ ap (λ z. z.disk) y.quiet))
 
   -- The files after any number of steps are those that boot found: no sector of the disk has changed, and the parts of the image
   -- are where they were, so every name leads to the same bytes.
