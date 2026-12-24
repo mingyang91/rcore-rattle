@@ -9,7 +9,7 @@
 extern crate user_lib;
 
 use core::convert::TryInto;
-use user_lib::{close, dup, exit, fork, link, mmap, open, read, sleep, unlink, waitpid, write, OpenFlags};
+use user_lib::{close, dup, exit, fork, link, mmap, open, read, sleep_blocking, unlink, waitpid, write, OpenFlags};
 
 fn check(line: u32, holds: bool) {
     if !holds {
@@ -208,6 +208,55 @@ fn nameless() {
     }
 }
 
+/// Six children have more than 64 open objects between them, and every descriptor. A file that is open behind all of these stays too.
+fn crowd() {
+    let count = opened("ready\0", OpenFlags::CREATE);
+    let ready = stat(count).0;
+    let note = opened("ready\0", OpenFlags::WRONLY);
+    check!(close((1 << 32) + note) == -1);
+    let mut children = [0; 6];
+    for child in children.iter_mut() {
+        *child = fork();
+        if *child == 0 {
+            while open("ready\0", OpenFlags::RDONLY) >= 0 {}
+            check!(write(note, &[1]) == 1);
+            check!(close(note) == 0);
+            check!(close(note) == -1);
+            while open("go\0", OpenFlags::RDONLY) < 0 {
+                sleep_blocking(10);
+            }
+            exit(0);
+        }
+    }
+    let mut there = 0;
+    while there < children.len() as isize {
+        sleep_blocking(10);
+        let more = read(count, &mut [0; 8]);
+        check!(more >= 0);
+        there += more;
+    }
+    // Now all of them sleep at once.
+    sleep_blocking(50);
+    let fd = opened("a\0", NEW);
+    let (inode, _) = stat(fd);
+    check!(unlink("a\0") == 0);
+    check!(stat(fd) == (inode, 0));
+    check!(made("go\0") != inode);
+    for child in children {
+        check!(ends(child, 0));
+    }
+    // What the children had open is closed, and what the parent has is as it was.
+    check!(write(count, b"x") == -1);
+    for name in ["ready\0", "go\0"] {
+        check!(unlink(name) == 0);
+    }
+    for fd in [count, note, fd] {
+        check!(close(fd) == 0);
+    }
+    check!(made("a\0") == ready);
+    check!(unlink("a\0") == 0);
+}
+
 fn ends(pid: isize, with: i32) -> bool {
     let mut code = 1;
     waitpid(pid as usize, &mut code) == pid && code == with
@@ -256,6 +305,7 @@ pub fn main() -> i32 {
     names();
     refuses_stat();
     nameless();
+    crowd();
     large();
     let note = opened("inode\0", NEW);
     if fork() == 0 {
@@ -264,12 +314,12 @@ pub fn main() -> i32 {
         check!(unlink("left\0") == 0);
         check!(write(note, &stat(left).0.to_le_bytes()) == 8);
         loop {
-            sleep(1000);
+            sleep_blocking(1000);
         }
     }
     let fd = opened("inode\0", OpenFlags::RDONLY);
     while read(fd, &mut inode) != 8 {
-        sleep(10);
+        sleep_blocking(10);
     }
     println!("the links are as they should be");
     0
