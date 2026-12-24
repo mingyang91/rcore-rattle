@@ -14,7 +14,8 @@
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
-# read; one of those boots finds it write-protected. The checker's ch6b and tests/writes.rs write files. They boot a second time on the disk
+# read; one of those boots finds it write-protected. tests/stuck.rs writes over the start of a file, and nothing else may change. The
+# checker's ch6b and tests/writes.rs write files. They boot a second time on the disk
 # that the first run left, which the kernel accepts only if the whole image is still sound. A kernel that cannot write to its disk must stop. A kernel that finds no disk, or one that fails to read, or an
 # image that is broken (scripts/bad-images.py), must say so and stop.
 set -euo pipefail
@@ -41,7 +42,7 @@ unchanged() { # <name of the boot>
 }
 
 scripts/build-kernel.sh
-# tests/files.rs and ch6b_cat read it: 200 numbers, which take three blocks.
+# tests/files.rs and ch6b_cat read it, and tests/stuck.rs writes over it: 200 numbers, which take three blocks.
 for i in $(seq 0 199); do printf '[%04d]' "$i"; done > "$work/elf/filea"
 pack
 python3 -I scripts/shell.py "$work/qemu-shell.log" "${machine[@]}" "${disk[@]}"
@@ -149,10 +150,18 @@ grep -q "lock calls test passed" "$work/qemu-locks.log"
 boot deadlock
 grep -q "deadlock calls test passed" "$work/qemu-deadlock.log"
 # Every thread waits for another. The kernel says so, once the last one that sleeps has woken, and stops the machine. It gives the
-# firmware a failure as the reason, but QEMU exits with 0 here all the same.
+# firmware a failure as the reason, but QEMU exits with 0 here all the same. The disk must then be as it was, but for the write that
+# returned before: 600 bytes of `w` at the start of filea.
 packed stuck
+python3 -I -c '
+import sys
+disk, file = (open(path, "rb").read() for path in sys.argv[1:3])
+for block, new in (file[:512], b"w" * 512), (file[512:1024], b"w" * 88 + file[600:1024]):
+    assert disk.count(block) == 1, "a block of filea is not on the disk once"
+    disk = disk.replace(block, new)
+open(sys.argv[3], "wb").write(disk)' "$image" "$work/elf/filea" "$work/stuck.img"
 run stuck
-unchanged stuck
+cmp "$work/stuck.img" "$image"
 grep -A1 "the main thread woke" "$work/qemu-stuck.log" | grep -q "every thread waits for another; nothing can run"
 absent stuck "the initial process exited"
 absent stuck "[Pp]anicked"
