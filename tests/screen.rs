@@ -7,7 +7,7 @@
 #[macro_use]
 extern crate user_lib;
 
-use user_lib::{console::getchar, exec, exit, fork, fstat, get_time, mmap, munmap, open, pipe, read, spawn, waitpid, write, OpenFlags, Stat};
+use user_lib::{console::getchar, exec, exit, fork, fstat, get_time, getpid, mmap, munmap, open, pipe, read, sleep_blocking, waitpid, write, OpenFlags, Stat};
 
 const SCREEN: usize = 0xffff_ffff_ff80_0000;
 const WIDTH: usize = 1280;
@@ -183,15 +183,16 @@ fn frames() {
     for round in 0..24 {
         check!(child(|| {
             check!(framebuffer() == SCREEN as isize && flush() == 0);
-            if round % 3 == 0 {
-                exec("screen\0", &["screen\0".as_ptr(), "after\0".as_ptr(), core::ptr::null()]);
+            if round % 4 < 2 {
+                let what = if round % 4 == 0 { "after\0" } else { "blind\0" };
+                exec("screen\0", &["screen\0".as_ptr(), what.as_ptr(), core::ptr::null()]);
                 exit(1);
             }
-            if round % 3 == 1 {
+            if round % 4 == 3 {
                 // SAFETY: the kernel ends the process.
                 unsafe { (SCREEN as *const u32).wrapping_sub(1).read_volatile() };
             }
-        }) == if round % 3 == 1 { FAULT } else { 0 });
+        }) == if round % 2 == 1 { FAULT } else { 0 });
         check!(left() == before);
     }
     check!(child(|| {
@@ -226,10 +227,9 @@ fn nothing() {
     check!(left() == before);
 }
 
-/// What runs after exec: the screen is not there until it is asked for, and then as it was.
+/// What runs after exec: the screen is there once it is asked for, and as it was.
 fn after() -> i32 {
     let mark = 0x5a_5a5a;
-    check!(touches(SCREEN) == FAULT);
     check!(framebuffer() == SCREEN as isize);
     // SAFETY: as in draw.
     unsafe {
@@ -242,8 +242,12 @@ fn after() -> i32 {
 }
 
 #[no_mangle]
-pub fn main(argc: usize, _argv: &[&str]) -> i32 {
+pub fn main(argc: usize, argv: &[&str]) -> i32 {
     if argc > 1 {
+        if argv[1] == "blind" {
+            // SAFETY: the kernel ends the process, which never asked for the screen.
+            unsafe { (SCREEN as *const u32).read_volatile() };
+        }
         return after();
     }
     println!("ready to draw");
@@ -264,7 +268,13 @@ pub fn main(argc: usize, _argv: &[&str]) -> i32 {
                 check!(flush() == 0);
             }
             // Nobody asks the display to show this one before `flush`.
-            "two" => draw(2, 0..HEIGHT),
+            "two" => {
+                draw(2, 0..HEIGHT);
+                check!(getpid() == 1);
+                // Every process waits, and the kernel with them.
+                sleep_blocking(20);
+                check!(shows(2, 0..HEIGHT));
+            }
             "flush" => check!(flush() == 0),
             "child" => both(3),
             "rest" => {
