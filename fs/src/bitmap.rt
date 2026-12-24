@@ -1,0 +1,74 @@
+//! A bitmap of easy-fs: bit `i` is in word `i / 64 % 64` of block `start + i / 4096`.
+
+use crate::cache::{self, Cache};
+use crate::device::BlockDevice;
+
+ghost { from Rattle.fs.specs use Good, Holds, bit, flip };
+
+/// The lowest clear bit of `word`, if it has one.
+#[total]
+fn lowest(word: u64) -> Option<u32>
+    ensures { elim result [ | Some k ↦ (k < 64) × (word / 2 ^ k % 2 ≡ 0) | None ↦ (k : ℕ) → k < 64 → word / 2 ^ k % 2 ≡ 1 ] }
+{
+    let mut k: u32 = 0;
+    while k < 64 {
+        if (word >> k) % 2 == 0 {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Takes a clear bit of the bitmap in the `blocks` blocks from `start` on, and sets it.
+pub fn alloc<D: BlockDevice>(d: &mut D, c: &mut Cache, start: u32, blocks: u32) -> Option<u32>
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × start + blocks ≤ D-BlockDevice.capacity d.old × start + blocks < 2 ^ 32 × blocks < 2 ^ 19
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures range { (i : ℕ) → result ≡ Some i → i < blocks * 4096 }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v → elim result [
+          | Some i ↦ (i < blocks * 4096) × (bit v start i ≡ 0) × Holds c.new (D-BlockDevice.disk d.new) (flip v start i true)
+          | None ↦ ((i : ℕ) → i < blocks * 4096 → bit v start i ≡ 1) × Holds c.new (D-BlockDevice.disk d.new) v ]
+    }
+{
+    let mut n: u32 = 0;
+    while n < blocks * 64 {
+        let (block, w) = (start + n / 64, (n % 64) as usize);
+        let word = cache::get(d, c, block, w);
+        if let Some(k) = lowest(word) {
+            cache::write(d, c, block, w, word + (1 << k));
+            return Some(n * 64 + k);
+        }
+        n += 1;
+    }
+    None
+}
+
+/// Clears bit `i`, which is set. It panics if the bit is clear already.
+pub fn free<D: BlockDevice>(d: &mut D, c: &mut Cache, start: u32, i: u32)
+    requires {
+        Good c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × D-BlockDevice.ready d.old
+        × start + i / 4096 < D-BlockDevice.capacity d.old × start + i / 4096 < 2 ^ 32
+    }
+    ensures { Good c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new) }
+    ensures ready {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old
+        × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old × D-BlockDevice.refused d.new ≡ D-BlockDevice.refused d.old
+    }
+    ensures holds {
+        (v : ℕ → ℕ → ℕ) → Holds c.old (D-BlockDevice.disk d.old) v →
+            (bit v start i ≡ 1) × Holds c.new (D-BlockDevice.disk d.new) (flip v start i false)
+    }
+{
+    let (block, w, k) = (start + i / 4096, (i / 64 % 64) as usize, i % 64);
+    let word = cache::get(d, c, block, w);
+    assert!((word >> k) % 2 == 1);
+    cache::write(d, c, block, w, word - (1 << k));
+}
