@@ -1,0 +1,147 @@
+-- The blocks of the files. A file's blocks hang on its inode as a tree: 28 data blocks on the inode itself, 128 on a list, and
+-- 128 lists of 128 on a list of lists. Each block that a file has stands in one slot of that tree, and each slot has a cell, a
+-- u32 of the inode or of a list, that says which block stands there. `Owned` is the invariant: every slot in use has a block of
+-- its own, whose bit is set, and every bit that is set is that of a slot in use. So no block has two owners, and none is lost.
+from RattleGenerated.Prelude use Bool, cond, ◌||◌, eqb, false, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.fs.types use volume-Volume
+from Rattle.fs.specs use bit, bool_split, half
+
+-- u32 number i of inode k: the size in bytes is number 0, the direct blocks are 1 to 28, the list is 29, the list of lists 30,
+-- and the type, 0 for a file and 1 for the directory, 31.
+abbrev pub field : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+field l v k i = half v (l.inodes + k / 4) (k % 4 * 32 + i)
+
+-- The parts lie in this order. The bitmap has a bit for each data block.
+abbrev pub Laid : volume-Volume → Type 0
+Laid l = (1 ≤ l.inodes) × (l.count % 4 ≡ 0) × (l.inodes + l.count / 4 ≤ l.bits) × (l.bits + l.bit_blocks ≤ l.data)
+  × (l.blocks ≤ l.bit_blocks * 4096) × (l.data + l.blocks < 2 ^ 32)
+
+-- The slots: 0 to 16539 are the data blocks in the file's order, 16540 is the list, 16541 the list of lists, and 16542 + m the
+-- m-th list on it. A slot is on the inode, or on the list in its parent slot; `cell` is its place there.
+abbrev pub on_inode : ℕ → Bool
+on_inode s = ltb s 28 || (eqb s 16540 || eqb s 16541)
+
+abbrev pub parent : ℕ → ℕ
+parent s = cond (ltb s 156) 16540 (cond (ltb s 16540) (16542 + (s - 156) / 128) 16541)
+
+abbrev pub cell : ℕ → ℕ
+cell s = cond (ltb s 28) (1 + s) (cond (ltb s 156) (s - 28) (cond (ltb s 16540) ((s - 156) % 128) (cond (ltb s 16542) (s - 16511) (s - 16542))))
+
+-- The block in slot s of file k.
+abbrev pub block : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+block l v k s = cond (on_inode s) (field l v k (cell s))
+  (cond (ltb s 156 || ltb 16541 s) (half v (field l v k (cell (parent s))) (cell s))
+    (half v (half v (field l v k 30) ((s - 156) / 128)) ((s - 156) % 128)))
+
+-- Which slots a file of n blocks uses.
+abbrev pub uses : ℕ → ℕ → Bool
+uses n s = cond (ltb s 16540) (ltb s n) (cond (eqb s 16540) (ltb 28 n) (cond (eqb s 16541) (ltb 156 n) (ltb (156 + 128 * (s - 16542)) n)))
+
+-- Data block b is marked.
+abbrev pub Taken : volume-Volume → (ℕ → ℕ) → ℕ → Type 0
+Taken l m b = (l.data ≤ b) × (b < l.data + l.blocks) × (m (b - l.data) ≡ 1)
+
+-- u k s says whether slot s of file k is in use, and m i is 1 if data block i is marked as taken. On the disk the marks are the
+-- bitmap; while the image is checked, they are a table that starts empty.
+pub record Marked (l : volume-Volume) (v : ℕ → ℕ → ℕ) (m : ℕ → ℕ) (u : ℕ → ℕ → Bool) : Type 0 where
+  -- Whose a block is, and in which slot.
+  pub file : ℕ → ℕ
+  pub slot : ℕ → ℕ
+  pub mine : (k s : ℕ) → k < l.count → u k s ≡ true → Taken l m (block l v k s) × (file (block l v k s) ≡ k) × (slot (block l v k s) ≡ s)
+  -- The list that a slot is on is in use too.
+  pub above : (k s : ℕ) → k < l.count → u k s ≡ true → (s < 16670) × (on_inode s ≡ false → u k (parent s) ≡ true)
+  pub found : (b : ℕ) → Taken l m b → (file b < l.count) × (u (file b) (slot b) ≡ true) × (block l v (file b) (slot b) ≡ b)
+
+abbrev pub Owned : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → Bool) → Type 0
+Owned l v u = Marked l v (bit v l.bits) u
+
+-- Slot s of file k is in use too.
+abbrev pub with : (ℕ → ℕ → Bool) → ℕ → ℕ → ℕ → ℕ → Bool
+with u k s j t = cond (eqb j k && eqb t s) true (u j t)
+
+-- Lemmas about slots.
+pub block_list : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k s : ℕ) → s < 16670 → on_inode s ≡ false → block l v k s ≡ half v (block l v k (parent s)) (cell s)
+block_list l v k s lt off = grind (lt, off)
+
+-- Checking an image: from no slot and no mark, to every slot in use. The disk does not change. Slot s of file k names a data
+-- block that is not marked yet, so it gets the mark. If it is marked already, two slots name it (`twice`).
+pub nothing_yet : (l : volume-Volume) (v : ℕ → ℕ → ℕ) → Marked l v (λ _. 0) (λ _ _. false)
+nothing_yet l v = record {
+  file = λ _. 0; slot = λ _. 0; mine = λ _ _ _ on. absurd (grind (on)); above = λ _ _ _ on. absurd (grind (on)); found = λ _ tk. absurd (grind (tk.2)) }
+
+abbrev pub mark : (ℕ → ℕ) → ℕ → ℕ → ℕ
+mark m i j = cond (eqb j i) 1 (m j)
+
+pub adopt : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (m : ℕ → ℕ) (u : ℕ → ℕ → Bool) (k s : ℕ) → Marked l v m u → k < l.count → s < 16670 → u k s ≡ false →
+    (on_inode s ≡ false → u k (parent s) ≡ true) → l.data ≤ block l v k s → block l v k s < l.data + l.blocks → m (block l v k s - l.data) ≢ 1 →
+    Marked l v (mark m (block l v k s - l.data)) (with u k s)
+adopt l v m u k s own kc ls fresh up lo hi clear =
+  let b = block l v k s in
+  let which : (j t : ℕ) → with u k s j t ≡ true → ((j ≡ k) × (t ≡ s)) ⊎ (u j t ≡ true) = λ j t on.
+    elim (same_or_not j k) [
+    | inl a ↦ elim (same_or_not t s) [ | inl c ↦ inl (a, c) | inr c ↦ inr (grind (on, c)) ]
+    | inr a ↦ inr (grind (on, a)) ] in
+  let widen : (j t : ℕ) → u j t ≡ true → with u k s j t ≡ true = λ j t on. grind (on) in
+  record {
+    file = λ x. cond (eqb x b) k (own.file x); slot = λ x. cond (eqb x b) s (own.slot x);
+    mine = λ j t jc on. elim (which j t on) [
+      | inl e ↦ rw (e.0, e.1) ((lo, hi, grind), grind, grind)
+      | inr o ↦
+          let y = own.mine j t jc o in
+          let ne : block l v j t ≢ b = λ e. absurd (clear (rw (e) at y.0.2)) in
+          ((y.0.0, y.0.1, let z = y.0.2 in grind only (z)), (let z = y.1 in grind only (ne, z)), (let z = y.2 in grind only (ne, z))) ];
+    above = λ j t jc on. elim (which j t on) [
+      | inl e ↦ rw (e.0, e.1) (ls, λ off. widen k (parent s) (up off))
+      | inr o ↦ let a = own.above j t jc o in (a.0, λ off. widen j (parent t) (a.1 off)) ];
+    found = λ x tk. elim (same_or_not x b) [
+      | inl e ↦ rw (e) (grind)
+      | inr ne ↦
+          let n : x - l.data ≢ b - l.data = λ e. ne (omega (e, tk.0, lo)) in
+          let old : m (x - l.data) ≡ 1 = let z = tk.2 in grind only (n, z) in
+          let f = own.found x (tk.0, tk.1, old) in
+          let f1 = f.1 in let f2 = f.2 in let f0 = f.0 in
+          (grind only (ne, f0), grind only (ne, f1), grind only (ne, f2)) ] }
+
+-- An image in which two slots in use name one block is not sound, so to refuse it is right.
+pub twice : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (m : ℕ → ℕ) (u : ℕ → ℕ → Bool) (k s j t : ℕ) → Marked l v m u → k < l.count → j < l.count → u k s ≡ true → u j t ≡ true →
+    block l v k s ≡ block l v j t → (k ≡ j) × (s ≡ t)
+twice l v m u k s j t own kc jc a b e =
+  let x = own.mine k s kc a in let y = own.mine j t jc b in
+  (sym x.1 ∙ (rw (e) y.1), sym x.2 ∙ (rw (e) y.2))
+
+-- The lists above slot s have blocks below n: a walk to s reads only blocks that the disk has.
+abbrev pub Reached : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+Reached l v k s n = (s < 16670)
+  × (on_inode s ≡ false → (block l v k (parent s) < n) × (on_inode (parent s) ≡ false → block l v k (parent (parent s)) < n))
+
+pub reach : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (m : ℕ → ℕ) (u : ℕ → ℕ → Bool) (k s n : ℕ) → Marked l v m u → k < l.count → s < 16670 →
+    (on_inode s ≡ false → u k (parent s) ≡ true) → l.data + l.blocks ≤ n → Reached l v k s n
+reach l v m u k s n own kc ls up fits =
+  ( ls
+  , λ off.
+      let p = up off in
+      ( omega ((own.mine k (parent s) kc p).0.1, fits)
+      , λ off'. omega ((own.mine k (parent (parent s)) kc ((own.above k (parent s) kc p).1 off')).0.1, fits) ) )
+
+-- A file that uses a slot uses the list that the slot is on.
+pub uses_up : (n s : ℕ) → s < 16670 → uses n s ≡ true → on_inode s ≡ false → uses n (parent s) ≡ true
+uses_up n s ls on off = grind (ls, on, off)
+
+pub uses_small : (n s : ℕ) → n ≤ 16540 → uses n s ≡ true → s < 16670
+uses_small n s le on = grind (le, on)
+
+-- What `Marked` says is about the marks and the slots in use, not about how they are written down.
+pub marked_as : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (m m' : ℕ → ℕ) (u w : ℕ → ℕ → Bool) → Marked l v m u → ((i : ℕ) → i < l.blocks → m' i ≡ m i) →
+    ((k s : ℕ) → k < l.count → w k s ≡ u k s) → Marked l v m' w
+marked_as l v m m' u w own marks slots = record {
+  file = own.file; slot = own.slot;
+  mine = λ k s kc on.
+    let y = own.mine k s kc (sym (slots k s kc) ∙ on) in
+    ((y.0.0, y.0.1, marks (block l v k s - l.data) (omega (y.0.0, y.0.1)) ∙ y.0.2), y.1, y.2);
+  above = λ k s kc on. let y = own.above k s kc (sym (slots k s kc) ∙ on) in (y.0, λ off. slots k (parent s) kc ∙ y.1 off);
+  found = λ b tk.
+    let y = own.found b (tk.0, tk.1, sym (marks (b - l.data) (omega (tk.0, tk.1))) ∙ tk.2) in
+    (y.0, slots (own.file b) (own.slot b) y.0 ∙ y.1, y.2) }

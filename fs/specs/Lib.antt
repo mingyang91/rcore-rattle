@@ -10,6 +10,11 @@ from std.Path use ap, refl, subst, sym, ◌∙◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
 from Rattle.fs.types use cache-Cache
 
+-- Where the blocks of a file are, what the files and names of an image are, and how an image is checked.
+pub mod Volume
+pub mod Store
+pub mod Check
+
 abbrev pub At : cache-Cache → ℕ → ℕ → Type 0
 At c i b = (get_elem? c.used i ≡ Some true) × (get_elem? c.block i ≡ Some b)
 
@@ -28,6 +33,16 @@ abbrev pub Holds : cache-Cache → (ℕ → ℕ → ℕ) → (ℕ → ℕ → �
 Holds c d v =
   ((i b w : ℕ) → At c i b → w < 64 → Word c i w (v b w))
   × ((b w : ℕ) → ((i : ℕ) → At c i b → ⊥) → w < 64 → v b w ≡ d b w)
+
+-- What the cache holds is what the disk has: no entry has a change that the disk lacks.
+abbrev pub Tidy : cache-Cache → Type 0
+Tidy c = (i : ℕ) → get_elem? c.used i ≡ Some true → get_elem? c.dirty i ≡ Some false
+
+abbrev pub Clean : cache-Cache → (ℕ → ℕ → ℕ) → ℕ → Type 0
+Clean c d n = Good c d n × Tidy c
+
+pub clean_holds : (c : cache-Cache) (d : ℕ → ℕ → ℕ) (n : ℕ) → Clean c d n → Holds c d d
+clean_holds c d n clean = (λ i b w at lt. clean.0.1 i b w at (clean.1 i at.0) lt, λ b w none lt. refl)
 
 abbrev pub put_word : (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
 put_word v b w x b' w' = cond (eqb b' b && eqb w' w) x (v b' w')
@@ -226,3 +241,55 @@ pub no_carry : (k w : ℕ) → k < 64 → w < 2 ^ 64 → w / 2 ^ k % 2 ≡ 0 →
 no_carry k w lt small clear =
   let e : suc (k + (63 - k)) ≡ 64 = omega (lt) in
   rw (e) at (bit_room (63 - k) k w (rw (e) small) clear)
+
+-- The bytes of a word.
+
+-- Byte j of the value w, counting from the least significant: w / 256^j % 256.
+pub octet : ℕ → ℕ → ℕ
+octet w zero = w % 256
+octet w (suc j) = octet (w / 256) j
+
+-- w with byte k replaced by v.
+pub put : ℕ → ℕ → ℕ → ℕ
+put w zero v = w - w % 256 + v
+put w (suc k) v = w % 256 + 256 * put (w / 256) k v
+
+pub octet_zero : (j : ℕ) → octet 0 j ≡ 0
+unfolding octet
+octet_zero zero = refl
+octet_zero (suc j) = octet_zero j
+
+pub octet_put_same : (w k v : ℕ) → v < 256 → octet (put w k v) k ≡ v
+unfolding octet put
+octet_put_same w zero v small = grind (small)
+octet_put_same w (suc k) v small =
+  let e : (w % 256 + 256 * put (w / 256) k v) / 256 ≡ put (w / 256) k v = omega in
+  rw (e) (octet_put_same (w / 256) k v small)
+
+pub octet_put_other : (w k j v : ℕ) → j ≢ k → v < 256 → octet (put w k v) j ≡ octet w j
+unfolding octet put
+octet_put_other w zero zero v ne small = absurd (ne refl)
+octet_put_other w (suc k) zero v ne small = grind
+octet_put_other w zero (suc j) v ne small =
+  let e : (w - w % 256 + v) / 256 ≡ w / 256 = omega (small) in
+  grind (e)
+octet_put_other w (suc k) (suc j) v ne small =
+  let e : (w % 256 + 256 * put (w / 256) k v) / 256 ≡ put (w / 256) k v = omega in
+  rw (e) (octet_put_other (w / 256) k j v (λ x. ne (grind (x))) small)
+
+-- A value's lowest byte, and the bytes left after shifting one out.
+pub octet_first : (w : ℕ) → w % 2 ^ 8 ≡ octet w 0
+unfolding octet
+octet_first w = grind
+
+pub octet_next : (w k : ℕ) → octet (w / 2 ^ 8) k ≡ octet w (k + 1)
+unfolding octet
+octet_next w k = grind
+
+-- What the code computes for byte j.
+pub octet_shift : (j w : ℕ) → w / 2 ^ (8 * j) % 2 ^ 8 ≡ octet w j
+unfolding octet
+octet_shift zero w = grind
+octet_shift (suc j) w =
+  let e : 2 ^ (8 * suc j) ≡ 2 ^ 8 * 2 ^ (8 * j) = grind in
+  rw (e, sym (div-div-eq-div-mul w (2 ^ 8) (2 ^ (8 * j)))) (octet_shift j (w / 2 ^ 8))

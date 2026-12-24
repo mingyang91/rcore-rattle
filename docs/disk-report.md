@@ -7,11 +7,11 @@
 | 部分 | 内容 |
 | --- | --- |
 | `kernel/src/disk.rt` | virtio 块设备的驱动，legacy MMIO 接口，轮询。启动设备，发出请求（`submit`），收回请求（`finish`），或者发出一个并等到它完成（`transfer`） |
-| `kernel/src/blocks.rt` | 把驱动和 HAL 包成 `fs` 的 `BlockDevice`；启动时读第一个扇区 |
-| `kernel/src/files.rt` | `Kernel` 的字段 `store` 里装描述符表和驱动 |
-| `fs` | 单独的包：设备接口、块缓存、位图、u32 字段。内核现在只用它的设备接口，其余部分是下一步挂载镜像要用的 |
+| `kernel/src/blocks.rt` | 把驱动和 HAL 包成 `fs` 的 `BlockDevice`；启动磁盘 |
+| `kernel/src/store.rt` | `Kernel` 的字段 `store` 里装描述符表、文件系统、块缓存和驱动 |
+| `fs` | 单独的包：设备接口、块缓存、位图、u32 字段，挂载和读文件（`docs/rofs-report.md`） |
 
-`boot` 先启动磁盘，读第一个扇区，再在第一行消息里打印扇区数。没有能用的磁盘，或者第一个扇区读不出来时，内核报告后关机。现在除此之外没有代码使用磁盘。
+`boot` 先启动磁盘，挂载上面的镜像，再在第一行消息里打印扇区数。没有能用的磁盘，读盘出错，或者盘上没有合格的镜像时，内核报告后关机。
 
 ## 证明了什么
 
@@ -27,8 +27,8 @@
 | 读成功时缓冲区等于扇区，写成功时扇区等于缓冲区，别的扇区不变 | `read_block`、`write_block` |
 | 返回失败时设备确实拒绝了这一次，成功时没有拒绝 | `refused` 子句 |
 | 空闲时一定接受请求 | `submit` 的 `takes` |
-| `boot` 不改变任何扇区，之后驱动空闲、设备就绪；`trap`、`reap` 和 `poll` 不改变驱动和磁盘 | 四者的 `disk` 子句 |
-| 任意多次陷入和等待之后仍然如此 | `Rounds.antt` 的 `after_driven` |
+| `boot`、`trap` 和 `reap` 不改变任何扇区，之后驱动空闲、设备就绪；`poll` 不改变驱动和磁盘 | 四者的 `disk` 子句和 `Stored` |
+| 任意多次陷入和等待之后仍然如此 | `Rounds.antt` 的 `after_stored` 和 `after_files` |
 
 缓存的 `read` 遇到设备拒绝时返回被拒绝的块号（`Got::Refused`），缓存的内容仍然正确。`sync` 之后磁盘就是文件系统看到的内容，缓存也仍与它一致，可以接着用。改磁盘的调用用 `get` 和 `write`，遇到拒绝就停机，因为只改了一半的磁盘说不清楚。
 
@@ -44,10 +44,10 @@
 
 | 磁盘 | 结果 |
 | --- | --- |
-| 14,000 个扇区的随机内容，原有的各次启动 | 打印 `0x36b0`，测例和检查器的结果与以前相同，盘上内容不变 |
+| 14,000 块的镜像（里面是测例），各次启动 | 打印 `0x36b0`，测例和检查器的结果与以前相同，盘上内容不变 |
 | 写保护（`ch5b_forktest2` 那次） | 同上 |
 | 没有磁盘 | 报告 `no disk that the kernel can use` 后关机 |
-| 读第一个扇区出错（QEMU 的 `blkdebug`） | 报告 `the disk refuses to read its first sector` 后关机 |
+| 读盘出错（QEMU 的 `blkdebug`） | 报告 `the disk refuses to read a block` 后关机 |
 
 内核还没有写磁盘的地方，所以写请求另用临时改动的 `os/src/main.rs` 试过，打开分页之后由同一份驱动和 HAL 执行，不在仓库里：
 
@@ -97,3 +97,5 @@ QEMU 10.2.1 的这个设备提供和接受的特性：
 改模型的一条去掉 `Alone`，失败的是引理 `sector_refused`：写请求在途时，涉及同一扇区的另一个请求发不出去。用 AnTT 证明了去掉之后这个引理是错的：槽 0 正在写第 0 扇区时，槽 1 再写第 0 扇区的请求满足其余全部条件。
 
 检验用的脚本、运行的检查和这条引理不在仓库里。
+
+以上是加入磁盘驱动时的反例。之后 `boot` 写盘的一条移到了 `kernel.tsv`，另有三条的目标因合约改动换了名字，见 `docs/rofs-report.md`。

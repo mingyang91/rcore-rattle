@@ -1,5 +1,5 @@
--- Descriptors, and what the system calls on them do. `Tabled` is the invariant of the table, and `Filing` says what a trap makes
--- of each call that has to do with them.
+-- Descriptors, and what happens to them. `Tabled` is the invariant of the table. What a trap makes of each call that has to do
+-- with them is `Filing` (Store.antt).
 
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, leb, length, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_elem?-eq-none, length-replicate, length-set, replicate, set
@@ -9,10 +9,10 @@ from std.Logic use inl, inr
 from std.Path use refl, sym, ◌∙◌
 from Prim.Native.Nat use suc, zero
 from Rattle.kernel.types use process-Life, process-Family, syscall-Request, Fork, Spawn, Alive, files-Open, files-Object, files-Table, Stdin, Stdout
-from Rattle.kernel.specs.Count use count, count_drop, count_none, count_same
+from Rattle.kernel.specs.Count use count, count_drop, count_none, count_same, count_some
 from Rattle.kernel.specs.Process use Added, Reclaimed
 from Rattle.kernel.specs.Space use bool_split
-from Rattle.kernel.specs.Syscall use Failed, OnFiles
+from Rattle.kernel.specs.Syscall use Failed
 
 -- Descriptor fd of process p names the open object j; or p has 16 descriptors and this one names nothing.
 abbrev pub At : files-Table → ℕ → ℕ → ℕ → Type 0
@@ -71,25 +71,24 @@ abbrev pub Closes : files-Table → files-Table → ℕ → ℕ → ℕ → file
 Closes t t' p fd j e = At t p fd j × Points t t' p fd None × (get_elem? t.opens j ≡ Some e)
   × (t'.opens ≡ set t.opens j (record e { refs = e.refs - 1 }))
 
--- The objects are what they were, but for how many descriptors name them.
-abbrev pub SameObjects : files-Table → files-Table → Type 0
-SameObjects t t' = (j : ℕ) (e e' : files-Open) → get_elem? t.opens j ≡ Some e → get_elem? t'.opens j ≡ Some e' → 1 ≤ e.refs → 1 ≤ e'.refs →
-  e' ≡ record e { refs = e'.refs }
+-- The entries of t' are those of t, but for how many descriptors name them.
+abbrev pub Recounted : files-Table → files-Table → Type 0
+Recounted t t' = (j : ℕ) (e' : files-Open) → get_elem? t'.opens j ≡ Some e' → (e : files-Open) × (get_elem? t.opens j ≡ Some e) × (e' ≡ record e { refs = e'.refs })
 
 -- fork: q's descriptors are p's.
 abbrev pub Copied : files-Table → files-Table → ℕ → ℕ → Type 0
-Copied t t' p q = (row : List (Option ℕ)) × (get_elem? t.slots p ≡ Some row) × (t'.slots ≡ set t.slots q row) × SameObjects t t'
+Copied t t' p q = (row : List (Option ℕ)) × (get_elem? t.slots p ≡ Some row) × (t'.slots ≡ set t.slots q row) × Recounted t t'
 
 -- exit: p has no descriptor any more.
 abbrev pub Vacated : files-Table → files-Table → ℕ → Type 0
 Vacated t t' p = (t'.slots ≡ set t.slots p (None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ []))
-  × SameObjects t t'
+  × Recounted t t'
 
 -- Descriptors 0, 1 and 2 of a new process: standard input, and output twice. boot and spawn give them.
 abbrev pub Standard : files-Table → files-Table → ℕ → Type 0
 Standard t t' p =
   (t'.slots ≡ set t.slots p (Some 0 ∷ Some 1 ∷ Some 1 ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ []))
-  × SameObjects t t'
+  × Recounted t t'
 
 -- What the calls mean.
 
@@ -112,14 +111,6 @@ abbrev pub Dups : files-Table → files-Table → ℕ → ℕ → ℕ → Type 0
 Dups t t' p fd r =
   ((j : ℕ) × At t p fd j × Least t p r × Given t t' p r j)
   ⊎ (Failed r × (t' ≡ t) × (((j : ℕ) → At t p fd j → ⊥) ⊎ ((i : ℕ) → i < 16 → Vacant t p i → ⊥)))
-
--- What call id does to the table (t to t') for process p: a0 is its argument, and r is what it leaves in a0. read and write are in
--- `Reading` and `Shows` (Console.antt).
-abbrev pub Filing : files-Table → files-Table → ℕ → ℕ → ℕ → ℕ → Type 0
-Filing t t' p id a0 r =
-  (id ≡ 24 → Dups t t' p a0 r)
-  × (id ≡ 57 → Close t t' p a0 r)
-  × ((OnFiles id → ⊥) → id ≢ 93 → t' ≡ t)
 
 -- What the table becomes when `reap` carries out a request for process p: after fork the child, entry i, has p's descriptors, after
 -- spawn it has the standard ones, and exec changes nothing. A call that fails changes nothing.
@@ -211,16 +202,9 @@ tabled_reclaimed t f f' old done = elim done [
 
 -- Copying, closing all and starting with the standard ones change one row, descriptor by descriptor.
 
--- The entries of t' are those of t, but for their counts.
-abbrev pub Recounted : files-Table → files-Table → Type 0
-Recounted t t' = (j : ℕ) (e' : files-Open) → get_elem? t'.opens j ≡ Some e' → (e : files-Open) × (get_elem? t.opens j ≡ Some e) × (e' ≡ record e { refs = e'.refs })
-
 -- p's descriptors are `row` now.
 abbrev pub Became : files-Table → files-Table → ℕ → List (Option ℕ) → Type 0
 Became t t' p row = (t'.slots ≡ set t.slots p row) × (length row ≡ 16) × Recounted t t'
-
-pub became_objects : (t t' : files-Table) (p : ℕ) (row : List (Option ℕ)) → Became t t' p row → SameObjects t t'
-became_objects t t' p row b j e e' at at' _ _ = let w = b.2 j e' at' in grind (w.1, w.2, at)
 
 pub became_first : (t : files-Table) (p : ℕ) (row : List (Option ℕ)) → get_elem? t.slots p ≡ Some row → length row ≡ 16 → Became t t p row
 became_first t p row at len =
@@ -281,6 +265,12 @@ begun t q life old dead lt ls lr =
   let len = lr r.0 r.1 in
   (r.0, became_first t q r.0 r.1 len, r.1, row_unused t q r.0 r.1 len (λ fd j at. dead (old.living q fd j at)))
 
+-- All elements of such a list are one.
+pub every_one : {A : Type 0} (n i : ℕ) (x y : A) → get_elem? (replicate n x) i ≡ Some y → (i < n) × (y ≡ x)
+every_one n i x y e =
+  let below : i < n = rw (length-replicate n x) at (at_bound (replicate n x) i e) in
+  (below, grind (e, at_replicate n i x below))
+
 pub vacated_none : (t t' : files-Table) (p : ℕ) → Vacated t t' p → (fd j : ℕ) → At t' p fd j → ⊥
 unfolding replicate
 vacated_none t t' p gone fd j at = elim (at_set t.slots p p (replicate 16 nothing) (rw (gone.0) at at.1)) [
@@ -299,18 +289,86 @@ held t life p fd j e old lp ls lr at is =
   let one : is_it j (Some (Some j)) ≡ true = grind in
   omega (rw (one) at less, old.counted j e is)
 
+-- dup and close change entries in their counts only.
+recounted_set : (t t' : files-Table) (j n : ℕ) (e : files-Open) → get_elem? t.opens j ≡ Some e → t'.opens ≡ set t.opens j (record e { refs = n }) → Recounted t t'
+recounted_set t t' j n e is new i e' at = elim (at_set t.opens j i (record e { refs = n }) (rw (new) at at)) [
+  | inl here ↦ (e, rw (here.0) is, grind only (here.1))
+  | inr there ↦ (e', there.1, refl) ]
+
+pub given_recounted : (t t' : files-Table) (p fd j : ℕ) → Given t t' p fd j → Recounted t t'
+given_recounted t t' p fd j g = recounted_set t t' j (g.1.0.refs + 1) g.1.0 g.1.1 g.1.2
+
+pub closes_recounted : (t t' : files-Table) (p fd j : ℕ) (e : files-Open) → Closes t t' p fd j e → Recounted t t'
+closes_recounted t t' p fd j e c = recounted_set t t' j (e.refs - 1) e c.2 c.3
+
+-- And one that counts more than the first two do by themselves has a descriptor.
+pub holder_of : (t : files-Table) (life : List process-Life) (j : ℕ) (e : files-Open) → Tabled t life → get_elem? t.opens j ≡ Some e → 2 ≤ j → 1 ≤ e.refs →
+    (p : ℕ) × (fd : ℕ) × At t p fd j
+holder_of t life j e old at far some =
+  let high : leb 2 j ≡ true = grind (far) in
+  let c = count_some (points t j) 1024 (omega (rw (high) at (old.counted j e at), some)) in
+  (c.0 / 16, c.0 % 16, whose (get_elem? t.slots (c.0 / 16)) refl c.2)
+  where
+    which : (n : ℕ) (row : List (Option ℕ)) (x : Option (Option ℕ)) → get_elem? row n ≡ x → is_it j x ≡ true → get_elem? row n ≡ Some (Some j)
+    which n row None e on = absurd (grind (on))
+    which n row (Some None) e on = absurd (grind (on))
+    which n row (Some (Some i)) e on = let same : i ≡ j = grind (on) in rw (← same) e
+    whose : {n m : ℕ} (o : Option (List (Option ℕ))) → get_elem? t.slots m ≡ o → in_row j n o ≡ true → At t m n j
+    whose None e on = absurd (grind (on))
+    whose {n} (Some row) e on = (row, e, which n row (get_elem? row n) refl on)
+
+-- What the new table's descriptors name, some descriptor named before: so it is when one is closed or copied, or when a
+-- process ends or starts with the standard ones.
+abbrev pub NamedBefore : files-Table → files-Table → Type 0
+NamedBefore t t' = (p fd j : ℕ) → At t' p fd j → 2 ≤ j → (p' : ℕ) × (fd' : ℕ) × At t p' fd' j
+
+pub before_same : (t t' : files-Table) → t'.slots ≡ t.slots → NamedBefore t t'
+before_same t t' same p fd j at _ = (p, fd, rw (same) at at)
+
+pub before_points : (t t' : files-Table) (p fd : ℕ) (x : Option ℕ) → Points t t' p fd x → ((j : ℕ) → x ≡ Some j → (fd' : ℕ) × At t p fd' j) → NamedBefore t t'
+before_points t t' p fd x new was q gd j at _ = elim (at_after t t' p fd new.0 x new.1 new.2 q gd j at) [
+  | inl here ↦ let w = was j here.1 in (p, w.0, w.1)
+  | inr there ↦ (q, gd, there) ]
+
+pub before_row : (t t' : files-Table) (p : ℕ) (row : List (Option ℕ)) → t'.slots ≡ set t.slots p row →
+    ((fd j : ℕ) → get_elem? row fd ≡ Some (Some j) → 2 ≤ j → (p' : ℕ) × (fd' : ℕ) × At t p' fd' j) → NamedBefore t t'
+before_row t t' p row new was q fd j at far = elim (at_set t.slots p q row (rw (new) at at.1)) [
+  | inl here ↦ was fd j (rw (here.1) at at.2) far
+  | inr there ↦ (q, fd, (at.0, there.1, at.2)) ]
+
+pub before_copied : (t t' : files-Table) (p q : ℕ) → Copied t t' p q → NamedBefore t t'
+before_copied t t' p q new = before_row t t' q new.0 new.2 (λ fd j at _. (p, fd, (new.0, new.1, at)))
+
+pub before_vacated : (t t' : files-Table) (p : ℕ) → Vacated t t' p → NamedBefore t t'
+before_vacated t t' p gone q fd j at _ = elim (same_or_not q p) [
+  | inl e ↦ absurd (vacated_none t t' p gone fd j (rw (e) at at))
+  | inr ne ↦ (q, fd, (at.0, sym (at_set_other t.slots p q _ ne) ∙ (rw (gone.0) at at.1), at.2)) ]
+
+pub before_standard : (t t' : files-Table) (p : ℕ) → Standard t t' p → NamedBefore t t'
+unfolding replicate
+before_standard t t' p new = before_row t t' p _ new.0 (λ fd j at far. absurd (row fd j at far))
+  where
+    rest : (n fd j : ℕ) → get_elem? (replicate n nothing) fd ≡ Some (Some j) → ⊥
+    rest n fd j at = absurd (grind ((every_one n fd nothing (Some j) at).1))
+    row : (fd j : ℕ) → get_elem? (Some 0 ∷ Some 1 ∷ Some 1 ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ None ∷ []) fd ≡ Some (Some j) →
+      2 ≤ j → ⊥
+    row zero j at far = absurd (grind (at, far))
+    row (suc zero) j at far = absurd (grind (at, far))
+    row (suc (suc zero)) j at far = absurd (grind (at, far))
+    row (suc (suc (suc fd))) j at far = rest 13 fd j at
+
 -- An open object is one thing, so a descriptor stands for one.
+pub names_one : (t : files-Table) (p fd i j : ℕ) (e f : files-Open) → Names t p fd i e → Names t p fd j f → (i ≡ j) × (e ≡ f)
+names_one t p fd i j e f a b =
+  let row : a.0.0 ≡ b.0.0 = grind (a.0.1, b.0.1) in
+  let same : i ≡ j = grind (a.0.2, b.0.2, row) in
+  (same, grind (a.1, b.1, same))
+
 pub reads_one : (t : files-Table) (p fd : ℕ) (x y : files-Object) → Reads t p fd x → Reads t p fd y → x ≡ y
-reads_one t p fd x y a b =
-  let row : a.2.0.0 ≡ b.2.0.0 = grind (a.2.0.1, b.2.0.1) in
-  let j : a.0 ≡ b.0 = grind (a.2.0.2, b.2.0.2, row) in
-  grind (a.2.1, b.2.1, j, a.3, b.3)
+reads_one t p fd x y a b = let s = names_one t p fd a.0 b.0 a.1 b.1 a.2 b.2 in grind only (s.1, a.3, b.3)
 
 pub writes_one : (t : files-Table) (p fd : ℕ) (x y : files-Object) → Writes t p fd x → Writes t p fd y → x ≡ y
-writes_one t p fd x y a b =
-  let row : a.2.0.0 ≡ b.2.0.0 = grind (a.2.0.1, b.2.0.1) in
-  let j : a.0 ≡ b.0 = grind (a.2.0.2, b.2.0.2, row) in
-  grind (a.2.1, b.2.1, j, a.3, b.3)
+writes_one t p fd x y a b = let s = names_one t p fd a.0 b.0 a.1 b.1 a.2 b.2 in grind only (s.1, a.3, b.3)
 
 -- What the standard descriptors are for: `Takes` and `Prints` (Console.antt) hold for 0, 1 and 2 as they are. The lengths are those
 -- of the Rust types.
@@ -327,15 +385,10 @@ standard_uses t t' p life given table lp lo =
 
 -- The table that the kernel starts with (`Table::EMPTY`, src/files.rt): nobody has a descriptor.
 abbrev pub unused_entry : files-Open
-unused_entry = record { object = Stdin; refs = 0; read = false; write = false }
+unused_entry = record { object = Stdin; refs = 0; offset = 0; read = false; write = false }
 
 abbrev pub first_opens : List files-Open
-first_opens = record { object = Stdin; refs = 1; read = true; write = false } ∷ record { object = Stdout; refs = 1; read = false; write = true } ∷ replicate 126 unused_entry
-
-pub every_one : {A : Type 0} (n i : ℕ) (x y : A) → get_elem? (replicate n x) i ≡ Some y → (i < n) × (y ≡ x)
-every_one n i x y e =
-  let below : i < n = rw (length-replicate n x) at (at_bound (replicate n x) i e) in
-  (below, grind (e, at_replicate n i x below))
+first_opens = record { object = Stdin; refs = 1; offset = 0; read = true; write = false } ∷ record { object = Stdout; refs = 1; offset = 0; read = false; write = true } ∷ replicate 126 unused_entry
 
 pub unpointed : (t : files-Table) (j n : ℕ) → ((p fd i : ℕ) → At t p fd i → ⊥) → points t j n ≡ false
 unpointed t j n none = go (get_elem? t.slots (n / 16)) refl
@@ -354,8 +407,8 @@ tabled_empty t life slots opens =
   ( record {
       counted = λ j e is. rw (count_none (points t j) 1024 (λ n _. unpointed t j n none)) (omega (entry j e (rw (opens) at is)));
       real = λ p fd j at. absurd (none p fd j at);
-      stdin = λ e is. let first : e ≡ record { object = Stdin; refs = 1; read = true; write = false } = grind (rw (opens) at is) in rw (first) (refl, refl, refl);
-      stdout = λ e is. let second : e ≡ record { object = Stdout; refs = 1; read = false; write = true } = grind (rw (opens) at is) in rw (second) (refl, refl, refl);
+      stdin = λ e is. let first : e ≡ record { object = Stdin; refs = 1; offset = 0; read = true; write = false } = grind (rw (opens) at is) in rw (first) (refl, refl, refl);
+      stdout = λ e is. let second : e ≡ record { object = Stdout; refs = 1; offset = 0; read = false; write = true } = grind (rw (opens) at is) in rw (second) (refl, refl, refl);
       living = λ p fd j at. absurd (none p fd j at) }
   , none )
   where

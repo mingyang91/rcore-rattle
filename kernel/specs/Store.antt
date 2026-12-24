@@ -1,0 +1,199 @@
+-- What the kernel keeps for files, and what the system calls do with the files on the disk. What is on the disk is what the file
+-- system's own definitions (Rattle.fs.specs.Store) read off its words: names, sizes, bytes.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, eqb, false, length, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, set
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use refl, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set
+from Rattle.fs.types use cache-Cache, device-Got, Refused, volume-Volume
+from Rattle.fs.specs use Clean
+from Rattle.fs.specs.Store use Absent, Finds, Live as LiveFile, Reports, Sound, Super, byte as file_byte, denied, size
+from Rattle.kernel.types use disk-Driver, process-Life, files-Open, files-Table, store-Store, File, frame-Frames
+from Rattle.kernel.specs.Blocks use Driven, resting
+from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal
+from Rattle.kernel.specs.Files use At, Close, Dups, Free, Fresh, Least, NamedBefore, Names, Reads, Recounted, Tabled, Vacant, held, holder_of
+from Rattle.kernel.specs.Perform use NoPath, Path
+from Rattle.kernel.specs.Space use OnlyBytes, Space, UserByte, UserChecked, UserWrites, byte_stays, only_more, writes_more
+from Rattle.kernel.specs.Syscall use Barred, OnFiles, Past
+
+-- Before the disk is started: no request is on its way, and the cache holds nothing.
+abbrev pub Unmounted : store-Store → Type 0
+Unmounted s = (s.driver ≡ resting) × ((i : ℕ) → get_elem? s.cache.used i ≢ Some true)
+
+-- l is where the superblock says that the parts are (`Super`, Store.antt of fs). It has a name of its own so that its equations
+-- do not open up in every proof that carries `Mounted`.
+unfoldable pub Stated : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → Type 0
+Stated l v cap = Super l v cap
+
+-- The image on the disk is sound and l says where its parts are, the cache has nothing that the disk lacks, and no request is on
+-- its way.
+abbrev pub Mounted : disk-Driver → cache-Cache → volume-Volume → Io → Type 0
+Mounted v c l io =
+  Driven v io.disk × Clean c io.disk.sectors io.disk.capacity × Sound l io.disk.sectors × (l.data + l.blocks ≤ io.disk.capacity) × Stated l io.disk.sectors io.disk.capacity
+
+-- What holds of the kernel's files between two calls. A file that is open is one of the disk's, and not the directory.
+pub record Stored (s : store-Store) (life : List process-Life) (io : Io) : Type 0 where
+  pub table : Tabled s.table life
+  pub ready : Mounted s.driver s.cache s.volume io
+  pub held : (j : ℕ) (e : files-Open) (k : ℕ) → get_elem? s.table.opens j ≡ Some e → 1 ≤ e.refs → e.object ≡ File k →
+    LiveFile s.volume io.disk.sectors k × (k ≢ 0)
+
+-- Only the place in entry j, which is e, moved.
+abbrev pub Moved : files-Table → files-Table → ℕ → files-Open → ℕ → Type 0
+Moved t t' j e at = (t'.slots ≡ t.slots) × (t'.opens ≡ set t.opens j (record e { offset = at }))
+
+-- The n bytes of file k from `at` on, on the disk v, are at user address va, and no other byte of memory changed.
+abbrev pub Placed : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+Placed l v k at mo mn root va n =
+  ((i : ℕ) → i < n → UserByte mn root (va + i) (file_byte l v k (at + i))) × OnlyBytes mo mn root va n × UserWrites mo mn root va n
+
+-- read, of len bytes to user address va, from file k, which entry j names; got is how many it read, or None if it fails: as many
+-- bytes as the file has from the entry's place on, but no more than len, and the place moves past them. It fails, and does nothing,
+-- if user mode may not write all of the buffer. If the disk refuses a block, the call ends before it, and fails if it has nothing yet.
+abbrev pub ReadsFile : volume-Volume → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → files-Table → files-Table → Io → Io → ℕ → files-Open → ℕ → ℕ → ℕ → Option ℕ → Type 0
+ReadsFile l mo mn root t t' old new j e k va len got =
+  OnlyRead old new
+  × (((n : ℕ) × (got ≡ Some n) × (n ≤ len) × (n ≤ size l old.disk.sectors k - e.offset)
+        × ((n ≡ min len (size l old.disk.sectors k - e.offset)) ⊎ ((1 ≤ n) × Refusal old new))
+        × ((i : ℕ) → i < n → UserByte mn root (va + i) (file_byte l old.disk.sectors k (e.offset + i)))
+        × OnlyBytes mo mn root va n × Moved t t' j e (e.offset + n) × UserChecked mo root va len 2)
+     ⊎ ((got ≡ None) × (mn ≡ mo) × (t' ≡ t) × (Past va len ⊎ (Barred mo root va len 2 ⊎ Refusal old new))))
+
+-- openat, of the name at user address va, with the flags f; got is the descriptor, the least that p did not use, or None if it fails.
+-- The files cannot be written yet, so the only flags are 0: to read.
+abbrev pub entry_for : ℕ → files-Open
+entry_for k = record { object = File k; refs = 1; offset = 0; read = true; write = false }
+
+abbrev pub Opens : volume-Volume → (ℕ → ℕ) → ℕ → files-Table → files-Table → Io → Io → ℕ → ℕ → ℕ → Option ℕ → Type 0
+Opens l m root t t' old new p va f got =
+  ((s : List ℕ) × (k : ℕ) × (fd : ℕ) × (j : ℕ) × (got ≡ Some fd) × (f ≡ 0) × Path m root va s × Finds l old.disk.sectors s k
+     × Least t p fd × Fresh t t' p fd j (entry_for k))
+  ⊎ ((got ≡ None) × (t' ≡ t)
+     × ((f ≢ 0) ⊎ (NoPath m root va
+        ⊎ (((s : List ℕ) × Path m root va s × Absent l old.disk.sectors s)
+        ⊎ (((fd : ℕ) → fd < 16 → Vacant t p fd → ⊥) ⊎ (((j : ℕ) → j < 128 → Free t j → ⊥) ⊎ Refusal old new))))))
+
+-- What a call leaves in a0: -1 if it fails.
+abbrev pub answer : Option ℕ → ℕ
+answer got = elim got [ | Some n ↦ n | None ↦ 18446744073709551615 ]
+
+-- The descriptor is a file that p may read.
+abbrev pub FromFile : files-Table → ℕ → ℕ → Type 0
+FromFile t p fd = (k : ℕ) × Reads t p fd (File k)
+
+-- What call id does to the table (t to t'), and to memory and the disk as far as files are concerned, for process p with the root
+-- `root`: a0 to a2 are its arguments, and r is what it leaves in a0. read of standard input is in `Takes` and write in `Shows`
+-- (Console.antt).
+abbrev pub Filing : volume-Volume → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → files-Table → files-Table → Io → Io → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Filing l mo mn root t t' old new p id a0 a1 a2 r =
+  (id ≡ 24 → Dups t t' p a0 r)
+  × (id ≡ 57 → Close t t' p a0 r)
+  × (id ≡ 56 → (got : Option ℕ) × (r ≡ answer got) × Opens l mo root t t' old new p a1 (a2 % 2 ^ 32) got × OnlyRead old new)
+  × (id ≡ 63 → (j : ℕ) (e : files-Open) (k : ℕ) → Names t p a0 j e → e.object ≡ File k → e.read ≡ true →
+       (got : Option ℕ) × (r ≡ answer got) × ReadsFile l mo mn root t t' old new j e k a1 a2 got)
+  -- Every other call leaves the table and the disk alone, and so does a read of what is no file.
+  × ((OnFiles id → ⊥) → id ≢ 93 → (id ≡ 63 → FromFile t p a0 → ⊥) → t' ≡ t)
+  × (id ≢ 56 → (id ≡ 63 → FromFile t p a0 → ⊥) → new.disk ≡ old.disk)
+
+-- The invariant while the calls do their work.
+
+pub refusal_from : {T : Type 0} (got : device-Got T) (b : ℕ) (old mid new : Io) → got ≡ Refused b → Reports got mid.disk.refused new.disk.refused →
+    mid.disk.refused ≡ old.disk.refused → Refusal old new
+refusal_from got b old mid new e reports same = (b, [], denied got b mid.disk.refused new.disk.refused e reports ∙ (rw (same) refl))
+
+-- A name leads to a file.
+pub found_live : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (s : List ℕ) (k : ℕ) → Sound l v → Finds l v s k → LiveFile l v k × (k ≢ 0)
+found_live l v s k sound found = sound.file found.0 s k found.1
+
+-- One piece of the file behind another.
+pub placed_more : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k at : ℕ) (mo m mn : ℕ → ℕ) (fr : frame-Frames) (r va i n : ℕ) → Space mo fr r →
+    ((x : ℕ) → va ≤ x → x < va + i → x / 4096 < 2 ^ 26) → Placed l v k at mo m r va i → Placed l v k (at + i) m mn r (va + i) n →
+    Placed l v k at mo mn r va (i + n)
+placed_more l v k at mo m mn fr r va i n sp low a b =
+  ( λ j lt. elim (inside j i) [
+      | inl first ↦ byte_stays mo m mn fr r va i n sp a.2 b.2 j (file_byte l v k (at + j)) first (low (va + j) omega (omega (first))) (a.0 j first) b.1
+      | inr later ↦
+          let e1 : va + i + (j - i) ≡ va + j = omega (later) in
+          let e2 : at + i + (j - i) ≡ at + j = omega (later) in
+          rw (e1, e2) at (b.0 (j - i) (omega (lt, later))) ]
+  , only_more mo m mn fr r va i n sp a.2 b.2 a.1 b.1
+  , writes_more mo m mn fr r va i n sp a.2 b.2 )
+  where
+    inside : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    inside a b = omega
+
+-- What call id does to the table and the disk if it has nothing to do with either.
+pub filing_other : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' : files-Table) (old new : Io) (p id a0 a1 a2 r : ℕ) → id ≢ 24 → id ≢ 57 → id ≢ 56 → id ≢ 63 →
+    t' ≡ t → new.disk ≡ old.disk → Filing l mo mn root t t' old new p id a0 a1 a2 r
+filing_other l mo mn root t t' old new p id a0 a1 a2 r a b c d same disk =
+  (λ e. absurd (a e), λ e. absurd (b e), λ e. absurd (c e), λ e. absurd (d e), λ _ _ _. same, λ _ _. disk)
+
+-- The table changed, and the open objects are those of before.
+pub stored_table : (s s' : store-Store) (life life' : List process-Life) (io : Io) → Stored s life io → Tabled s'.table life' →
+    (s'.driver ≡ s.driver) × (s'.cache ≡ s.cache) × (s'.volume ≡ s.volume) → length s.table.slots ≡ 64 →
+    ((p : ℕ) (row : List (Option ℕ)) → get_elem? s.table.slots p ≡ Some row → length row ≡ 16) → Recounted s.table s'.table → NamedBefore s.table s'.table →
+    Stored s' life' io
+stored_table s s' life life' io was table rest len rows same before = record {
+  table = table;
+  ready = rw (rest.0, rest.1, rest.2) was.ready;
+  held = λ j e' k at some is.
+    let y = same j e' at in
+    let old : y.0.object ≡ File k = grind only (y.2, is) in
+    elim (first j) [
+    | inl zero ↦ absurd (grind ((table.stdin e' (rw (zero) at at)).0, is))
+    | inr r ↦ elim r [
+        | inl one ↦ absurd (grind ((table.stdout e' (rw (one) at at)).0, is))
+        | inr far ↦
+            let now = holder_of s'.table life' j e' table at far some in
+            let b = before now.0 now.1 j now.2 far in
+            rw (rest.2) (was.held j y.0 k y.1 (held s.table life b.0 b.1 j y.0 was.table (omega (at_bound s.table.slots b.0 b.2.1, len)) len (rows b.0) b.2 y.1) old) ] ] }
+  where
+    first : (j : ℕ) → (j ≡ 0) ⊎ ((j ≡ 1) ⊎ (2 ≤ j))
+    first j = omega
+
+-- At the start nobody has a descriptor, so no file is open.
+pub stored_first : (s : store-Store) (life : List process-Life) (io : Io) → Tabled s.table life → ((p fd j : ℕ) → At s.table p fd j → ⊥) →
+    Mounted s.driver s.cache s.volume io → Stored s life io
+stored_first s life io table none ready = record {
+  table = table; ready = ready;
+  held = λ j e k at some is. elim (first j) [
+    | inl zero ↦ absurd (grind ((table.stdin e (rw (zero) at at)).0, is))
+    | inr r ↦ elim r [
+        | inl one ↦ absurd (grind ((table.stdout e (rw (one) at at)).0, is))
+        | inr far ↦ let h = holder_of s.table life j e table at far some in absurd (none h.0 h.1 j h.2) ] ] }
+  where
+    first : (j : ℕ) → (j ≡ 0) ⊎ ((j ≡ 1) ⊎ (2 ≤ j))
+    first j = omega
+
+-- The disk was read.
+pub stored_read : (s s' : store-Store) (life : List process-Life) (old new : Io) → Stored s life old → Mounted s'.driver s'.cache s'.volume new →
+    (s'.table ≡ s.table) × (s'.volume ≡ s.volume) → new.disk.sectors ≡ old.disk.sectors → Stored s' life new
+stored_read s s' life old new was ready same sectors = record {
+  table = rw (same.0) was.table;
+  ready = ready;
+  held = λ j e k at some is. rw (same.1, sectors) (was.held j e k (rw (same.0) at at) some is) }
+
+-- Nothing but the disk matters of the devices.
+pub stored_on : (s : store-Store) (life : List process-Life) (old new : Io) → Stored s life old → new.disk ≡ old.disk → Stored s life new
+stored_on s life old new was same = record { table = was.table; ready = rw (same) was.ready; held = rw (same) was.held }
+
+-- The place of an entry moved.
+pub stored_moved : (s s' : store-Store) (life : List process-Life) (io : Io) (j at : ℕ) (e : files-Open) → Stored s life io → get_elem? s.table.opens j ≡ Some e →
+    Moved s.table s'.table j e at → (s'.driver ≡ s.driver) × (s'.cache ≡ s.cache) × (s'.volume ≡ s.volume) → Stored s' life io
+stored_moved s s' life io j at e was is moved rest = record {
+  table = record {
+    counted = λ i e' now. let y = entry i e' now in rw (moved.0) (let c = was.table.counted i y.0 y.1 in grind only (y.2, c));
+    real = rw (moved.0) was.table.real;
+    stdin = λ e' now. let y = entry 0 e' now in let c = was.table.stdin y.0 y.1 in grind only (y.2, c);
+    stdout = λ e' now. let y = entry 1 e' now in let c = was.table.stdout y.0 y.1 in grind only (y.2, c);
+    living = rw (moved.0) was.table.living };
+  ready = rw (rest.0, rest.1, rest.2) was.ready;
+  held = λ i e' k now some obj. let y = entry i e' now in rw (rest.2) (was.held i y.0 k y.1 (let z = y.2 in grind only (z, some)) (let z = y.2 in grind only (z, obj))) }
+  where
+    entry : (i : ℕ) (e' : files-Open) → get_elem? s'.table.opens i ≡ Some e' →
+      (e0 : files-Open) × (get_elem? s.table.opens i ≡ Some e0) × (e' ≡ record e0 { offset = e'.offset })
+    entry i e' now = elim (at_set s.table.opens j i (record e { offset = at }) (rw (moved.1) at now)) [
+      | inl here ↦ (e, rw (here.0) is, grind only (here.1))
+      | inr other ↦ (e', other.1, refl) ]

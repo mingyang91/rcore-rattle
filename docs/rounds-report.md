@@ -34,8 +34,9 @@
 | `boots` | `boot` 之后的状态满足 `Rests`：可以运行一个任务、等中断、报告等死后关机，或者因初始进程退出而关机，各个不变式成立，没有留下的请求，跳板在原位。`boot` 的合约另外说明，接着运行的就是初始进程 |
 | `step_rests` | 从 `Rests` 出发的一步里，`trap` 和 `reap` 的每一条前提都成立，走完仍是 `Rests` |
 | `poll_rests` | 从 `Rests` 出发、要等中断（`Next::Wait`）时，`poll` 的每一条前提都成立，走完仍是 `Rests` |
-| `after_rests` | 任意多步之后仍是 `Rests`。所以在每个还要运行任务或等中断的时刻，以及报告等死后关机的那一刻，进程内存互相隔离，每一帧都有主，TrapContext 页都能回到内核，描述符表的计数都对，只有活着的进程有描述符。进程表只会变老：旧 pid 还在原来那一项，僵尸仍是僵尸，退出码不变 |
-| `after_driven` | 任意多步之后，磁盘驱动仍是空闲的，设备可以接下一个请求，每个扇区的内容与开始时相同。开始时的条件由 `boot` 的 `disk` 子句给出 |
+| `after_rests` | 任意多步之后仍是 `Rests`。所以在每个还要运行任务或等中断的时刻，以及报告等死后关机的那一刻，进程内存互相隔离，每一帧都有主，TrapContext 页都能回到内核，描述符表的计数都对，只有活着的进程有描述符，打开的文件都是盘上的文件，磁盘驱动空闲。进程表只会变老：旧 pid 还在原来那一项，僵尸仍是僵尸，退出码不变 |
+| `after_stored` | 开始时 `Rests` 和 `Stored` 都成立，那么任意多步之后 `Stored` 仍成立，不论接着做什么，初始进程退出、决定关机时也成立：驱动空闲，盘上是合格的镜像，描述符表的计数都对，打开的文件都是盘上的文件。`boot` 的 `store` 子句给出开始时的 `Stored` |
+| `after_files` | 任意多步之后，每个扇区的内容与开始时相同，镜像各部分的位置也是，所以每个名字仍指向相同的字节 |
 | `never_again` | 退出的进程不再运行。陈述是：一个已经发出的 pid，如果此刻没有活着的进程持有它，以后要运行的进程就都不是它。不论父进程有没有回收它，也不论它在表里的那一项后来给了谁 |
 | `same_process` | pid 不重复。以后带着一个旧 pid 的进程，在表里还是当时那一项 |
 | `exit_reaches` | 进程以退出码 c 结束（主线程调用 `exit`，或被内核结束），任意多步之后 `waitpid` 返回它的 pid 时，写给父进程的四个字节就是 c |
@@ -47,9 +48,9 @@
 | `poll_dead` | 在 `Stuck` 而且 `stuck_dead` 的结论成立时，假如胶水层不关机，改为等一次中断再调用 `poll`，`poll` 仍返回 `Stuck`，`stuck_dead` 的结论和 `Rests` 仍成立。所以再调用多少次，也不会有线程运行 |
 | `unnoticed` | 时钟中断不被寄存器察觉。被中断的线程下次开始运行时，x1 到 x31 与陷入那一刻相同，`pc` 是陷入那一刻的 `pc` 清掉最低位。中间隔了多少步都可以，同一进程的别的线程也可以运行 |
 | `undisturbed` | 中断之后整个进程都没有运行过时，它的内存也没有变：当时能访问的每个地址，仍以同样的权限通到同样的字节。同一进程的线程共用内存，所以这一条要求它们都没有运行 |
-| `boot_ready` | 调度器、进程表、描述符表、线程表、等待表和磁盘驱动取 `Sched::EMPTY`、`Family::EMPTY`、`Table::EMPTY`、`Crew::EMPTY`、`Sync::EMPTY` 和 `Driver::RESTING`、没有请求的内核对象，在没有动过的磁盘上满足 `boot` 的前提。六个常量的值直接取自代码 |
+| `boot_ready` | 调度器、进程表、描述符表、块缓存、线程表、等待表和磁盘驱动取 `Sched::EMPTY`、`Family::EMPTY`、`Table::EMPTY`、`Cache::EMPTY`、`Crew::EMPTY`、`Sync::EMPTY` 和 `Driver::RESTING`、没有请求的内核对象，在没有动过的磁盘上满足 `boot` 的前提。七个常量的值直接取自代码 |
 | `turn_exists`、`step_open` | hart 和胶水层的假设与合约的前提相容，见下一节 |
-| `filing_open` | `trap` 的合约允许 `dup`、`close` 对描述符表做的每一种改动，都与 `trap` 的其余子句相容，见 `docs/descriptors-report.md` |
+| `filing_open` | `trap` 的合约允许 `dup`、`openat`、`close` 做的每一种改动，都与 `trap` 的其余子句相容 |
 
 `trap` 要求的前提由哪里来：
 
@@ -59,7 +60,7 @@
 | `Inv`、`Entry` | `boot`、`reap`、`poll` 的 `isolated`、`entry`，再由 `turned` 带过用户态，它用的是 `Round` |
 | `NoLeak` | `boot`、`reap`、`poll` 的 `frames`，再由 `turned` 带过用户态 |
 | `Procs`、没有请求、`Breaks` | `boot`、`reap`、`poll` 的 `procs`、`breaks` |
-| 描述符表的 `Tabled` | `boot`、`reap` 的 `store`；`poll` 的 `store` 说它不改描述符表。它只说内核对象，用户态和胶水层不改 |
+| 内核文件部分的 `Stored`（含描述符表的 `Tabled`） | `boot`、`reap` 的 `store`；`poll` 的 `store` 说它不改描述符表。它说的是内核对象和设备，用户态和胶水层都不改 |
 | `LentCurrent` | `lends` |
 | `Seated` | `boot` 的 `procs`，`reap`、`poll` 的 `seat` |
 
@@ -70,7 +71,7 @@
 | `Picked`、`LiveUnlessExited`、`Reapable`、`Swept`、`Paced`、`Manned` | `trap` 的无名子句 |
 | `Inv`、`Entry`、`NoLeak` | `trap` 的 `entry` 和 `frames`，用在归还之后的内存上。它要的四个字段由 `context` 和 `returns` 给出 |
 | `Procs`、`Breaks`、有请求则 `AtTrap` 和 `Seated` | `trap` 的 `procs`、`breaks`、`request` |
-| 描述符表的 `Tabled` | `trap` 的 `store` |
+| `Stored` | `trap` 的 `store` |
 | 没有借出的页 | `returns` |
 
 ## 假设会不会互相冲突
@@ -99,7 +100,7 @@
 
 内核在 QEMU 上启动、运行测例和关机，每次调用都返回了，这是旁证。
 
-`boot` 的前提里，关于内核对象的几条由 `boot_ready` 证明。`Kernel::EMPTY` 确实由那六个常量和 `Request::Nothing` 组成，这一点靠读代码（`TRUST.md` 的转写清单）；写错时没有检查会发现。
+`boot` 的前提里，关于内核对象的几条由 `boot_ready` 证明。`Kernel::EMPTY` 确实由那七个常量和 `Request::Nothing` 组成，这一点靠读代码（`TRUST.md` 的转写清单）；写错时没有检查会发现。
 
 ## 没有说的
 
@@ -108,7 +109,7 @@
 - 上一节最后的两件事没有证明（已知缺口第 18 条）。
 - `exit_reaches` 说的是 `trap` 返回时的内存。
 - 睡着的任务到期后多久运行。合约说的是到期之前不会醒，以及到期后的第一次时钟中断或 `poll` 时它就绪；中断一定会来不在合约里（A4）。
-- 初始进程退出、决定关机（`Next::Shutdown`）以后，`Rests` 只剩“初始进程已退出”和跳板在原位，不含其他不变式。
+- 初始进程退出、决定关机（`Next::Shutdown`）以后，`Rests` 只剩“初始进程已退出”和跳板在原位，不含其他不变式；这时内核文件部分的不变式由 `after_stored` 给出。
 - `unnoticed` 只说时钟中断。系统调用让出或等待之后，寄存器除了答案也不变，由 `trap` 的 `answer`、`waits`、`reads`、`fate` 和 `thread_waits` 推出，没有另写成一条。其中 `fate` 说的是 `sleep` 和锁、信号量、条件变量的调用：不论当场返回还是先等待，陷入返回时寄存器只有 a0 变成答案，要等待的那次 a0 是 0。
 - `unnoticed` 里的 `pc` 清掉了最低位，因为 `sepc` 不保存这一位。CPU 模型允许用户态把 `pc` 改成任意数，没有说它是偶数，所以定理不说前后相等。真实的 hart 上这一位应当总是 0：在 sail-riscv 的源码里，`jal` 和分支的偏移量最低位固定是 0，`jalr` 清掉目标的最低位，`sret` 读 `sepc` 时也清掉它。这是读源码得出的，规范原文没有核对，也没有放进定理。
 - `unnoticed` 和 `thread_waits` 说的是寄存器和 `pc`，不包括 LR 的保留。胶水层在每次回用户态之前作废它，所以被打断的线程会看到 SC 失败（A25）。

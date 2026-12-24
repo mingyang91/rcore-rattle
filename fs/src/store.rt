@@ -1,0 +1,242 @@
+//! The file system: files and one directory, on a disk with an easy-fs image, which `check::mount` has checked. These are the
+//! calls that read it. Their contracts speak of the disk itself. A disk that is read without being waited for adds a case to
+//! `Got`; what the other cases promise stays.
+
+#![dialect(Rust)]
+
+use crate::cache::{self, Cache};
+use crate::device::{BlockDevice, Got};
+use crate::half;
+use crate::volume::{self, Volume};
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.fs.specs use Clean };
+ghost { from Rattle.fs.specs.Store use Absent, Called, Filed, Finds, Live, Reports, Sound, byte as byte_of, number as number_of, size };
+ghost { from Rattle.fs.specs.Volume use Laid, Reached, block as block_of, field as field_of };
+
+/// The bytes of a directory entry, and the longest name in one.
+pub const ENTRY: u32 = 32;
+const LONGEST: usize = 27;
+
+/// u32 number `i` of inode `k`.
+pub fn field<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, i: u32) -> Got<u32>
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old)
+        × Laid l.now × l.now.data ≤ D-BlockDevice.capacity d.old × k < l.now.count × i < 32
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures field { (x : ℕ) → result ≡ types.Here x → x ≡ field_of l.now (D-BlockDevice.disk d.old) k i }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    half::read(d, c, l.inodes + k / 4, (k % 4 * 32 + i) as usize)
+}
+
+/// The block in slot `s` of file `k`.
+pub fn block<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, s: u32) -> Got<u32>
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old)
+        × Laid l.now × l.now.data ≤ D-BlockDevice.capacity d.old × k < l.now.count
+        × Reached l.now (D-BlockDevice.disk d.old) k s (D-BlockDevice.capacity d.old)
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures block { (b : ℕ) → result ≡ types.Here b → b ≡ block_of l.now (D-BlockDevice.disk d.old) k s }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    if volume::on_inode(s) {
+        return field(d, c, l, k, volume::cell(s));
+    }
+    match block(d, c, l, k, volume::parent(s)) {
+        Got::Here(list) => half::read(d, c, list, volume::cell(s) as usize),
+        Got::Refused(b) => Got::Refused(b),
+    }
+}
+
+/// Byte `i` of file `k`.
+pub fn byte<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, i: u32) -> Got<u8>
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Filed l.now (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old)
+        × k < l.now.count × i < size l.now (D-BlockDevice.disk d.old) k
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures byte { (x : ℕ) → result ≡ types.Here x → x ≡ byte_of l.now (D-BlockDevice.disk d.old) k i }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    match block(d, c, l, k, i / 512) {
+        Got::Here(b) => match cache::read(d, c, b, (i % 512 / 8) as usize) {
+            Got::Here(word) => Got::Here((word >> (8 * (i % 8))) as u8),
+            Got::Refused(b) => Got::Refused(b),
+        },
+        Got::Refused(b) => Got::Refused(b),
+    }
+}
+
+/// The inode that entry `n` of the directory names.
+pub fn number<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, n: u32) -> Got<u32>
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Filed l.now (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old)
+        × 32 * n + 32 ≤ size l.now (D-BlockDevice.disk d.old) 0
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures number { (x : ℕ) → result ≡ types.Here x → x ≡ number_of l.now (D-BlockDevice.disk d.old) n }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    match block(d, c, l, 0, n / 16) {
+        Got::Here(b) => half::read(d, c, b, (n % 16 * 8 + 7) as usize),
+        Got::Refused(b) => Got::Refused(b),
+    }
+}
+
+/// Whether entry `n` of the directory has the name `name`, of 1 to 27 bytes.
+fn called<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, n: u32, name: &[u8]) -> Got<bool>
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Filed l.now (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old)
+        × 32 * n + 32 ≤ size l.now (D-BlockDevice.disk d.old) 0 × 1 ≤ length name.now × length name.now ≤ 27
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures yes { result ≡ types.Here true → Called l.now (D-BlockDevice.disk d.old) n name.now }
+    ensures no { result ≡ types.Here false → Called l.now (D-BlockDevice.disk d.old) n name.now → ⊥ }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    let mut i: usize = 0;
+    while i < name.len() {
+        match byte(d, c, l, 0, ENTRY * n + i as u32) {
+            Got::Here(b) => {
+                if b == 0 || b != name[i] {
+                    return Got::Here(false);
+                }
+            }
+            Got::Refused(b) => return Got::Refused(b),
+        }
+        i += 1;
+    }
+    match byte(d, c, l, 0, ENTRY * n + i as u32) {
+        Got::Here(b) => Got::Here(b == 0),
+        Got::Refused(b) => Got::Refused(b),
+    }
+}
+
+/// The first of the directory's first `entries` entries that has the name `name`.
+pub fn entry<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, name: &[u8], entries: u32) -> Got<Option<u32>>
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Filed l.now (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old)
+        × 32 * entries ≤ size l.now (D-BlockDevice.disk d.old) 0
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures found { (n : ℕ) → result ≡ types.Here (Some n) → n < entries × Called l.now (D-BlockDevice.disk d.old) n name.now }
+    ensures none { result ≡ types.Here None → (n : ℕ) → n < entries → Called l.now (D-BlockDevice.disk d.old) n name.now → ⊥ }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    if name.is_empty() || name.len() > LONGEST {
+        return Got::Here(None);
+    }
+    let mut n: u32 = 0;
+    while n < entries {
+        match called(d, c, l, n, name) {
+            Got::Here(true) => return Got::Here(Some(n)),
+            Got::Here(false) => {}
+            Got::Refused(b) => return Got::Refused(b),
+        }
+        n += 1;
+    }
+    Got::Here(None)
+}
+
+/// The file with this name.
+pub fn find<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, name: &[u8]) -> Got<Option<u32>>
+    requires { D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Sound l.now (D-BlockDevice.disk d.old) × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures found { (k : ℕ) → result ≡ types.Here (Some k) → Finds l.now (D-BlockDevice.disk d.old) name.now k }
+    ensures none { result ≡ types.Here None → Absent l.now (D-BlockDevice.disk d.old) name.now }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    let size = match field(d, c, l, 0, 0) {
+        Got::Here(size) => size,
+        Got::Refused(b) => return Got::Refused(b),
+    };
+    match entry(d, c, l, name, size / ENTRY) {
+        Got::Here(Some(n)) => match number(d, c, l, n) {
+            Got::Here(k) => Got::Here(Some(k)),
+            Got::Refused(b) => Got::Refused(b),
+        },
+        Got::Here(None) => Got::Here(None),
+        Got::Refused(b) => Got::Refused(b),
+    }
+}
+
+/// How many bytes file `k` has.
+pub fn length_of<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32) -> Got<u32>
+    requires { D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Sound l.now (D-BlockDevice.disk d.old) × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × Live l.now (D-BlockDevice.disk d.old) k }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures size { (n : ℕ) → result ≡ types.Here n → n ≡ size l.now (D-BlockDevice.disk d.old) k }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    field(d, c, l, k, 0)
+}
+
+/// Reads bytes of file `k` from `at` on into `buffer`, and returns how many: as many as there are, but no more than the buffer
+/// holds, and none from the next block of 512 bytes. So it needs one block of the file, and 0 means that `at` is the end or
+/// the buffer is empty.
+pub fn read<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32, at: u32, buffer: &mut [u8]) -> Got<usize>
+    requires { D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Sound l.now (D-BlockDevice.disk d.old) × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old × Live l.now (D-BlockDevice.disk d.old) k }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures count {
+        (n : ℕ) → result ≡ types.Here n → n ≡ min (min (length buffer.old) (size l.now (D-BlockDevice.disk d.old) k - at)) (512 - at % 512)
+    }
+    ensures bytes {
+        (n : ℕ) → result ≡ types.Here n → (i : ℕ) → i < n → get_elem? buffer.new i ≡ Some (byte_of l.now (D-BlockDevice.disk d.old) k (at + i))
+    }
+    ensures rest { (n i : ℕ) → result ≡ types.Here n → n ≤ i → get_elem? buffer.new i ≡ get_elem? buffer.old i }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    let size = match field(d, c, l, k, 0) {
+        Got::Here(size) => size,
+        Got::Refused(b) => return Got::Refused(b),
+    };
+    if at >= size {
+        return Got::Here(0);
+    }
+    let b = match block(d, c, l, k, at / 512) {
+        Got::Here(b) => b,
+        Got::Refused(b) => return Got::Refused(b),
+    };
+    let e = match cache::load(d, c, b) {
+        Got::Here(e) => e,
+        Got::Refused(b) => return Got::Refused(b),
+    };
+    let start = (at % 512) as usize;
+    let rest = start + (size - at) as usize;
+    let end = if rest < 512 { rest } else { 512 };
+    let mut i: usize = 0;
+    while i < buffer.len() && start + i < end {
+        buffer[i] = (c.words[e][(start + i) / 8] >> (8 * ((start + i) % 8) as u32)) as u8;
+        i += 1;
+    }
+    Got::Here(i)
+}

@@ -1,0 +1,198 @@
+-- What a disk with an easy-fs image holds: files with their bytes, and one directory with their names. Everything is read off
+-- the words of the disk, v b w; there is no second model beside them. `Sound` is the invariant of the disk.
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, length, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, take
+from native.Nat use zero-div
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use refl
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, take_at
+from Rattle.fs.types use device-Got, Here, Refused, volume-Volume
+from Rattle.fs.specs use bit, half, octet, shift
+from Rattle.fs.specs.Volume use Laid, Owned, Reached, block, field, parent, reach, uses, uses_small, uses_up
+
+-- Byte i of file k, wherever its block is.
+abbrev pub byte : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+byte l v k i = octet (v (block l v k (i / 512)) (i % 512 / 8)) (i % 8)
+
+abbrev pub size : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ
+size l v k = field l v k 0
+
+-- Files have type 0 and the directory type 1.
+abbrev pub kind : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ
+kind l v k = field l v k 31
+
+abbrev pub blocks_for : ℕ → ℕ
+blocks_for n = (n + 511) / 512
+
+abbrev pub in_use : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → Bool
+in_use l v k s = uses (blocks_for (size l v k)) s
+
+-- The first n bytes of file k, and all of them.
+pub bytes : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → List ℕ
+bytes l v k zero = []
+bytes l v k (suc n) = bytes l v k n ++ (byte l v k n ∷ [])
+
+abbrev pub content : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → List ℕ
+content l v k = bytes l v k (size l v k)
+
+-- Inode k is in use: its bit is set in the inode bitmap, which starts at block 1.
+abbrev pub Live : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → Type 0
+Live l v k = (k < l.count) × (bit v 1 k ≡ 1)
+
+-- Entry n of the directory, 32 bytes of inode 0, has the name s: 1 to 27 bytes, none of them 0, and a 0 after them. An entry that
+-- starts with a 0 is free.
+abbrev pub Called : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → List ℕ → Type 0
+Called l v n s =
+  (1 ≤ length s) × (length s ≤ 27)
+  × ((j c : ℕ) → get_elem? s j ≡ Some c → (c ≢ 0) × (byte l v 0 (32 * n + j) ≡ c))
+  × (byte l v 0 (32 * n + length s) ≡ 0)
+
+-- The inode that the entry names, the u32 at its byte 28.
+abbrev pub number : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ
+number l v n = half v (block l v 0 (n / 16)) (n % 16 * 8 + 7)
+
+abbrev pub Entry : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → List ℕ → ℕ → Type 0
+Entry l v n s k = (32 * n + 32 ≤ size l v 0) × Called l v n s × (number l v n ≡ k)
+
+abbrev pub Finds : volume-Volume → (ℕ → ℕ → ℕ) → List ℕ → ℕ → Type 0
+Finds l v s k = (n : ℕ) × Entry l v n s k
+
+abbrev pub Absent : volume-Volume → (ℕ → ℕ → ℕ) → List ℕ → Type 0
+Absent l v s = (k : ℕ) → Finds l v s k → ⊥
+
+pub record Sound (l : volume-Volume) (v : ℕ → ℕ → ℕ) : Type 0 where
+  pub laid : Laid l
+  pub inodes : (1 ≤ l.count) × (l.count ≤ (l.inodes - 1) * 4096)
+  -- No block has two owners, every block of a file is marked, and every mark is a block of a file.
+  pub owned : Owned l v (in_use l v)
+  pub room : (k : ℕ) → k < l.count → size l v k ≤ 16540 * 512
+  -- A free inode has no blocks.
+  pub free : (k : ℕ) → k < l.count → bit v 1 k ≢ 1 → size l v k ≡ 0
+  pub root : Live l v 0 × (kind l v 0 ≡ 1) × (size l v 0 % 32 ≡ 0)
+  pub files : (k : ℕ) → Live l v k → k ≢ 0 → kind l v k ≡ 0
+  -- Every entry that is not free is a name, no name comes twice, and each names a file.
+  pub named : (n : ℕ) → 32 * n + 32 ≤ size l v 0 → byte l v 0 (32 * n) ≢ 0 → (s : List ℕ) × (k : ℕ) × Entry l v n s k
+  pub once : (n m : ℕ) (s : List ℕ) (k j : ℕ) → Entry l v n s k → Entry l v m s j → n ≡ m
+  pub file : (n : ℕ) (s : List ℕ) (k : ℕ) → Entry l v n s k → Live l v k × (k ≢ 0)
+  -- No inode is lost: a file has a name.
+  pub kept : (k : ℕ) → Live l v k → k ≢ 0 → (s : List ℕ) × Finds l v s k
+
+-- The superblock, block 0, says that the layout is l, and the image fits on a disk of `cap` blocks.
+abbrev pub Super : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → Type 0
+Super l v cap =
+  (half v 0 0 ≡ 998244353) × (l.inodes ≡ 1 + half v 0 2) × (l.count ≡ 4 * half v 0 3) × (l.bits ≡ l.inodes + half v 0 3)
+  × (l.bit_blocks ≡ half v 0 4) × (l.data ≡ l.bits + l.bit_blocks) × (l.blocks ≡ half v 0 5) × (l.data + l.blocks ≤ half v 0 1) × (half v 0 1 ≤ cap)
+
+-- What an image has to be so that it is mounted.
+abbrev pub Image : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → Type 0
+Image l v cap = Super l v cap × Sound l v
+
+-- What it takes to read a file: its blocks are its own, and the disk of n blocks has them.
+abbrev pub Filed : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → Type 0
+Filed l v n =
+  Laid l × (1 ≤ l.count) × (l.data + l.blocks ≤ n) × Owned l v (in_use l v) × ((k : ℕ) → k < l.count → size l v k ≤ 16540 * 512)
+
+pub sound_filed : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (n : ℕ) → Sound l v → l.data + l.blocks ≤ n → Filed l v n
+sound_filed l v n s fits = (s.laid, s.inodes.0, fits, s.owned, s.room)
+
+-- What a call that only reads tells its caller: the block that the disk refused, which it counts itself.
+abbrev pub Reports : {T : Type 0} → device-Got T → List ℕ → List ℕ → Type 0
+Reports got old new = elim got [ | Here _ ↦ new ≡ old | Refused b ↦ new ≡ old ++ (b ∷ []) ]
+
+-- Lemmas.
+
+pub told : {T : Type 0} (got : device-Got T) (x : T) (old new : List ℕ) → got ≡ Here x → Reports got old new → new ≡ old
+told got x old new e reports = rw (e) at reports
+
+pub denied : {T : Type 0} (got : device-Got T) (b : ℕ) (old new : List ℕ) → got ≡ Refused b → Reports got old new → new ≡ old ++ (b ∷ [])
+denied got b old new e reports = rw (e) at reports
+
+-- The block with byte i of file k.
+pub byte_slot : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (n k i : ℕ) → Filed l v n → k < l.count → i < size l v k →
+    Reached l v k (i / 512) n × (block l v k (i / 512) < n)
+byte_slot l v n k i filed kc lt =
+  let room = filed.4 k kc in
+  let low : i / 512 < 16540 = omega (lt, room) in
+  let below : i / 512 < blocks_for (size l v k) = omega (lt) in
+  let on : in_use l v k (i / 512) ≡ true = grind (low, below) in
+  ( reach l v (bit v l.bits) (in_use l v) k (i / 512) n filed.3 kc (omega (low)) (filed.3.above k (i / 512) kc on).1 filed.2
+  , omega ((filed.3.mine k (i / 512) kc on).0.1, filed.2) )
+
+-- A list that starts with the file's first n bytes.
+pub bytes_taken : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k n : ℕ) (xs : List ℕ) → ((i : ℕ) → i < n → get_elem? xs i ≡ Some (byte l v k i)) →
+    take n xs ≡ bytes l v k n
+unfolding bytes
+bytes_taken l v k zero xs is = refl
+bytes_taken l v k (suc n) xs is = rw (take_at xs n (is n omega), bytes_taken l v k n xs (λ i lt. is i (omega (lt)))) refl
+
+pub low_bit : (j : ℕ) → j ≢ 0 → 1 / 2 ^ j % 2 ≡ 0
+low_bit zero ne = absurd (ne refl)
+low_bit (suc j) ne = let half : 1 / 2 ≡ 0 = omega in rw (shift 1 j, half, zero-div (2 ^ j)) refl
+
+-- An image with no file: every word is 0 but the two that make inode 0 the directory. So `Sound` can hold.
+abbrev pub empty_disk : volume-Volume → ℕ → ℕ → ℕ
+empty_disk l b w = cond (eqb b 1 && eqb w 0) 1 (cond (eqb b l.inodes && eqb w 15) (2 ^ 32) 0)
+
+pub empty_sound : (l : volume-Volume) → Laid l → (1 ≤ l.count) × (l.count ≤ (l.inodes - 1) * 4096) → Sound l (empty_disk l)
+empty_sound l laid some = record {
+  laid = laid; inodes = some;
+  owned = record {
+    file = λ _. 0; slot = λ _. 0;
+    mine = λ k s kc on. absurd (nothing k s kc on);
+    above = λ k s kc on. absurd (nothing k s kc on);
+    found = λ b tk. absurd (grind only (tk.2, clear (b - l.data))) };
+  room = λ k kc. rw (zero_size k kc) omega;
+  free = λ k kc _. zero_size k kc;
+  root = ((omega (some.0), one_bit), one_kind, rw (zero_size 0 (omega (some.0))) refl);
+  files = λ k live ne. absurd (ne (only_root k live));
+  named = λ n lt. absurd (too_long n lt);
+  once = λ n m s k j e. absurd (too_long n e.0);
+  file = λ n s k e. absurd (too_long n e.0);
+  kept = λ k live ne. absurd (ne (only_root k live)) }
+  where
+    v : ℕ → ℕ → ℕ
+    v = empty_disk l
+    past : 2 ≤ l.inodes
+    past = omega (some)
+    zero_size : (k : ℕ) → k < l.count → size l v k ≡ 0
+    zero_size k kc =
+      let a : l.inodes + k / 4 ≢ 1 = omega (past) in
+      let c : (k % 4 * 32 + 0) / 2 ≢ 15 = omega in
+      let word : v (l.inodes + k / 4) ((k % 4 * 32 + 0) / 2) ≡ 0 = grind only (a, c) in
+      rw (word) grind
+    nothing : (k s : ℕ) → k < l.count → in_use l v k s ≡ true → ⊥
+    nothing k s kc on = none s (rw (zero_size k kc) at on)
+      where
+        none : (s : ℕ) → uses 0 s ≡ true → ⊥
+        none s on = absurd (grind (on))
+    clear : (i : ℕ) → bit v l.bits i ≡ 0
+    clear i =
+      let a : l.bits + i / 4096 ≢ 1 = omega (past, laid.2) in
+      let c : l.bits + i / 4096 ≢ l.inodes = omega (some.0, laid.1, laid.2) in
+      let word : v (l.bits + i / 4096) (i / 64 % 64) ≡ 0 = grind only (a, c) in
+      rw (word) grind
+    one_bit : bit v 1 0 ≡ 1
+    one_bit = grind
+    one_kind : kind l v 0 ≡ 1
+    one_kind = let a : l.inodes ≢ 1 = omega (past) in grind (a)
+    only_root : (k : ℕ) → Live l v k → k ≡ 0
+    only_root k live = elim (same_or_not k 0) [
+      | inl e ↦ e
+      | inr ne ↦ absurd (grind only (live.1, off k ne (omega (live.0, some.1)))) ]
+      where
+        off : (k : ℕ) → k ≢ 0 → k < (l.inodes - 1) * 4096 → bit v 1 k ≡ 0
+        off k ne lt = elim (same_or_not (k / 64) 0) [
+          | inl first ↦
+              let b0 : k / 4096 ≡ 0 = omega (first) in
+              let w0 : k / 64 % 64 ≡ 0 = omega (first) in
+              let word : v (1 + k / 4096) (k / 64 % 64) ≡ 1 = rw (b0, w0) refl in
+              rw (word) (low_bit (k % 64) (omega (first, ne)))
+          | inr later ↦
+              let a : 1 + k / 4096 ≢ l.inodes = omega (lt) in
+              let c : (1 + k / 4096 ≡ 1) → (k / 64 % 64 ≢ 0) = λ e z. later (omega (e, z)) in
+              let word : v (1 + k / 4096) (k / 64 % 64) ≡ 0 = grind only (a, c) in
+              rw (word) grind ]
+    too_long : (n : ℕ) → 32 * n + 32 ≤ size l v 0 → ⊥
+    too_long n lt = omega (lt, zero_size 0 (omega (some.0)))

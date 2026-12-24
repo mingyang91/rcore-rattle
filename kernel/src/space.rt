@@ -204,6 +204,29 @@ pub fn user_pa<H: Hal>(h: &mut H, root: u64, va: u64, need: u64) -> Option<u64>
     Some(ppn * PAGE_SIZE + va % PAGE_SIZE)
 }
 
+/// Whether user memory has the `len` bytes from `va` on, and user mode may do `need` (R or W) with each. It looks at each page
+/// once.
+pub fn check_user<H: Hal>(h: &mut H, root: u64, va: u64, len: u64, need: u64) -> bool
+    requires { root < 2 ^ 44 × LentOff (H-Hal.mem h.old) root (H-Hal.lent h.old) }
+    ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures checked { result ≡ true → va < 2 ^ 38 × len < 2 ^ 38 × UserChecked (H-Hal.mem h.old) root va len need }
+    ensures reason { result ≡ false → Past va len ⊎ Barred (H-Hal.mem h.old) root va len need }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
+{
+    if va >= USER_END || len >= USER_END {
+        return false;
+    }
+    let end = va + len;
+    let mut at = va;
+    while at < end {
+        if user_pa(h, root, at, need).is_none() {
+            return false;
+        }
+        at += PAGE_SIZE - at % PAGE_SIZE;
+    }
+    true
+}
+
 /// Writes `bytes` to user memory from `va`. It fails, having written a prefix, at a byte whose page
 /// is not user memory writable from user mode. Only the frames of such pages change.
 pub fn write_user<H: Hal>(h: &mut H, root: u64, va: u64, bytes: &[u8]) -> bool
@@ -235,8 +258,10 @@ pub fn write_user<H: Hal>(h: &mut H, root: u64, va: u64, bytes: &[u8]) -> bool
 /// Reads the string at user address `va` up to its NUL into `name` and returns its length. It fails at a
 /// byte that user mode cannot read, or if there is no NUL among the first 64 bytes.
 pub fn read_name<H: Hal>(h: &mut H, root: u64, va: u64, name: &mut [u8; 64]) -> Option<usize>
-    requires { root < 2 ^ 44 × H-Hal.lent h.old ≡ None }
-    ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ None }
+    requires {
+        root < 2 ^ 44 × LentOff (H-Hal.mem h.old) root (H-Hal.lent h.old) × LentHigh (H-Hal.mem h.old) root (H-Hal.lent h.old)
+    }
+    ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures found { (n : ℕ) → result ≡ Some n → n < 64 × UserString (H-Hal.mem h.old) root va (take n name.new) }
     ensures none { result ≡ None → (s : List ℕ) → length s < 64 → UserString (H-Hal.mem h.old) root va s → ⊥ }
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }

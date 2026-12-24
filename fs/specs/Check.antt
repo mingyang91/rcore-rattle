@@ -1,0 +1,231 @@
+-- Checking an image, slot by slot and entry by entry (src/check.rt). Each step either brings the checker nearer to `Sound`, or
+-- finds something that no sound image has.
+from RattleGenerated.Prelude use Bool, List, None, Some, cond, eqb, false, length, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-none, take
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some, same_elements, same_or_not
+from Rattle.fs.types use volume-Volume
+from Rattle.fs.specs use bit, bool_split
+from Rattle.fs.specs.Store use Called, Entry, Filed, Finds, Live, Sound, Super, blocks_for, byte, in_use, kind, number, size
+from Rattle.fs.specs.Volume use Laid, Marked, Owned, block, marked_as, on_inode, parent, twice, uses, uses_small, uses_up, with
+
+-- The order in which the slots of a file are checked: the lists first, each before the blocks and lists on it. Slot number i in
+-- this order, and the number of slot s.
+abbrev pub nth : ℕ → ℕ
+nth i = cond (ltb i 130) (16540 + i) (i - 130)
+
+abbrev pub turn : ℕ → ℕ
+turn s = cond (ltb s 16540) (s + 130) (s - 16540)
+
+-- The slots in use of the files before k, and those of file k whose turn is before i.
+abbrev pub upto : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Bool
+upto l v k i j s = cond (ltb j k) (in_use l v j s) (eqb j k && (in_use l v j s && ltb (turn s) i))
+
+-- The table of marks: data block i is marked if its byte is 1.
+abbrev pub mark_of : List ℕ → ℕ → ℕ
+mark_of xs i = elim (get_elem? xs i) [ | Some x ↦ cond (eqb x 1) 1 0 | None ↦ 0 ]
+
+-- What `Sound` says of one inode, given whether it is in use, its size and its type.
+abbrev pub Proper : ℕ → Bool → ℕ → ℕ → Type 0
+Proper k live size kind =
+  (size ≤ 16540 * 512) × (live ≡ false → size ≡ 0) × (k ≡ 0 → (live ≡ true) × (kind ≡ 1) × (size % 32 ≡ 0))
+  × (live ≡ true → k ≢ 0 → kind ≡ 0)
+
+abbrev pub ProperInode : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → Type 0
+ProperInode l v k = Proper k (eqb (bit v 1 k) 1) (size l v k) (kind l v k)
+
+-- What it says of the first t entries of the directory.
+abbrev pub NamesTo : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → Type 0
+NamesTo l v t =
+  ((n : ℕ) → n < t → byte l v 0 (32 * n) ≢ 0 → (s : List ℕ) × Called l v n s)
+  × ((n m : ℕ) (s : List ℕ) → n < t → m < n → Called l v n s → Called l v m s → ⊥)
+  × ((n : ℕ) (s : List ℕ) → n < t → Called l v n s → Live l v (number l v n) × (number l v n ≢ 0))
+
+-- And of the first t inodes: they have names.
+abbrev pub KeptTo : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → Type 0
+KeptTo l v t = (k : ℕ) → k < t → Live l v k → k ≢ 0 → (n : ℕ) × (n < size l v 0 / 32) × (byte l v 0 (32 * n) ≢ 0) × (number l v n ≡ k)
+
+abbrev pub Counted : volume-Volume → Type 0
+Counted l = (1 ≤ l.count) × (l.count ≤ (l.inodes - 1) * 4096)
+
+-- Lemmas about the order.
+
+pub nth_turn : (i s : ℕ) → s < 16670 → turn s ≡ i → s ≡ nth i
+nth_turn i s ls e = grind (ls, e)
+
+pub turn_nth : (i : ℕ) → i < 16670 → turn (nth i) ≡ i
+turn_nth i lt = grind (lt)
+
+later : (a b : ℕ) → a ≢ b → ltb a (b + 1) ≡ ltb a b
+later a b ne = grind (ne)
+
+order : (a b : ℕ) → (a < b) ⊎ ((b < a) ⊎ (a ≡ b))
+order a b = omega
+
+mod _ (l : volume-Volume) (v : ℕ → ℕ → ℕ) where
+  pub blocks_small : (k : ℕ) → size l v k ≤ 16540 * 512 → blocks_for (size l v k) ≤ 16540
+  blocks_small k small = omega (small)
+
+  pub use_small : (k s : ℕ) → size l v k ≤ 16540 * 512 → in_use l v k s ≡ true → s < 16670
+  use_small k s small on = uses_small (blocks_for (size l v k)) s (blocks_small k small) on
+
+  pub upto_first : (j s : ℕ) → upto l v 0 0 j s ≡ false
+  upto_first j s = grind
+
+  pub upto_skip : (k i j s : ℕ) → size l v k ≤ 16540 * 512 → in_use l v k (nth i) ≡ false → upto l v k (i + 1) j s ≡ upto l v k i j s
+  upto_skip k i j s small off = elim (same_or_not j k) [
+    | inr ne ↦ grind only (ne)
+    | inl e ↦ elim (bool_split (in_use l v k s)) [
+        | inr off ↦ rw (e, off) (grind only)
+        | inl used ↦
+            let ne : turn s ≢ i = λ t. absurd (grind only (used, off, nth_turn i s (use_small k s small used) t)) in
+            rw (e, used, later (turn s) i ne) refl ] ]
+
+  pub upto_next : (k i j s : ℕ) → size l v k ≤ 16540 * 512 → i < 16670 → in_use l v k (nth i) ≡ true → upto l v k (i + 1) j s ≡ with (upto l v k i) k (nth i) j s
+  upto_next k i j s small li on = elim (same_or_not j k) [
+    | inr ne ↦ grind only (ne)
+    | inl e ↦ elim (same_or_not s (nth i)) [
+        | inl f ↦ rw (e, f, on, turn_nth i li) (grind)
+        | inr ne ↦ elim (bool_split (in_use l v k s)) [
+            | inr off ↦ rw (e, off) (grind only (ne))
+            | inl used ↦
+                let nt : turn s ≢ i = λ t. ne (nth_turn i s (use_small k s small used) t) in
+                rw (e, used, later (turn s) i nt) (grind only (ne)) ] ] ]
+
+  pub upto_done : (k j s : ℕ) → size l v k ≤ 16540 * 512 → upto l v (k + 1) 0 j s ≡ upto l v k (130 + blocks_for (size l v k)) j s
+  upto_done k j s small = elim (same_or_not j k) [
+    | inr ne ↦ grind (ne)
+    | inl e ↦ elim (bool_split (in_use l v k s)) [
+        | inr off ↦ rw (e, off) (grind only)
+        | inl used ↦ rw (e, used, ends (blocks_for (size l v k)) (use_small k s small used) used) (grind) ] ]
+    where
+      ends : (n : ℕ) → s < 16670 → uses n s ≡ true → ltb (turn s) (130 + n) ≡ true
+      ends n ls on = grind (ls, on)
+
+  pub upto_fresh : (k i : ℕ) → i < 16670 → upto l v k i k (nth i) ≡ false
+  upto_fresh k i li = rw (turn_nth i li) (grind)
+
+  pub upto_up : (k i : ℕ) → size l v k ≤ 16540 * 512 → i < 16670 → in_use l v k (nth i) ≡ true → on_inode (nth i) ≡ false → upto l v k i k (parent (nth i)) ≡ true
+  upto_up k i small li on off =
+    let up = uses_up (blocks_for (size l v k)) (nth i) (use_small k (nth i) small on) on off in
+    let before : turn (parent (nth i)) < i = grind (li, off) in
+    grind only (up, before)
+
+  pub upto_in : (k i j s : ℕ) → upto l v k i j s ≡ true → in_use l v j s ≡ true
+  upto_in k i j s on = grind only (on)
+
+  -- A block that has its mark already belongs to another slot, so the image is not sound.
+  pub clash : (m : ℕ → ℕ) (k i : ℕ) → Marked l v m (upto l v k i) → Owned l v (in_use l v) → k < l.count → i < 16670 → in_use l v k (nth i) ≡ true →
+      ((l.data ≤ block l v k (nth i)) → (block l v k (nth i) < l.data + l.blocks) → m (block l v k (nth i) - l.data) ≡ 1) → ⊥
+  clash m k i marked own kc li on taken =
+    let b = block l v k (nth i) in
+    let mine = own.mine k (nth i) kc on in
+    let f = marked.found b (mine.0.0, mine.0.1, taken mine.0.0 mine.0.1) in
+    let same = twice l v (bit v l.bits) (in_use l v) k (nth i) (marked.file b) (marked.slot b) own kc f.0 on (upto_in k i (marked.file b) (marked.slot b) f.1) (sym f.2) in
+    absurd (grind only (upto_fresh k i li, f.1, same.0, same.1))
+
+  pub mark_values : (xs : List ℕ) (i : ℕ) → (mark_of xs i ≡ 0) ⊎ (mark_of xs i ≡ 1)
+  mark_values xs i = elim (same_or_not (mark_of xs i) 1) [ | inl e ↦ inr e | inr ne ↦ inl (grind (ne)) ]
+
+  -- Once every slot is adopted, the bitmap has to say what the marks say.
+  pub disagree : (m : ℕ → ℕ) (i : ℕ) → Marked l v m (in_use l v) → Owned l v (in_use l v) → i < l.blocks → (m i ≡ 0) ⊎ (m i ≡ 1) → bit v l.bits i ≢ m i → ⊥
+  disagree m i marked own il values ne =
+    let back : l.data + i - l.data ≡ i = omega in
+    elim values [
+    | inl zero ↦
+        let on : bit v l.bits i ≡ 1 = omega (zero, ne) in
+        let f = own.found (l.data + i) (omega, omega (il), rw (back) on) in
+        let y = marked.mine (own.file (l.data + i)) (own.slot (l.data + i)) f.0 f.1 in
+        absurd (grind only (rw (f.2, back) at y.0.2, zero))
+    | inr one ↦
+        let f = marked.found (l.data + i) (omega, omega (il), rw (back) one) in
+        let y = own.mine (marked.file (l.data + i)) (marked.slot (l.data + i)) f.0 f.1 in
+        ne (rw (f.2, back) at y.0.2 ∙ sym one) ]
+
+  -- What stands in an entry is one name.
+  pub called_one : (n : ℕ) (s t : List ℕ) → Called l v n s → Called l v n t → s ≡ t
+  called_one n s t a b =
+    let len : length s ≡ length t = elim (order (length s) (length t)) [
+      | inl lt ↦ absurd (let c = has_some t (length s) lt in let x = b.2 (length s) c.0 c.1 in x.0 (sym x.1 ∙ a.3))
+      | inr o ↦ elim o [
+          | inl gt ↦ absurd (let c = has_some s (length t) gt in let x = a.2 (length t) c.0 c.1 in x.0 (sym x.1 ∙ b.3))
+          | inr e ↦ e ] ] in
+    same_elements s t (λ i. elim (inside i (length s)) [
+      | inl lt ↦
+          let x = has_some s i lt in
+          let y = has_some t i (omega (lt, len)) in
+          grind only (x.1, y.1, (a.2 i x.0 x.1).1, (b.2 i y.0 y.1).1)
+      | inr ge ↦ get_elem?-eq-none s {n = i} ge ∙ sym (get_elem?-eq-none t {n = i} (omega (ge, len))) ])
+    where
+      inside : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
+      inside i n = omega
+
+  pub free_uncalled : (n : ℕ) (s : List ℕ) → byte l v 0 (32 * n) ≡ 0 → Called l v n s → ⊥
+  free_uncalled n s zero name =
+    let c = has_some s 0 (omega (name.0)) in
+    let x = name.2 0 c.0 c.1 in
+    let e : 32 * n + 0 ≡ 32 * n = omega in
+    x.0 (sym x.1 ∙ (rw (e) zero))
+
+  -- One entry more: it is free, or it has a name that no entry before it has, for a file.
+  pub names_next : (n : ℕ) → NamesTo l v n →
+      (byte l v 0 (32 * n) ≡ 0) ⊎ ((s : List ℕ) × Called l v n s × ((m : ℕ) → m < n → Called l v m s → ⊥) × Live l v (number l v n) × (number l v n ≢ 0)) →
+      NamesTo l v (n + 1)
+  names_next n old here =
+    ( λ m lt used. elim (same_or_not m n) [
+        | inr ne ↦ old.0 m (omega (lt, ne)) used
+        | inl e ↦ elim here [ | inl zero ↦ absurd (used (rw (e) zero)) | inr w ↦ rw (e) (w.0, w.1) ] ]
+    , λ m j s lt before a b. elim (same_or_not m n) [
+        | inr ne ↦ old.1 m j s (omega (lt, ne)) before a b
+        | inl e ↦
+            let a' = rw (e) at a in
+            elim here [
+            | inl zero ↦ free_uncalled n s zero a'
+            | inr w ↦ w.2 j (omega (before, e)) (rw (called_one n s w.0 a' w.1) at b) ] ]
+    , λ m s lt a. elim (same_or_not m n) [
+        | inr ne ↦ old.2 m s (omega (lt, ne)) a
+        | inl e ↦ elim here [ | inl zero ↦ absurd (free_uncalled n s zero (rw (e) at a)) | inr w ↦ rw (e) (w.3, w.4) ] ] )
+
+  pub sound_proper : (k : ℕ) → Sound l v → k < l.count → ProperInode l v k
+  sound_proper k sound kc =
+    ( sound.room k kc
+    , λ off. sound.free k kc (λ on. absurd (grind only (off, on)))
+    , λ zero. rw (zero) ((let z = sound.root.0.1 in grind only (z)), sound.root.1, sound.root.2)
+    , λ on ne. sound.files k (kc, grind (on)) ne )
+
+  -- Once the blocks are checked, files can be read: the directory, to begin with.
+  pub blocks_filed : (xs : List ℕ) (n : ℕ) → Laid l → Counted l → l.data + l.blocks ≤ n → ((k : ℕ) → k < l.count → ProperInode l v k) →
+      Marked l v (mark_of xs) (in_use l v) → ((i : ℕ) → i < l.blocks → bit v l.bits i ≡ mark_of xs i) → Filed l v n
+  blocks_filed xs n laid counted fits proper marked agree =
+    ( laid, counted.0, fits, marked_as l v (mark_of xs) (bit v l.bits) (in_use l v) (in_use l v) marked agree (λ _ _ _. refl)
+    , λ k kc. (proper k kc).0 )
+
+  -- A disk has one superblock.
+  pub super_one : (l' : volume-Volume) (cap : ℕ) → Super l v cap → Super l' v cap → l' ≡ l
+  super_one l' cap a b = same l'.inodes l'.count l'.bits l'.bit_blocks l'.data l'.blocks
+    (b.1 ∙ sym a.1) (b.2 ∙ sym a.2) (omega (b.1, a.1, b.3, a.3)) (b.4 ∙ sym a.4) (omega (b.1, a.1, b.3, a.3, b.4, a.4, b.5, a.5)) (b.6 ∙ sym a.6)
+    where
+      same : (i c b n d s : ℕ) → i ≡ l.inodes → c ≡ l.count → b ≡ l.bits → n ≡ l.bit_blocks → d ≡ l.data → s ≡ l.blocks →
+        record { inodes = i; count = c; bits = b; bit_blocks = n; «data» = d; blocks = s } ≡ l
+      same i c b n d s e1 e2 e3 e4 e5 e6 = rw (e1, e2, e3, e4, e5, e6) refl
+
+  -- All the parts of the check together.
+  pub assembled : (xs : List ℕ) → Laid l → Counted l → ((k : ℕ) → k < l.count → ProperInode l v k) → Marked l v (mark_of xs) (in_use l v) →
+      ((i : ℕ) → i < l.blocks → bit v l.bits i ≡ mark_of xs i) → NamesTo l v (size l v 0 / 32) → KeptTo l v l.count → Sound l v
+  assembled xs laid counted proper marked agree names kept = record {
+    laid = laid; inodes = counted;
+    owned = marked_as l v (mark_of xs) (bit v l.bits) (in_use l v) (in_use l v) marked agree (λ _ _ _. refl);
+    room = λ k kc. (proper k kc).0;
+    free = λ k kc off. (proper k kc).1 (grind only (off));
+    root = let r = (proper 0 (omega (counted.0))).2 refl in ((omega (counted.0), (let z = r.0 in grind (z))), r.1, r.2);
+    files = λ k live ne. (proper k live.0).3 (let z = live.1 in grind only (z)) ne;
+    named = λ n lt used. let s = names.0 n (omega (lt)) used in (s.0, number l v n, (lt, s.1, refl));
+    once = λ n m s k j a b. elim (order n m) [
+      | inl lt ↦ absurd (names.1 m n s (omega (b.0)) lt b.1 a.1)
+      | inr o ↦ elim o [ | inl gt ↦ absurd (names.1 n m s (omega (a.0)) gt a.1 b.1) | inr e ↦ e ] ];
+    file = λ n s k e. let f = names.2 n s (omega (e.0)) e.1 in subst (λ x. Live l v x × (x ≢ 0)) e.2 f;
+    kept = λ k live ne.
+      let n = kept k live.0 live ne in
+      let s = names.0 n.0 n.1 n.2 in
+      (s.0, (n.0, (omega (n.1), s.1, n.3))) }

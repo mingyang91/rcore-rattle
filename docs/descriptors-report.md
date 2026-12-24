@@ -101,7 +101,7 @@
 
 ## 加入线程之后
 
-清空描述符表的代码移到了 `trap` 按结局分开的那一段，与它对应的证明是引理 `emptied_here`（`kernel/proofs/Files.antt`）。它说：结局是 `Exit` 时，表经过 `Vacated`，否则不变；`files` 和 `store` 两条子句都由它推出。改动这一段的五条反例因此先在它这里失败，`mutants/kernel.tsv` 里写的目标是它。它是引理，不是合约，所以这里写明每条违反 `files` 的哪一句：
+清空描述符表的代码移到了 `trap` 按结局分开的那一段，与它对应的证明是引理 `emptied_here`（`kernel/proofs/Store.antt`）。它说：结局是 `Exit` 时，表经过 `Vacated`，否则不变；`files` 和 `store` 两条子句都由它推出。改动这一段的五条反例因此先在它这里失败，`mutants/kernel.tsv` 里写的目标是它。它是引理，不是合约，所以这里写明每条违反 `files` 的哪一句：
 
 | 反例 | `emptied_here` 里不成立的一半 | 违反的句子 |
 | --- | --- | --- |
