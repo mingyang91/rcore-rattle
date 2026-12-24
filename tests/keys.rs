@@ -1,5 +1,5 @@
 //! What the console sends, and those who read it: bytes that come before anybody reads, more of them than the kernel keeps, two processes that read
-//! at once, a read that fails, and `key_pressed`. `scripts/shell.py` types what each line that ends in `: ` asks for, and waits first where the
+//! at once, one that is killed while it waits, a read that fails, and `key_pressed`. `scripts/shell.py` types what each line that ends in `: ` asks for, and waits first where the
 //! line says so. A check that fails panics.
 
 #![no_std]
@@ -8,8 +8,8 @@
 #[macro_use]
 extern crate user_lib;
 
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::SeqCst};
-use user_lib::{close, exit, fork, get_time, pipe, read, sleep_blocking, thread_create, wait, waittid, write, yield_};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+use user_lib::{close, exit, fork, get_time, kill, pipe, read, sleep_blocking, thread_create, wait, waittid, write, yield_, SIGKILL};
 
 /// key_pressed (3001), which the library does not have: 1 if a byte of the console is there to read, and 0 if none is.
 fn key_pressed() -> isize {
@@ -49,15 +49,26 @@ fn numbers() {
     assert_eq!(key_pressed(), 0);
 }
 
-static TURNS: AtomicUsize = AtomicUsize::new(0);
-static READ: AtomicUsize = AtomicUsize::new(0);
+static WAITS: AtomicBool = AtomicBool::new(false);
+static READ: AtomicBool = AtomicBool::new(false);
 static BYTE: AtomicU8 = AtomicU8::new(7);
 
-/// Counts until the main thread has read its byte, whose place stays as it was until then.
-fn count() {
-    while READ.load(SeqCst) == 0 {
+/// Gives the others so many turns that whoever is about to wait does.
+fn settle() {
+    for _ in 0..100 {
+        yield_();
+    }
+}
+
+/// Asks for the byte that the main thread waits for, and computes until that thread has read it. Its place stays as it was until then.
+fn ask() {
+    while !WAITS.load(SeqCst) {
+        yield_();
+    }
+    settle();
+    println!("one more, which another thread asks for: ");
+    while !READ.load(SeqCst) {
         assert!([7, b'z'].contains(&BYTE.load(SeqCst)));
-        TURNS.fetch_add(1, SeqCst);
     }
     exit(0)
 }
@@ -141,16 +152,30 @@ pub fn main() -> i32 {
     assert!(wait(&mut code) > 0);
     assert_eq!(code, 0);
 
-    // One thread waits, and another of the same process runs.
-    let counter = thread_create(count as usize, 0) as usize;
-    println!("after a while, one more letter: ");
-    let before = TURNS.load(SeqCst);
+    // A process is killed while it waits for a byte. The next one is for who reads next.
+    assert_eq!(pipe(&mut ends), 0);
+    let child = fork();
+    if child == 0 {
+        assert_eq!(write(ends[1], &[1]), 1);
+        key();
+        exit(0);
+    }
+    assert_eq!(read(ends[0], &mut byte), 1);
+    settle();
+    assert_eq!(kill(child as usize, SIGKILL), 0);
+    assert_eq!(wait(&mut code), child);
+    assert_eq!(code, -9);
+    println!("one letter, which the child that waited does not get: ");
+    assert_eq!(key(), b'y');
+
+    // One thread waits, and another of the same process runs: it asks for the byte.
+    let other = thread_create(ask as usize, 0) as usize;
+    WAITS.store(true, SeqCst);
     // SAFETY: only the kernel writes through the slice.
     assert_eq!(read(0, unsafe { core::slice::from_raw_parts_mut(BYTE.as_ptr(), 1) }), 1);
     assert_eq!(BYTE.load(SeqCst), b'z');
-    assert!(TURNS.load(SeqCst) > before + 1000);
-    READ.store(1, SeqCst);
-    assert_eq!(waittid(counter), 0);
+    READ.store(true, SeqCst);
+    assert_eq!(waittid(other), 0);
     println!("the console is heard as it should be");
     0
 }
