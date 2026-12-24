@@ -33,7 +33,7 @@ pub enum Next {
 }
 
 /// What a trap asks of the scheduler: resume the thread, give it a priority and resume it, let others run first, let others run until
-/// it is woken, end it, or end its process.
+/// it is woken, end it, end another process and resume the thread, or end its own process.
 #[derive(Clone, Copy)]
 pub enum Outcome {
     Resume,
@@ -41,6 +41,7 @@ pub enum Outcome {
     Yield,
     Block,
     Quit,
+    Kill(usize),
     Exit,
 }
 
@@ -54,7 +55,7 @@ pub struct Sched {
     /// The process that runs, and its thread that does.
     pub current: usize,
     pub thread: usize,
-    /// The process that ended in this trap, whose memory is freed after the trap returns.
+    /// The process that ended in this trap, by itself or because it was killed, whose memory is freed after the trap returns.
     pub reaping: Option<usize>,
     /// Each thread's priority, at least 2, and its pass. That of a blocked thread is how far ahead of the floor it was, so
     /// that it does not fall behind while the floor moves on.
@@ -217,7 +218,10 @@ fn finish(s: &mut Sched, p: usize)
 /// Carries out what the trap of the current thread asks, and names the process to run next.
 #[total]
 pub fn switch(s: &mut Sched, outcome: Outcome) -> Next
-    requires { specs.AtTrap s.old × ((p : ℕ) → outcome ≡ types.Weigh p → 2 ≤ p) × (outcome ≡ types.Quit → s.old.thread ≢ s.old.current) }
+    requires {
+        specs.AtTrap s.old × ((p : ℕ) → outcome ≡ types.Weigh p → 2 ≤ p) × (outcome ≡ types.Quit → s.old.thread ≢ s.old.current)
+        × ((p : ℕ) → outcome ≡ types.Kill p → p < 64 × p ≢ 0 × p ≢ s.old.current × get_elem? s.old.status p ≢ Some types.Exited)
+    }
     ensures { specs.Switched s.old s.new outcome result }
 {
     let (thread, current) = (s.thread, s.current);
@@ -233,6 +237,11 @@ pub fn switch(s: &mut Sched, outcome: Outcome) -> Next
             s.pass[thread] = lead(s.floor, s.pass[thread]);
         }
         Outcome::Quit => s.status[thread] = Status::Exited,
+        Outcome::Kill(p) => {
+            finish(s, p);
+            s.reaping = Some(p);
+            return Next::Run(current);
+        }
         Outcome::Exit => {
             finish(s, current);
             s.reaping = Some(current);

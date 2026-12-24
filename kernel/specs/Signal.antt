@@ -1,0 +1,36 @@
+-- kill: a process ends another, or itself. Of the signals there are only those that end a process, and no process can catch or block one.
+
+from RattleGenerated.Prelude use List, None, Option, Some, inl, inr, refl, ℕ, ◌%◌, ◌-◌, ◌^◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use set
+from Rattle.kernel.types use Alive, Kill, Resume, Exit, process-Family, sched-Outcome
+from Rattle.kernel.specs.Process use Holds, Left
+
+-- The signals that kill sends, by their numbers: INT, ILL, ABRT, FPE, KILL and SEGV.
+abbrev pub Fatal : ℕ → Type 0
+Fatal s = (s ≡ 2) ⊎ ((s ≡ 4) ⊎ ((s ≡ 6) ⊎ ((s ≡ 8) ⊎ ((s ≡ 9) ⊎ (s ≡ 11)))))
+
+-- What a process that the signal s ends exits with: -s, an i32 as its bits. s is an i32 in the low half of a register.
+abbrev pub code_of : ℕ → ℕ
+code_of s = (2 ^ 32 - s % 2 ^ 32) % 2 ^ 32
+
+-- The process of entry j has the pid p and may be killed: it is alive, and not the initial one.
+abbrev pub Victim : process-Family → ℕ → ℕ → Type 0
+Victim f j p = (q : ℕ) × Holds f j Alive p q × (j ≢ 0)
+
+-- kill, of the process with the pid a0 with the signal a1, by process me. Another process ends in this very trap: it is a zombie with that code, and
+-- the caller gets 0. If it is the caller's own, that ends, whichever of its threads called, and nothing returns. Else the caller gets -1 and no
+-- process ends, because the signal is none that ends a process, or because no process that may be killed has that pid.
+-- What else goes with the process that ends is in the clauses of `trap` about files, waiting threads and numbers.
+abbrev pub Kills : process-Family → process-Family → ℕ → ℕ → ℕ → List ℕ → List ℕ → (sched-Outcome → Type 0) → Type 0
+Kills f f' me a0 a1 x x' Goes =
+  ((j : ℕ) × Victim f j a0 × (j ≢ me) × Fatal (a1 % 2 ^ 32) × Left f f' j (code_of a1) × (x' ≡ set x 10 0) × Goes (Kill j))
+  ⊎ ((Victim f me a0 × Fatal (a1 % 2 ^ 32) × Left f f' me (code_of a1) × Goes Exit)
+  ⊎ ((x' ≡ set x 10 18446744073709551615) × (f' ≡ f) × Goes Resume × ((Fatal (a1 % 2 ^ 32) → ⊥) ⊎ ((j : ℕ) → Victim f j a0 → ⊥))))
+
+-- What a trap does with the process whose memory waits to be freed then, which is the one that it ended, and what if there is none.
+abbrev pub Upon : Option ℕ → (ℕ → Type 0) → Type 0 → Type 0
+Upon gone ends still = elim gone [ | Some p ↦ ends p | None ↦ still ]
+
+pub upon : (gone : Option ℕ) {ends : ℕ → Type 0} {still : Type 0} → Upon gone ends still → ((p : ℕ) × (gone ≡ Some p) × ends p) ⊎ ((gone ≡ None) × still)
+upon (Some p) u = inl (p, refl, u)
+upon None u = inr (refl, u)
