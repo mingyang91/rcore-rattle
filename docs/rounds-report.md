@@ -47,10 +47,13 @@
 | `stuck_dead` | 任务的一步之后内核返回 `Stuck`，这时没有就绪的线程，也没有线程在等时间 |
 | `poll_dead` | 在 `Stuck` 而且 `stuck_dead` 的结论成立时，假如胶水层不关机，改为等一次中断再调用 `poll`，`poll` 仍返回 `Stuck`，`stuck_dead` 的结论和 `Rests` 仍成立。所以再调用多少次，也不会有线程运行 |
 | `unnoticed` | 时钟中断不被寄存器察觉。被中断的线程下次开始运行时，x1 到 x31 与陷入那一刻相同，`pc` 是陷入那一刻的 `pc` 清掉最低位。中间隔了多少步都可以，同一进程的别的线程也可以运行 |
+| `made_again` | 因管道而等待的调用会重新执行。线程下次开始运行时，x1 到 x31 与发出调用时相同，`pc` 是那时的 `pc` 清掉最低位；发出调用的那次陷入不改内存，也不改任何管道 |
+| `pipe_carries` | 只要每一步开始时管道至少有一端开着，任意多步之后，开始时管道里的字节接上这些步依次写入的字节，等于依次读走的字节接上现在管道里的字节。写入和读走的字节都从用户内存读出，读者和写者可以是任何进程 |
 | `undisturbed` | 中断之后整个进程都没有运行过时，它的内存也没有变：当时能访问的每个地址，仍以同样的权限通到同样的字节。同一进程的线程共用内存，所以这一条要求它们都没有运行 |
-| `boot_ready` | 调度器、进程表、描述符表、块缓存、线程表、等待表和磁盘驱动取 `Sched::EMPTY`、`Family::EMPTY`、`Table::EMPTY`、`Cache::EMPTY`、`Crew::EMPTY`、`Sync::EMPTY` 和 `Driver::RESTING`、没有请求的内核对象，在没有动过的磁盘上满足 `boot` 的前提。七个常量的值直接取自代码 |
+| `boot_ready` | 调度器、进程表、描述符表、块缓存、线程表、等待表和磁盘驱动取 `Sched::EMPTY`、`Family::EMPTY`、`Table::EMPTY`、`Cache::EMPTY`、`Crew::EMPTY`、`Sync::EMPTY` 和 `Driver::RESTING`、每个管道取 `NO_BYTES`、没有请求的内核对象，在没有动过的磁盘上满足 `boot` 的前提。八个常量的值直接取自代码 |
+| `waiting_open` | `trap` 的合约允许读写管道的调用者开始等待时，这种结果与 `trap` 的其余子句相容 |
 | `turn_exists`、`step_open` | hart 和胶水层的假设与合约的前提相容，见下一节 |
-| `filing_open` | `trap` 的合约允许 `dup`、`openat`、`close`、`linkat`、`unlinkat` 和写文件的 `write` 做的每一种改动，都与 `trap` 的其余子句相容。`fstat` 成功时写内存，这条引理只覆盖它失败时，以及那 80 个字节原来就在缓冲区里时 |
+| `filing_open` | `trap` 的合约允许 `dup`、`openat`、`close`、`linkat`、`unlinkat`、`pipe`、写文件的 `write` 以及做完的读写管道做的每一种改动，都与 `trap` 的其余子句相容。`fstat` 成功时写内存，这条引理只覆盖它失败时，以及那 80 个字节原来就在缓冲区里时 |
 
 `trap` 要求的前提由哪里来：
 
@@ -100,7 +103,7 @@
 
 内核在 QEMU 上启动、运行测例和关机，每次调用都返回了，这是旁证。
 
-`boot` 的前提里，关于内核对象的几条由 `boot_ready` 证明。`Kernel::EMPTY` 确实由那七个常量和 `Request::Nothing` 组成，这一点靠读代码（`TRUST.md` 的转写清单）；写错时没有检查会发现。
+`boot` 的前提里，关于内核对象的几条由 `boot_ready` 证明。`Kernel::EMPTY` 确实由那八个常量和 `Request::Nothing` 组成，这一点靠读代码（`TRUST.md` 的转写清单）；写错时没有检查会发现。
 
 ## 没有说的
 
@@ -110,7 +113,7 @@
 - `exit_reaches` 说的是 `trap` 返回时的内存。
 - 睡着的任务到期后多久运行。合约说的是到期之前不会醒，以及到期后的第一次时钟中断或 `poll` 时它就绪；中断一定会来不在合约里（A4）。
 - 初始进程退出、决定关机（`Next::Shutdown`）以后，`Rests` 只剩“初始进程已退出”和跳板在原位，不含其他不变式；这时内核文件部分的不变式由 `after_stored` 给出。
-- `unnoticed` 只说时钟中断。系统调用让出或等待之后，寄存器除了答案也不变，由 `trap` 的 `answer`、`waits`、`reads` 和 `thread_waits` 推出，没有另写成一条。
+- `unnoticed` 只说时钟中断，`made_again` 只说等管道的调用。别的系统调用让出或等待之后，寄存器除了答案也不变，由 `trap` 的 `answer`、`waits`、`reads` 和 `thread_waits` 推出，没有另写成一条。
 - `unnoticed` 里的 `pc` 清掉了最低位，因为 `sepc` 不保存这一位。CPU 模型允许用户态把 `pc` 改成任意数，没有说它是偶数，所以定理不说前后相等。真实的 hart 上这一位应当总是 0：在 sail-riscv 的源码里，`jal` 和分支的偏移量最低位固定是 0，`jalr` 清掉目标的最低位，`sret` 读 `sepc` 时也清掉它。这是读源码得出的，规范原文没有核对，也没有放进定理。
 - `unnoticed` 和 `thread_waits` 说的是寄存器和 `pc`，不包括 LR 的保留。胶水层在每次回用户态之前作废它，所以被打断的线程会看到 SC 失败（A25）。
 - 定理不说用户态能读到什么，所以没有保密性的结论（A11）。

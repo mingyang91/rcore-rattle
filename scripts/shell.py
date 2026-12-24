@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Type commands into the user shell and check what it prints.
 
-Usage: python3 -I scripts/shell.py LOG QEMU [ARGUMENT]...
+Usage: python3 -I scripts/shell.py SESSION LOG QEMU [ARGUMENT]...
 
-QEMU with its arguments boots a kernel whose initial process starts the shell (ch6b_initproc), on a disk that
-has filea as scripts/run-qemu.sh makes it. The shell
+QEMU with its arguments boots a kernel that runs a shell, on a disk that has filea as scripts/run-qemu.sh makes it. For the session `files` that is the shell of
+ch6, which ch6b_initproc starts. For `pipes` it is that of ch8, which is the initial process and shows its prompt only at the end of the next line. The shell
 never exits, so the script stops QEMU once it has seen everything. The serial output goes to LOG.
 """
 
@@ -21,8 +21,9 @@ HELLO = b"Hello, world from user mode program!"
 NEVER = b"this line must not appear"
 # What is in filea.
 NUMBERS = "".join(f"[{i:04}]" for i in range(200)).encode()
-# What is typed at a prompt, and what must come before the prompts that answer it, in this order.
-STEPS = [
+# For each session, what is typed at a prompt, and what must come before the prompts that answer it, in this order.
+FILES = [
+    (b"", []),
     (b"\n", []),
     (b"ch5b_exit\n", [b"exited with code 0"]),
     # 127 takes back the letter before it.
@@ -41,10 +42,29 @@ STEPS = [
     # Typed at once, so most of it comes while the programs run. None of it may be lost.
     (b"ch3_sleep\n" + b"ch2b_hello_world\n" * 12, [b"exited with code 0"] + [HELLO, b"exited with code 0"] * 12),
 ]
+LOUD = HELLO.upper()
+COMMANDS = [
+    (b"ch2b_hello_world", [HELLO]),
+    (b"ch2b_hello_world | capitals", [LOUD]),
+    (b"ch2b_hello_world | capitals | capitals", [LOUD]),
+    # Input from a file, output to one, and both around a pipe.
+    (b"capitals < filea", [NUMBERS]),
+    (b"ch2b_hello_world | capitals > loud", []),
+    (b"capitals < loud", [LOUD]),
+    (b"capitals < filea | capitals | capitals > again", []),
+    (b"capitals < again", [NUMBERS]),
+    # The first program is not there, so the next one reads what the shell's child says, and then the end.
+    (b"no_such_program | capitals", [b"ERROR WHEN EXECUTING!"]),
+    # The pipes of all of these are free again.
+    *[(b"ch2b_hello_world | capitals", [LOUD])] * 20,
+]
+# The empty line after each command has the shell show the prompt that follows the answers.
+PIPES = [(b"\n", []), *((command + b"\n\n", [command, *answers]) for command, answers in COMMANDS)]
+SESSIONS = {"files": FILES, "pipes": PIPES}
 
 
 def main() -> None:
-    qemu = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    qemu = subprocess.Popen(sys.argv[3:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     seen = bytearray()
 
     def listen() -> None:
@@ -69,8 +89,8 @@ def main() -> None:
         raise SystemExit(f"{what}; the end of its output is {bytes(seen[-500:])!r}")
 
     try:
-        expect(PROMPT)
-        for typed, answers in STEPS:
+        expect(b"Rust user shell")
+        for typed, answers in SESSIONS[sys.argv[1]]:
             try:
                 qemu.stdin.write(typed)
                 qemu.stdin.flush()
@@ -83,7 +103,7 @@ def main() -> None:
         qemu.kill()
         qemu.wait()
         listener.join(1)
-        pathlib.Path(sys.argv[1]).write_bytes(seen)
+        pathlib.Path(sys.argv[2]).write_bytes(seen)
     if NEVER in seen:
         raise SystemExit(f"the output has {NEVER!r}")
     print("the shell did everything it was told")
