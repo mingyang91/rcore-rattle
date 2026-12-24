@@ -693,18 +693,21 @@ LowWrites mo mn r = (a : ℕ) →
   (((b : ℕ) × (p : ℕ) × (translate mo r b ≡ Some (a / 4096, p)) × (b % 2 ^ 27 < 2 ^ 26)) → ⊥) → mn a ≡ mo a
 
 -- Writing only data frames of the space: no table changes, so no translation does.
+-- Of the allocator's frames, only data frames of the space changed. Nothing is said of the frames that are not the allocator's:
+-- the screen's change while user mode draws.
 abbrev pub DataWrites : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → Type 0
-DataWrites mo fr mn r = (a : ℕ) → (Data mo fr r (a / 4096) → ⊥) → mn a ≡ mo a
+DataWrites mo fr mn r = (a : ℕ) → InPool fr (a / 4096) → (Data mo fr r (a / 4096) → ⊥) → mn a ≡ mo a
 
 pub local_data : (mo mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Space mo fr r → DataWrites mo fr mn r →
     Local mo fr mn fr r × Same mo mn r
 local_data mo mn fr r sp only =
   let un : Unread mo mn r = unread_by mo mn r sp.0.0 (λ t j tt hj.
     let fa : slot t j / 4096 ≡ t = omega (hj) in
-    only (slot t j) (λ d. let dt : Data mo fr r t = rw (fa) at d in sp.2 dt.0 t dt.1 dt.2 dt.3 tt)) in
+    only (slot t j) (rw (fa) (taken_pool fr t (sp.0.2 t tt)))
+      (λ d. let dt : Data mo fr r t = rw (fa) at d in sp.2 dt.0 t dt.1 dt.2 dt.3 tt)) in
   let old : (b g q : ℕ) → translate mn r b ≡ Some (g, q) → translate mo r b ≡ Some (g, q) =
     λ b g q e. grind (un.2 b, e) in
-  ( ( λ x away tk. only x (λ d. away (inr d))
+  ( ( λ x away tk. only x (taken_pool fr (x / 4096) tk) (λ d. away (inr d))
     , λ g tk lost. absurd (grind (tk, lost))
     , λ g own. inl (elim own [
         | inl tab ↦ inl ((un.3 g).0 tab)
@@ -725,7 +728,7 @@ local_data mo mn fr r sp only =
 pub local_of_low : (mo mn : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → Space mo fr r → LowWrites mo mn r →
     Local mo fr mn fr r × Same mo mn r
 local_of_low mo mn fr r sp low =
-  local_data mo mn fr r sp (λ a nod. low a (λ w. nod (w.0, w.1, w.2, sp.4 w.0 (a / 4096) w.1 w.2 w.3)))
+  local_data mo mn fr r sp (λ a _ nod. low a (λ w. nod (w.0, w.1, w.2, sp.4 w.0 (a / 4096) w.1 w.2 w.3)))
 
 
 -- Copying into the frame of a low page b.
@@ -1081,6 +1084,34 @@ high_kernel_same mo mn r hk same = λ b f p e up. hk b f p (grind (same b, e)) u
 pub high_kernel_none : (m : ℕ → ℕ) (r : ℕ) → ((b : ℕ) → translate m r b ≡ None) → HighKernel m r
 high_kernel_none m r none = λ b f p e up. absurd (grind (none b, e))
 
+-- The screen: the 1000 frames before the allocator's first one, which are 1280 by 800 pixels of 4 bytes. A process that asked for
+-- them sees them in its pages from 2^27 - 2048 on, so at the user address 0xffffffffff800000, 8 MiB below the end of the address
+-- space. They belong to no space: every process may map them, and what one draws there the others see.
+abbrev pub Screen : frame-Frames → ℕ → Type 0
+Screen fr f = (fr.base ≤ f + 1000) × (f < fr.base)
+
+-- Page b shows the screen's frame f.
+abbrev pub Shown : frame-Frames → ℕ → ℕ → Type 0
+Shown fr b f = (2 ^ 27 - 2048 ≤ b % 2 ^ 27) × (b % 2 ^ 27 < 2 ^ 27 - 1048) × (f + 1000 ≡ fr.base + (b % 2 ^ 27 - (2 ^ 27 - 2048)))
+
+-- At or above 2^26 a space maps at most the top two pages, for the kernel only, and the screen, which user mode may read and write
+-- but not run.
+abbrev pub Upper : (ℕ → ℕ) → frame-Frames → ℕ → Type 0
+Upper mem fr r = (b f p : ℕ) → translate mem r b ≡ Some (f, p) → 2 ^ 26 ≤ b % 2 ^ 27 →
+  ((p < 8) × (2 ^ 27 - 2 ≤ b % 2 ^ 27)) ⊎ ((p ≡ 11) × Shown fr b f)
+
+pub shown_screen : (fr : frame-Frames) (b f : ℕ) → Shown fr b f → Screen fr f
+shown_screen fr b f s = (omega (s), omega (s))
+
+pub upper_plain : (mem : ℕ → ℕ) (fr : frame-Frames) (r : ℕ) → HighKernel mem r → Upper mem fr r
+upper_plain mem fr r hk = λ b f p e up. inl (hk b f p e up)
+
+pub upper_high : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r : ℕ) → Upper mo fo r → High mo mn r → fn.base ≡ fo.base → Upper mn fn r
+upper_high mo mn fo fn r u high eb = λ b f p e up. rw (eb) (u b f p (grind (high b up, e)) up)
+
+pub upper_same : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (r : ℕ) → Upper mo fo r → Same mo mn r → fn.base ≡ fo.base → Upper mn fn r
+upper_same mo mn fo fn r u same eb = λ b f p e up. rw (eb) (u b f p (grind (same b, e)) up)
+
 -- Mapping one of those two for the kernel only keeps it.
 pub high_kernel_fill : (mo mn : ℕ → ℕ) (r s e fl : ℕ) (ok : Bool) → HighKernel mo r → Outside mo mn r s e →
     (ok ≡ true → Fills mo mn r s e fl) → (ok ≡ false → Same mo mn r) → fl < 8 →
@@ -1337,7 +1368,7 @@ wiped_fresh mo mn fn r s e fl fills z = λ x lo hi.
 pub kept_page : (m mn : ℕ → ℕ) (fr : frame-Frames) (r v g q : ℕ) → Space m fr r → translate m r v ≡ Some (g, q) → InPool fr g →
     2 ^ 26 ≤ v % 2 ^ 27 → ((a : ℕ) → a / 4096 ≢ g → mn a ≡ m a) → Kept m fr mn r × Same m mn r
 kept_page m mn fr r v g q sp at pool high only =
-  let same = (local_data m mn fr r sp (λ a nod. only a (λ x. nod (v, q, grind (at, x), subst (λ y. InPool fr y) (sym x) pool)))).1 in
+  let same = (local_data m mn fr r sp (λ a _ nod. only a (λ x. nod (v, q, grind (at, x), subst (λ y. InPool fr y) (sym x) pool)))).1 in
   ( λ b f p low e poolf.
       let ne : f ≢ g = λ x. absurd (omega (sp.3 b v f p q e (grind (at, x)) poolf, low, high)) in
       (grind (same b, e), λ k lt. byte_of_words m mn f k lt (λ a af. only a (λ x. ne (grind (af, x)))))

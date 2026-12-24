@@ -22,7 +22,7 @@ from Rattle.kernel.types use
 from Rattle.kernel.specs.Paging use translate, satp, store, IsTable
 from Rattle.kernel.specs.Isolation use
     Inv, Entry, Live, Saved, UserMode, user_mode, home_lent, iso_step, iso_trap_write, saved_same, trap_entry
-from Rattle.kernel.specs.Space use bool_split, band_split, local_data, lent_none, Data, DataWrites, Owned
+from Rattle.kernel.specs.Space use bool_split, band_split, local_data, lent_none, Data, DataWrites, InPool, Owned, Screen, Shown, shown_screen
 from Rattle.kernel.specs.Account use NoLeak, accounted_data
 from Rattle.kernel.specs.Cpu use
     Cpu, run, step, exec, reach, place, canonical, put, reg, read_csr, write_csr, sret, returned, trapped, trap, trap_undoes, Ran, Writes, WritesFor
@@ -791,20 +791,40 @@ saves_by table h pos = λ code k i t s cur placed tr.
     (λ j u ne lj uj a own. refl) r.2.6 now in
   (r.0, r.1, r.2, (kept.0, kept.1, cur.2, cur.3), no_table s.mem k i t cur)
 
--- User mode's writes keep the kernel's invariants: they reach only pages below 2^26, which map data
--- frames of the task's own space, and the TrapContext page lies above.
+-- User mode's accesses keep the kernel's invariants: a page that is open to it lies below 2^26, or shows the screen.
 pub user_low : (m : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current m k i t →
-    (b g p : ℕ) → translate m t.root b ≡ Some (g, p) → p / 8 % 2 ≡ 1 → b % 2 ^ 27 < 2 ^ 26
+    (b g p : ℕ) → translate m t.root b ≡ Some (g, p) → p / 8 % 2 ≡ 1 → (b % 2 ^ 27 < 2 ^ 26) ⊎ Shown k.frames b g
 user_low m k i t cur b g p tr u =
-  elim (band_split b) [ | inl l ↦ l | inr up ↦ absurd (omega (((cur.0.2 i t cur.2 cur.3).0.3 b g p tr up).0, u)) ]
+  elim (band_split b) [
+  | inl l ↦ inl l
+  | inr up ↦ elim ((cur.0.2 i t cur.2 cur.3).0.3 b g p tr up) [ | inl top ↦ absurd (omega (top.0, u)) | inr s ↦ inr s.1 ] ]
+
+-- All that user mode can reach, to read, write or run: the frames that its own space owns, and the screen.
+pub user_reaches : (m : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current m k i t →
+    (b g p : ℕ) → translate m t.root b ≡ Some (g, p) → p / 8 % 2 ≡ 1 → Owned m k.frames t.root g ⊎ Screen k.frames g
+user_reaches m k i t cur b g p tr u = elim (user_low m k i t cur b g p tr u) [
+  | inl low ↦ inl (inr (b, p, tr, (cur.0.2 i t cur.2 cur.3).0.0.4 b g p tr low))
+  | inr s ↦ inr (shown_screen k.frames b g s) ]
+
+-- So what one task can reach, another live task cannot, but for the screen, whether or not both map it.
+pub reached_apart : (m : ℕ → ℕ) (k : kernel-Kernel) (i j : ℕ) (t u : kernel-Task) → Current m k i t → Current m k j u → i ≢ j →
+    (b c g p q : ℕ) → translate m t.root b ≡ Some (g, p) → p / 8 % 2 ≡ 1 → translate m u.root c ≡ Some (g, q) → q / 8 % 2 ≡ 1 →
+    Screen k.frames g
+reached_apart m k i j t u cur cur' ne b c g p q tr ut tr' ut' = elim (user_reaches m k i t cur b g p tr ut) [
+  | inr s ↦ s
+  | inl own ↦ elim (user_reaches m k j u cur' c g q tr' ut') [
+      | inr s ↦ s
+      | inl own' ↦ absurd (cur.0.3 i j t u ne cur.2 cur'.2 cur.3 cur'.3 g own own') ] ]
 
 pub user_data : (m mn : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current m k i t → Writes m t.root mn →
     DataWrites m k.frames mn t.root
-user_data m mn k i t cur w = λ a nod. elim (w a) [
+user_data m mn k i t cur w = λ a pool nod. elim (w a) [
   | inl same ↦ same
   | inr u ↦
       let home = (cur.0.2 i t cur.2 cur.3).0 in
-      absurd (nod (u.0, u.1, u.2, home.0.4 u.0 (a / 4096) u.1 u.2 (user_low m k i t cur u.0 (a / 4096) u.1 u.2 u.4))) ]
+      elim (user_low m k i t cur u.0 (a / 4096) u.1 u.2 u.4) [
+      | inl low ↦ absurd (nod (u.0, u.1, u.2, home.0.4 u.0 (a / 4096) u.1 u.2 low))
+      | inr s ↦ absurd (omega ((shown_screen k.frames u.0 (a / 4096) s).1, pool.0)) ] ]
 
 pub user_keeps : (m mn : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current m k i t → Writes m t.root mn →
     Current mn k i t
@@ -820,7 +840,9 @@ user_keeps m mn k i t cur w =
           let fr : (t.trap_frame * 4096 + o) / 4096 ≡ t.trap_frame = omega (lt) in
           let tr : translate m t.root u.0 ≡ Some (t.trap_frame, u.1) = rw (fr) at u.2 in
           let up = (home_lent m k.frames k.machine t home t.trap_frame refl).2 u.0 u.1 tr in
-          absurd (omega (up, user_low m k i t cur u.0 t.trap_frame u.1 tr u.4)) ] in
+          elim (user_low m k i t cur u.0 t.trap_frame u.1 tr u.4) [
+          | inl low ↦ absurd (omega (up, low))
+          | inr s ↦ absurd (omega ((shown_screen k.frames u.0 t.trap_frame s).1, home.2.0)) ] ] in
   let now = saved_same UserMode m mn k.kernel_root k.machine.kernel_stack_top k.machine.trap_handler t.trap_frame page
     (cur.1 i t cur.2 cur.3) in
   let kept = trap_entry UserMode m mn mn k.frames k.frames k.kernel_root k.machine k.machine.kernel_stack_top

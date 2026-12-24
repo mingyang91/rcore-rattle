@@ -14,9 +14,9 @@ from std.Path use refl, subst, sym
 from Rattle.kernel.types use frame-Frames, kernel-Task, kernel-Kernel, hal-Machine
 from Rattle.kernel.specs.Paging use taken, translate, IsTable, Good, Same, Unread, unread_by, unread_trans, slot, satp, store
 from Rattle.kernel.specs.Space use
-    InPool, Owned, Space, Lent, Step, Fresh, FreedOwned, bool_split, owned_taken, pool_move, pool_back,
-    owned_pool, kept_by, good_kept, space_kept, space_unread, local_data, lent_none, HighKernel, high_kernel_kept,
-    high_kernel_same, KernelMap, kernel_map_keep, keeps_same
+    InPool, Owned, Space, Lent, Step, Fresh, FreedOwned, Local, bool_split, owned_taken, pool_move, pool_back,
+    owned_pool, kept_by, good_kept, space_kept, space_unread, local_data, lent_none, Upper, upper_high,
+    upper_same, KernelMap, kernel_map_keep, keeps_same
 
 -- The page number of the TrapContext page, TRAP_CONTEXT_BASE / 4096, lies in the high band.
 pub trap_high : 2 ^ 26 ≤ 4503599627370494 % 2 ^ 27
@@ -28,14 +28,14 @@ trampoline_high = omega
 
 -- A task's space maps its TrapContext page, readable and writable by the kernel only, to a frame
 -- of the allocator's, and the trampoline's page to the trampoline's frame, for the kernel to read and run.
--- It maps no other page at or above 2^26 and opens neither to user mode (`HighKernel`). So user mode
--- reaches only pages below 2^26, which map frames of the allocator's that the space owns.
+-- Above 2^26 it maps nothing else but the screen, if the process asked for it, and opens neither of the two to user mode (`Upper`).
+-- So user mode reaches frames of the allocator's that the space owns, and the screen (`user_reaches`, Trampoline.antt).
 abbrev pub Home : (ℕ → ℕ) → frame-Frames → hal-Machine → kernel-Task → Type 0
 Home mem fr mc t =
   Space mem fr t.root
   × translate mem t.root 4503599627370494 ≡ Some (t.trap_frame, 3)
   × InPool fr t.trap_frame
-  × HighKernel mem t.root
+  × Upper mem fr t.root
   × translate mem t.root 4503599627370495 ≡ Some (mc.strampoline / 4096, 5)
 
 -- Task i's memory is allocated.
@@ -153,17 +153,23 @@ saved_same ok m1 m2 kr ks kh f same s =
   ( subst (λ y. ok y) (sym (same 256 omega)) s.0
   , grind (same 272 omega, s.1), grind (same 280 omega, s.2), grind (same 288 omega, s.3) )
 
+-- What a confined change of the space r has to keep above user memory: the two top pages, and that nothing else there is mapped but the
+-- screen.
+abbrev pub Topped : (ℕ → ℕ) → (ℕ → ℕ) → frame-Frames → ℕ → Type 0
+Topped mo mn fn r =
+  (translate mn r 4503599627370494 ≡ translate mo r 4503599627370494) × (translate mn r 4503599627370495 ≡ translate mo r 4503599627370495)
+  × Upper mn fn r
+
 -- One step of task c's space keeps the invariant, and leaves the kernel's tree and every other
--- live task's space alone.
-pub iso_step : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr : ℕ) (mc : hal-Machine) (c : ℕ) (live : List Bool) (tasks tasks' : List kernel-Task)
-    (t t' : kernel-Task) (l : Option ℕ) →
-    Isolated mo fo kr mc live tasks → Live live c → get_elem? tasks c ≡ Some t → Step mo fo mn fn t.root l →
+-- live task's space alone. It may map the screen.
+pub iso_move : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr : ℕ) (mc : hal-Machine) (c : ℕ) (live : List Bool) (tasks tasks' : List kernel-Task)
+    (t t' : kernel-Task) →
+    Isolated mo fo kr mc live tasks → Live live c → get_elem? tasks c ≡ Some t → Local mo fo mn fn t.root → Topped mo mn fn t.root →
     get_elem? tasks' c ≡ Some t' → t'.root ≡ t.root → t'.trap_frame ≡ t.trap_frame →
     ((i : ℕ) → i ≢ c → get_elem? tasks' i ≡ get_elem? tasks i) →
     Isolated mn fn kr mc live tasks' × Unread mo mn kr
     × ((i : ℕ) (u : kernel-Task) → i ≢ c → Live live i → get_elem? tasks i ≡ Some u → Untouched mo fo mn u.root)
-iso_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er et others =
-  let loc = st.0 in
+iso_move mo mn fo fn kr mc c live tasks tasks' t t' iso lc tc loc top tc' er et others =
   let cur = iso.2 c t lc tc in
   let gk = good_kept mo mn fo fn t.root kr iso.0 loc cur.1 in
   let un : Unread mo mn kr = kept_by mo mn fo fn t.root kr iso.0 loc cur.1 in
@@ -184,10 +190,10 @@ iso_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er et oth
     , λ i u li ui. elim (which i u ui) [
         | inl s ↦
             ( ( subst (λ y. Space mn fn y) (sym s.1) loc.5
-              , grind (s.1, s.2, st.2 4503599627370494 trap_high, cur.0.1)
+              , grind (s.1, s.2, top.0, cur.0.1)
               , subst (λ y. InPool fn y) (sym s.2) (pool_back fo fn t.trap_frame loc.3 loc.4 cur.0.2)
-              , subst (λ y. HighKernel mn y) (sym s.1) (high_kernel_kept mo mn t.root cur.0.3 st.2)
-              , grind (s.1, st.2 4503599627370495 trampoline_high, cur.0.4) )
+              , subst (λ y. Upper mn fn y) (sym s.1) top.2
+              , grind (s.1, top.1, cur.0.4) )
             , λ f tab own. elim (mine f u s.1 own) [
                 | inl o ↦ cur.1 f ((gk.1 f).0 tab) o
                 | inr free ↦ absurd (grind (free, iso.0.2 f ((gk.1 f).0 tab))) ] )
@@ -195,7 +201,7 @@ iso_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er et oth
             let ot = other i u o.0 li o.1 in
             let old = iso.2 i u li o.1 in
             ( ( ot.0, grind (ot.2 4503599627370494, old.0.1), pool_back fo fn u.trap_frame loc.3 loc.4 old.0.2
-              , high_kernel_same mo mn u.root old.0.3 ot.2, grind (ot.2 4503599627370495, old.0.4) )
+              , upper_same mo mn fo fn u.root old.0.3 ot.2 loc.3, grind (ot.2 4503599627370495, old.0.4) )
             , λ f tab own. old.1 f ((gk.1 f).0 tab) (ot.1 f own) ) ]
     , λ i j u v ne li lj ui vj f ou ov. elim (which i u ui) [
         | inl si ↦ elim (which j v vj) [
@@ -220,6 +226,19 @@ iso_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er et oth
       , λ a own. loc.0 a (λ oc. iso.3 c i t u (λ e. ne (sym e)) lc li tc ui (a / 4096) oc own)
           (owned_taken mo fo u.root (a / 4096) (iso.2 i u li ui).0.0 own) ) )
 
+pub iso_step : (mo mn : ℕ → ℕ) (fo fn : frame-Frames) (kr : ℕ) (mc : hal-Machine) (c : ℕ) (live : List Bool) (tasks tasks' : List kernel-Task)
+    (t t' : kernel-Task) (l : Option ℕ) →
+    Isolated mo fo kr mc live tasks → Live live c → get_elem? tasks c ≡ Some t → Step mo fo mn fn t.root l →
+    get_elem? tasks' c ≡ Some t' → t'.root ≡ t.root → t'.trap_frame ≡ t.trap_frame →
+    ((i : ℕ) → i ≢ c → get_elem? tasks' i ≡ get_elem? tasks i) →
+    Isolated mn fn kr mc live tasks' × Unread mo mn kr
+    × ((i : ℕ) (u : kernel-Task) → i ≢ c → Live live i → get_elem? tasks i ≡ Some u → Untouched mo fo mn u.root)
+iso_step mo mn fo fn kr mc c live tasks tasks' t t' l iso lc tc st tc' er et others =
+  iso_move mo mn fo fn kr mc c live tasks tasks' t t' iso lc tc st.0
+    ( st.2 4503599627370494 trap_high, st.2 4503599627370495 trampoline_high
+    , upper_high mo mn fo fn t.root (iso.2 c t lc tc).0.3 st.2 st.0.3 )
+    tc' er et others
+
 -- Writing only task i's TrapContext page keeps the invariant, and leaves the kernel's tree and every
 -- other live task's space alone.
 pub trap_write : (m mn : ℕ → ℕ) (fr : frame-Frames) (kr : ℕ) (mc : hal-Machine) (i : ℕ) (live : List Bool) (tasks : List kernel-Task)
@@ -228,7 +247,7 @@ pub trap_write : (m mn : ℕ → ℕ) (fr : frame-Frames) (kr : ℕ) (mc : hal-M
     × ((j : ℕ) (u : kernel-Task) → j ≢ i → Live live j → get_elem? tasks j ≡ Some u → Untouched m fr mn u.root)
 trap_write m mn fr kr mc i live tasks t iso li ti only =
   let home = (iso.2 i t li ti).0 in
-  let lw = local_data m mn fr t.root home.0 (λ a nod. only a (λ e. nod (rw (e) (4503599627370494, 3, home.1, home.2)))) in
+  let lw = local_data m mn fr t.root home.0 (λ a _ nod. only a (λ e. nod (rw (e) (4503599627370494, 3, home.1, home.2)))) in
   iso_step m mn fr fr kr mc i live tasks tasks t t None iso li ti
     (lw.0, lent_none mn fr t.root, λ b _. lw.1 b) ti refl refl (λ j _. refl)
 
@@ -278,7 +297,7 @@ iso_drop m fo fn kr mc live tasks r iso new freed eb ec =
       let old = iso.2 i u li ui in
       ( ( space_freed m fo fn u.root old.0.0 eb ec
             (λ f own. kept f (owned_taken m fo u.root f old.0.0 own) (λ o. (new f o).1 i u li ui own))
-        , old.0.1, pool_back fo fn u.trap_frame eb ec old.0.2, old.0.3, old.0.4 )
+        , old.0.1, pool_back fo fn u.trap_frame eb ec old.0.2, rw (eb) old.0.3, old.0.4 )
       , λ f tab own. old.1 f tab (owned_pool m fo fn u.root f eb ec own) )
   , λ i j u v ne li lj ui vj f ou ov.
       iso.3 i j u v ne li lj ui vj f (owned_pool m fo fn u.root f eb ec ou) (owned_pool m fo fn v.root f eb ec ov)
@@ -323,7 +342,7 @@ iso_fresh mo mn fo fn kr mc live tasks iso fr =
       let old = iso.2 i u li ui in
       let sf = space_fresh mo mn fo fn u.root old.0.0 fr in
       ( ( sf.0, grind (sf.2 4503599627370494, old.0.1), pool_back fo fn u.trap_frame fr.2 fr.3 old.0.2
-        , high_kernel_same mo mn u.root old.0.3 sf.2, grind (sf.2 4503599627370495, old.0.4) )
+        , upper_same mo mn fo fn u.root old.0.3 sf.2 fr.2, grind (sf.2 4503599627370495, old.0.4) )
       , λ f tab own. old.1 f ((un.3 f).0 tab) (sf.1 f own) )
   , λ i j u v ne li lj ui vj f ou ov.
       iso.3 i j u v ne li lj ui vj f
