@@ -13,8 +13,6 @@ const ME: &str = "args\0";
 const PAGE: usize = 4096;
 /// Pages that the test maps, far above its heap.
 const AREA: usize = 0x1000_0000;
-/// What a program that starts without arguments exits with.
-const NONE: i32 = 77;
 
 fn check(line: u32, holds: bool) {
     if !holds {
@@ -106,18 +104,32 @@ fn read(at: usize) -> usize {
     unsafe { (at as *const usize).read_volatile() }
 }
 
+/// The stack pointer, and the top of the stack, which ends with a page.
+fn stack() -> (usize, usize) {
+    let sp: usize;
+    // SAFETY: it only copies the stack pointer.
+    unsafe { core::arch::asm!("mv {}, sp", out(reg) sp) };
+    (sp, sp / PAGE * PAGE + PAGE)
+}
+
+/// The lower one of the stack's two pages is zero: no arguments reach down to it, and no function here has yet.
+fn clean(top: usize) {
+    for at in (top - 2 * PAGE..top - PAGE).step_by(8) {
+        check!(read(at) == 0);
+    }
+}
+
 /// The program that was started looks at what it finds. The strings lie one below the other, the first one highest, and right above
 /// it stand their addresses and a 0, up to the top of the stack.
 fn started(argv: &[&str]) {
     let argc = argv.len();
-    let sp: usize;
-    // SAFETY: it only copies the stack pointer.
-    unsafe { core::arch::asm!("mv {}, sp", out(reg) sp) };
+    let (sp, end) = stack();
+    clean(end);
     // The frames of functions are multiples of 16, so this says it of the stack pointer at the start.
     check!(sp % 16 == 0);
     let table = argv[0].as_ptr() as usize + argv[0].len() + 1;
     let top = table + 8 * (argc + 1);
-    check!(top % PAGE == 0);
+    check!(top == end);
     check!(read(top - 8) == 0);
     let mut below = table;
     for (i, arg) in argv.iter().enumerate() {
@@ -135,6 +147,7 @@ fn started(argv: &[&str]) {
     let same = |arg: &str, letter: u8, length: usize| arg.len() == length && arg.bytes().all(|byte| byte == letter);
     match argv[0] {
         "one" => check!(argc == 1),
+        "text" => check!(argc == 2 && argv[1] == "参数"),
         "many" => {
             check!(argc == 32);
             for (i, arg) in argv.iter().enumerate().skip(1) {
@@ -150,24 +163,38 @@ fn started(argv: &[&str]) {
 
 #[no_mangle]
 pub fn main(argc: usize, argv: &[&str]) -> i32 {
+    // The same code runs up to here however the program starts, so `sp` is as far below the first stack pointer each time.
+    let (sp, top) = stack();
     if argc > 0 {
         started(argv);
         return 0;
     }
     if getpid() != 1 {
-        return NONE;
+        // Without arguments the 0 that ends their addresses stands at the top, and 8 zeros below it.
+        clean(top);
+        check!(read(top - 8) == 0 && read(top - 16) == 0);
+        return (top - sp) as i32;
     }
+    // The kernel starts the initial process with the stack pointer at the top, and exec one without arguments 16 bytes below it.
+    let none = (top - sp) as i32 + 16;
     check!(mmap(AREA, 3 * PAGE, 3) == 0);
 
     // No arguments, and one.
     word(TABLE, 0);
-    check!(run(TABLE) == NONE);
+    check!(run(TABLE) == none);
     let mut one = Strings::new();
     one.say("one");
     check!(run(TABLE) == 0);
     // A string that the program may only read, since it is a constant of it.
     word(TABLE, "one\0".as_ptr() as usize);
     check!(run(TABLE) == 0);
+    // The bytes of a string are copied as they are, also those that are no ASCII.
+    let mut text = Strings::new();
+    text.say("text");
+    text.say("参数");
+    check!(run(TABLE) == 0);
+    word(TABLE, "one\0".as_ptr() as usize);
+    word(TABLE + 8, 0);
     // The table may stand anywhere, also across two pages and up to the last byte of the last one.
     let string = read(TABLE);
     for at in [TABLE + 3, TABLE - 5, TABLE - 8, AREA + 3 * PAGE - 16] {
@@ -224,7 +251,7 @@ pub fn main(argc: usize, argv: &[&str]) -> i32 {
         check!(run(TABLE) == -1);
         check!(run(at) == -1);
     }
-    // The start of the program is code, and no list of strings.
+    // Address 0 is like any other. The start of the program is there, whose code is no list of strings.
     check!(run(0) == -1);
 
     println!("exec arguments test passed");
