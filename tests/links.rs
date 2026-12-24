@@ -1,6 +1,5 @@
 //! What linkat, unlinkat and fstat do, and when a file that has no name goes: with the last descriptor of all processes, also of one that is killed,
-//! and once. The
-//! threads of a process share its descriptors.
+//! and once. The threads of a process share its descriptors.
 //! `scripts/run-qemu.sh` boots it twice on one disk. The first run ends while a child has a file open that has no name any more, so
 //! that the kernel finds it when it checks the disk for the second. It exits with 0 if all is as it should be; a check that fails
 //! ends it with the number of its line.
@@ -235,6 +234,9 @@ fn nameless() {
         check!(made("e\0") != next);
         check!(unlink("e\0") == 0);
     }
+    // A kill that fails touches no file, whatever is at the address that its signal is.
+    check!(kill(usize::MAX, "b\0".as_ptr() as i32) == -1);
+    check!(close(opened("b\0", OpenFlags::RDONLY)) == 0);
     for name in ["b\0", "c\0", "d\0"] {
         check!(unlink(name) == 0);
     }

@@ -183,9 +183,11 @@ fn refusals() {
     assert_eq!(code, 5);
     // The other signals end nobody, and neither does a mask of signals. The kernel reads the low half of the register: the signal is an i32.
     let child = starts(|to| waits(0, to));
-    for signal in [0, 1, 3, 5, 7, 10, 12, 15, 1 << 9, -9, i32::MIN] {
+    for signal in [0, 1, 3, 5, 7, 10, 12, 15, 32 + 9, 1 << 9, -9, i32::MIN] {
         assert_eq!(kill(child, signal), -1);
     }
+    // The pid is the whole register.
+    assert_eq!(kill(1 << 32 | child, SIGKILL), -1);
     assert_eq!(call(KILL, child, 1 << 32 | 9), 0);
     assert_eq!(wait(&mut code), child as isize);
     assert_eq!(code, -9);
@@ -260,9 +262,40 @@ fn orphan() {
     }
 }
 
+/// As many processes as there may be, each of which can be killed, wherever it is in the table.
+fn crowd() {
+    let mut children = [0; 63];
+    for child in children.iter_mut() {
+        *child = fork();
+        if *child == 0 {
+            sleep_blocking(1 << 30);
+        }
+        assert!(*child > 0);
+    }
+    assert_eq!(fork(), -1);
+    for child in children {
+        kills(child as usize, SIGKILL);
+    }
+}
+
+/// The process that began just before the one that is killed goes on.
+fn neighbour() {
+    let spared = fork();
+    if spared == 0 {
+        sleep_blocking(100);
+        exit(3);
+    }
+    kills(starts(|to| waits(1, to)), SIGKILL);
+    let mut code = 1;
+    assert_eq!(wait(&mut code), spared);
+    assert_eq!(code, 3);
+}
+
 #[no_mangle]
 fn main() -> i32 {
     refusals();
+    crowd();
+    neighbour();
     // Each way to wait, twice, so that the second round gets the entries that the first one left.
     for _ in 0..2 {
         for (way, signal) in [SIGINT, SIGILL, SIGABRT, SIGFPE, SIGKILL, SIGSEGV, SIGINT].iter().enumerate() {
