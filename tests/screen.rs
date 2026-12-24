@@ -218,6 +218,19 @@ fn frames() {
     check!(left() == before);
 }
 
+/// Bytes come from the console while the screen is drawn on. They show nothing of it, they change nothing there, and the calls of the screen take none of
+/// them. The key says that the picture before the flush has been looked at.
+fn bytes() {
+    draw(4, 0..HEIGHT);
+    println!("type");
+    while call(3001, 0, 0, 0) == 0 {}
+    check!(framebuffer() == SCREEN as isize && shows(4, 0..HEIGHT));
+    println!("typed");
+    while call(3000, 0, 0, 0) == 0 {}
+    check!(flush() == 0 && call(3001, 0, 0, 0) == 1);
+    check!(b"byte".iter().all(|&byte| getchar() == byte) && call(3001, 0, 0, 0) == 0);
+}
+
 /// Without a display both calls fail, and no process sees the screen.
 fn nothing() {
     let before = left();
@@ -286,6 +299,7 @@ pub fn main(argc: usize, argv: &[&str]) -> i32 {
             "frames" => frames(),
             "same" => check!(shows(3, 0..HEIGHT) && flush() == 0),
             "event" => println!("event {:016x}", call(3000, 0, 0, 0)),
+            "bytes" => bytes(),
             "nothing" => nothing(),
             _ => return 0,
         }

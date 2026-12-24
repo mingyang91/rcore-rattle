@@ -1,5 +1,5 @@
-//! The kernel object, which holds all of the kernel's state, and the four entry points that the
-//! glue calls: `boot` once, then `trap` and `reap` for each trap, and `poll` while no thread can run.
+//! The kernel object, which holds all of the kernel's state, and the five entry points that the
+//! glue calls: `boot` once, then `trap` and `reap` for each trap, `interrupt` for each external interrupt, and `poll` while no thread can run.
 
 #![dialect(Rust)]
 
@@ -7,6 +7,7 @@ use crate::config::{ARGS_SIZE, CLOCK_FREQ, MAX_ARGS, MEMORY_END, PAGE_SIZE, TICK
 use crate::files;
 use crate::frame::Frames;
 use crate::hal::{Hal, Machine};
+use crate::keys;
 use crate::loader::{self, Image};
 use crate::log::Message;
 use crate::page_table;
@@ -23,7 +24,7 @@ use crate::trap::{Cause, TrapContext};
 
 ghost { from Rattle.kernel.specs use AtTrap, AtRest, Dooms, Fated, Hopes, Judged, Manned, Sleepless, Unmanned, Handled, Picked, Reapable, LiveUnlessExited, Swept, Resumable, Procs, Seated, Settled };
 ghost { from Rattle.kernel.specs.Stride use Admitted, Passed, Reaped, RousedTo };
-ghost { from Rattle.kernel.specs.Waiting use Abandoned, Called, Ended, Piped, Syncing, Ticked };
+ghost { from Rattle.kernel.specs.Waiting use Abandoned, Called, Ended, Repeats, Syncing, Ticked };
 ghost { from Rattle.kernel.specs.Deadlock use Detects };
 ghost { from Rattle.kernel.specs.Stride use Of };
 ghost { from Rattle.kernel.specs.Thread use Crewed, Disbanded, Quits, Sat, Threading, Threads, Unstirred };
@@ -38,7 +39,8 @@ ghost { from Rattle.kernel.specs.Space use Owned, Screen };
 ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, StartsWith, UserMode };
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set, take };
-ghost { from Rattle.kernel.specs.Console use Logs, LogsBeside, OnlyRead, Reading, Shows, on };
+ghost { from Rattle.kernel.specs.Console use Logs, LogsBeside, OnlyRead, Shows, on };
+ghost { from Rattle.kernel.specs.Devices use Attends, Pressed, Reading, Serves };
 ghost { from Rattle.kernel.specs.Virtio use Untried };
 ghost { from Rattle.kernel.specs.Queue use Asleep, Missing, Woken, kind };
 ghost { from Rattle.kernel.specs.Input use Hears, Listening, Tracks };
@@ -139,6 +141,13 @@ pub fn current_trap_frame(k: &Kernel) -> u64
     k.tasks[k.sched.current].trap_frame * PAGE_SIZE
 }
 
+/// The process that runs, or ran last.
+pub fn current(k: &Kernel) -> usize
+    ensures { result ≡ k.now.sched.current }
+{
+    k.sched.current
+}
+
 /// Asks for the next timer interrupt one time slice from now, and returns what the clock reads.
 fn arm_timer<H: Hal>(h: &mut H) -> u64
     ensures { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × result ≡ H-Hal.clock h.old }
@@ -165,11 +174,14 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
         × Sleepless k.old.sync × Unmanned k.old.crew
         × Tabled k.old.store.table k.old.family.life × ((p fd j : ℕ) → At k.old.store.table p fd j → ⊥)
         × Plumbed k.old.store.pipes k.old.store.table × Untried (H-Hal.dev h.old).disk × Unmounted k.old.store
+        × ((n : ℕ) → (H-Hal.dev h.old).claimed n ≡ false × (H-Hal.dev h.old).heeded n ≡ false)
+        × (k.old.store.keys.first ≡ 0 × k.old.store.keys.count ≡ 0 × k.old.store.keys.paused ≡ false)
         × ((q : ℕ) → q < 3 → Asleep ((H-Hal.dev h.old).queues q)) × Tracks k.old.store.queues (H-Hal.dev h.old)
         × Dark k.old.store.queues (H-Hal.dev h.old)
     }
     ensures { Resumable k.new.sched result × result ≡ types.Run 0 }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) }
+    ensures served { Attends k.new.store.keys (H-Hal.dev h.new) × k.new.store.keys ≡ k.old.store.keys }
     ensures files { Standard k.old.store.table k.new.store.table 0 }
     ensures disk {
         DiskImage k.new.store.volume (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.old).disk.capacity
@@ -183,7 +195,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
     ensures pace { get_elem? k.new.sched.prio 0 ≡ Some 16 × get_elem? k.new.sched.pass 0 ≡ Some k.new.sched.floor }
     ensures dev {
-        (glue : H) × (io : specs.console.Io) × LogsBeside (H-Hal.dev h.old) io
+        (glue : H) × (io : specs.console.Io) × LogsBeside (specs.console.heeding (H-Hal.dev h.old) 10) io
         × H-Hal.dev h.new ≡ specs.console.due (record io { queues = (H-Hal.dev h.new).queues; panel = (H-Hal.dev h.new).panel }) (H-Hal.clock glue + 100000)
     }
     ensures listening { Listening k.new.store.queues (H-Hal.dev h.new) }
@@ -207,6 +219,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
             × Runs (H-Hal.mem h.new) t d m.user_sstatus
     }
 {
+    h.heed(keys::CONSOLE);
     let sectors = store::start(&mut k.store, h);
     Message::new().text(b"[kernel] Hello, world! Sectors of the disk: ").hex(sectors).send(h);
     k.machine = m;
@@ -377,6 +390,7 @@ fn end_process<H: Hal>(h: &mut H, store: &mut Store, family: &mut Family, crew: 
     requires { Stored store.old family.old.life (H-Hal.dev h.old) × p < 64 × Tree family.old × get_elem? family.old.life p ≡ Some types.Alive }
     ensures store {
         Stored store.new family.new.life (H-Hal.dev h.new) × store.new.volume ≡ store.old.volume × store.new.pipes ≡ store.old.pipes
+        × store.new.keys ≡ store.old.keys
     }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
@@ -398,7 +412,7 @@ fn end_process<H: Hal>(h: &mut H, store: &mut Store, family: &mut Family, crew: 
 /// Handles a trap of the current thread, whose process's TrapContext page `ctx` the glue lends in place, and
 /// names the process to run next. The memory of a process that has ended is freed by `reap`, after this returns, and
 /// `reap` carries out what fork, exec and spawn ask, and puts the registers of the thread that runs next into its process's page.
-/// Whatever the trap did to the pipes and their ends, it wakes at the end the threads that wait for one and need not any longer.
+/// Whatever the trap did to the console's bytes, the pipes and their ends, it wakes at the end the threads that wait for one and need not any longer.
 /// A timer interrupt sets the timer one time slice, 100000 ticks or 10 ms, ahead of the clock, and no other
 /// trap touches it, so no process can put off the next one. A yield or an exit does not set it either: the
 /// task that runs next gets what is left of the slice, and is charged a whole stride all the same.
@@ -409,12 +423,14 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         AtTrap k.old.sched × Inv (H-Hal.mem h.old) k.old × LentCurrent (H-Hal.lent h.old) k.old × Entry (H-Hal.mem h.old) k.old
         × Procs k.old × k.old.request ≡ types.Nothing × NoLeak (H-Hal.mem h.old) k.old
         × Breaks k.old.sched.live k.old.tasks × Seated k.old × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
+        × Attends k.old.store.keys (H-Hal.dev h.old)
         × Listening k.old.store.queues (H-Hal.dev h.old)
         × Painted k.old.store.queues (screen_at k.old.frames.base) (H-Hal.dev h.old)
     }
     ensures { Handled k.old.sched k.new.sched result }
     ensures hopes { Hopes k.new result }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × k.new.store.volume ≡ k.old.store.volume }
+    ensures served { Attends k.new.store.keys (H-Hal.dev h.new) }
     ensures listening { Listening k.new.store.queues (H-Hal.dev h.new) }
     ensures painted { Painted k.new.store.queues (screen_at k.new.frames.base) (H-Hal.dev h.new) }
     ensures files {
@@ -504,17 +520,17 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     ensures sync {
         (cause ≡ types.Timer → Ticked 128 k.old.sync k.new.sync (H-Hal.clock h.old))
         × (cause ≢ types.Timer → cause ≢ types.UserEcall →
-             (mid : SyncState) × Ended 128 k.old.sync mid k.old.sched.current k.old.sched.home × Stirred 128 mid k.new.sync k.new.store.pipes k.new.store.table)
+             (mid : SyncState) × Ended 128 k.old.sync mid k.old.sched.current k.old.sched.home × Stirred 128 mid k.new.sync k.new.store)
         × (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id →
              (id ≢ 93 → id ≢ 129 → (Syncing id → ⊥) →
                 (mid : SyncState)
-                × ((mid ≡ k.old.sync) ⊎ ((id ≡ 63 ⊎ id ≡ 64) × ((w : Waiting) × Piped w × mid ≡ record k.old.sync { wait = set k.old.sync.wait k.old.sched.thread w })))
-                × Stirred 128 mid k.new.sync k.new.store.pipes k.new.store.table)
+                × ((mid ≡ k.old.sync) ⊎ ((id ≡ 63 ⊎ id ≡ 64) × ((w : Waiting) × Repeats w × mid ≡ record k.old.sync { wait = set k.old.sync.wait k.old.sched.thread w })))
+                × Stirred 128 mid k.new.sync k.new.store)
              × (id ≡ 93 → k.old.sched.thread ≡ k.old.sched.current →
-                  (mid : SyncState) × Ended 128 k.old.sync mid k.old.sched.current k.old.sched.home × Stirred 128 mid k.new.sync k.new.store.pipes k.new.store.table)
+                  (mid : SyncState) × Ended 128 k.old.sync mid k.old.sched.current k.old.sched.home × Stirred 128 mid k.new.sync k.new.store)
              × (id ≡ 129 →
                   (mid : SyncState) × Upon k.new.sched.reaping (λ p. Ended 128 k.old.sync mid p k.old.sched.home) (mid ≡ k.old.sync)
-                  × Stirred 128 mid k.new.sync k.new.store.pipes k.new.store.table)
+                  × Stirred 128 mid k.new.sync k.new.store)
              × (id ≡ 93 → k.old.sched.thread ≢ k.old.sched.current → Abandoned 512 k.old.sync k.new.sync k.old.sched.thread))
     }
     ensures crew {
@@ -560,8 +576,17 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
         (a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some 63 → get_elem? ctx.old.x 10 ≡ Some a0
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → (FromPipe k.old.store.table k.old.sched.current a0 → ⊥) →
-            Reading (Fated k.old.sched k.new.sched k.new.sync.wait) (Reads k.old.store.table k.old.sched.current a0 types.Stdin)
-                (FromFile k.old.store.table k.old.sched.current a0) (H-Hal.mem h.old) (H-Hal.mem h.new) t.root (H-Hal.dev h.old) (H-Hal.dev h.new) a1 a2 ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
+            Reading (Fated k.old.sched k.new.sched k.new.sync.wait) (λ w. get_elem? k.new.sync.wait k.old.sched.thread ≡ Some w)
+                (Reads k.old.store.table k.old.sched.current a0 types.Stdin) (FromFile k.old.store.table k.old.sched.current a0)
+                (H-Hal.mem h.old) (H-Hal.mem h.new) t.root k.old.store.keys k.new.store.keys (H-Hal.dev h.old) (H-Hal.dev h.new) a1 a2 ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
+    }
+    ensures keys {
+        (cause ≢ types.UserEcall → k.new.store.keys ≡ k.old.store.keys)
+        × (cause ≡ types.UserEcall → (id a0 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 →
+             (id ≢ 63) ⊎ (Reads k.old.store.table k.old.sched.current a0 types.Stdin → ⊥) → k.new.store.keys ≡ k.old.store.keys)
+    }
+    ensures pressed {
+        cause ≡ types.UserEcall → get_elem? ctx.old.x 17 ≡ Some 3001 → (r : ℕ) → get_elem? ctx.new.x 10 ≡ Some r → Pressed k.old.store.keys r
     }
     ensures pipes {
         (cause ≢ types.UserEcall → k.new.store.pipes ≡ k.old.store.pipes)
@@ -659,25 +684,26 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         }
         _ => {}
     }
-    sync::stir(&mut k.sync, &k.store.pipes, &k.store.table);
+    sync::stir(&mut k.sync, &k.store);
     sched::rouse(&mut k.sched, &k.sync.wait);
     let next = sched::switch(&mut k.sched, outcome);
     verdict(&k.sync, next)
 }
 
 /// `next` is what the scheduler says, which knows whether a thread runs, but not what the others wait for. If none runs, one may only if the
-/// clock wakes it, since there is nobody else to do so.
+/// clock or the console wakes it, since there is nobody else to do so.
 fn verdict(s: &Sync, next: Next) -> Next
     ensures { Judged s.now.wait next result }
 {
     match next {
-        Next::Wait | Next::Stuck => if sync::timeless(s) { Next::Stuck } else { Next::Wait },
+        Next::Wait | Next::Stuck => if sync::hopeless(s) { Next::Stuck } else { Next::Wait },
         _ => next,
     }
 }
 
 /// When no thread runs, because all that have not exited wait: wakes those whose time has come, and names the process that runs
-/// next, if there is one. The glue calls it after the hart has waited for an interrupt, with no page lent (TRUST.md A3).
+/// next, if there is one. The glue calls it after the hart has waited for an interrupt and `interrupt` has served what there was, with no page
+/// lent (TRUST.md A3).
 pub fn poll<H: Hal>(k: &mut Kernel, h: &mut H) -> Next
     requires {
         AtRest k.old.sched × Inv (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old × Procs k.old
@@ -730,6 +756,56 @@ pub fn poll<H: Hal>(k: &mut Kernel, h: &mut H) -> Next
     next
 }
 
+/// An external interrupt, from user mode or while no thread runs: serves one source, and wakes those whose wait is over. The glue calls it for a
+/// trap from user mode with that cause, when `__alltraps` has filed the registers and no page is lent, and then goes back to the same thread: it
+/// calls neither `trap` nor `reap`. While no thread runs, it calls it after the hart has waited, whatever for, and before `poll`
+/// (TRUST.md A3). Other sources that wait bring the hart back here at once.
+pub fn interrupt<H: Hal>(k: &mut Kernel, h: &mut H)
+    requires {
+        (AtTrap k.old.sched ⊎ AtRest k.old.sched) × Procs k.old × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
+        × Attends k.old.store.keys (H-Hal.dev h.old)
+    }
+    ensures still {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
+        × k.new ≡ record k.old { sched = k.new.sched; sync = k.new.sync; store = k.new.store }
+    }
+    ensures stays {
+        (AtTrap k.old.sched → AtTrap k.new.sched) × (AtRest k.old.sched → AtRest k.new.sched)
+        × ((t : ℕ) → get_elem? k.new.sched.status t ≡ Some types.Exited → get_elem? k.old.sched.status t ≡ Some types.Exited)
+    }
+    ensures serves { Serves k.old.store k.new.store (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures stored { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × Attends k.new.store.keys (H-Hal.dev h.new) }
+    ensures queues { k.new.store.queues ≡ k.old.store.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues × (H-Hal.dev h.new).panel ≡ (H-Hal.dev h.old).panel }
+    ensures wakes { Stirred 128 k.old.sync k.new.sync k.new.store × RousedTo 128 k.old.sched k.new.sched k.new.sync.wait }
+    ensures procs { Procs k.new }
+{
+    serve(&mut k.store, h);
+    sync::stir(&mut k.sync, &k.store);
+    sched::rouse(&mut k.sched, &k.sync.wait);
+}
+
+/// Claims one source, and serves it. The console gives all that it has, or as much as there is room for; then its interrupt stays claimed, and the
+/// read that makes room completes it.
+fn serve<H: Hal>(s: &mut Store, h: &mut H)
+    requires { Attends s.old.keys (H-Hal.dev h.old) }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures attends { Attends s.new.keys (H-Hal.dev h.new) }
+    ensures serves { Serves s.old s.new (H-Hal.dev h.old) (H-Hal.dev h.new) }
+{
+    let source = h.claim();
+    if source == 0 {
+        return;
+    }
+    while s.keys.count < keys::ROOM {
+        let Some(byte) = h.console_read() else {
+            h.complete(source);
+            return;
+        };
+        keys::put(&mut s.keys, byte);
+    }
+    s.keys.paused = true;
+}
+
 /// Finishes the last trap, now that no borrow of the task's TrapContext page is left, so no page is lent.
 /// It frees the memory of the task that exited, or carries out the fork, exec or spawn that the current
 /// task asked for, which it then resumes with the answer in a0. `next` is what that trap returned. The
@@ -742,6 +818,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
         × (k.old.request ≢ types.Nothing → AtTrap k.old.sched × Seated k.old) × NoLeak (H-Hal.mem h.old) k.old
         × Breaks k.old.sched.live k.old.tasks × specs.stride.Paced k.old.sched × Manned k.old.sched
         × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
+        × Attends k.old.store.keys (H-Hal.dev h.old)
         × Listening k.old.store.queues (H-Hal.dev h.old)
         × Painted k.old.store.queues (screen_at k.old.frames.base) (H-Hal.dev h.old)
         × 1000 ≤ k.old.frames.base
@@ -751,6 +828,8 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures painted { Painted k.new.store.queues (screen_at k.new.frames.base) (H-Hal.dev h.new) }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × k.new.store.volume ≡ k.old.store.volume × k.new.store.pipes ≡ k.old.store.pipes }
+    ensures keys { k.new.store.keys ≡ k.old.store.keys }
+    ensures served { Attends k.new.store.keys (H-Hal.dev h.new) × (k.old.request ≡ types.Nothing → k.new.store ≡ k.old.store) }
     ensures files { Follows k.old.request k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures disk { (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
@@ -875,6 +954,7 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
         × k.old.store.queues.linked ≡ (H-Hal.dev h.old).panel.linked × 1000 ≤ k.old.frames.base
     }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × k.new.store.volume ≡ k.old.store.volume × k.new.store.pipes ≡ k.old.store.pipes }
+    ensures keys { k.new.store.keys ≡ k.old.store.keys }
     ensures files { Follows request k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
@@ -905,6 +985,7 @@ fn named<H: Hal>(store: &mut Store, h: &mut H, task: &Task) -> Option<usize>
     ensures mounted {
         Mounted store.new.driver store.new.cache store.new.volume (H-Hal.dev h.new) × store.new.table ≡ store.old.table
         × store.new.volume ≡ store.old.volume × store.new.pipes ≡ store.old.pipes
+        × store.new.keys ≡ store.old.keys
     }
     ensures named {
         elim result [
@@ -926,6 +1007,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures done { Performed k.old.store.volume (H-Hal.dev h.old) (H-Hal.dev h.new) types.Fork (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing × Stored k.old.store k.old.family.life (H-Hal.dev h.old) }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × k.new.store.volume ≡ k.old.store.volume × k.new.store.pipes ≡ k.old.store.pipes }
+    ensures keys { k.new.store.keys ≡ k.old.store.keys }
     ensures files { Follows types.Fork k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
@@ -981,6 +1063,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures done { Performed k.old.store.volume (H-Hal.dev h.old) (H-Hal.dev h.new) types.Spawn (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing × Stored k.old.store k.old.family.life (H-Hal.dev h.old) }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × k.new.store.volume ≡ k.old.store.volume × k.new.store.pipes ≡ k.old.store.pipes }
+    ensures keys { k.new.store.keys ≡ k.old.store.keys }
     ensures files { Follows types.Spawn k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {
@@ -1035,6 +1118,7 @@ fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures done { Performed k.old.store.volume (H-Hal.dev h.old) (H-Hal.dev h.new) types.Exec (H-Hal.mem h.old) k.old (H-Hal.mem h.new) k.new result }
     requires { Settled (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × k.old.request ≡ types.Nothing × Stored k.old.store k.old.family.life (H-Hal.dev h.old) }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × k.new.store.volume ≡ k.old.store.volume × k.new.store.pipes ≡ k.old.store.pipes }
+    ensures keys { k.new.store.keys ≡ k.old.store.keys }
     ensures files { Follows types.Exec k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
     ensures settled { Settled (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.request ≡ types.Nothing }
     ensures kept {

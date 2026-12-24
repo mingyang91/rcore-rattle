@@ -1,0 +1,82 @@
+# What the kernel keeps of the console.
+kernel/src/keys.rt	s/^    k.bytes\[(k.first + k.count) % ROOM\] = byte;/    k.bytes[k.first] = byte;/	keys-put-returns-clause-typed	a byte that comes takes the place of the oldest one
+kernel/src/keys.rt	s/^    k.bytes\[(k.first + k.count) % ROOM\] = byte;/    k.bytes[(k.first + k.count) % (ROOM - 1)] = byte;/	keys-put-returns-clause-typed	the bytes start over one place too early
+kernel/src/keys.rt	/^pub fn put/,/^}/s/^    k.count += 1;/    k.count += (k.count < 127) as usize;/	keys-put-returns-clause-typed	the last byte that there is room for is lost
+kernel/src/keys.rt	s/^    let byte = k.bytes\[k.first\];/    let byte = k.bytes[(k.first + k.count - 1) % ROOM];/	keys-take-returns-clause-some	a read gets the newest byte
+kernel/src/keys.rt	/^pub fn take/,/^}/s/^    k.first = .*$//	keys-take-returns-clause-some	a read leaves the byte that it got, and drops the newest one
+kernel/src/keys.rt	/^pub fn take/,/^}/s/^    k.count -= 1;$//	keys-take-returns-clause-some	a byte that was read comes again once the others are gone
+kernel/src/keys.rt	/^pub fn take/,/^}/s/^    if k.count == 0 {/    if k.count <= 1 {/	keys-take-returns-then-count-le1-clause-none	the last byte stays unread until another one comes
+kernel/src/keys.rt	s/count: 0, paused: false/count: 1, paused: false/	boot_ready	a byte that nobody sent is there from the start
+kernel/src/keys.rt	s/paused: false };/paused: true };/	boot_ready	the kernel completes an interrupt that it never claimed
+# What an external interrupt does.
+kernel/src/kernel.rt	s/^    let source = h.claim();/    let source = 0;/	kernel-serve-returns-then-source-eq0-clause-serves	the kernel does not ask what interrupted it, and is interrupted again at once, for ever
+kernel/src/kernel.rt	/^fn serve</,/^}/s/^    while s.keys.count/    if source > 0 {\n        h.complete(source);\n        return;\n    }\n&/	kernel-serve-returns-then-source-gt0-clause-serves	the kernel completes the interrupt and leaves the bytes with the console
+kernel/src/kernel.rt	/^fn serve</,/^}/s/^    if source == 0 {/&\n        h.complete(keys::CONSOLE);/	kernel-serve-complete-requires	the kernel completes an interrupt that it has not claimed
+kernel/src/kernel.rt	/^fn serve</,/^}/s/^    while s.keys.count < keys::ROOM {/    while s.keys.count <= keys::ROOM {/;/^fn serve</,/^}/s/^        keys::put(&mut s.keys, byte);/        if s.keys.count < keys::ROOM {\n            keys::put(\&mut s.keys, byte);\n        }/	kernel-serve-loop-s-preserved	bytes for which there is no room are lost
+kernel/src/kernel.rt	/^fn serve</,/^}/s/^    s.keys.paused = true;/    h.complete(source);/	kernel-serve-returns-clause-serves	the kernel has no room and completes the interrupt, so it comes again at once, for ever
+kernel/src/kernel.rt	/^fn serve</,/^}/s/^    s.keys.paused = true;//	kernel-serve-returns-clause-attends	nothing completes the interrupt that came when there was no room, and the console is never heard again
+kernel/src/kernel.rt	/^fn serve</,/^}/s/^            h.complete(source);//	kernel-serve-returns-else-console_read-clause-serves	the kernel serves one interrupt and never completes it
+kernel/src/kernel.rt	/^fn serve</,/^}/s/^        keys::put(&mut s.keys, byte);/&\n        h.complete(source);\n        return;/	kernel-serve-returns-clause-serves	the kernel takes one byte in each interrupt and does not look for more
+kernel/src/kernel.rt	/^fn serve</,/^}/s/^    while s.keys.count < keys::ROOM {/    while s.keys.count < keys::ROOM - 1 {/	kernel-serve-returns-clause-attends	the kernel stops one byte early and says that it has no room
+kernel/src/kernel.rt	/^fn serve</,/^}/s/^        keys::put(&mut s.keys, byte);/        if byte != 0 {\n            keys::put(\&mut s.keys, byte);\n        }/	kernel-serve-loop-s-preserved	a zero byte is lost
+kernel/src/kernel.rt	/^fn serve</,/^}/s/^    if source == 0 {$/&\n        h.console_read();/	kernel-serve-returns-then-source-eq0-clause-serves	an interrupt of no source takes a byte from the console and drops it
+kernel/src/kernel.rt	/^pub fn interrupt</,/^}/s/^    sync::stir(.*$//	kernel-interrupt-returns-clause-wakes	a byte comes and whoever waits for it waits on
+kernel/src/kernel.rt	/^pub fn interrupt</,/^}/s/^    sched::rouse(.*$//	kernel-interrupt-returns-clause-wakes	a thread whose wait is over after an interrupt does not become ready
+kernel/src/kernel.rt	/^pub fn interrupt</,/^}/s/^    serve(.*$/&\n    arm_timer(h);/	kernel-interrupt-returns-clause-serves	every interrupt gives the thread that runs a new time slice
+kernel/src/kernel.rt	/^pub fn interrupt</,/^}/s/^    sched::rouse(.*$/&\n    k.sched.pass[k.sched.thread] = 0;/	kernel-interrupt-returns-clause-wakes	an interrupt puts the thread that runs before all others
+kernel/src/kernel.rt	/^pub fn interrupt</,/^}/{/^    serve(/d;s/^    sync::stir(.*$/&\n    serve(\&mut k.store, h);/}	kernel-interrupt-returns-clause-wakes	interrupt wakes before it has served, so whoever waits for the byte sleeps on
+# Who waits for a byte, and who is woken.
+kernel/src/sync.rt	/^fn ripe(/,/^}/s/Wait::Key => return k.keys.count > 0/Wait::Key => return true/	sync-ripe-returns-in-Key	whoever waits for a byte is woken without one
+kernel/src/sync.rt	/^fn ripe(/,/^}/s/Wait::Key => return k.keys.count > 0/Wait::Key => return k.keys.paused/	sync-ripe-returns-in-Key	whoever waits for a byte is woken only when there is no more room
+kernel/src/sync.rt	/^pub fn hopeless(/,/^}/s/Wait::Until(_) | Wait::Key/Wait::Until(_)/	sync-hopeless-loop-i-preserved	the kernel gives up although a thread waits for the console
+kernel/src/sync.rt	/^pub fn hopeless(/,/^}/s/Wait::Until(_) | Wait::Key/Wait::Key/	sync-hopeless-loop-i-preserved	the kernel gives up although a thread sleeps
+kernel/src/syscall.rt	s/^        return settle(sync, sched.thread, ctx, flow, Wait::Key);/        return settle(sync, sched.thread, ctx, flow, Wait::Bytes(0));/	syscall-dispatch-returns-then-id-eq63-clause-reads	a read of the console waits for a pipe
+# Reads of the console, and key_pressed.
+kernel/src/syscall.rt	/^fn listen</,/^}/s/^        h.complete(CONSOLE);//	syscall-listen-returns-clause-served	a read makes room and does not complete the interrupt, so the console is never heard again
+kernel/src/syscall.rt	/^fn listen</,/^}/s/^        k.paused = false;//	syscall-listen-returns-clause-served	the next read completes the interrupt once more
+kernel/src/syscall.rt	/^fn listen</,/^}/s/^    if k.paused {/    if k.count >= 64 {/	syscall-listen-complete-requires	a read completes an interrupt that is not claimed
+kernel/src/syscall.rt	/^fn listen</,/^}/s/^    let Some(byte) = keys::take(k) else {/    if k.count == 1 {\n        return Flow::Parks;\n    }\n&/	syscall-listen-returns-then-count-eq1-clause-takes	a read waits although there is a byte
+kernel/src/syscall.rt	/^fn listen</,/^}/s/^        return Flow::Parks;/        return Flow::Fails;/	syscall-listen-returns-else-take-clause-takes	a read fails when there is no byte yet
+kernel/src/syscall.rt	s/^        SYSCALL_KEY_PRESSED => .*$/        SYSCALL_KEY_PRESSED => keys::take(\&mut store.keys).is_some() as u64,/	syscall-dispatch-returns-clause-keys	key_pressed takes the byte
+kernel/src/syscall.rt	s/^        SYSCALL_KEY_PRESSED => .*$/        SYSCALL_KEY_PRESSED => 0,/	syscall-dispatch-returns-clause-pressed	key_pressed never sees a byte
+kernel/src/syscall.rt	s/^        SYSCALL_KEY_PRESSED => .*$/        SYSCALL_KEY_PRESSED => store.keys.count as u64,/	syscall-dispatch-returns-clause-pressed	key_pressed returns how many bytes there are
+# Everything else leaves the bytes alone.
+kernel/src/kernel.rt	/^pub fn trap</,/^}/s/^            sync::tick(&mut k.sync, now);/&\n            k.store.keys.count = 0;/	kernel-trap-returns-clause-keys	a timer interrupt drops the bytes that nobody has read
+kernel/src/kernel.rt	/^pub fn reap</,/^}/s/^    bury(k, h);/&\n    k.store.keys.count = 0;/	kernel-reap-returns-clause-keys	after every trap the bytes that nobody has read are dropped
+kernel/src/kernel.rt	/^fn end_process</,/^}/s/^    process::leave(family, p, code);/&\n    store.keys.count = 0;/	kernel-end_process-returns-clause-store	the bytes that a process has not read go with it
+kernel/src/kernel.rt	/^pub fn poll</,/^}/s/^    let now = arm_timer(h);/&\n    k.store.keys.count = 0;/	kernel-poll-returns-clause-store	the bytes that come while the hart waits are dropped
+# Boot.
+kernel/src/kernel.rt	/^pub fn boot</,/^}/s/^    h.heed(keys::CONSOLE);//	kernel-boot-returns-clause-served	the kernel never hears of the console
+kernel/src/kernel.rt	/^pub fn boot</,/^}/s/^    h.heed(keys::CONSOLE);/&\n    h.claim();/	kernel-boot-returns-clause-served	boot claims an interrupt and does not serve it
+kernel/src/space.rt	/^pub fn kernel_space</,/^}/s/^        && identity(h, frames, root, PLIC_CLAIM, .*$/        \&\& true;/	space-kernel_space-returns-clause-mapped	the page of the PLIC is not mapped, so the first interrupt stops the kernel
+kernel/src/space.rt	/^pub fn kernel_space</,/^}/s/PLIC_CLAIM, PLIC_CLAIM + PAGE_SIZE, R + W/PLIC_CLAIM, PLIC_CLAIM + PAGE_SIZE, R/	space-kernel_space-returns-clause-mapped	the page of the PLIC cannot be written, so the first completion stops the kernel
+# The console beside the keyboard and the mouse: neither has anything to do with the other.
+kernel/src/kernel.rt	/^pub fn interrupt</,/^}/s/^    serve(.*$/&\n    k.store.queues.live = [false; 2];/	kernel-interrupt-returns-clause-queues	a byte comes, and from then on the kernel takes the keyboard and the mouse for missing
+kernel/src/kernel.rt	/^pub fn boot</,/^}/s/^    h.heed(keys::CONSOLE);/&\n    h.heed(5);/	kernel-boot-heed-2-requires	the PLIC tells of the keyboard too, whose interrupt nobody ends
+kernel/src/syscall.rt	s/^        SYSCALL_EVENT_GET => .*/        SYSCALL_EVENT_GET => {\n            store.keys.count = 0;\n            queue::hear(\&mut store.queues, h)\n        }/	syscall-dispatch-returns-clause-keys	event_get drops the bytes that nobody has read
+kernel/src/syscall.rt	s/^        SYSCALL_EVENT_GET => .*/        SYSCALL_EVENT_GET => {\n            h.console_read();\n            queue::hear(\&mut store.queues, h)\n        }/	syscall-dispatch-returns-clause-hears	event_get takes a byte from the console and drops it
+kernel/src/syscall.rt	s/^        SYSCALL_KEY_PRESSED => .*$/        SYSCALL_KEY_PRESSED => {\n            queue::hear(\&mut store.queues, h);\n            (store.keys.count > 0) as u64\n        }/	syscall-dispatch-returns-clause-dev	key_pressed throws an event away
+# What the contracts must say: each of these takes one promise away, and names the theorem that rests on it.
+kernel/src/kernel.rt	/^pub fn interrupt</,/^{/s/ensures serves {.*}$/ensures serves { k.old.request ≡ k.old.request }/	kept	interrupt does not promise what becomes of the bytes and of the disk
+kernel/src/kernel.rt	/^pub fn interrupt</,/^{/s/^\(    ensures stored {.*\) × Attends k.new.store.keys (H-Hal.dev h.new) }$/\1 × k.old.request ≡ k.old.request }/	pause_rests	interrupt does not promise that the next trap finds the console as it must be
+kernel/src/kernel.rt	/^pub fn interrupt</,/^{/s/ensures wakes { Stirred 128 k.old.sync k.new.sync k.new.store × /ensures wakes { k.old.request ≡ k.old.request × /	waits_on	interrupt does not promise that only those wait no more whose condition holds
+kernel/src/kernel.rt	/^pub fn interrupt</,/^{/s/ × RousedTo 128 k.old.sched k.new.sched k.new.sync.wait }/ × k.old.request ≡ k.old.request }/	kept	interrupt does not promise to go back to the same thread
+kernel/src/kernel.rt	/^pub fn interrupt</,/^{/s/^        H-Hal.mem h.new ≡ H-Hal.mem h.old × /        k.old.request ≡ k.old.request × /	kept	interrupt does not promise to leave memory alone
+kernel/src/kernel.rt	/^pub fn trap</,/^{/s/^        (cause ≢ types.UserEcall → k.new.store.keys ≡ k.old.store.keys)$/        (cause ≡ cause)/	step_keys	trap does not promise that a trap that is no call keeps the bytes
+kernel/src/kernel.rt	/^pub fn trap</,/^{/s/ → ⊥) → k.new.store.keys ≡ k.old.store.keys)$/ → ⊥) → cause ≡ cause)/	step_keys	trap does not promise that the other calls keep the bytes
+kernel/src/kernel.rt	/^pub fn trap</,/^{/s/ → Pressed k.old.store.keys r$/ → cause ≡ cause/	key_there	trap does not promise what key_pressed answers
+kernel/src/kernel.rt	/^pub fn reap</,/^{/s/ensures keys {.*}$/ensures keys { k.old.request ≡ k.old.request }/	step_keys	reap does not promise to keep the bytes
+kernel/src/kernel.rt	/^pub fn boot</,/^{/s/^    ensures served {.*}$/    ensures served { k.new ≡ k.new }/	boots	boot does not promise that no byte is there yet
+kernel/src/kernel.rt	/^pub fn trap</,/^{/s/^    ensures served {.*}$/    ensures served { k.new ≡ k.new }/	reap_ready	trap does not promise that the ring is still in order
+kernel/specs/Devices.antt	/^Serves s s' old new =/,/^$/s/((xs : List ℕ) × (typed s'.keys ≡ typed s.keys ++ xs)/((xs : List ℕ) × (xs ≡ xs)/	serves_keys	an interrupt may lose bytes or change their order
+kernel/specs/Devices.antt	s/(typed k ≡ b ∷ typed k') × (k'.paused/(typed k ≡ typed k) × (k'.paused/	step_keys	a read may answer with any byte
+kernel/specs/Devices.antt	/^Takes input/,/^$/s/ × UserByte mn r va b × / × (b ≡ b) × /	step_keys	a read may say that it is done and deliver nothing
+kernel/specs/Devices.antt	/^Takes input/,/^$/s/ × (typed k ≡ \[\]))$/ × (len ≡ len))/	reading_waits	a read may wait although there is a byte
+kernel/specs/Devices.antt	/^Takes input/,/^$/s/^  ((got ≡ Fails) × (new ≡ old) × (mn ≡ mo) × (k' ≡ k)$/  ((got ≡ Fails) × (new ≡ old) × (mn ≡ mo) × (k ≡ k)/	step_keys	a read that fails may lose bytes
+kernel/specs/Devices.antt	/^Eased k old new =/s/((k.paused ≡ false) × (new ≡ old))/((k.paused ≡ false) × (old ≡ old))/	step_hears	a read may do anything to the devices while there is room
+kernel/specs/Pipe.antt	s/^Ripe s Key = typed s.keys ≢ \[\]$/Ripe s Key = ⊥/;s/^    back Key r = rw (keys) at r$/    back Key r = r/	none_hears	nobody who waits for the console need be woken
+kernel/specs/Waiting.antt	s/^Hopeful Key = ⊤$/Hopeful Key = ⊥/	poll_dead	the kernel may give up although a thread waits for the console
+kernel/specs/Console.antt	s/^heeding io source = .*$/heeding io source = io/	kernel-boot-returns-clause-served	the PLIC need not be told of the console
+kernel/src/kernel.rt	/^pub fn trap</,/^{/s/^             (id ≢ 63) ⊎ (Reads/             id ≢ 3000 → (id ≢ 63) ⊎ (Reads/	step_keys	trap does not promise that event_get keeps the bytes
+kernel/src/kernel.rt	/^    ensures deaf {/,/^    }/s/≢ Some 3000) →$/≢ Some 3000) → (cause ≡ types.UserEcall → get_elem? ctx.old.x 17 ≢ Some 3001) →/	step_events	trap does not promise that key_pressed keeps the events
+kernel/specs/Devices.antt	/^Serves s s' old new =/,/^$/s/record s { keys = s'.keys }/record s { keys = s'.keys; queues = s'.queues }/	serves_queues	an interrupt may change what the kernel knows of the keyboard and the mouse

@@ -1,24 +1,25 @@
-//! Mutexes, semaphores and condition variables, and the threads that wait for them, for a time or for a pipe. A thread waits for at most one
+//! Mutexes, semaphores and condition variables, and the threads that wait for them, for a time, for the console or for a pipe. A thread waits for at most one
 //! thing, which its entry of `wait` names, and those that wait for the same thing are served in the order of their tickets.
 //!
 //! No thread is left with work to do in the kernel when it wakes: whoever wakes it has done the rest. So the call's answer,
-//! 0, can go into the caller's registers when it begins to wait. One that waits for a pipe is not in a queue. It makes its call again,
+//! 0, can go into the caller's registers when it begins to wait. One that waits for the console or a pipe is not in a queue. It makes its call again,
 //! from the start, when it is woken, and may have to wait once more.
 //!
 //! Each process has 8 mutexes, 8 semaphores and 8 condition variables at most, and its n-th is number 8 * p + n here. Those that it
 //! has not created mean nothing, whatever their entries say: a call that creates one sets its entry.
 
-use crate::files::{self, Object, Table};
-use crate::pipe::{Ring, SIZE};
+use crate::files::{self, Object};
+use crate::pipe::SIZE;
 use crate::sched;
+use crate::store::Store;
 
 ghost { from native.List use get_elem?, set };
-ghost { from Rattle.kernel.specs.Waiting use For, Found, Took, Gave, Awaited, Rang, Lowered, Lifted, Slept, Ticked, NewLock, NewSem, NewCond, Abandoned, Ended, Forgot, back, got, handed, queued };
+ghost { from Rattle.kernel.specs.Waiting use For, Found, Took, Gave, Awaited, Rang, Lowered, Lifted, Slept, Ticked, NewLock, NewSem, NewCond, Abandoned, Ended, Forgot, Hopeful, back, got, handed, queued };
 ghost { from Rattle.kernel.specs.Pipe use Fits, Ripe, Sized, Sizes, Stirred };
 ghost { from Rattle.kernel.types use pipe-Ring as Bytes };
 
 /// What a thread waits for: nothing, so that it can run; a mutex; a condition variable, after which it needs the mutex; a
-/// semaphore; a time; bytes in this pipe; or room for so many bytes in this pipe. For the last two, that an end of the pipe is closed
+/// semaphore; a time; a byte from the console; bytes in this pipe; or room for so many bytes in this pipe. For the last two, that an end of the pipe is closed
 /// will do as well.
 #[derive(Clone, Copy)]
 pub enum Wait {
@@ -27,6 +28,7 @@ pub enum Wait {
     Cond(usize, usize),
     Sem(usize),
     Until(u64),
+    Key,
     Bytes(usize),
     Room(usize, usize),
 }
@@ -298,17 +300,17 @@ pub fn tick(s: &mut Sync, now: u64)
     }
 }
 
-/// Whether no thread waits for a time.
+/// Whether no thread waits for a time or for the console, so that none that waits will run again unless another runs first.
 #[total]
-pub fn timeless(s: &Sync) -> bool
+pub fn hopeless(s: &Sync) -> bool
     ensures {
-        (result ≡ true → (i t : ℕ) → get_elem? s.now.wait i ≢ Some (types.Until t))
-        × (result ≡ false → (i : ℕ) × (t : ℕ) × (get_elem? s.now.wait i ≡ Some (types.Until t)))
+        (result ≡ true → (i : ℕ) (w : types.sync-Wait) → get_elem? s.now.wait i ≡ Some w → Hopeful w → ⊥)
+        × (result ≡ false → (i : ℕ) × (w : types.sync-Wait) × get_elem? s.now.wait i ≡ Some w × Hopeful w)
     }
 {
     let mut i: usize = 0;
     while i < 128 {
-        if let Wait::Until(_) = s.wait[i] {
+        if let Wait::Until(_) | Wait::Key = s.wait[i] {
             return false;
         }
         i += 1;
@@ -412,7 +414,7 @@ pub fn end(s: &mut Sync, p: usize, home: &[usize; 128])
     s.watch[p] = false;
 }
 
-/// Thread `me` waits for `w`, which is about a pipe.
+/// Thread `me` waits for `w`, the console or something about a pipe.
 #[total]
 pub fn park(s: &mut Sync, me: usize, w: Wait)
     requires { me < 128 }
@@ -421,30 +423,31 @@ pub fn park(s: &mut Sync, me: usize, w: Wait)
     s.wait[me] = w;
 }
 
-/// Whether a thread that waits for `w` need not wait any longer, as far as pipes go.
+/// Whether a thread that waits for `w` need not wait any longer, as far as the console and the pipes go.
 #[total]
-fn ripe(rings: &[Ring; 16], t: &Table, w: Wait) -> bool
-    requires { ((q : ℕ) (r : Bytes) → get_elem? rings.now q ≡ Some r → Fits r) × Sizes w }
-    ensures { (result ≡ true → Ripe rings.now t.now w) × (result ≡ false → Ripe rings.now t.now w → ⊥) }
+fn ripe(k: &Store, w: Wait) -> bool
+    requires { ((q : ℕ) (r : Bytes) → get_elem? k.now.pipes q ≡ Some r → Fits r) × Sizes w }
+    ensures { (result ≡ true → Ripe k.now w) × (result ≡ false → Ripe k.now w → ⊥) }
 {
     let (q, ready) = match w {
-        Wait::Bytes(q) => (q, rings[q].len > 0),
-        Wait::Room(q, n) => (q, rings[q].len + n <= SIZE),
+        Wait::Key => return k.keys.count > 0,
+        Wait::Bytes(q) => (q, k.pipes[q].len > 0),
+        Wait::Room(q, n) => (q, k.pipes[q].len + n <= SIZE),
         _ => return false,
     };
-    ready || !files::standing(t, Object::Reader(q)) || !files::standing(t, Object::Writer(q))
+    ready || !files::standing(&k.table, Object::Reader(q)) || !files::standing(&k.table, Object::Writer(q))
 }
 
-/// Wakes the threads that wait for a pipe and need not any longer. The kernel calls it at the end of every trap, so it does not matter
-/// what filled or emptied a pipe or closed an end of one.
+/// Wakes the threads that wait for the console or a pipe and need not any longer. The kernel calls it at the end of every trap and of every
+/// interrupt, so it does not matter what filled or emptied a pipe, closed an end of one or brought a byte.
 #[total]
-pub fn stir(s: &mut Sync, rings: &[Ring; 16], t: &Table)
-    requires { ((q : ℕ) (r : Bytes) → get_elem? rings.now q ≡ Some r → Fits r) × Sized s.old.wait }
-    ensures { Stirred 128 s.old s.new rings.now t.now }
+pub fn stir(s: &mut Sync, k: &Store)
+    requires { ((q : ℕ) (r : Bytes) → get_elem? k.now.pipes q ≡ Some r → Fits r) × Sized s.old.wait }
+    ensures { Stirred 128 s.old s.new k.now }
 {
     let mut i: usize = 0;
     while i < 128 {
-        if ripe(rings, t, s.wait[i]) {
+        if ripe(k, s.wait[i]) {
             s.wait[i] = Wait::No;
         }
         i += 1;

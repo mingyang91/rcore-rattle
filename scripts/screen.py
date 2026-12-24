@@ -55,10 +55,13 @@ class Screen:
         self.machine = machine
         self.file = file
 
-    def do(self, word: str) -> bytes:
-        self.machine.qemu.stdin.write(word.encode() + b"\n")
+    def say(self, text: bytes, answer: bytes) -> bytes:
+        self.machine.qemu.stdin.write(text)
         self.machine.qemu.stdin.flush()
-        return self.machine.expect(b"did it\r\n")
+        return self.machine.expect(answer + b"\r\n")
+
+    def do(self, word: str) -> bytes:
+        return self.say(word.encode() + b"\n", b"did it")
 
     def compare(self, what: str, upper: int, lower: int) -> None:
         self.machine.ask("screendump", filename=str(self.file))
@@ -98,6 +101,12 @@ def display(screen: Screen) -> None:
     for what in "refusals", "faults", "frames", "same":
         screen.do(what)
         screen.compare(f"after `{what}`", 3, 3)
+    screen.say(b"bytes\n", b"type")
+    screen.say(b"byte", b"typed")
+    screen.compare("a picture that the display was not told to show, after bytes came", 3, 3)
+    screen.machine.send(key("b", True))
+    screen.machine.expect(b"did it\r\n")
+    screen.compare("the same picture after framebuffer_flush, with bytes that nobody had read", 4, 4)
 
 
 def main() -> None:

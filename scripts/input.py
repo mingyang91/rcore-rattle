@@ -122,9 +122,14 @@ class Machine:
             self.fail(f"{what}: expected {[f'{e:016x}' for e in expected]}, got {[f'{e:016x}' for e in got]}")
 
     def rest(self) -> None:
-        """The program sleeps for some ticks of the timer, and calls getpid."""
-        if not self.order("rest 50").startswith(b"process "):
-            self.fail("the program did not come back from its sleep")
+        """The program sleeps for some ticks of the timer, and calls getpid and key_pressed."""
+        if not self.order("rest 50").endswith(b" byte 0\r\n"):
+            self.fail("the program did not come back from its sleep, or a byte came that nobody typed")
+
+    def ahead(self) -> None:
+        """The next command is typed while the program sleeps. It is there when the program wakes, and still there after another call for events."""
+        if not self.order("rest 50\nlook 1\nlook 1").endswith(b" byte 1\r\n"):
+            self.fail("the program did not come back from its sleep, or the kernel has no byte of the next command")
 
     def sum(self, what: str, times: int, events: int, total: int) -> None:
         """The program looks so many times, and gets so many events that are not 0, with this sum."""
@@ -142,6 +147,13 @@ def keyboard(machine: Machine) -> None:
     machine.send(key("d", True))
     machine.rest()
     machine.look("a key from before the program slept", event(TYPE_KEY, KEYS["d"], 1), ZERO, ZERO)
+
+    # Each byte of a command interrupts the hart. These come while a key waits in the queue, and event_get leaves those alone that wait to be read.
+    machine.send(key("f", True))
+    machine.ahead()
+    machine.expect(f"event {event(TYPE_KEY, KEYS['f'], 1):016x}\r\nlooked\r\n".encode())
+    machine.expect(f"event {ZERO:016x}\r\nlooked\r\n".encode())
+    machine.look("a key and commands that were typed ahead", ZERO)
 
     names = list(KEYS)
     # Two groups are 4 events, so these go round the ring of 64 more than three times.

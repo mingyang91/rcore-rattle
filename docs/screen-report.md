@@ -21,13 +21,13 @@
 | `framebuffer` 成功时，调用它的进程恰好看见显存的 1,000 帧，权限是读和写；这个空间的别的映射和内存、别的进程、进程表和调度都不变；重复调用什么都不变 | `perform` 和 `reap` 的 `done`（`Pictures`、`Seen`） |
 | 失败时返回 −1，什么都不变，原因只有两种：没有接好的显示设备；显存还没有映射，而空闲的帧不到两张页表 | 同上（`Refused`、`PictureFails`） |
 | `framebuffer_flush` 返回 0 时，设备做完了复制和显示两条命令，画面的 512,000 个字就是调用那一刻显存的内容。返回 −1 时，或者没有接好的显示设备，这时没有发命令；或者设备说两条中的某一条没有做成，合约写明是哪一条、应答是什么 | `flush`、`dispatch`、`trap` 的 `flushes`（`Flushes`） |
-| 别的系统调用、时钟中断、出错、`reap` 和 `poll` 都不碰显示设备 | `trap` 的 `deaf`，`reap` 和 `poll` 的 `dev` |
-| 内核自己不写显存 | `trap`、`reap`、`poll` 的 `screen`（`Aside`） |
+| 别的系统调用、时钟中断、外部中断、出错、`reap` 和 `poll` 都不碰显示设备 | `trap` 的 `deaf`，`interrupt` 的 `queues`，`reap` 和 `poll` 的 `dev` |
+| 内核自己不写显存 | `trap`、`reap`、`poll` 的 `screen`（`Aside`），`interrupt` 的 `still` |
 | 启动后显存全黑，在分配器的第一帧之前 | `boot` 的 `screen` |
 | 启动时设备接好了，或者说明为什么没有：哪个寄存器的值不合格，或者三条命令里哪一条没有做成、应答是什么 | `boot` 的 `display`（`Began`） |
 | 命令的格式、描述符、长度和次序都符合规范，借给设备的内存在做完之前内核不碰 | `post`、`page_read`、`page_write` 的前提（`Linked`、`Postable`、`Says`） |
 
-`Rounds.antt` 里新的结论：`step_display` 和 `after_display` 说一步和任意多步里显示设备做了什么，没有 2001 号时画面不变；`step_screen` 和 `after_screen` 说显存的内容只会被看得见它的进程改；`flushing_open` 说 `trap` 的各子句对 2001 号互不矛盾。
+`Rounds.antt` 里新的结论：`step_display` 和 `after_display` 说一步和任意多步里显示设备做了什么，没有 2001 号时画面不变；`step_screen`、`pause_screen` 和 `after_screen` 说显存的内容只会被看得见它的进程改；`flushing_open` 说 `trap` 的各子句对 2001 号互不矛盾。
 
 ## 两个进程共用显存之后，隔离的结论变了什么
 
@@ -47,7 +47,7 @@
 
 ## 现有合约的改动
 
-下表由逐个比较两个提交的声明得出，基准是 `9659f33`，即合入键盘和鼠标之后的 main。`Rounds.antt` 单独比较。`fs`、跳板的指令表和 HAL 里从 `page_base` 到 `done` 之外的方法，合约都没有改。
+下表由逐个比较两个提交的声明得出，基准是 `ec37121`，即合入外部中断和串口输入之后的 main。`Rounds.antt` 单独比较。`fs`、跳板的指令表和 HAL 里从 `page_base` 到 `done` 之外的方法，合约都没有改。
 
 | 合约 | 改动 |
 | --- | --- |
@@ -66,7 +66,7 @@
 | `trap` 和 `reap` 的前提 | 多 `Painted`；`reap` 还要求分配器的第一帧不小于 1,000 |
 | `trap`、`dispatch` 的 `deaf` | 原来：陷入不是 3000 号时，队列的记录和三个设备的队列都不变。现在：不是 3000 号时，键盘和鼠标的不变；也不是 2001 号时，全都不变，画面也不变 |
 | `reap` 的 `dev`，`perform` 的前提和 `dev` | 请求 `Screen` 不碰设备 |
-| `read`、`write` 的 `queues` | 多说画面不变 |
+| `read`、`write`、`interrupt` 的 `queues` | 多说画面不变（变强） |
 | `page_table::map` | 新子句 `counted` 说恰好用几帧、为什么失败；`map_top` 和 `map_mid` 的 `used` 由它代替 |
 | `trap`、`reap` 的 `painted`、`screen`，`trap` 的 `flushes`，`poll` 的 `screen`，`boot` 的 `screen`、`painted`、`display`，`dispatch` 的 `painted`、`flushes` | 新子句 |
 
@@ -79,14 +79,31 @@
 
 ### `reap` 的前提 `1000 ≤ k.old.frames.base`
 
-设计没有列这一条。显存的第一帧写成 `base - 1000`，自然数的减法在 `base` 小于 1,000 时得 0，那时映射的 1,000 帧会与分配器的帧重叠，所以 `reap` 要求它。
+设计没有列这一条，主人已经同意加上。显存的第一帧写成 `base - 1000`，自然数的减法在 `base` 小于 1,000 时得 0，那时映射的 1,000 帧会与分配器的帧重叠，所以 `reap` 要求它。
 
 - **从哪里来**：`boot` 的 `screen` 一条说 `k.new.frames.base ≡ (m.ekernel + 4095) / 4096 + 1000`。这一句不带条件：`ekernel` 的上下界是 `pool` 的前提，`screen` 没有。没有空闲的帧时 `boot` 停机，不返回，所以返回时这一句总成立。`Rounds.antt` 的 `boots` 只用它推出 `Rests` 里的 `1000 ≤ k.frames.base`。
 - **用到的条件**：只有 `boot` 自己的前提（`BootNeeds`），由 A3 的第一句登记，即 `KERNEL` 的初值是 `Kernel::EMPTY`、`boot` 只调一次、没有借出的页、`UserMode`、设备都没有启动过。`boots` 的另一个前提 `Laid` 说跳板在哪里，与这一句无关。胶水层不用为它多保证什么。
-- **怎样保持**：`trap`、`reap` 和 `poll` 的 `pool` 说 `base` 不变，`step_rests` 和 `poll_rests` 把它带到以后每一次 `reap`，`reap_ready` 用它满足前提。
+- **怎样保持**：`trap`、`reap` 和 `poll` 的 `pool` 说 `base` 不变，`step_rests` 和 `poll_rests` 把它带到以后每一次 `reap`；`interrupt` 的 `still` 说空闲帧的表不变，`pause_rests` 用它；`reap_ready` 用它满足前提。
 - **反例**：`boot` 让分配器从映像之后立即开始，在 `kernel-boot-returns-clause-screen` 失败。
 
-`Rounds.antt` 的其余改动：`Rests` 多 `Painted` 和“分配器的第一帧不小于 1,000”；`Turned` 多 `screen`；`reap_ready` 多后一个前提；`boot_ready` 的前提说三个设备，结论多 `Dark`；`hearing_open` 多一个前提：内核关于显示设备的记录不变。
+`Rounds.antt` 的其余改动：`Rests` 多 `Painted` 和“分配器的第一帧不小于 1,000”，所以 `after_rests`、`pause_rests` 和 `poll_rests` 的结论也多这两句；`Turned` 多 `screen`；`Kept` 多“画面不变”；`reap_ready` 多后一个前提；`boot_ready` 的前提说三个设备，结论多 `Dark`；`hearing_open` 多一个前提：内核关于显示设备的记录不变。
+
+## 与外部中断合在一起
+
+两边改的是同一批函数。合并之后，3,301 个声明里只由一边改过的，除两个以外都与那一边的文字相同；这两个是有意加强的 `interrupt` 的 `queues` 和 `serves_queues`。两边都改过的合约有九个：`Io`、`rest`、`KernelMap`、`Answer`，`boot` 的 `dev` 和前提，`trap`、`reap`、`dispatch` 的前提。合并后的每一个都是两边所加内容的并列，没有一句变弱。`Rounds.antt` 里两边都改过陈述的是 `Rests` 和 `boot_ready`，也是并列。
+
+合并才有的结论：
+
+| 结论 | 在哪里 |
+| --- | --- |
+| 外部中断不碰显示设备：内核记的、设备那边的队列和画面都不变 | `interrupt` 的 `queues`，由 `serves_queues` 从 `Serves` 推出 |
+| 外部中断不写显存 | `interrupt` 的 `still` 已经说内存都不变 |
+| `Painted` 和 `1000 ≤ k.frames.base` 经过中断、空闲和任意多步的混合之后仍然成立 | `Rests`、`pause_rests`、`poll_rests`、`after_rests` |
+| 被外部中断结束的一段用户态运行里，显存的一个字节变了，那个进程就看得见显存 | `pause_screen`；`after_screen` 多了中断的一种 |
+| 在陷入、中断和空闲的任意混合里，没有 2001 号时画面不变 | `after_display` 多了中断的一种 |
+| `framebuffer` 和 `framebuffer_flush` 不碰还没有读的串口字节；`key_pressed` 和读标准输入不碰显示设备 | `trap` 的 `keys`、`deaf`、`flushes`，`perform` 和 `reap` 的 `keys`；`step_hears` 多了 2001 号的一支 |
+
+PLIC 只通知串口的 10 号源。显示设备是 7 号，没有开，内核仍然轮询它（A32）。`framebuffer_flush` 等设备时在内核态，外部中断不会到达，这时来的字节留在串口里，回到用户态之后才收下。
 
 ## 与设计的差别
 
@@ -118,15 +135,15 @@
 
 ## 反例
 
-`mutants/screen.tsv` 有 74 条：58 条改代码，16 条改弱合约。改代码的每一条都有违反合约的直接证据，取得的程序和引理不在仓库里。
+`mutants/screen.tsv` 有 84 条：64 条改代码，20 条改弱合约。其中 10 条是接上外部中断时加的，6 条改代码，4 条改弱合约。全部 84 条在 8 核的机器上一共用 394 秒，其中 92 秒是原来的证明和缓存。旧表里的反例只改了五条，因为代码换了写法，坏处不变：`mutants/input.tsv` 四条，`mutants/kernel.tsv` 一条。全表现在有 1,157 条。改代码的每一条都有违反合约的直接证据，取得的程序和引理不在仓库里。
 
-- **运行**：擦除改坏的内核，在四种机器上启动 `tests/screen.rs`。没有改过的内核每次都通过，58 条里有 49 条至少在一种机器上不通过。第一次运行时有三条看不出来：`getpid` 顺带刷新，内核等中断时把显存最后一页涂黑，`exec` 之后的新程序直接看得见显存。测例因此加了三步，三条现在都看得出来。
+- **运行**：擦除改坏的内核，在四种机器上启动 `tests/screen.rs`。没有改过的内核每次都通过，64 条里有 55 条至少在一种机器上不通过。第一次运行时有三条看不出来：`getpid` 顺带刷新，内核等中断时把显存最后一页涂黑，`exec` 之后的新程序直接看得见显存。测例因此加了三步，三条现在都看得出来。接上外部中断时加的六条也都看得出来。三条由已有的步骤看出，因为脚本打的字就引起外部中断：外部中断顺带刷新，把显存最后一页涂黑，或者使内核从此不用显示设备。另外三条由这次新加的一步看出：`framebuffer_flush` 或 `framebuffer` 丢掉还没有读的字节，`key_pressed` 顺带刷新。
 - **引理**：其余九条在 QEMU 上看不出来，用 AnTT 引理证明，每条都有没改坏时成立的对照。应答只留 8 字节；应答与命令重叠；命令借出之后再写它；命令发出之后改一处内存又改回来（此时 `Did` 允许任何像素）；不带 FENCE（没有一条命令的字节是这样）；还有四条的命令或应答不是 `Flushes` 允许的那两条：复制两次，先显示后复制，显示没有做成也返回 0，整个做两遍。QEMU 的 2D 设备在应答之前就做完命令，截屏时又会重新读资源，所以这几条在它上面没有可见的差别。
 - **去掉所守的那句**：守 HAL 前提的九条，去掉 `post` 前提里 `Postable`、应答长度和 `Says` 那几句，以及 `page_write` 前提里 `Kept` 那一句，手写的答案相应改掉，不加反例时全部通过，加上反例后写明的目标不再失败。
 
 两个描述符的请求（`Linked` 的后一支）由其中六条守着：没有第二个描述符，指向错的描述符，命令标成可写，应答没有标成可写，两段重叠，长度只有命令的头。
 
-改弱合约的 16 条：`Painted` 不说显存从哪里开始；命令可以动键盘和鼠标的队列；`done` 不说显示设备做了什么，或者允许键盘改画面；`trap` 的 `deaf` 不说画面不变；`trap`、`reap`、`poll` 不说显存不变；`trap`、`reap` 不保持 `Painted`；`link` 不说为什么没有接好；`left` 可以多数或少数；`map` 不说为什么失败，或者不说成功时映射了什么；`clear` 不说清零。
+改弱合约的 20 条：`Painted` 不说显存从哪里开始；命令可以动键盘和鼠标的队列；`done` 不说显示设备做了什么，或者允许键盘改画面；`trap` 的 `deaf` 不说画面不变；`trap`、`reap`、`poll` 不说显存不变；`trap`、`reap` 不保持 `Painted`；`link` 不说为什么没有接好；`left` 可以多数或少数；`map` 不说为什么失败，或者不说成功时映射了什么；`clear` 不说清零；`interrupt` 不说画面不变；`trap` 不说 `framebuffer_flush` 不碰没有读的字节，或者不说 `key_pressed` 不碰显示设备；`Serves` 允许环满时画面改变。
 
 `boot` 的 `display`、`boot` 的 `screen` 里全黑的一句、`Flushes` 和 `Began` 的内容，以及 `Performed` 里 2000 号的一句是最外层的结论，没有别的定理引用它们的内容，所以改弱它们没有反例守着。守着它们的是改代码的反例。
 
@@ -136,7 +153,7 @@
 
 | 机器 | 核对什么 |
 | --- | --- |
-| 有显示设备、键盘和鼠标 | 启动后全黑；画一幅图并刷新后截屏相同，图里有三角形，周围每个像素颜色不同；画了没有刷新时画面不变，中间打印、`getpid` 和睡眠也不变，刷新后才变；别的进程看得见并改写显存；10 种系统调用拒绝显存的地址，之后 `read`、`fstat` 和 `pipe` 用普通内存照常；最后一个像素可以读，前后各一页访问就被结束，跳进显存执行也被结束；`fork` 的子进程和 `exec` 的新程序看不见显存；24 个进程映射之后以四种方式结束，空闲的帧数回到原值；恰好用两帧，剩 0 帧和 1 帧时返回 −1，剩 2 帧时成功；刷新之后键盘的事件还在 |
+| 有显示设备、键盘和鼠标 | 启动后全黑；画一幅图并刷新后截屏相同，图里有三角形，周围每个像素颜色不同；画了没有刷新时画面不变，中间打印、`getpid` 和睡眠也不变，刷新后才变；别的进程看得见并改写显存；10 种系统调用拒绝显存的地址，之后 `read`、`fstat` 和 `pipe` 用普通内存照常；最后一个像素可以读，前后各一页访问就被结束，跳进显存执行也被结束；`fork` 的子进程和 `exec` 的新程序看不见显存；24 个进程映射之后以四种方式结束，空闲的帧数回到原值；恰好用两帧，剩 0 帧和 1 帧时返回 −1，剩 2 帧时成功；刷新之后键盘的事件还在；串口来了四个字节，画面不变，`key_pressed` 答 1，再次调用 `framebuffer` 和刷新之后它们都还在，依次读到的就是它们 |
 | 三个设备都没有 | 两个调用都返回 −1，访问那个地址被结束，空闲的帧数不变 |
 | 显示设备的槽里是 virtio 随机数设备 | 同上 |
 | 显示设备的内存只有 1 MiB，建资源失败 | 同上 |

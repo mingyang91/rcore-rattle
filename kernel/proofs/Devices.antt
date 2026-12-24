@@ -1,0 +1,398 @@
+-- Proofs about the console: the ring of its bytes, the interrupt, and the calls on standard input.
+from RattleGenerated.Prelude use ThisTarget
+mod Devices ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, true, ℕ, ltb, length, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, set
+from std.List use append_assoc, append-nil, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, has_some, same_or_not
+from native.Nat use add-zero
+from Rattle.kernel.types use Exited, Fails, File, Key, Moved, No, Parks, pipe-Flow, sched-Outcome, store-Store, sync-Wait
+from Rattle.kernel.specs use woken_procs, woken_stays
+from Rattle.kernel.specs.Console use Io, Logs, byte_in, claiming, nothing_typed, on, row_first, row_more, row_off, typed
+from Rattle.kernel.specs.Devices use Attends, Eased, Unheard, attends_on, gave, gave_more, serves_rest
+from Rattle.kernel.specs.Pipe use Settles, key_sized, parked_sized, plumbed_less
+from Rattle.kernel.specs.Space use UserAt, bool_split, step_user
+from Rattle.kernel.crate.proofs use is_some
+from Rattle.kernel.specs.Syscall use barred_past
+from Rattle.kernel.crate.proofs.Pipe use moved_less
+from Rattle.kernel.crate.proofs.Store use readable_file, writable_file
+from Rattle.kernel.specs.Store use Stored, answer, from_file_or_not, stored_keys, stored_on
+from Rattle.kernel.specs.Waiting use syncing_one
+
+from Rattle.kernel.crate.needs use
+    keys-put-returns-clause-typed-goal,
+    keys-take-returns-then-count-eq0-clause-none-goal,
+    keys-take-returns-clause-some-goal,
+    kernel-interrupt-stir-requires-goal,
+    kernel-interrupt-returns-clause-stays-goal,
+    kernel-interrupt-returns-clause-stored-goal,
+    kernel-interrupt-returns-clause-procs-goal,
+    kernel-serve-loop-s-init-goal,
+    kernel-serve-loop-s-preserved-goal,
+    sync-ripe-returns-in-Key-goal,
+    sync-stir-loop-i-preserved-goal,
+    syscall-dispatch-returns-clause-pressed-goal,
+    syscall-dispatch-at-returns-then-id-eq63-clause-files,
+    syscall-dispatch-returns-then-id-eq63-clause-plumbed-goal,
+    syscall-dispatch-returns-then-id-eq63-clause-files-goal,
+    syscall-dispatch-returns-then-id-eq63-clause-step-goal,
+    syscall-dispatch-returns-then-id-eq63-clause-sync-goal,
+    syscall-dispatch-returns-then-id-eq63-clause-reads-goal,
+    syscall-dispatch-returns-then-id-eq63-clause-keys-goal,
+    syscall-listen-at-returns-clause-takes,
+    syscall-listen-returns-clause-step-goal,
+    syscall-listen-returns-clause-takes-goal,
+    syscall-read-returns-clause-served-goal,
+    syscall-write-returns-clause-plic-goal,
+    kernel-trap-returns-clause-served-goal
+
+-- The ring.
+pub keys-put-returns-clause-typed {𝓁} : keys-put-returns-clause-typed-goal {𝓁}
+keys-put-returns-clause-typed known =
+  let k = known.args.k.old in
+  let p = (k.first + k.count) % 128 in
+  let off = row_off k.bytes p known.args.byte k.first k.count (λ i lt e. absurd (omega (e, lt, known.requires.0))) in
+  let here : byte_in (set k.bytes p known.args.byte) p ≡ known.args.byte = rw (at_set_same k.bytes p known.args.byte (at_bound k.bytes p known.element-k-bytes.is)) refl in
+  rw (known.end-k) (row_more (set k.bytes p known.args.byte) k.first k.count ∙ rw (off, here) refl)
+
+pub keys-take-returns-then-count-eq0-clause-none {𝓁} : keys-take-returns-then-count-eq0-clause-none-goal {𝓁}
+keys-take-returns-then-count-eq0-clause-none known _ = ((nothing_typed known.args.k.old).0 known.if-count-eq0.is, known.end-k)
+
+pub keys-take-returns-clause-some {𝓁} : keys-take-returns-clause-some-goal {𝓁}
+keys-take-returns-clause-some known b e =
+  let k = known.args.k.old in
+  let here : k.first % 128 ≡ k.first = omega (known.requires) in
+  let head : byte_in k.bytes (k.first % 128) ≡ b = rw (here, known.element-k-bytes.is) (grind (e)) in
+  rw (known.end-k) (row_first k.bytes k.first k.count b known.if-count-eq0.is head, refl, omega)
+
+-- Who is woken.
+pub sync-ripe-returns-in-Key {𝓁} : sync-ripe-returns-in-Key-goal {𝓁}
+sync-ripe-returns-in-Key known =
+  let k = known.args.k.now.keys in
+  let none = nothing_typed k in
+  rw (known.in-Key.is) (λ e n. absurd (grind (e, none.1 n)), λ e some. some (none.0 (grind (e))))
+
+pub sync-stir-loop-i-preserved {𝓁} : sync-stir-loop-i-preserved-goal {𝓁}
+sync-stir-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let i = known.loop-i.i in
+  let l = known.loop-i.s-wait in
+  let x = known.element-s-wait.value in
+  let here = known.element-s-wait.is in
+  let lt = at_bound l i here in
+  let ripe = known.ripe.ensures.value in
+  rw (known.i.is)
+    ( omega (known.loop-i-test.is)
+    , ( refl
+    , elim known.if-ripe.branch [ | inl way ↦ rw (way.s-wait-is) (grind (inv.1.1)) | inr way ↦ rw (way.s-wait-is) inv.1.1 ]
+    , λ j w at. elim (same_or_not j i) [
+        | inr ne ↦
+            let same : get_elem? known.if-ripe.s-wait j ≡ get_elem? l j = elim known.if-ripe.branch [
+              | inl way ↦ rw (way.s-wait-is) (at_set_other l i j No ne) | inr way ↦ rw (way.s-wait-is) refl ] in
+            elim (inv.1.2 j w at) [
+            | inl up ↦ inl (omega (up.0), up.1, same ∙ up.2)
+            | inr stay ↦ inr (elim stay.0 [ | inl far ↦ inl (omega (far, ne)) | inr not ↦ inr not ], same ∙ stay.1) ]
+        | inl e ↦ elim (inv.1.2 j w at) [
+            | inl up ↦ absurd (omega (up.0, e))
+            | inr stay ↦
+                let is : x ≡ w = grind (here, stay.1, e) in
+                elim known.if-ripe.branch [
+                | inl way ↦ inl (omega (e), rw (is) at (ripe.0 way.if-ripe.is), rw (e, way.s-wait-is) (at_set_same l i No lt))
+                | inr way ↦ inr (inr (rw (is) at (ripe.1 way.if-ripe.is)), rw (way.s-wait-is) stay.1) ] ] ] ) )
+
+-- serve: before the first byte.
+pub kernel-serve-loop-s-init {𝓁} : kernel-serve-loop-s-init-goal {𝓁}
+unfolding gave
+kernel-serve-loop-s-init gen known =
+  let k = known.args.s.old.keys in
+  let old = gen.H-Hal.dev known.args.h.old in
+  let at = known.requires in
+  let c = known.claim-source.ensures.value in
+  let got = c.3 known.if-source-eq0.is in
+  let ten : known.claim-source.result ≡ 10 = is_ten known.claim-source.result (sym (at.4 known.claim-source.result) ∙ got.0) in
+  let idle : k.paused ≡ false = grind (at.3 10, got.1, ten) in
+  (c.0, c.1, refl, ten, at.0, at.1, idle, ([], sym (append-nil (typed k)), none (gen.H-Hal.dev known.borrow-claim.new) (rw (ten) at got.2)))
+  where
+    is_ten : (n : ℕ) → eqb n 10 ≡ true → n ≡ 10
+    is_ten n e = grind (e)
+    none : (io : Io) → io ≡ claiming (gen.H-Hal.dev known.args.h.old) 10 → io ≡ record (claiming (gen.H-Hal.dev known.args.h.old) 10) { input = (gen.H-Hal.dev known.args.h.old).input ++ gave [] }
+    none io e = e ∙ rw (append-nil (gen.H-Hal.dev known.args.h.old).input) refl
+
+-- One byte more. It is kept behind the others.
+pub kernel-serve-loop-s-preserved {𝓁} : kernel-serve-loop-s-preserved-goal {𝓁}
+kernel-serve-loop-s-preserved gen known =
+  let inv = known.loop-s.invariant in
+  let old = gen.H-Hal.dev known.args.h.old in
+  let k = known.args.s.old.keys in
+  let xs = inv.7.0 in
+  let b = known.in-Some.field-0 in
+  let read = known.console_read-byte.ensures.value in
+  let put = known.put.ensures in
+  ( read.0 ∙ inv.0, read.1 ∙ inv.1, refl, inv.3
+  , rw (put.value) inv.4, rw (put.value) (omega (known.loop-s-test.is)), rw (put.value) inv.6
+  , ( xs ++ (b ∷ [])
+    , rw (put.typed, inv.7.1) (append_assoc (typed k) xs (b ∷ []))
+    , rw (read.2, known.in-Some.is, inv.7.2, gave_more xs b) (rw (append_assoc old.input (gave xs) (Some b ∷ [])) refl) ) )
+
+-- interrupt.
+pub kernel-interrupt-stir-requires {𝓁} : kernel-interrupt-stir-requires-goal {𝓁}
+kernel-interrupt-stir-requires gen known =
+  let k = known.args.k.old in
+  let same = ap (λ z. z.pipes) (serves_rest k.store known.borrow-serve.new _ _ known.serve.ensures.serves).0 in
+  (λ q r at. known.requires.1.7.0 q r (rw (same) at at), parked_sized k.store k.sync.wait known.requires.1.8)
+
+pub kernel-interrupt-returns-clause-stays {𝓁} : kernel-interrupt-returns-clause-stays-goal {𝓁}
+kernel-interrupt-returns-clause-stays gen known =
+  let k = known.args.k.old in
+  rw (known.end-k)
+    (woken_stays k known.borrow-serve.new known.borrow-stir.new known.borrow-rouse.new (serves_rest k.store known.borrow-serve.new _ _ known.serve.ensures.serves).0
+      known.stir.ensures.value known.rouse.ensures.value known.ranges.k-sched-status-length known.ranges.k-sched-pass-length known.ranges.k-sync-wait-length
+      (grind (known.ranges.k-sched-floor)))
+
+pub kernel-interrupt-returns-clause-stored {𝓁} : kernel-interrupt-returns-clause-stored-goal {𝓁}
+kernel-interrupt-returns-clause-stored gen known =
+  let k = known.args.k.old in
+  let old = gen.H-Hal.dev known.args.h.old in
+  let new = gen.H-Hal.dev known.args.h.new in
+  let done = known.serve.ensures.serves in
+  let rest = serves_rest k.store known.borrow-serve.new old new done in
+  rw (known.end-k)
+    ( subst (λ z. Stored z k.family.life new) (sym rest.0)
+        (stored_keys k.store known.borrow-serve.new.keys k.family.life new (stored_on k.store k.family.life old new known.requires.2 rest.1))
+    , known.serve.ensures.attends )
+
+pub kernel-interrupt-returns-clause-procs {𝓁} : kernel-interrupt-returns-clause-procs-goal {𝓁}
+kernel-interrupt-returns-clause-procs gen known =
+  let k = known.args.k.old in
+  rw (known.end-k)
+    (woken_procs k known.borrow-serve.new known.borrow-stir.new known.borrow-rouse.new (serves_rest k.store known.borrow-serve.new _ _ known.serve.ensures.serves).0
+      known.stir.ensures.value known.rouse.ensures.value known.ranges.k-sched-status-length known.ranges.k-sched-pass-length known.ranges.k-sync-wait-length
+      (grind (known.ranges.k-sched-floor)) known.requires.1)
+
+-- read: writing the byte is a step of the caller's space. It succeeds, since the address was looked up first.
+eased_here {𝓁} : (gen : _) (known : syscall-listen-at-returns-clause-takes {𝓁} gen) →
+    (gen.H-Hal.mem known.if-paused.h ≡ gen.H-Hal.mem known.args.h.old) × (known.args.k.new.paused ≡ false)
+    × Eased known.args.k.old (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.new)
+eased_here gen known =
+  let ua = known.user_pa.ensures in
+  let was : known.args.k.old.paused ≡ known.borrow-take.new.paused = sym (ap (λ z. z.paused) (known.take-byte.ensures.some known.in-Some.field-0 known.in-Some.is).1) in
+  let dev = known.write_user.ensures.dev in
+  rw (known.end-k) (elim known.if-paused.branch [
+  | inl way ↦
+      let done = way.complete.ensures.value in
+      (rw (way.h-is) (done.0 ∙ ua.memory.0), way.k-paused-is, inr (was ∙ way.if-paused.is, dev ∙ rw (way.h-is) (done.2 ∙ rw (ua.dev) refl)))
+  | inr way ↦ (rw (way.h-is) ua.memory.0, way.k-paused-is ∙ way.if-paused.is, inl (was ∙ way.if-paused.is, dev ∙ rw (way.h-is) ua.dev)) ])
+
+pub syscall-listen-returns-clause-step {𝓁} : syscall-listen-returns-clause-step-goal {𝓁}
+syscall-listen-returns-clause-step gen known fr sp le =
+  step_user _ _ fr _ _ _ _ sp le (rw ((eased_here gen known).0) at known.write_user.ensures.writes)
+
+pub syscall-listen-returns-clause-takes {𝓁} : syscall-listen-returns-clause-takes-goal {𝓁}
+syscall-listen-returns-clause-takes gen known =
+  let m = gen.H-Hal.mem known.args.h.old in
+  let r = known.args.task.now.root in
+  let va = known.args.va in
+  let byte = known.in-Some.field-0 in
+  let took = known.take-byte.ensures.some byte known.in-Some.is in
+  let w = known.write_user.ensures in
+  let eased = eased_here gen known in
+  let pa = is_some known.user_pa.result (grind (known.is_none.ensures.value, known.if-is_none.is)) in
+  let at : UserAt m r va 2 pa.0 = known.user_pa.ensures.found pa.0 pa.1 in
+  let ok : known.write_user.result ≡ true = elim (bool_split known.write_user.result) [
+    | inl done ↦ done
+    | inr failed ↦
+        let why = barred_past (gen.H-Hal.mem known.if-paused.h) r va 1 2 omega omega (w.reason failed) in
+        let here : why.0 ≡ va = omega (why.1, why.2) in
+        absurd (why.3 pa.0 (rw (here, eased.0) at)) ] in
+  inr ( tt, known.if-len-ne1.is, (pa.0, at)
+      , inr ( byte, refl, rw (known.end-k) took.0, eased.1, eased.2
+            , rw (add-zero va) at (w.wrote ok 0 byte refl), rw (eased.0) at w.only ) )
+
+unheard_by : (old new : Io) → new ≡ on old new.disk → Unheard old new
+unheard_by old new e = (ap (λ z. z.claimed) e, ap (λ z. z.heeded) e)
+
+pub syscall-read-returns-clause-served {𝓁} : syscall-read-returns-clause-served-goal {𝓁}
+syscall-read-returns-clause-served gen known = elim known.after-match-readable.branch [
+  | inl way ↦ rw (way.end-store) way.listen.ensures.served
+  | inr r ↦ elim r [
+    | inl way ↦
+        let y = readable_file gen known way.in-Some.field-0.0 (File way.in-File.field-0) (way.in-Some.is ∙ (rw (← way.in-File.is) refl)) in
+        attends_on known.args.store.old.keys known.args.store.new.keys (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.new) way.read.ensures.stored.3
+          (unheard_by (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.new) (way.read.ensures.reads y.0 y.1.1).0.0) known.requires.3
+    | inr way ↦ rw (way.end-store, way.end-h) known.requires.3 ] ]
+
+pub syscall-write-returns-clause-plic {𝓁} : syscall-write-returns-clause-plic-goal {𝓁}
+syscall-write-returns-clause-plic gen known = elim known.after-match-writable.branch [
+  | inl way ↦ let e = way.print_user.ensures.dev.1 in (ap (λ z. z.claimed) e, ap (λ z. z.heeded) e)
+  | inr r ↦ elim r [
+    | inl way ↦
+        let y = writable_file gen known way.in-Some.field-0.0 (File way.in-File.field-0) (way.in-Some.is ∙ (rw (← way.in-File.is) refl)) in
+        unheard_by (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.new) (way.write.ensures.writes y.0 y.1.1).0
+    | inr way ↦ rw (way.end-h) (refl, refl) ] ]
+
+-- dispatch: a read, of a file or of standard input.
+call_is {𝓁} : (gen : _) (known : syscall-dispatch-at-returns-then-id-eq63-clause-files {𝓁} gen) (id : ℕ) → get_elem? known.args.ctx.old.x 17 ≡ Some id → id ≡ 63
+call_is gen known id e17 = grind only (e17, known.element-ctx-x.is, known.if-id-eq63.is)
+
+-- The answer to a read of a file is what a0 then holds, and nobody waits for a file.
+answer_of : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) (got : Option ℕ) (flow : pipe-Flow) (x x' : List ℕ) (pc pc' r : ℕ) →
+    flow ≡ elim got [ | Some n ↦ Moved n | None ↦ Fails ] → Settles F S Key flow x x' pc pc' → 10 < length x → get_elem? x' 10 ≡ Some r → r ≡ answer got
+answer_of F S (Some n) flow x x' pc pc' r is s lt e = let y = rw (is) at s in let a = at_set_same x 10 n lt in grind (e, y.1, a)
+answer_of F S None flow x x' pc pc' r is s lt e = let y = rw (is) at s in let a = at_set_same x 10 18446744073709551615 lt in grind (e, y.1, a)
+
+never_parks : (got : Option ℕ) (flow : pipe-Flow) → flow ≡ elim got [ | Some n ↦ Moved n | None ↦ Fails ] → flow ≢ Parks
+never_parks (Some n) flow is e = absurd (grind (is, e))
+never_parks None flow is e = absurd (grind (is, e))
+
+pub syscall-dispatch-returns-then-id-eq63-clause-plumbed {𝓁} : syscall-dispatch-returns-then-id-eq63-clause-plumbed-goal {𝓁}
+syscall-dispatch-returns-then-id-eq63-clause-plumbed gen known =
+  let s = known.args.store.old in
+  let t = s.table in
+  let t' = known.args.store.new.table in
+  let y = known.read-flow.ensures in
+  let old = known.requires.13 in
+  rw (y.store.2) (elim (from_file_or_not t known.args.me known.element-ctx-x-2.value) [
+  | inr none ↦ rw (ap (λ z. z.table) (y.takes none).1) old
+  | inl f ↦ elim (y.file f.1.0 f.1.1 f.0 f.1.2 f.1.3 f.1.4).3.1 [
+    | inl z ↦ plumbed_less s.pipes t t' (moved_less t t' f.1.0 _ f.1.1 f.1.2.1 z.7) old
+    | inr z ↦ rw (z.2) old ] ])
+
+pub syscall-dispatch-returns-then-id-eq63-clause-files {𝓁} : syscall-dispatch-returns-then-id-eq63-clause-files-goal {𝓁}
+syscall-dispatch-returns-then-id-eq63-clause-files gen known =
+  ( λ ends. absurd (elim ends [ | inl e ↦ omega (call_is gen known 93 e) | inr e ↦ omega (call_is gen known 129 e) ])
+  , λ id a0 a1 a2 a3 r e17 e10 e11 e12 _ er.
+      let ev = call_is gen known id e17 in
+      let e0 : known.element-ctx-x-2.value ≡ a0 = grind only (e10, known.element-ctx-x-2.is) in
+      let e1 : known.element-ctx-x-3.value ≡ a1 = grind only (e11, known.element-ctx-x-3.is) in
+      let e2 : known.element-ctx-x-4.value ≡ a2 = grind only (e12, known.element-ctx-x-4.is) in
+      let f = known.read-flow.ensures in
+      ( λ e. absurd (omega (e, ev)), λ e. absurd (omega (e, ev)), λ e. absurd (omega (e, ev))
+      , λ _ j e k names file may.
+          let y = f.file j e k (rw (e0) names) file may in
+          ( y.1
+          , answer_of (λ o. known.settle-then-id-eq63.result ≡ o) (λ w. get_elem? known.args.sync.new.wait known.args.sched.old.thread ≡ Some w) y.1
+              known.read-flow.result known.args.ctx.old.x known.args.ctx.new.x known.args.ctx.old.sepc known.args.ctx.new.sepc r y.2 known.settle-then-id-eq63.ensures.settles (omega (known.ranges.ctx-x-length)) er
+          , rw (e1, e2) at y.3 )
+      , λ e. absurd (omega (e, ev)), λ e. absurd (omega (e, ev)), λ e. absurd (omega (e, ev)), λ e. absurd (omega (e, ev))
+      , λ _ _ _ _ _ _ none _. rw ((f.takes (λ y. none ev (rw (e0) at y))).1) refl
+      , λ _ _ _ _ _ _ _ none _. (f.takes (λ y. none ev (rw (e0) at y))).2 ) )
+
+pub syscall-dispatch-returns-then-id-eq63-clause-step {𝓁} : syscall-dispatch-returns-then-id-eq63-clause-step-goal {𝓁}
+syscall-dispatch-returns-then-id-eq63-clause-step gen known = rw (known.end-frames) (known.read-flow.ensures.step known.args.frames.old known.requires.0 known.requires.1)
+
+pub syscall-dispatch-returns-then-id-eq63-clause-sync {𝓁} : syscall-dispatch-returns-then-id-eq63-clause-sync-goal {𝓁}
+syscall-dispatch-returns-then-id-eq63-clause-sync gen known id a0 a1 e17 _ _ =
+  let ev = call_is gen known id e17 in
+  ( λ _. elim known.settle-then-id-eq63.ensures.sync [
+      | inl on ↦ inl (on.0, λ e. absurd (grind only (e, on.1)))
+      | inr halts ↦ inr (inl ev, (Key, tt, key_sized, halts.1, halts.2)) ]
+  , λ s. absurd (omega (s, ev)) )
+
+pub syscall-dispatch-returns-then-id-eq63-clause-reads {𝓁} : syscall-dispatch-returns-then-id-eq63-clause-reads-goal {𝓁}
+syscall-dispatch-returns-then-id-eq63-clause-reads gen known a0 a1 a2 e17 e10 e11 e12 _ =
+  let e0 : a0 ≡ known.element-ctx-x-2.value = grind only (e10, known.element-ctx-x-2.is) in
+  let e1 : a1 ≡ known.element-ctx-x-3.value = grind only (e11, known.element-ctx-x-3.is) in
+  let e2 : a2 ≡ known.element-ctx-x-4.value = grind only (e12, known.element-ctx-x-4.is) in
+  let f = known.read-flow.ensures in
+  rw (e0, e1, e2)
+    ( known.read-flow.result, λ none. (f.takes none).0
+    , λ on. let y = f.file on.1.0 on.1.1 on.0 on.1.2 on.1.3 on.1.4 in (never_parks y.1 known.read-flow.result y.2, y.0)
+    , known.settle-then-id-eq63.ensures.settles )
+
+pub syscall-dispatch-returns-then-id-eq63-clause-keys {𝓁} : syscall-dispatch-returns-then-id-eq63-clause-keys-goal {𝓁}
+syscall-dispatch-returns-then-id-eq63-clause-keys gen known id a0 e17 e10 which =
+  let e0 : known.element-ctx-x-2.value ≡ a0 = grind only (e10, known.element-ctx-x-2.is) in
+  let f = known.read-flow.ensures in
+  elim which [
+  | inl ne ↦ absurd (ne (call_is gen known id e17))
+  | inr none ↦ elim (from_file_or_not known.args.store.old.table known.args.me known.element-ctx-x-2.value) [
+    | inl on ↦ (f.file on.1.0 on.1.1 on.0 on.1.2 on.1.3 on.1.4).0
+    | inr off ↦ elim (f.takes off).0 [ | inl fails ↦ fails.3 | inr some ↦ absurd (none (rw (e0) at some.0)) ] ] ]
+
+-- key_pressed.
+pub syscall-dispatch-returns-clause-pressed {𝓁} : syscall-dispatch-returns-clause-pressed-goal {𝓁}
+syscall-dispatch-returns-clause-pressed gen known e17 r er =
+  let id : known.element-ctx-x.value ≡ 3001 = grind only (e17, known.element-ctx-x.is) in
+  let is : r ≡ known.match-id.result = let a = at_set_same known.args.ctx.old.x 10 known.match-id.result (omega (known.ranges.ctx-x-length)) in grind only (er, a, known.end-ctx) in
+  elim known.match-id.branch [
+  | inl way ↦ absurd (omega (id, way.in_24.is))
+  | inr r0 ↦ elim r0 [
+  | inl way ↦ absurd (omega (id, way.in_56.is))
+  | inr r1 ↦ elim r1 [
+  | inl way ↦ absurd (omega (id, way.in_57.is))
+  | inr r2 ↦ elim r2 [
+  | inl way ↦ absurd (omega (id, way.in_35.is))
+  | inr r3 ↦ elim r3 [
+  | inl way ↦ absurd (omega (id, way.in_37.is))
+  | inr r4 ↦ elim r4 [
+  | inl way ↦ absurd (omega (id, way.in_80.is))
+  | inr r5 ↦ elim r5 [
+  | inl way ↦ absurd (omega (id, way.in_64.is))
+  | inr r6 ↦ elim r6 [
+  | inl way ↦ absurd (omega (id, way.in_169.is))
+  | inr r7 ↦ elim r7 [
+  | inl way ↦ absurd (omega (id, way.in_222.is))
+  | inr r8 ↦ elim r8 [
+  | inl way ↦ absurd (omega (id, way.in_215.is))
+  | inr r9 ↦ elim r9 [
+  | inl way ↦ absurd (omega (id, way.in_214.is))
+  | inr r10 ↦ elim r10 [
+  | inl way ↦ absurd (omega (id, way.in_260.is))
+  | inr r11 ↦ elim r11 [
+  | inl way ↦ absurd (omega (id, way.in_172.is))
+  | inr r12 ↦ elim r12 [
+  | inl way ↦ absurd (omega (id, way.in_129.is))
+  | inr r13 ↦ elim r13 [
+  | inl way ↦ absurd (omega (id, way.in_140.is))
+  | inr r14 ↦ elim r14 [
+  | inl way ↦ absurd (omega (id, syncing_one _ way.in_101.is))
+  | inr r15 ↦ elim r15 [
+  | inl way ↦ absurd (omega (id, way.in_178.is))
+  | inr r16 ↦ elim r16 [
+  | inl way ↦ absurd (omega (id, way.in_460.is))
+  | inr r17 ↦ elim r17 [
+  | inl way ↦ absurd (omega (id, way.in_462.is))
+  | inr r18 ↦ elim r18 [
+  | inl way ↦ absurd (omega (id, way.in_59.is))
+  | inr r3000 ↦ elim r3000 [
+  | inl way ↦ absurd (omega (id, way.in_3000.is))
+  | inr r2001 ↦ elim r2001 [
+  | inl way ↦ absurd (omega (id, way.in_2001.is))
+  | inr r19 ↦ elim r19 [
+  | inl way ↦
+      let k = known.args.store.old.keys in
+      let n = way.result.is in
+      let none = nothing_typed k in
+      rw (is, way.result-is) (elim (bool_split (ltb 0 k.count)) [
+        | inl some ↦ inr (λ e. absurd (grind (some, none.1 e)), rw (some) at n)
+        | inr no_more ↦ inl (none.0 (grind (no_more)), rw (no_more) at n) ])
+  | inr way ↦ absurd (grind (id, way.in_default.is)) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
+
+-- trap: what the kernel keeps for the console is changed by the system call alone.
+pub kernel-trap-returns-clause-served {𝓁} : kernel-trap-returns-clause-served-goal {𝓁}
+kernel-trap-returns-clause-served gen known =
+  let was = known.requires.10 in
+  let k = known.args.k.old.store.keys in
+  let mid = known.match-cause.k-store.keys in
+  let old = gen.H-Hal.dev known.args.h.old in
+  let io = gen.H-Hal.dev known.match-cause.h in
+  let logged : (io' : Io) → Logs old io' → Attends k io' = λ io' l. attends_on k k old io' refl (rw (l.2) (refl, refl)) was in
+  let first : Attends mid io = elim known.match-cause.branch [
+    | inl way ↦ rw (way.k-store-is, way.h-is) way.dispatch-outcome.ensures.served
+    | inr r1 ↦ elim r1 [
+    | inl way ↦ rw (way.k-store-is, way.h-is) (rw (way.arm_timer-now.ensures.dev) was)
+    | inr r2 ↦ elim r2 [
+    | inl way ↦ rw (way.k-store-is, way.h-is) (logged _ way.send.ensures.dev)
+    | inr r3 ↦ elim r3 [
+    | inl way ↦ rw (way.k-store-is, way.h-is) (logged _ way.send-in-IllegalInstruction.ensures.dev)
+    | inr way ↦ rw (way.k-store-is, way.h-is) (logged _ way.send-in-Other.ensures.dev) ] ] ] ] in
+  rw (known.end-k) (elim known.match-outcome.branch [
+  | inl way ↦ rw (way.k-store-is) (attends_on mid _ io (gen.H-Hal.dev known.args.h.new) way.end_process.ensures.store.3 (unheard_by io (gen.H-Hal.dev known.args.h.new) way.end_process.ensures.same.2) first)
+  | inr s1 ↦ elim s1 [
+  | inl way ↦ rw (way.k-store-is) (attends_on mid _ io (gen.H-Hal.dev known.args.h.new) way.end_process-in-Kill.ensures.store.3 (unheard_by io (gen.H-Hal.dev known.args.h.new) way.end_process-in-Kill.ensures.same.2) first)
+  | inr s2 ↦ elim s2 [
+  | inl way ↦ rw (way.k-store-is, way.end-h) first
+  | inr way ↦ rw (way.k-store-is, way.end-h) first ] ] ])
