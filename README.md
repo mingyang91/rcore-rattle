@@ -6,7 +6,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, `dup` and `close`, as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, `dup` and `close`, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `fs/`: the block cache, bitmaps and fields that the file system is built from, a crate of its own. The kernel uses only its
   device interface so far.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).

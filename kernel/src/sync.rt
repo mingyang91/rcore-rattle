@@ -10,7 +10,7 @@
 use crate::sched;
 
 ghost { from native.List use get_elem? };
-ghost { from Rattle.kernel.specs.Waiting use For, Found, Took, Gave, Awaited, Rang, Lowered, Lifted, Slept, Ticked, NewLock, NewSem, NewCond, Abandoned, Ended, handed, queued };
+ghost { from Rattle.kernel.specs.Waiting use For, Found, Took, Gave, Awaited, Rang, Lowered, Lifted, Slept, Ticked, NewLock, NewSem, NewCond, Abandoned, Ended, Forgot, back, got, handed, queued };
 
 /// What a thread waits for: nothing, so that it can run; a mutex; a condition variable, after which it needs the mutex; a
 /// semaphore; or a time.
@@ -52,10 +52,15 @@ pub struct Sync {
     pub locks: [usize; 64],
     pub sems: [usize; 64],
     pub conds: [usize; 64],
+    /// Entry 8 * t + n: how many permits of its process's n-th semaphore thread t has got by semaphore_down and not given back by
+    /// semaphore_up. Only the search for deadlocks (deadlock.rt) reads it.
+    pub taken: [u64; 1024],
+    /// Whether each process has asked that a call by which a thread would wait for ever fails instead (enable_deadlock_detect).
+    pub watch: [bool; 64],
 }
 
 /// The holder of a mutex whose holder ended without giving it up. No thread has this number, so the mutex stays taken.
-const GONE: usize = 128;
+pub const GONE: usize = 128;
 /// How many mutexes a process may have, and how many semaphores and condition variables.
 pub const EACH: usize = 8;
 const FAIL: u64 = u64::MAX;
@@ -72,6 +77,8 @@ impl Sync {
         locks: [0; 64],
         sems: [0; 64],
         conds: [0; 64],
+        taken: [0; 1024],
+        watch: [false; 64],
     };
 }
 
@@ -203,6 +210,16 @@ pub fn signal(s: &mut Sync, c: usize)
     }
 }
 
+/// Thread `t` has got one more permit of semaphore `q`. The count stops at 2^64 - 1.
+#[total]
+fn get(s: &mut Sync, t: usize, q: usize)
+    requires { t < 128 }
+    ensures { s.new ≡ record s.old { taken = got s.old.taken t q } }
+{
+    let i = t * EACH + q % EACH;
+    s.taken[i] = s.taken[i].saturating_add(1);
+}
+
 /// semaphore_down.
 #[total]
 pub fn down(s: &mut Sync, me: usize, q: usize) -> Answer
@@ -211,6 +228,7 @@ pub fn down(s: &mut Sync, me: usize, q: usize) -> Answer
 {
     if s.count[q] > 0 {
         s.count[q] -= 1;
+        get(s, me, q);
         return Answer::Done;
     }
     if s.next == u64::MAX {
@@ -220,20 +238,26 @@ pub fn down(s: &mut Sync, me: usize, q: usize) -> Answer
     Answer::Waits
 }
 
-/// semaphore_up: the permit goes to the thread that has waited longest, or is kept; fails if the semaphore has 2^63 - 1 already.
+/// semaphore_up: the permit goes to the thread that has waited longest, or is kept; fails if the semaphore has 2^63 - 1 already. If `me`
+/// has got permits of the semaphore, it has given one back; any other thread may call this too.
 #[total]
-pub fn up(s: &mut Sync, q: usize) -> bool
-    requires { q < 512 }
-    ensures { Lifted s.old s.new q result }
+pub fn up(s: &mut Sync, me: usize, q: usize) -> bool
+    requires { me < 128 × q < 512 }
+    ensures { Lifted s.old s.new me q result }
 {
-    if let Some(n) = first(s, Event::Raised(q)) {
+    let who = first(s, Event::Raised(q));
+    if who.is_none() {
+        if s.count[q] >= MOST {
+            return false;
+        }
+        s.count[q] += 1;
+    }
+    let i = me * EACH + q % EACH;
+    s.taken[i] = s.taken[i].saturating_sub(1);
+    if let Some(n) = who {
         s.wait[n] = Wait::No;
-        return true;
+        get(s, n, q);
     }
-    if s.count[q] >= MOST {
-        return false;
-    }
-    s.count[q] += 1;
     true
 }
 
@@ -328,9 +352,23 @@ pub fn new_cond(s: &mut Sync, p: usize) -> u64
     n as u64
 }
 
-/// Thread `t` has exited, and its process goes on: the mutexes that it holds stay taken.
+/// Thread `t` has exited: it has no permits any more, so whoever gets its entry starts with none.
+#[total]
+fn forget(s: &mut Sync, t: usize)
+    requires { t < 128 }
+    ensures { s.new ≡ record s.old { taken = s.new.taken } × Forgot 8 s.old.taken s.new.taken t }
+{
+    let mut n: usize = 0;
+    while n < EACH {
+        s.taken[t * EACH + n] = 0;
+        n += 1;
+    }
+}
+
+/// Thread `t` has exited, and its process goes on: the mutexes that it holds stay taken, and so do its permits.
 #[total]
 pub fn abandon(s: &mut Sync, t: usize)
+    requires { t < 128 }
     ensures { Abandoned 512 s.old s.new t }
 {
     let mut m: usize = 0;
@@ -342,9 +380,11 @@ pub fn abandon(s: &mut Sync, t: usize)
         }
         m += 1;
     }
+    forget(s, t);
 }
 
-/// Process `p` has ended: none of its threads waits, and it has no mutex, semaphore or condition variable.
+/// Process `p` has ended: none of its threads waits or has permits, it has no mutex, semaphore or condition variable, and deadlocks are not
+/// looked for.
 #[total]
 pub fn end(s: &mut Sync, p: usize, home: &[usize; 128])
     requires { p < 64 }
@@ -354,10 +394,12 @@ pub fn end(s: &mut Sync, p: usize, home: &[usize; 128])
     while t < 128 {
         if sched::home_of(home, t) == p {
             s.wait[t] = Wait::No;
+            forget(s, t);
         }
         t += 1;
     }
     s.locks[p] = 0;
     s.sems[p] = 0;
     s.conds[p] = 0;
+    s.watch[p] = false;
 }
