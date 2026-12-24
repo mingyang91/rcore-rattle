@@ -7,6 +7,7 @@ use crate::files::{self, Closed, Object, Table};
 use crate::hal::Hal;
 use crate::page_table::{PERM_R, PERM_W};
 use crate::pipe::Ring;
+use crate::queue::Queues;
 use crate::space;
 use fs::cache::Cache;
 use fs::check;
@@ -38,6 +39,8 @@ pub struct Store {
     pub volume: Volume,
     pub cache: Cache,
     pub driver: Driver,
+    /// The keyboard and the mouse.
+    pub queues: Queues,
     /// The program that exec, spawn or boot reads. While the image is checked, the marks of its blocks are here.
     pub program: [u8; 131072],
 }
@@ -55,6 +58,7 @@ impl Store {
             volume: Volume::NONE,
             cache: NO_BLOCKS,
             driver: Driver::RESTING,
+            queues: Queues::EMPTY,
             program: [0; 131072],
         };
 }
@@ -72,6 +76,7 @@ pub fn start<H: Hal + Drop>(s: &mut Store, h: &mut H) -> u64
         × Purged s.new.volume (λ _. false) (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors
         × Anchored s.new.volume (H-Hal.dev h.new).disk.sectors (λ _. false)
     }
+    ensures queues { s.new.queues ≡ s.old.queues }
 {
     let sectors = blocks::start(h);
     let mut d = Device { h, v: &mut s.driver };
@@ -262,6 +267,7 @@ fn release<H: Hal + Drop>(s: &mut Store, h: &mut H, k: u32)
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
     ensures leaves { Leaves s.old.volume s.old.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors }
+    ensures queues { s.new.queues ≡ s.old.queues }
 {
     if !files::opens(&s.table, k) {
         free(&mut s.driver, &mut s.cache, &s.volume, h, k);
@@ -284,6 +290,7 @@ pub fn load<H: Hal + Drop>(s: &mut Store, h: &mut H, name: &[u8]) -> Option<usiz
             ⊎ (((k : ℕ) × Finds s.old.volume (H-Hal.dev h.old).disk.sectors name.now k × (131072 < size s.old.volume (H-Hal.dev h.old).disk.sectors k))
                ⊎ Refusal (H-Hal.dev h.old) (H-Hal.dev h.new))
     }
+    ensures queues { s.new.queues ≡ s.old.queues }
 {
     let Got::Here(Some(k)) = find(&mut s.driver, &mut s.cache, &s.volume, h, name) else {
         return None;
@@ -335,6 +342,7 @@ pub fn open<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u6
     ensures opens {
         Opens s.old.volume (H-Hal.mem h.old) root s.old.table s.new.table (H-Hal.dev h.old) (H-Hal.dev h.new) p va flags result
     }
+    ensures queues { s.new.queues ≡ s.old.queues }
 {
     let mode = flags % 4;
     if mode == WRITE_ONLY + READ_WRITE || flags / 4 % 128 != 0 || flags >= 2 * TRUNCATE {
@@ -412,6 +420,7 @@ pub fn read<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u64
         (e : Entry) → get_elem? s.old.table.opens j ≡ Some e →
             ReadsFile s.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) root s.old.table s.new.table (H-Hal.dev h.old) (H-Hal.dev h.new) j e k va len result
     }
+    ensures queues { s.new.queues ≡ s.old.queues }
 {
     if !space::check_user(h, root, va, len, PERM_W) {
         return None;
@@ -451,6 +460,7 @@ pub fn write<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u6
         (e : Entry) → get_elem? s.old.table.opens j ≡ Some e →
             WritesFile s.old.volume (H-Hal.mem h.old) root s.old.table s.new.table (H-Hal.dev h.old) (H-Hal.dev h.new) j e k va len result
     }
+    ensures queues { s.new.queues ≡ s.old.queues }
 {
     if !space::check_user(h, root, va, len, PERM_R) {
         return None;
@@ -496,6 +506,7 @@ pub fn close<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, fd: usize) -> bo
             × Leaves s.old.volume s.new.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors
     }
     ensures no { result ≡ false → s.new ≡ s.old × H-Hal.dev h.new ≡ H-Hal.dev h.old × ((j : ℕ) → At s.old.table p fd j → ⊥) }
+    ensures queues { s.new.queues ≡ s.old.queues }
 {
     match files::close(&mut s.table, p, fd) {
         Closed::Bad => return false,
@@ -516,6 +527,7 @@ pub fn vacate<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize)
     }
     ensures vacated { Vacated s.old.table s.new.table p }
     ensures leaves { Leaves s.old.volume s.new.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors }
+    ensures queues { s.new.queues ≡ s.old.queues }
 {
     let mut fd: usize = 0;
     while fd < files::DESCRIPTORS {
@@ -538,6 +550,7 @@ pub fn link<H: Hal + Drop>(s: &mut Store, h: &mut H, root: u64, old: u64, new: u
     }
     ensures table { s.new.table ≡ s.old.table }
     ensures links { Links s.old.volume (H-Hal.mem h.old) root (H-Hal.dev h.old) (H-Hal.dev h.new) old new (elim result [ | true ↦ 0 | false ↦ 18446744073709551615 ]) }
+    ensures queues { s.new.queues ≡ s.old.queues }
 {
     let mut from = [0u8; 64];
     let Some(n) = space::read_name(h, root, old, &mut from) else {
@@ -571,6 +584,7 @@ pub fn unlink<H: Hal + Drop>(s: &mut Store, h: &mut H, root: u64, va: u64) -> bo
         Unlinks s.old.volume (H-Hal.mem h.old) root s.old.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors va
             (elim result [ | true ↦ 0 | false ↦ 18446744073709551615 ])
     }
+    ensures queues { s.new.queues ≡ s.old.queues }
 {
     let mut name = [0u8; 64];
     let Some(n) = space::read_name(h, root, va, &mut name) else {
@@ -618,6 +632,7 @@ pub fn stat<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, fd: us
         Stats s.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) root s.old.table (H-Hal.dev h.old) (H-Hal.dev h.new) p fd va
             (elim result [ | true ↦ 0 | false ↦ 18446744073709551615 ])
     }
+    ensures queues { s.new.queues ≡ s.old.queues }
 {
     let Some(k) = files::file(&s.table, p, fd) else {
         return false;

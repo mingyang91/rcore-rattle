@@ -1,0 +1,152 @@
+//! The keyboard and the mouse (specs/Queue.antt has the devices, specs/Input.antt what is kept of them): device 0 and device 1, each with a queue of 64 buffers
+//! of one event. Nobody ever waits for an event, so the devices' interrupts stay off, and event_get looks at the queues itself.
+
+#![dialect(Rust)]
+
+use crate::hal::Hal;
+
+ghost { from Rattle.kernel.specs.Console use queue as at_queue };
+ghost { from Rattle.kernel.specs.Input use Ears, Hears, Listening, Looks, Others, Tracks, ear };
+ghost { from Rattle.kernel.specs.Queue use Asleep, Missing, holds };
+
+/// How many buffers a device has, one for each descriptor of its queue.
+const BUFFERS: u64 = 64;
+/// Where they start in the page, and how long each is.
+const FIRST: u64 = 2560;
+const EVENT: u64 = 8;
+/// The flag of a descriptor that says that the device writes the buffer.
+const WRITE: u64 = 2;
+
+/// The features that the driver accepts if the device offers them, as for the disk.
+const RO: u32 = 5;
+const ANY_LAYOUT: u32 = 27;
+
+/// What the kernel keeps of each queue: whether the device is there, how many requests it published, and how many it took back.
+#[derive(Drop)]
+pub struct Queues {
+    pub live: [bool; 2],
+    pub queued: [u64; 2],
+    pub popped: [u64; 2],
+}
+
+impl Queues {
+    /// Before the devices are started.
+    pub const EMPTY: Queues = Queues { live: [false; 2], queued: [0; 2], popped: [0; 2] };
+}
+
+/// Starts device `q`, in the order that virtio 1.2 asks for (see `disk::start`). It fails if there is no such device in the slot, or it cannot be used.
+fn wake<H: Hal>(h: &mut H, q: u64) -> bool
+    requires { q < 2 × Asleep ((H-Hal.dev h.old).queues q) }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures dev {
+        H-Hal.dev h.new ≡ at_queue (H-Hal.dev h.old) q (record ((H-Hal.dev h.old).queues q) {
+            steps = ((H-Hal.dev h.new).queues q).steps; live = result })
+    }
+    ensures not { result ≡ false → Missing (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps }
+{
+    if h.queue_register(q, 0) != 0x7472_6976 || h.queue_register(q, 4) != 1 || h.queue_register(q, 8) != 18 {
+        return false;
+    }
+    let base = h.page_base(q);
+    h.set_queue_register(q, 0x70, 0);
+    if h.queue_register(q, 0x70) != 0 {
+        return false;
+    }
+    h.set_queue_register(q, 0x70, 1);
+    h.set_queue_register(q, 0x70, 3);
+    h.set_queue_register(q, 0x14, 0);
+    let offered = h.queue_register(q, 0x10);
+    h.set_queue_register(q, 0x24, 0);
+    h.set_queue_register(q, 0x20, (offered >> RO) % 2 * (1 << RO) + (offered >> ANY_LAYOUT) % 2 * (1 << ANY_LAYOUT));
+    h.set_queue_register(q, 0x28, 4096);
+    h.set_queue_register(q, 0x30, 0);
+    if h.queue_register(q, 0x40) != 0 || h.queue_register(q, 0x34) < 64 {
+        return false;
+    }
+    h.set_queue_register(q, 0x38, 64);
+    h.set_queue_register(q, 0x3c, 512);
+    h.set_queue_register(q, 0x40, (base / 4096) as u32);
+    h.set_queue_register(q, 0x70, 7);
+    true
+}
+
+/// Gives buffer `b` to device `q`, for its next event.
+fn give<H: Hal>(s: &mut Queues, h: &mut H, q: usize, b: u64)
+    requires {
+        q < 2 × b < 64 × Tracks s.old (H-Hal.dev h.old) × ((H-Hal.dev h.old).queues q).live ≡ true
+        × ((H-Hal.dev h.old).queues q).queued < ((H-Hal.dev h.old).queues q).popped + 64
+        × Others ((H-Hal.dev h.old).queues q).out b
+    }
+    ensures tracks { Tracks s.new (H-Hal.dev h.new) }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures dev {
+        H-Hal.dev h.new ≡ at_queue (H-Hal.dev h.old) q (record ((H-Hal.dev h.old).queues q) {
+            ram = ((H-Hal.dev h.new).queues q).ram; queued = ((H-Hal.dev h.old).queues q).queued + 1;
+            out = holds ((H-Hal.dev h.old).queues q).out b (Some (ear b)) })
+    }
+{
+    let base = h.page_base(q as u64);
+    h.page_write(q as u64, 16 * b, base + FIRST + EVENT * b);
+    h.page_write(q as u64, 16 * b + 8, EVENT + (WRITE << 32));
+    let turn = s.queued[q];
+    h.post(q as u64, turn, b);
+    s.queued[q] = turn + 1;
+}
+
+/// Starts device `q` and gives it all its buffers, or finds that it is not there.
+pub fn attach<H: Hal>(s: &mut Queues, h: &mut H, q: usize)
+    requires { q < 2 × Asleep ((H-Hal.dev h.old).queues q) × Tracks s.old (H-Hal.dev h.old) }
+    ensures tracks { Tracks s.new (H-Hal.dev h.new) }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
+        × H-Hal.dev h.new ≡ at_queue (H-Hal.dev h.old) q ((H-Hal.dev h.new).queues q)
+    }
+    ensures ears { Ears ((H-Hal.dev h.new).queues q) × ((H-Hal.dev h.new).queues q).looks ≡ [] }
+    ensures not {
+        ((H-Hal.dev h.new).queues q).live ≡ false → Missing (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps
+    }
+{
+    if !wake(h, q as u64) {
+        return;
+    }
+    s.live[q] = true;
+    let mut b = 0;
+    while b < BUFFERS {
+        give(s, h, q, b);
+        b += 1;
+    }
+}
+
+/// The oldest event of device `q` that the kernel has not taken, if there is one. Its buffer goes back to the device.
+fn take<H: Hal>(s: &mut Queues, h: &mut H, q: usize) -> Option<u64>
+    requires { q < 2 × Listening s.old (H-Hal.dev h.old) }
+    ensures listening { Listening s.new (H-Hal.dev h.new) }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures looks { Looks q (H-Hal.dev h.old) (H-Hal.dev h.new) result }
+{
+    if !s.live[q] {
+        return None;
+    }
+    let turn = s.popped[q];
+    let b = h.done(q as u64, turn)? as u64;
+    s.popped[q] = turn + 1;
+    let word = h.page_read(q as u64, FIRST + EVENT * b);
+    give(s, h, q, b);
+    Some(word % (1 << 16) * (1 << 48) + (word >> 16) % (1 << 16) * (1 << 32) + (word >> 32))
+}
+
+/// event_get: the next event of the keyboard, or of the mouse if the keyboard has none, or 0. It never waits.
+pub fn hear<H: Hal>(s: &mut Queues, h: &mut H) -> u64
+    requires { Listening s.old (H-Hal.dev h.old) }
+    ensures listening { Listening s.new (H-Hal.dev h.new) }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures hears { Hears (H-Hal.dev h.old) (H-Hal.dev h.new) result }
+{
+    if let Some(key) = take(s, h, 0) {
+        return key;
+    }
+    match take(s, h, 1) {
+        Some(moved) => moved,
+        None => 0,
+    }
+}

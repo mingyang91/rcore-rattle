@@ -1,0 +1,137 @@
+-- The keyboard and the mouse (virtio-input, virtio 1.2, 5.8), each a virtio-mmio device with the legacy interface, as the driver
+-- may rely on them. Like Virtio.antt, this file and the contracts of the methods in hal.rt that work on it are the transcription of
+-- the specification (TRUST.md T5); that the devices and the glue behave so is TRUST.md T4. The entries are A25 to A32.
+--
+-- Device q, 0 the keyboard and 1 the mouse, has a page of the kernel image that it shares with the kernel, and one queue of 64
+-- descriptors in it. It touches no other memory. The page is not among the frames that the HAL's `mem` describes. Offsets into
+-- it are in bytes, and memory is the u64 at each multiple of 8:
+--      0 .. 1024   the 64 descriptors                         the device reads
+--   1024 .. 1158   the available ring                         the device reads
+--   1536 .. 2054   the used ring                              the device writes, at any time
+--   2560 .. 4096   what the requests send and get             as the descriptors say
+--
+-- Ownership is as for the disk. Between `post` and `done` a request's memory is on loan to the device (`Kept`): the kernel neither
+-- writes any of it nor reads what the device may be writing. `ram` holds what the kernel wrote there last. When the loan ends, it
+-- takes what the device left (`Left`).
+
+from Prim.Native.Nat use suc, zero
+from native.List use drop, get_elem?, take
+from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Path use refl
+from Rattle.kernel.specs.Virtio use Got, Put, Step, Within, accepted, rebuild
+
+-- A request: its second descriptor, if it has one, then the bytes that the device reads, from `from` on, and after them those that it
+-- writes, from `to` on. A request of one descriptor has nothing for the device to read.
+pub record Chain : Type 0 where
+  pub second : Option ℕ
+  pub from : ℕ
+  pub sent : ℕ
+  pub to : ℕ
+  pub room : ℕ
+
+pub record Queue : Type 0 where
+  -- The page, but for the two rings.
+  pub ram : ℕ → ℕ
+  -- How many requests the kernel published, and how many it took back.
+  pub queued : ℕ
+  pub popped : ℕ
+  -- The requests on loan, by their first descriptor.
+  pub out : ℕ → Option Chain
+  -- What the kernel did to the device's registers since the machine started, the oldest first, and whether the device serves the
+  -- queue since then (`Woken`).
+  pub steps : List Step
+  pub live : Bool
+  -- What the kernel found each time that it looked for a request that is done, the oldest first: None, or the word that the
+  -- device left at `to`.
+  pub looks : List (Option ℕ)
+
+-- What the device reads of the request c with first descriptor h.
+abbrev pub Sends : ℕ → Chain → ℕ → Type 0
+Sends h c a = Within (16 * h) 16 a ⊎ (((s : ℕ) × (c.second ≡ Some s) × Within (16 * s) 16 a) ⊎ Within c.from c.sent a)
+
+abbrev pub Kept : (ℕ → Option Chain) → ℕ → Type 0
+Kept out a = (h : ℕ) × (c : Chain) × (out h ≡ Some c) × (Sends h c a ⊎ Within c.to c.room a)
+
+abbrev pub Written : (ℕ → Option Chain) → ℕ → Type 0
+Written out a = (h : ℕ) × (c : Chain) × (out h ≡ Some c) × Within c.to c.room a
+
+-- Offset a is a word of the page outside the two rings.
+abbrev pub Cell : ℕ → Type 0
+Cell a = (a % 8 ≡ 0) × (a < 4096) × ((a < 1024) ⊎ (2560 ≤ a))
+
+-- The descriptors from h on describe the request c, and the device would touch nothing but c's parts: one that it writes (flag 2), or
+-- before it one that it reads, which names the other (flag 1). `page` is the page's physical address. A descriptor is the address,
+-- and then the length, the flags and the next descriptor. There is only one such c.
+abbrev pub Linked : ℕ → (ℕ → ℕ) → ℕ → Chain → Type 0
+Linked page ram h c =
+  (h < 64) × (c.to % 8 ≡ 0) × (2560 ≤ c.to) × (c.to + c.room ≤ 4096)
+  × (((c.second ≡ None) × (c.from ≡ 0) × (c.sent ≡ 0) × (ram (16 * h) ≡ page + c.to) × (ram (16 * h + 8) ≡ c.room + 2 * 2 ^ 32))
+     ⊎ ((s : ℕ) × (c.second ≡ Some s) × (s < 64) × (s ≢ h) × (c.from % 8 ≡ 0) × (2560 ≤ c.from) × (c.from + c.sent ≤ 4096)
+        × (ram (16 * h) ≡ page + c.from) × (ram (16 * h + 8) ≡ c.sent + 1 * 2 ^ 32 + s * 2 ^ 48)
+        × (ram (16 * s) ≡ page + c.to) × (ram (16 * s + 8) ≡ c.room + 2 * 2 ^ 32)))
+
+-- The descriptors from h on describe a request that may go: none of its memory is on loan.
+abbrev pub Postable : ℕ → Queue → ℕ → Chain → Type 0
+Postable page d h c = Linked page d.ram h c × ((a : ℕ) → Sends h c a ⊎ Within c.to c.room a → Kept d.out a → ⊥)
+
+-- The device wrote only what the request lets it write.
+abbrev pub Left : Queue → Chain → (ℕ → ℕ) → Type 0
+Left d c ram = (a : ℕ) → (Within c.to c.room a → ⊥) → ram a ≡ d.ram a
+
+abbrev pub holds : (ℕ → Option Chain) → ℕ → Option Chain → ℕ → Option Chain
+holds out h v x = cond (eqb x h) v (out x)
+
+abbrev pub lent : Queue → ℕ → Chain → Queue
+lent d h c = record d { queued = d.queued + 1; out = holds d.out h (Some c) }
+
+abbrev pub back : Queue → ℕ → Chain → (ℕ → ℕ) → Queue
+back d h c ram = record d { ram = ram; popped = d.popped + 1; out = holds d.out h None; looks = d.looks ++ (Some (ram c.to) ∷ []) }
+
+abbrev pub looked : Queue → Queue
+looked d = record d { looks = d.looks ++ (None ∷ []) }
+
+-- As `starting` (Virtio.antt), but for the kind of device, 18 for one of input (5.8.1), the 64 descriptors and the used ring's
+-- alignment, 512. `page` is the address of the page.
+abbrev pub waking : ℕ → ℕ → ℕ → List Step
+waking page f n =
+  Got 0 1953655158 ∷ Got 4 1 ∷ Got 8 18
+  ∷ Put 112 0 ∷ Got 112 0 ∷ Put 112 1 ∷ Put 112 3 ∷ Put 20 0 ∷ Got 16 f ∷ Put 36 0 ∷ Put 32 (accepted f)
+  ∷ Put 40 4096 ∷ Put 48 0 ∷ Got 64 0 ∷ Got 52 n ∷ Put 56 64 ∷ Put 60 512 ∷ Put 64 (page / 4096)
+  ∷ Put 112 7 ∷ []
+
+abbrev pub Woken : ℕ → List Step → Type 0
+Woken page steps = (f n : ℕ) × (64 ≤ n) × (steps ≡ waking page f n)
+
+-- After these steps, s may be the next one of those that start the device. A queue that is too short is as far as they go.
+abbrev pub Onward : ℕ → List Step → Step → Type 0
+Onward page steps s = (f n : ℕ) × (64 ≤ n) × (rest : List Step) × (waking page f n ≡ steps ++ (s ∷ rest))
+
+-- The answer x to a read of the register r says that there is no such device that the driver can use: no virtio device, not the
+-- legacy interface, no input device, a status that is not 0 after the reset, a queue that is in use, or one with fewer than 64 descriptors.
+-- DeviceID 0 is an empty slot (4.2.2), so a machine without a keyboard is no error.
+abbrev pub Amiss : ℕ → ℕ → Type 0
+Amiss r x =
+  ((r ≡ 0) × (x ≢ 1953655158)) ⊎ (((r ≡ 4) × (x ≢ 1)) ⊎ (((r ≡ 8) × (x ≢ 18)) ⊎ (((r ≡ 112) × (x ≢ 0)) ⊎ (((r ≡ 64) × (x ≢ 0)) ⊎ ((r ≡ 52) × (x < 64))))))
+
+-- Why the driver goes without the device: for what it read last. Until then it had done what starts a device.
+abbrev pub Missing : ℕ → List Step → Type 0
+Missing page steps = (r x y : ℕ) × (before : List Step) × (steps ≡ before ++ (Got r x ∷ [])) × Onward page before (Got r y) × Amiss r x
+
+-- What the driver finds before it starts a device: nothing was asked of it, so the indices of both rings are 0. That they are is the
+-- glue's part: the page is in the kernel's BSS, which it clears.
+abbrev pub Asleep : Queue → Type 0
+Asleep d = (d.steps ≡ []) × (d.live ≡ false) × (d.queued ≡ 0) × (d.popped ≡ 0) × ((h : ℕ) → d.out h ≡ None) × (d.looks ≡ [])
+
+-- Lemmas.
+
+-- Step number k comes after the first k.
+pub onward_at : (page f n k : ℕ) (steps : List Step) (s : Step) → 64 ≤ n → steps ≡ take k (waking page f n) → get_elem? (waking page f n) k ≡ Some s →
+    Onward page steps s
+onward_at page f n k steps s enough e at = (f, n, enough, drop (suc k) (waking page f n), rw (e) (rebuild (waking page f n) k s at))
+
+-- The driver read x where the first k steps lead to a read of the register r, and stops for it.
+pub goes_without : (page f n k r x y : ℕ) (steps : List Step) → 64 ≤ n → steps ≡ take k (waking page f n) ++ (Got r x ∷ []) →
+    get_elem? (waking page f n) k ≡ Some (Got r y) → Amiss r x → Missing page steps
+goes_without page f n k r x y steps enough e at wrong =
+  (r, x, y, take k (waking page f n), e, onward_at page f n k _ _ enough refl at, wrong)

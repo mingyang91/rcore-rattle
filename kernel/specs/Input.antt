@@ -1,0 +1,103 @@
+-- What the driver of the keyboard and the mouse keeps, and what event_get does.
+
+from native.List use get_elem?, set
+from RattleGenerated.Prelude use List, None, Option, Some, [], ◌∷◌, cond, eqb, false, ltb, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Rattle.kernel.types use queue-Queues
+from Rattle.kernel.specs.Console use Io, on, queue
+from Rattle.kernel.specs.Queue use Chain, Kept, Linked, Queue, Postable, Sends, holds
+from Rattle.kernel.specs.Virtio use Within
+
+-- The kernel's own record of the two queues is right.
+abbrev pub Tracks : queue-Queues → Io → Type 0
+Tracks s io = (q : ℕ) → q < 2 → (get_elem? s.live q ≡ Some (io.queues q).live) × (get_elem? s.queued q ≡ Some (io.queues q).queued)
+  × (get_elem? s.popped q ≡ Some (io.queues q).popped)
+
+-- Buffer h has room for one event, and its request is one descriptor, number h.
+abbrev pub ear : ℕ → Chain
+ear h = record { second = None; from = 0; sent = 0; to = 2560 + 8 * h; room = 8 }
+
+-- The first n buffers are with the device, and nothing else is.
+abbrev pub ears : ℕ → ℕ → Option Chain
+ears n h = cond (ltb h n) (Some (ear h)) None
+
+-- The device has none but these buffers, and not buffer b.
+abbrev pub Others : (ℕ → Option Chain) → ℕ → Type 0
+Others out b = (x : ℕ) → (out x ≡ None) ⊎ ((x ≢ b) × (x < 64) × (out x ≡ Some (ear x)))
+
+-- A device that is there has all 64 buffers, so that it drops no event as long as fewer than 64 are waiting.
+abbrev pub Ears : Queue → Type 0
+Ears d = d.live ≡ true → ((h : ℕ) → d.out h ≡ ears 64 h) × (d.queued ≡ d.popped + 64)
+
+-- What the kernel keeps between two calls.
+abbrev pub Listening : queue-Queues → Io → Type 0
+Listening s io = Tracks s io × ((q : ℕ) → q < 2 → Ears (io.queues q))
+
+-- An event is 8 bytes (virtio 1.2, 5.8.6): the type and the code, 16 bits each, and the value, 32 bits. A program gets it with the
+-- type in the bits 48 to 63, the code in 32 to 47 and the value below, as in the reference kernel.
+abbrev pub event : ℕ → ℕ
+event w = w % 2 ^ 16 * 2 ^ 48 + w / 2 ^ 16 % 2 ^ 16 * 2 ^ 32 + w / 2 ^ 32
+
+-- The kernel looked once at device q. If it had an event, that is the oldest that the kernel had not taken, and got is what a program gets for it. A
+-- device that is not there has none.
+abbrev pub Looks : ℕ → Io → Io → Option ℕ → Type 0
+Looks q old new got =
+  (((old.queues q).live ≡ false) × (new ≡ old) × (got ≡ None))
+  ⊎ (((old.queues q).live ≡ true) × (new ≡ queue old q (new.queues q)) × ((new.queues q).live ≡ true)
+     × ((w : Option ℕ) × ((new.queues q).looks ≡ (old.queues q).looks ++ (w ∷ [])) × (got ≡ elim w [ | Some x ↦ Some (event x) | None ↦ None ])))
+
+-- event_get looks at the keyboard and then, if that has no event, at the mouse. The answer r is the event of the first that has one, or 0. So 0 means
+-- that there is none, or that the event is all zeros: type 0, code 0 is what ends the events that belong together (EV_SYN).
+abbrev pub Hears : Io → Io → ℕ → Type 0
+Hears old new r = (mid : Io) × (a : Option ℕ) × Looks 0 old mid a
+  × (((x : ℕ) × (a ≡ Some x) × (r ≡ x) × (new ≡ mid)) ⊎ ((a ≡ None) × ((b : Option ℕ) × Looks 1 mid new b × (r ≡ elim b [ | Some x ↦ x | None ↦ 0 ]))))
+
+-- Lemmas.
+
+-- event_get does nothing to the other devices.
+looks_rest : (q : ℕ) (old new : Io) (got : Option ℕ) → Looks q old new got → new ≡ record old { queues = new.queues }
+looks_rest q old new got looks = elim looks [ | inl gone ↦ rw (gone.1) refl | inr there ↦ grind only (there.1) ]
+
+pub hears_rest : (old new : Io) (r : ℕ) → Hears old new r → new ≡ record old { queues = new.queues }
+hears_rest old new r hears = elim hears.3 [
+  | inl key ↦ rw (key.3) (looks_rest 0 old hears.0 hears.1 hears.2)
+  | inr none ↦ let a = looks_rest 0 old hears.0 hears.1 hears.2 in let b = looks_rest 1 hears.0 new none.1.0 none.1.1 in grind only (a, b) ]
+
+under : (x n : ℕ) → (x < n) ⊎ (n ≤ x)
+under x n = omega
+
+-- The memory of the request of buffer x: its descriptor and the buffer.
+ear_at : (x a : ℕ) → Sends x (ear x) a ⊎ Within (2560 + 8 * x) 8 a → Within (16 * x) 16 a ⊎ Within (2560 + 8 * x) 8 a
+ear_at x a part = elim part [
+  | inr w ↦ inr w
+  | inl s ↦ elim s [ | inl w ↦ inl w | inr r ↦ elim r [ | inl y ↦ absurd (grind (y.1)) | inr w ↦ absurd (omega (w)) ] ] ]
+
+-- So no part of buffer b's is on loan while the device has only others.
+pub ear_free : (out : ℕ → Option Chain) (b a : ℕ) → b < 64 → Others out b → Sends b (ear b) a ⊎ Within (2560 + 8 * b) 8 a → Kept out a → ⊥
+ear_free out b a lt others mine kept = elim (others kept.0) [
+  | inl none ↦ absurd (grind (none, kept.2))
+  | inr is ↦
+      let same : kept.1 ≡ ear kept.0 = grind only (is.2, kept.2) in
+      omega (ear_at b a mine, ear_at kept.0 a (rw (same) at kept.3), is.0, is.1, lt) ]
+
+-- The descriptor that `give` writes describes this request and no other.
+pub ear_linked : (page : ℕ) (ram : ℕ → ℕ) (h : ℕ) (c : Chain) → Linked page ram h c → ram (16 * h) ≡ page + 2560 + 8 * h → ram (16 * h + 8) ≡ 8 + 2 * 2 ^ 32 → c ≡ ear h
+ear_linked page ram h c l at len = elim l.4 [
+  | inl one ↦
+      let to : c.to ≡ 2560 + 8 * h = omega (one.3, at) in
+      let room : c.room ≡ 8 = omega (one.4, len) in
+      grind only (one.0, one.1, one.2, to, room)
+  | inr two ↦ absurd (omega (two.7, len, two.2, two.6, l.2)) ]
+
+pub ears_others : (n : ℕ) (out : ℕ → Option Chain) → n < 64 → ((x : ℕ) → out x ≡ ears n x) → Others out n
+ears_others n out lt is x = elim (under x n) [ | inl below ↦ inr (omega (below), omega (below, lt), is x ∙ grind (below)) | inr above ↦ inl (is x ∙ grind (above)) ]
+
+pub ears_more : (n x : ℕ) → holds (ears n) n (Some (ear n)) x ≡ ears (n + 1) x
+ears_more n x = elim (same_or_not x n) [ | inl e ↦ rw (e) (grind) | inr ne ↦ elim (under x n) [ | inl below ↦ grind (below, ne) | inr above ↦ grind (above, ne) ] ]
+
+-- What leaves the queues and the record of them alone keeps the invariant.
+pub listening_on : (s s' : queue-Queues) (old new : Io) → Listening s old → s' ≡ s → new.queues ≡ old.queues → Listening s' new
+listening_on s s' old new was es e = rw (es, e) was
