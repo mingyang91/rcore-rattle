@@ -5,7 +5,7 @@ Usage: python3 -I scripts/ch8.py CHECKDIR LOG...
 
 ch8.py is meant for one boot of ch8_usertest, which fails on this kernel: it may have 97 processes at once, and there is room for 64, so
 fork returns -1. The logs are of boots of other programs that together print every pattern. Each boot must have come to its end, with no panic
-and, if it ran several programs, with exit code 0 for each; none may print what ch8.py excludes; and each must give a pattern that no other gives.
+and, if it ran several programs, with exit code 0 for each of those that it says it started; none may print what ch8.py excludes; and each must give a pattern that no other gives.
 """
 
 import pathlib
@@ -21,7 +21,11 @@ def main() -> None:
     for name, log in logs.items():
         if "[kernel] the initial process exited" not in log or re.search("[Pp]anicked", log):
             raise SystemExit(f"ch8: {name} did not end well")
-        if codes := [code for code in re.findall(r"Usertests: Test .* exited with code (-?\d+)", log) if code != "0"]:
+        started = len(re.findall("Usertests: Running", log))
+        codes = re.findall(r"Usertests: Test .* exited with code (-?\d+)", log)
+        if len(codes) != started or (name.endswith("usertest") and not codes):
+            raise SystemExit(f"ch8: {name} started {started} programs and gives {len(codes)} exit codes")
+        if any(code != "0" for code in codes):
             raise SystemExit(f"ch8: programs of {name} exited with {codes}")
         if found := [pattern for pattern in NOT_EXPECTED_4b if re.search(pattern, log)]:
             raise SystemExit(f"ch8: {name} printed {found}")
