@@ -1,8 +1,8 @@
 //! The kernel's HAL on QEMU virt: physical memory through raw pointers, the console and timer
-//! through SBI, the `time` CSR, the registers of the disk, the keyboard and the mouse, and the memory shared with them.
+//! through SBI, the `time` CSR, the registers of the disk, the keyboard, the mouse and the display, and the memory shared with them.
 
 use core::arch::asm;
-use kernel::config::{DISK_REGISTERS, QUEUE_REGISTERS, MEMORY_END, PAGE_SIZE};
+use kernel::config::{DISK_REGISTERS, MEMORY_END, PAGE_SIZE, QUEUE_REGISTERS};
 use kernel::hal::Hal;
 use kernel::trap::TrapContext;
 
@@ -46,10 +46,10 @@ fn register(at: u64) -> *mut u32 {
     core::ptr::with_exposed_provenance_mut((DISK_REGISTERS + at) as usize)
 }
 
-/// The page that each of the keyboard and the mouse shares with the kernel (kernel/specs/Queue.antt), in the BSS like the DMA area, and used like it.
+/// The page that each of the keyboard, the mouse and the display shares with the kernel (kernel/specs/Queue.antt), in the BSS like the DMA area, and used like it.
 #[repr(C, align(4096))]
 struct Page([u64; PAGE_SIZE as usize / 8]);
-static mut PAGES: [Page; 2] = [const { Page([0; PAGE_SIZE as usize / 8]) }; 2];
+static mut PAGES: [Page; 3] = [const { Page([0; PAGE_SIZE as usize / 8]) }; 3];
 /// The two rings in it, and the buffers behind them. The 64 descriptors come before.
 const QUEUE_AVAILABLE: u64 = 1024;
 const QUEUE_USED: u64 = 1536;
@@ -57,7 +57,7 @@ const QUEUE_BUFFERS: u64 = 2560;
 
 /// The address of byte `at` of the page of device `q`.
 fn page<T>(q: u64, at: u64) -> *mut T {
-    assert!(q < 2 && at < PAGE_SIZE && at % size_of::<T>() as u64 == 0);
+    assert!(q < 3 && at < PAGE_SIZE && at % size_of::<T>() as u64 == 0);
     (&raw mut PAGES).cast::<u8>().wrapping_add((PAGE_SIZE * q + at) as usize).cast()
 }
 
@@ -69,7 +69,7 @@ fn word(q: u64, at: u64) -> *mut u64 {
 
 /// The address of the register at offset `at` of device `q`: its slot, too, is a page that is mapped to itself.
 fn queue_register(q: u64, at: u64) -> *mut u32 {
-    assert!(q < 2 && at < PAGE_SIZE && at % 4 == 0);
+    assert!(q < 3 && at < PAGE_SIZE && at % 4 == 0);
     core::ptr::with_exposed_provenance_mut((QUEUE_REGISTERS + PAGE_SIZE * q + at) as usize)
 }
 
@@ -278,7 +278,7 @@ impl Hal for Platform {
         fence();
         // SAFETY: the id in an entry of the used ring, after its flags and its index.
         let id = unsafe { page::<u32>(q, QUEUE_USED + 4 + 8 * (turn % 64)).read_volatile() };
-        assert!(id < 64, "an input device returned a descriptor that its queue does not have");
+        assert!(id < 64, "a device returned a descriptor that its queue does not have");
         Some(id)
     }
 }
