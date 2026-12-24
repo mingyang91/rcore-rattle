@@ -23,7 +23,7 @@
 
 from Prim.Native.Nat use suc, zero
 from native.List use drop, get_elem?, take
-from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, not, true, ◌&&◌, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from std.List use ◌++◌
 from std.Path use refl
 
@@ -52,14 +52,17 @@ pub record Disk : Type 0 where
   pub queued : ℕ
   pub ready : ℕ
   pub popped : ℕ
+  -- How often the kernel looked at the index of the used ring.
+  pub asked : ℕ
   -- The requests on loan, by their first descriptor.
   pub out : ℕ → Option Ask
   -- What is on the disk: the 64 words of each sector.
   pub sectors : ℕ → ℕ → ℕ
   -- How many sectors the disk has. No request may go past them (virtio 1.2, 5.2.6.1).
   pub capacity : ℕ
-  -- The sectors that the device said it could not read or write, one for each such request, the oldest first.
-  pub refused : List ℕ
+  -- The sectors that the device said it could not read or write, one for each such request, the oldest first; a list for each
+  -- first descriptor, so that a caller that waits for its own request sees what became of that one.
+  pub refused : ℕ → List ℕ
   -- What the kernel did to the device's registers since the machine started, the oldest first, and whether the device
   -- serves the queue since then (`Started`).
   pub steps : List Step
@@ -130,10 +133,13 @@ Filled d q ram s =
   ((a : ℕ) → (Fills q a → ⊥) → ram a ≡ d.ram a) × Torn d q s
   × (ram q.status % 256 ≡ 0 → (j : ℕ) → j < 64 → ram (q.place + 8 * j) ≡ s q.sector j)
 
+abbrev pub logged : (ℕ → List ℕ) → ℕ → ℕ → Bool → ℕ → List ℕ
+logged r h n ok x = cond (eqb x h && not ok) (r x ++ (n ∷ [])) (r x)
+
 abbrev pub given_back : Disk → ℕ → Ask → (ℕ → ℕ) → (ℕ → ℕ → ℕ) → Disk
 given_back d h q ram s = record d {
   ram = ram; popped = d.popped + 1; out = put d.out h None; fenced = false; sectors = s;
-  refused = cond (eqb (ram q.status % 256) 0) d.refused (d.refused ++ (q.sector ∷ [])) }
+  refused = logged d.refused h q.sector (eqb (ram q.status % 256) 0) }
 
 -- The kernel is waiting for something.
 abbrev pub Busy : Disk → Type 0

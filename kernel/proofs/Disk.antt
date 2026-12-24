@@ -1,0 +1,325 @@
+-- The block driver (src/disk.rt): what is on its way beside the request that the kernel waits for.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Disk ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, eqb, false, length, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
+from std.Logic use inl, inr
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
+from Rattle.kernel.types use Bad, Coming, Empty, Full, disk-Driver, disk-Job, disk-Line, disk-State
+from Rattle.kernel.specs.Space use bool_split
+from Rattle.kernel.specs.Virtio use Disk, Held
+from Rattle.kernel.specs.Blocks use
+    Comes, Driven, Flowing, Has, Lands, Lined, Mine, Unlined, coming_found, coming_none, Tied, comes_at, flowing_unclaimed, job, coming, coming_set, lands_comes, lands_from, lands_same, lands_trans, lands_unlined,
+    lined_asked, lined_beside, lined_off, line_free, lined_step, not_coming, not_held, on_line
+from Rattle.kernel.crate.needs use
+    blocks-impl-BlockDevice-for-Device-a-H-read_block-dma_read-buffer-requires-goal, blocks-impl-BlockDevice-for-Device-a-H-write_block-loop-i-init-goal,
+    blocks-impl-BlockDevice-for-Device-a-H-write_block-dma_write-requires-goal, blocks-impl-BlockDevice-for-Device-a-H-write_block-transfer-requires-goal,
+    disk-claimed-returns-then-write-clause-by-goal,
+    disk-transfer-loop-v-init-goal,
+    disk-transfer-land-requires-goal,
+    disk-transfer-loop-v-preserved-goal,
+    disk-transfer-returns-then-s-eq0-clause-back-goal,
+    disk-collect-land-requires-goal, disk-collect-loop-v-preserved-goal, disk-take-dma_read-buffer-requires-goal, disk-take-returns-in-Full-clause-driven-goal, disk-take-returns-in-Full-clause-others-goal, disk-take-returns-in-Bad-clause-driven-goal, disk-take-returns-in-Bad-clause-others-goal,
+    disk-arrives-returns-then-sector-sector-goal,
+    disk-arrives-returns-goal,
+    disk-fetch-returns-then-i-eq4-clause-ask-goal,
+    disk-fetch-returns-clause-driven-goal,
+    disk-fetch-returns-clause-others-goal,
+    disk-fetch-returns-clause-later-goal,
+    disk-forget-loop-i-init-goal,
+    disk-forget-loop-i-preserved-goal,
+    disk-forget-returns-clause-driven-goal
+
+pub disk-claimed-returns-then-write-clause-by {𝓁} : disk-claimed-returns-then-write-clause-by-goal {𝓁}
+disk-claimed-returns-then-write-clause-by known _ free =
+  let f = free known.loop-s.s known.element-v-jobs.value (known.element-v-jobs.is, grind) in
+  grind (f.0, f.1)
+
+-- A word of buffer 0 is no part of what slot 0 has beside it.
+beside : (i : ℕ) → i < 64 → Mine 0 (8192 + 8 * i) → ⊥
+beside i lt mine = elim mine [ | inl a ↦ omega (a.1) | inr y ↦ elim y [ | inl b ↦ omega (b.1) | inr c ↦ omega (c.1) ] ]
+
+-- transfer: slot 0 is free, and so is the sector, if the request writes.
+pub disk-transfer-loop-v-init {𝓁} : disk-transfer-loop-v-init-goal {𝓁}
+disk-transfer-loop-v-init gen known =
+  let v = known.args.v.old in
+  let y = known.submit.ensures in
+  let driven = known.requires.0 in
+  let sent = y.done (y.takes (omega) (omega) driven.1.1 (flowing_unclaimed v (gen.H-Hal.dev known.args.h.old).disk known.args.write known.args.sector 0 driven.1 known.requires.2 driven.1.1)) in
+  ( y.tied
+  , rw (sent.1) (at_set_same v.jobs 0 _ (omega (known.ranges.v-jobs-length)))
+  , lined_beside v known.borrow-submit-2.new (gen.H-Hal.dev known.args.h.old).disk (gen.H-Hal.dev known.borrow-submit.new).disk known.args.write known.args.sector driven.1.0
+      (λ i. rw (sent.1) (at_set_other v.jobs 0 (i + 1) _ (omega))) sent.2 known.requires.2 (λ a m b. y.dev.5 a m) y.dev.4
+  , lands_same v known.borrow-submit-2.new sent.2, known.requires.2
+  , y.same.0, y.same.1, y.dev.0, y.dev.1, y.dev.2, rw (y.dev.3) refl, y.dev.4
+  , λ _ i lt. y.dev.5 _ (beside i lt) )
+
+beside_line : (s i : ℕ) → s < 5 → i < 64 → Mine s (8192 + 8 * i) → ⊥
+beside_line s i ls lt mine = elim mine [ | inl a ↦ omega (a.1, ls) | inr y ↦ elim y [ | inl b ↦ omega (b.1, ls) | inr c ↦ omega (c.1, ls) ] ]
+
+pub disk-transfer-land-requires {𝓁} : disk-transfer-land-requires-goal {𝓁}
+disk-transfer-land-requires gen known =
+  let c = known.finish.ensures.some known.in-Some.field-0.0 known.in-Some.field-0.1 known.in-Some.is in
+  omega (known.if-s-eq0.is, at_bound known.loop-v.v.jobs _ c.1.0, known.ranges-loop-v.v-jobs-length)
+
+pub disk-transfer-loop-v-preserved {𝓁} : disk-transfer-loop-v-preserved-goal {𝓁}
+disk-transfer-loop-v-preserved gen known =
+  let inv = known.loop-v.invariant in
+  let y = known.finish.ensures in
+  elim known.after-match-finish.branch [
+    | inl way ↦
+        let s = way.in-Some.field-0.0 in
+        let ok = way.in-Some.field-0.1 in
+        let c = y.some s ok way.in-Some.is in
+        let l = way.land.ensures.value in
+        let few : s < 5 = omega (at_bound known.loop-v.v.jobs _ c.1.0, known.ranges-loop-v.v-jobs-length) in
+        let z = lined_step known.loop-v.v known.borrow-finish-2.new way.borrow-land.new (gen.H-Hal.dev known.loop-v.h).disk (gen.H-Hal.dev known.borrow-finish.new).disk s ok c.0 l.0 inv.2 way.if-s-eq0.is known.ranges-loop-v.v-lines-length c.1 c.2 c.3 c.4 c.5 c.6 l.1 l.2 in
+        rw (way.v-is)
+        ( rw (l.2) y.tied
+        , z.4 ∙ inv.1, z.0, lands_trans known.args.v.old known.loop-v.v way.borrow-land.new inv.3 z.1, inv.4
+        , y.same.0 ∙ inv.5, y.same.1 ∙ inv.6, grind (y.dev.0, inv.7), y.dev.1 ∙ inv.8, y.dev.2 ∙ inv.9, rw (c.7) (grind (inv.10, way.if-s-eq0.is))
+        , λ n i off. c.5 n i (inl z.2) ∙ inv.11 n i off
+        , λ on i lt. c.4 _ (beside_line s i few lt) (inr (λ b. way.if-s-eq0.is (omega (z.3, b.0, b.1, lt)))) ∙ inv.12 on i lt )
+    | inr way ↦
+        let c = y.none way.in-None.is in
+        let still : Lined known.loop-v.v (gen.H-Hal.dev known.borrow-finish.new).disk =
+          (inv.2.0, inv.2.1, λ i n at w lt. rw (c.2, c.3) (inv.2.2 i n at w lt)) in
+        rw (way.v-is, c.0)
+        ( subst (λ z. Tied z (gen.H-Hal.dev known.borrow-finish.new).disk) c.0 y.tied, inv.1, still, inv.3, inv.4
+        , y.same.0 ∙ inv.5, y.same.1 ∙ inv.6, grind (y.dev.0, inv.7), y.dev.1 ∙ inv.8, y.dev.2 ∙ inv.9, rw (c.4) inv.10
+        , λ n i off. rw (c.3) (inv.11 n i off), λ on i lt. rw (c.2) (inv.12 on i lt) ) ]
+
+pub disk-transfer-returns-then-s-eq0-clause-back {𝓁} : disk-transfer-returns-then-s-eq0-clause-back-goal {𝓁}
+disk-transfer-returns-then-s-eq0-clause-back gen known =
+  let inv = known.loop-v.invariant in
+  let y = known.finish.ensures in
+  let ok = known.in-Some.field-0.1 in
+  let c = y.some 0 ok (grind (known.in-Some.is, known.if-s-eq0.is)) in
+  let is : c.0 ≡ job known.args.write known.args.sector 0 = grind (c.1.0, inv.1) in
+  let jobs : known.args.v.new.jobs ≡ set known.loop-v.v.jobs 0 (record c.0 { busy = false }) = rw (known.end-v) c.2 in
+  let lines : known.args.v.new.lines ≡ known.loop-v.v.lines = rw (known.end-v) c.3 in
+  let un : known.args.write ≡ true → Unlined known.loop-v.v known.args.sector = λ on.
+    lands_unlined known.args.v.old known.loop-v.v known.args.sector inv.3 (known.ranges-loop-v.v-lines-length ∙ sym known.ranges.v-lines-length) (inv.4 on) in
+  rw (known.end-h)
+  ( ( rw (known.end-v) y.tied
+    , ( lined_beside known.loop-v.v known.args.v.new (gen.H-Hal.dev known.loop-v.h).disk (gen.H-Hal.dev known.borrow-finish.new).disk known.args.write known.args.sector inv.2
+          (λ i. rw (jobs) (at_set_other known.loop-v.v.jobs 0 (i + 1) _ (omega))) lines un
+          (λ a m b. c.4 a m (inr (rw (is) b))) (λ n i off. c.5 n i (rw (is) off))
+      , λ j has. absurd (grind (jobs, has.0, has.1, at_set_same known.loop-v.v.jobs 0 (record c.0 { busy = false }) (at_bound known.loop-v.v.jobs 0 inv.1))) )
+    , y.dev.1 ∙ inv.8 )
+  , lands_trans known.args.v.old known.loop-v.v known.args.v.new inv.3 (lands_same known.loop-v.v known.args.v.new lines) )
+
+pub disk-collect-land-requires {𝓁} : disk-collect-land-requires-goal {𝓁}
+disk-collect-land-requires gen known =
+  let c = known.finish.ensures.some known.in-Some.field-0.0 known.in-Some.field-0.1 known.in-Some.is in
+  let ne : known.in-Some.field-0.0 ≢ 0 = λ e. known.loop-v.invariant.0.1.1 c.0 (subst (λ z. Has known.loop-v.v.jobs z c.0) e c.1) in
+  omega (ne, at_bound known.loop-v.v.jobs _ c.1.0, known.ranges-loop-v.v-jobs-length)
+
+pub disk-collect-loop-v-preserved {𝓁} : disk-collect-loop-v-preserved-goal {𝓁}
+disk-collect-loop-v-preserved gen known =
+  let inv = known.loop-v.invariant in
+  let y = known.finish.ensures in
+  let s = known.in-Some.field-0.0 in
+  let ok = known.in-Some.field-0.1 in
+  let c = y.some s ok known.in-Some.is in
+  let l = known.land.ensures.value in
+  let ne : s ≢ 0 = λ e. inv.0.1.1 c.0 (subst (λ z. Has known.loop-v.v.jobs z c.0) e c.1) in
+  let z = lined_step known.loop-v.v known.borrow-finish-2.new known.borrow-land.new (gen.H-Hal.dev known.loop-v.h).disk (gen.H-Hal.dev known.borrow-finish.new).disk s ok c.0 l.0 inv.0.1.0 ne known.ranges-loop-v.v-lines-length c.1 c.2 c.3 c.4 c.5 c.6 l.1 l.2 in
+  ( (rw (l.2) y.tied, (z.0, λ j has. inv.0.1.1 j (sym z.4 ∙ has.0, has.1)), y.dev.1 ∙ inv.0.2)
+  , lands_trans known.args.v.old known.loop-v.v known.borrow-land.new inv.1 z.1, y.same.0 ∙ inv.2, y.same.1 ∙ inv.3
+  , ((grind (y.dev.0, inv.4.0.0), fun_ext (λ n. fun_ext (λ i. c.5 n i (inl z.2))) ∙ inv.4.0.1), omega (y.dev.3, inv.4.1), y.dev.2 ∙ inv.4.2, rw (c.7) (grind (inv.4.3, ne))) )
+
+-- arrives says what `coming` does.
+pub disk-arrives-returns-then-sector-sector {𝓁} : disk-arrives-returns-then-sector-sector-goal {𝓁}
+disk-arrives-returns-then-sector-sector known =
+  sym (coming_found known.args.v.now.lines known.args.sector known.loop-i.i _ known.element-v-lines.is known.in-Coming.is known.if-sector-sector.is)
+
+pub disk-arrives-returns {𝓁} : disk-arrives-returns-goal {𝓁}
+disk-arrives-returns known =
+  sym (coming_none known.args.v.now.lines known.args.sector
+    (λ i l at. known.loop-i.invariant.1 i l (omega (at_bound known.args.v.now.lines i at, known.ranges.v-lines-length, known.loop-i-test.is)) at))
+
+-- take: what is read is the buffer of the line, which is on loan to nobody.
+pub disk-take-dma_read-buffer-requires {𝓁} : disk-take-dma_read-buffer-requires-goal {𝓁}
+disk-take-dma_read-buffer-requires gen known =
+  let v = known.args.v.old in
+  let i = known.loop-i.i in
+  let d = (gen.H-Hal.dev known.args.h.old).disk in
+  let line = known.element-v-lines.is in
+  let off : known.element-v-lines.value.state ≢ Coming = grind (known.in-Full.is) in
+  let free = line_free v d i known.element-v-lines.value known.requires.1.0 line off in
+  let slot = has_some v.jobs (i + 1) (omega (known.loop-i-test.is, known.ranges.v-jobs-length)) in
+  let idle : slot.0.busy ≡ false = elim (bool_split slot.0.busy) [ | inl on ↦ absurd (free slot.0 (slot.1, on)) | inr off ↦ off ] in
+  let nobody = flowing_unclaimed v d false 0 (i + 1) known.requires.1 (λ e. absurd (grind (e))) free in
+  ( (omega, omega (known.loop-i-test.is, known.loop-w-test.is), inr (omega), inr (omega))
+  , λ f. not_held v d (i + 1) (i + 1) (8192 + 512 * (i + 1) + 8 * known.loop-w.w) slot.0 known.requires.0 (omega (known.loop-i-test.is)) slot.1 idle
+      (λ s j has. (nobody s j has).0) (inr (omega (known.loop-w-test.is), omega (known.loop-w-test.is)))
+      (f.0, f.1, ap (λ z. z.disk.out f.0) (sym known.loop-w.invariant.3) ∙ f.2, inr f.3) )
+
+pub disk-take-returns-in-Full-clause-driven {𝓁} : disk-take-returns-in-Full-clause-driven-goal {𝓁}
+disk-take-returns-in-Full-clause-driven gen known =
+  let v = known.args.v.old in
+  let off : known.element-v-lines.value.state ≢ Coming = grind (known.in-Full.is) in
+  rw (known.end-h, known.loop-w.invariant.3)
+  ( rw (known.end-v) known.requires.0
+  , ( lined_off v known.args.v.new (gen.H-Hal.dev known.args.h.old).disk known.loop-i.i known.element-v-lines.value known.element-v-lines.value.sector known.requires.1.0 known.element-v-lines.is off (ap (λ z. z.jobs) known.end-v) (ap (λ z. z.lines) known.end-v)
+    , rw (known.end-v) known.requires.1.1 )
+  , known.requires.2 )
+
+pub disk-take-returns-in-Full-clause-others {𝓁} : disk-take-returns-in-Full-clause-others-goal {𝓁}
+disk-take-returns-in-Full-clause-others gen known b =
+  rw (known.end-v) (coming_set known.args.v.old.lines known.loop-i.i b known.element-v-lines.value (record known.element-v-lines.value { state = Empty }) known.element-v-lines.is (rw (known.in-Full.is) refl) refl)
+
+pub disk-take-returns-in-Bad-clause-driven {𝓁} : disk-take-returns-in-Bad-clause-driven-goal {𝓁}
+disk-take-returns-in-Bad-clause-driven gen known =
+  let v = known.args.v.old in
+  let off : known.element-v-lines.value.state ≢ Coming = grind (known.in-Bad.is) in
+  rw (known.end-h)
+  ( rw (known.end-v) known.requires.0
+  , ( lined_off v known.args.v.new (gen.H-Hal.dev known.args.h.old).disk known.loop-i.i known.element-v-lines.value known.element-v-lines.value.sector known.requires.1.0 known.element-v-lines.is off (ap (λ z. z.jobs) known.end-v) (ap (λ z. z.lines) known.end-v)
+    , rw (known.end-v) known.requires.1.1 )
+  , known.requires.2 )
+
+pub disk-take-returns-in-Bad-clause-others {𝓁} : disk-take-returns-in-Bad-clause-others-goal {𝓁}
+disk-take-returns-in-Bad-clause-others gen known b =
+  rw (known.end-v) (coming_set known.args.v.old.lines known.loop-i.i b known.element-v-lines.value (record known.element-v-lines.value { state = Empty }) known.element-v-lines.is (rw (known.in-Bad.is) refl) refl)
+
+pub disk-fetch-returns-then-i-eq4-clause-ask {𝓁} : disk-fetch-returns-then-i-eq4-clause-ask-goal {𝓁}
+disk-fetch-returns-then-i-eq4-clause-ask gen known _ =
+  let none = known.take.ensures.none known.in-None.is in
+  let not : coming known.args.v.old.lines known.args.sector ≡ false = sym known.arrives.ensures.value ∙ known.if-arrives.is in
+  let all : (i : ℕ) (l : disk-Line) → get_elem? known.borrow-take-2.new.lines i ≡ Some l → l.state ≡ Coming = elim known.room-i.ensures.none [ | inl lt ↦ absurd (omega (lt, known.if-i-eq4.is)) | inr full ↦ full.1 ] in
+  ( λ on. absurd (grind (known.end-v, none.0, not, on))
+  , inr (λ i l at. let st = all i l (rw (none.0) at) in
+      (st, λ e. absurd (grind (not, coming_found known.args.v.old.lines known.args.sector i l at st e)))) )
+
+-- fetch found a line, and so a free slot.
+room_there : (i : ℕ) {P : Type 0} → (i < 4) ⊎ ((i ≡ 4) × P) → i ≢ 4 → i < 4
+room_there i some ne = elim some [ | inl lt ↦ lt | inr full ↦ absurd (ne full.0) ]
+
+pub disk-fetch-returns-clause-driven {𝓁} : disk-fetch-returns-clause-driven-goal {𝓁}
+disk-fetch-returns-clause-driven gen known =
+  let v = known.borrow-take-2.new in
+  let i = known.room-i.result in
+  let d = (gen.H-Hal.dev known.borrow-take-3.new).disk in
+  let was = known.take.ensures.driven in
+  let y = known.submit.ensures in
+  let few = room_there i known.room-i.ensures.none known.if-i-eq4.is in
+  let line = known.room-i.ensures.some few in
+  let free = line_free v d i line.0 was.1.0 line.1 line.2 in
+  let sent = y.done (y.takes (omega (few)) (omega (few)) free (flowing_unclaimed v d false known.args.sector (i + 1) was.1 (λ e. absurd (grind (e))) free)) in
+  let jobs : known.args.v.new.jobs ≡ set v.jobs (i + 1) (job false known.args.sector (i + 1)) = ap (λ z. z.jobs) known.end-v ∙ sent.1 in
+  ( rw (known.end-v) y.tied
+  , ( lined_asked v known.args.v.new d (gen.H-Hal.dev known.args.h.new).disk i known.args.sector line.0 was.1.0 line.1 (omega (sent.0, few, known.ranges-returned-v.v-jobs-length))
+        jobs (ap (λ z. z.lines) known.end-v ∙ ap (λ z. set z i (on_line Coming known.args.sector)) sent.2)
+        (λ a m. y.dev.5 a m) (λ m w. y.dev.4 m w (inl refl)) few
+    , λ j has. was.1.1 j (sym (ap (λ z. get_elem? z 0) jobs ∙ at_set_other v.jobs (i + 1) 0 (job false known.args.sector (i + 1)) (omega)) ∙ has.0, has.1) )
+  , y.dev.1 )
+
+pub disk-fetch-returns-clause-others {𝓁} : disk-fetch-returns-clause-others-goal {𝓁}
+disk-fetch-returns-clause-others gen known b ne was0 =
+  let v = known.borrow-take-2.new in
+  let i = known.room-i.result in
+  let d = (gen.H-Hal.dev known.borrow-take-3.new).disk in
+  let was = known.take.ensures.driven in
+  let y = known.submit.ensures in
+  let few = room_there i known.room-i.ensures.none known.if-i-eq4.is in
+  let line = known.room-i.ensures.some few in
+  let free = line_free v d i line.0 was.1.0 line.1 line.2 in
+  let sent = y.done (y.takes (omega (few)) (omega (few)) free (flowing_unclaimed v d false known.args.sector (i + 1) was.1 (λ e. absurd (grind (e))) free)) in
+  let c = comes_at v.lines b (known.take.ensures.others b ∙ was0) in
+  let away : c.0 ≢ i = λ e. line.2 (grind (e, c.1, line.1)) in
+  coming_found known.args.v.new.lines b c.0 (on_line Coming b)
+    (ap (λ z. get_elem? z.lines c.0) known.end-v ∙ (at_set_other known.borrow-submit.new.lines i c.0 (on_line Coming known.args.sector) away ∙ (ap (λ z. get_elem? z c.0) sent.2 ∙ c.1))) refl refl
+
+pub disk-fetch-returns-clause-later {𝓁} : disk-fetch-returns-clause-later-goal {𝓁}
+disk-fetch-returns-clause-later gen known _ =
+  let i = known.room-i.result in
+  ( coming_found known.args.v.new.lines known.args.sector i (on_line Coming known.args.sector)
+      (ap (λ z. get_elem? z.lines i) known.end-v ∙ at_set_same known.borrow-submit.new.lines i _ (at_bound known.borrow-submit.new.lines i known.element-v-lines.is)) refl refl
+  , (known.take.ensures.none known.in-None.is).1 )
+
+pub disk-forget-loop-i-init {𝓁} : disk-forget-loop-i-init-goal {𝓁}
+disk-forget-loop-i-init gen known =
+  let inv = known.loop-v.invariant in
+  let not : coming known.loop-v.v.lines known.args.sector ≡ false = sym known.arrives.ensures.value ∙ known.loop-v-test.is in
+  ( inv.0
+  , λ b on. (lands_comes known.args.v.old known.loop-v.v b inv.1 (known.ranges-loop-v.v-lines-length ∙ sym known.ranges.v-lines-length) on, λ e. absurd (grind (on, not, e)))
+  , λ k l lt. absurd (omega (lt)) )
+
+pub disk-forget-loop-i-preserved {𝓁} : disk-forget-loop-i-preserved-goal {𝓁}
+disk-forget-loop-i-preserved gen known =
+  let inv = known.loop-i.invariant in
+  let was : disk-Driver = record known.loop-v.v { lines = known.loop-i.v-lines } in
+  let i = known.loop-i.i in
+  let l = known.element-v-lines.value in
+  elim known.if-sector-sector.branch [
+    | inl way ↦
+        let off : l.state ≢ Coming = λ on. (inv.1 known.args.sector (coming_found known.loop-i.v-lines known.args.sector i l known.element-v-lines.is on way.if-sector-sector.is)).1 refl in
+        let same : (b : ℕ) → coming (set known.loop-i.v-lines i (on_line Empty l.sector)) b ≡ coming known.loop-i.v-lines b = λ b.
+          coming_set known.loop-i.v-lines i b l (on_line Empty l.sector) known.element-v-lines.is (not_coming l.state off) refl in
+        rw (way.v-lines-is, known.i.is)
+        ( ( inv.0.0
+          , ( lined_off was (record was { lines = set known.loop-i.v-lines i (on_line Empty l.sector) }) (gen.H-Hal.dev known.loop-v.h).disk i l l.sector inv.0.1.0 known.element-v-lines.is off refl refl
+            , inv.0.1.1 )
+          , inv.0.2 )
+        , λ b on. inv.1 b (sym (same b) ∙ on)
+        , λ k x lt at some. elim (at_set known.loop-i.v-lines i k _ at) [
+            | inl q ↦ absurd (some (ap (λ z. z.state) q.1))
+            | inr o ↦ inv.2 k x (omega (lt, o.0)) o.1 some ] )
+    | inr way ↦
+        rw (way.v-lines-is, known.i.is)
+        ( inv.0, inv.1
+        , λ k x lt at some. elim (same_or_not k i) [
+            | inl q ↦ λ e. way.if-sector-sector.is (grind (at, q, known.element-v-lines.is, e))
+            | inr ne ↦ inv.2 k x (omega (lt, ne)) at some ] ) ]
+
+pub disk-forget-returns-clause-driven {𝓁} : disk-forget-returns-clause-driven-goal {𝓁}
+disk-forget-returns-clause-driven gen known =
+  let inv = known.loop-i.invariant in
+  ( rw (known.end-v, known.end-h) inv.0
+  , λ i l at. inv.2 i l (omega (at_bound known.loop-i.v-lines i (rw (known.end-v) at at), known.ranges-loop-i.v-lines-length, known.loop-i-test.is)) (rw (known.end-v) at at) )
+
+-- blocks::Device: slot 0 is free, so nobody has its buffer.
+buffer_free : (v : disk-Driver) (d : Disk) (w : ℕ) → Driven v d → length v.jobs ≡ 5 → w < 64 → Held d.out (8192 + 8 * w) → ⊥
+buffer_free v d w driven long lt held =
+  let slot = has_some v.jobs 0 (omega (long)) in
+  let idle : slot.0.busy ≡ false = elim (bool_split slot.0.busy) [ | inl on ↦ absurd (driven.1.1 slot.0 (slot.1, on)) | inr off ↦ off ] in
+  not_held v d 0 0 (8192 + 8 * w) slot.0 driven.0 (omega) slot.1 idle
+    (λ s j has. (flowing_unclaimed v d false 0 0 driven.1 (λ e. absurd (grind (e))) driven.1.1 s j has).0) (inr (omega, omega (lt))) held
+
+pub blocks-impl-BlockDevice-for-Device-a-H-read_block-dma_read-buffer-requires {𝓁} : blocks-impl-BlockDevice-for-Device-a-H-read_block-dma_read-buffer-requires-goal {𝓁}
+blocks-impl-BlockDevice-for-Device-a-H-read_block-dma_read-buffer-requires gen known =
+  ( (omega, omega (known.loop-i-test.is), inr (omega), inr (omega))
+  , λ f. buffer_free known.borrow-transfer.new (gen.H-Hal.dev known.borrow-transfer-2.new).disk known.loop-i.i known.transfer-ok.ensures.back.0 known.ranges-returned-self-v-2.self-v-jobs-length known.loop-i-test.is
+      (f.0, f.1, ap (λ z. z.disk.out f.0) (sym known.loop-i.invariant.2) ∙ f.2, inr f.3) )
+
+pub blocks-impl-BlockDevice-for-Device-a-H-write_block-loop-i-init {𝓁} : blocks-impl-BlockDevice-for-Device-a-H-write_block-loop-i-init-goal {𝓁}
+blocks-impl-BlockDevice-for-Device-a-H-write_block-loop-i-init gen known =
+  (refl, refl, refl, refl, refl, λ w lt. absurd (omega (lt)), λ a off. refl)
+
+pub blocks-impl-BlockDevice-for-Device-a-H-write_block-dma_write-requires {𝓁} : blocks-impl-BlockDevice-for-Device-a-H-write_block-dma_write-requires-goal {𝓁}
+blocks-impl-BlockDevice-for-Device-a-H-write_block-dma_write-requires gen known =
+  ( (omega, omega (known.loop-i-test.is), inr (omega), inr (omega))
+  , λ f. buffer_free known.borrow-forget.new (gen.H-Hal.dev known.borrow-forget-2.new).disk known.loop-i.i known.forget.ensures.driven.0 known.ranges-returned-self-v.self-v-jobs-length known.loop-i-test.is
+      (f.0, f.1, ap (λ z. z.disk.out f.0) (sym known.loop-i.invariant.2) ∙ f.2, f.3) )
+
+-- What was written since is beside the lines, in buffer 0.
+pub blocks-impl-BlockDevice-for-Device-a-H-write_block-transfer-requires {𝓁} : blocks-impl-BlockDevice-for-Device-a-H-write_block-transfer-requires-goal {𝓁}
+blocks-impl-BlockDevice-for-Device-a-H-write_block-transfer-requires gen known =
+  let v = known.borrow-forget.new in
+  let old = (gen.H-Hal.dev known.borrow-forget-2.new).disk in
+  let was = known.forget.ensures.driven in
+  let inv = known.loop-i.invariant in
+  let is : (gen.H-Hal.dev known.loop-i.self-h).disk ≡ record old { ram = (gen.H-Hal.dev known.loop-i.self-h).disk.ram; fenced = (gen.H-Hal.dev known.loop-i.self-h).disk.fenced } =
+    ap (λ z. z.disk) inv.2 in
+  let flow : Flowing v (record old { ram = (gen.H-Hal.dev known.loop-i.self-h).disk.ram; fenced = (gen.H-Hal.dev known.loop-i.self-h).disk.fenced }) =
+    ( lined_beside v v old (record old { ram = (gen.H-Hal.dev known.loop-i.self-h).disk.ram; fenced = (gen.H-Hal.dev known.loop-i.self-h).disk.fenced }) false 0 was.0.1.0 (λ i. refl) refl
+        (λ e. absurd (grind (e))) (λ a mine off. inv.6 a off) (λ m i off. refl)
+    , was.0.1.1 ) in
+  ( (rw (is) was.0.0, rw (is) flow, rw (is) was.0.2)
+  , rw (is) (rw (known.forget.ensures.same.3) known.requires.1), λ _. was.1 )

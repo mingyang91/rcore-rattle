@@ -1,19 +1,21 @@
 //! The virtio block driver: it starts the device, and reads or writes one sector at a time, each request through one of
 //! five slots and one of the sixteen buffers of the DMA area (specs/Virtio.antt has the area and the device,
-//! specs/Blocks.antt what the driver keeps). `read_block` and `write_block` wait for the disk.
+//! specs/Blocks.antt what the driver keeps). Slot 0 is for `transfer`, which waits for the disk. Slots 1 to 4 are for `fetch`, which
+//! never does: line s - 1 says what became of the sector that slot s asked for, in buffer s.
 
 #![dialect(Rust)]
 
 use crate::hal::Hal;
 
-ghost { from native.List use set };
-ghost { from Rattle.kernel.specs.Virtio use Untried };
-ghost { from Rattle.kernel.specs.Blocks use Buffer, Has, Idle, Mine, Tied, Unclaimed, ask };
-ghost { from Rattle.kernel.specs.Console use on };
-ghost { from Rattle.kernel.types use disk-Job as Request };
+ghost { from native.List use get_elem?, set };
+ghost { from Rattle.kernel.specs.Virtio use Untried, logged };
+ghost { from Rattle.kernel.specs.Blocks use Buffer, Comes, Driven, Has, Lands, Mine, Stopped, Tied, Unclaimed, Unlined, ask, coming, on_line };
+ghost { from Rattle.kernel.specs.Console use OnlyRead, on };
+ghost { from Rattle.kernel.types use disk-Job as Request, disk-Line as Row, disk-State as Is };
 ghost { from std.List use ◌++◌ };
 
 pub const SLOTS: usize = 5;
+pub const LINES: usize = 4;
 pub const BUFFERS: u64 = 16;
 
 /// The features that the driver accepts if the device offers them: the disk may be write-protected, in which case it refuses
@@ -30,22 +32,43 @@ pub struct Job {
     pub buffer: u64,
 }
 
+/// What a line holds: nothing, a sector that is on its way, a sector that has come, or one that the disk refused to read.
+#[derive(Clone, Copy)]
+pub enum State {
+    Empty,
+    Coming,
+    Full,
+    Bad,
+}
+
+#[derive(Clone, Copy)]
+pub struct Line {
+    pub state: State,
+    pub sector: u64,
+}
+
 #[derive(Drop)]
 pub struct Driver {
     pub jobs: [Job; 5],
+    pub lines: [Line; 4],
     pub queued: u64,
     pub popped: u64,
 }
 
 impl Driver {
     pub const RESTING: Driver =
-        Driver { jobs: [Job { busy: false, write: false, sector: 0, buffer: 0 }; 5], queued: 0, popped: 0 };
+        Driver {
+            jobs: [Job { busy: false, write: false, sector: 0, buffer: 0 }; 5],
+            lines: [Line { state: State::Empty, sector: 0 }; 4],
+            queued: 0,
+            popped: 0,
+        };
 }
 
 /// Whether some request has `buffer`, or has to do with `sector` while one of the two writes.
 fn claimed(v: &Driver, write: bool, sector: u64, buffer: u64) -> bool
     ensures { result ≡ false → Unclaimed v.now write sector buffer }
-    ensures by { result ≡ true → (s : ℕ) × (j : Request) × Has v.now.jobs s j }
+    ensures by { result ≡ true → Unclaimed v.now write sector buffer → ⊥ }
 {
     let mut s: usize = 0;
     while s < SLOTS {
@@ -101,9 +124,12 @@ pub fn submit<H: Hal>(v: &mut Driver, h: &mut H, s: usize, write: bool, sector: 
     }
     ensures done {
         result ≡ true → s < 5 × v.new.jobs ≡ set v.old.jobs s (record { busy = true; write = write; sector = sector; buffer = buffer })
+            × v.new.lines ≡ v.old.lines
     }
     ensures fails { result ≡ false → v.new ≡ v.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
-    ensures takes { Idle v.old → s < 5 → buffer < 16 → result ≡ true }
+    ensures takes {
+        s < 5 → buffer < 16 → ((j : Request) → Has v.old.jobs s j → ⊥) → Unclaimed v.old write sector buffer → result ≡ true
+    }
 {
     if s >= SLOTS || buffer >= BUFFERS || v.jobs[s].busy || claimed(v, write, sector, buffer) {
         return false;
@@ -128,19 +154,20 @@ pub fn finish<H: Hal>(v: &mut Driver, h: &mut H) -> Option<(usize, bool)>
     ensures dev {
         H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
         × (H-Hal.dev h.new).disk.live ≡ (H-Hal.dev h.old).disk.live × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity
+        × (H-Hal.dev h.new).disk.asked ≡ (H-Hal.dev h.old).disk.asked + 1
     }
     ensures none {
-        result ≡ None → v.new ≡ v.old × (H-Hal.dev h.new).disk.ram ≡ (H-Hal.dev h.old).disk.ram
+        result ≡ None → v.new ≡ v.old × (H-Hal.dev h.new).disk.ready ≡ (H-Hal.dev h.new).disk.popped × (H-Hal.dev h.new).disk.ram ≡ (H-Hal.dev h.old).disk.ram
             × (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors × (H-Hal.dev h.new).disk.refused ≡ (H-Hal.dev h.old).disk.refused
     }
     ensures some {
         (s : ℕ) (ok : Bool) → result ≡ Some (s, ok) →
-            (j : Request) × Has v.old.jobs s j × (v.new.jobs ≡ set v.old.jobs s (record j { busy = false }))
+            (j : Request) × Has v.old.jobs s j × (v.new.jobs ≡ set v.old.jobs s (record j { busy = false })) × (v.new.lines ≡ v.old.lines)
             × ((a : ℕ) → (Mine s a → ⊥) → (j.write ≡ true) ⊎ (Buffer j.buffer a → ⊥) → (H-Hal.dev h.new).disk.ram a ≡ (H-Hal.dev h.old).disk.ram a)
             × ((n i : ℕ) → (j.write ≡ false) ⊎ (n ≢ j.sector) → (H-Hal.dev h.new).disk.sectors n i ≡ (H-Hal.dev h.old).disk.sectors n i)
             × (ok ≡ true → (i : ℕ) → i < 64 →
                  (H-Hal.dev h.new).disk.ram (8192 + 512 * j.buffer + 8 * i) ≡ (H-Hal.dev h.new).disk.sectors j.sector i)
-            × ((H-Hal.dev h.new).disk.refused ≡ cond ok (H-Hal.dev h.old).disk.refused ((H-Hal.dev h.old).disk.refused ++ (j.sector ∷ [])))
+            × ((H-Hal.dev h.new).disk.refused ≡ logged (H-Hal.dev h.old).disk.refused (3 * s) j.sector ok)
     }
 {
     if h.used() == v.popped as u16 {
@@ -154,14 +181,14 @@ pub fn finish<H: Hal>(v: &mut Driver, h: &mut H) -> Option<(usize, bool)>
     Some((s, status % 256 == 0))
 }
 
-/// Reads `sector` into buffer 0, or writes it from there, and waits for the disk. No other request is on its way. If the
-/// disk did it, the buffer and the sector are the same, and otherwise the disk has said that it could not.
+/// Reads `sector` into buffer 0, or writes it from there, and waits for the disk. If the disk did it, the buffer and the sector are
+/// the same, and otherwise the disk has said that it could not. Reads that other slots asked for may be done meanwhile; their lines
+/// say so. A sector that is written is on no line, so no line keeps what it was.
 pub fn transfer<H: Hal>(v: &mut Driver, h: &mut H, write: bool, sector: u64) -> bool
     requires {
-        Tied v.old (H-Hal.dev h.old).disk × Idle v.old × (H-Hal.dev h.old).disk.live ≡ true
-        × sector < (H-Hal.dev h.old).disk.capacity
+        Driven v.old (H-Hal.dev h.old).disk × sector < (H-Hal.dev h.old).disk.capacity × (write ≡ true → Unlined v.old sector)
     }
-    ensures back { Tied v.new (H-Hal.dev h.new).disk × Idle v.new }
+    ensures back { Driven v.new (H-Hal.dev h.new).disk × Lands v.old v.new }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures dev {
         H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
@@ -173,14 +200,191 @@ pub fn transfer<H: Hal>(v: &mut Driver, h: &mut H, write: bool, sector: u64) -> 
         result ≡ true → (i : ℕ) → i < 64 → (H-Hal.dev h.new).disk.ram (8192 + 8 * i) ≡ (H-Hal.dev h.new).disk.sectors sector i
     }
     ensures refused {
-        (H-Hal.dev h.new).disk.refused ≡ cond result (H-Hal.dev h.old).disk.refused ((H-Hal.dev h.old).disk.refused ++ (sector ∷ []))
+        (H-Hal.dev h.new).disk.refused 0
+            ≡ cond result ((H-Hal.dev h.old).disk.refused 0) ((H-Hal.dev h.old).disk.refused 0 ++ (sector ∷ []))
     }
 {
     submit(v, h, 0, write, sector, 0);
     loop {
-        if let Some((_, ok)) = finish(v, h) {
-            return ok;
+        if let Some((s, ok)) = finish(v, h) {
+            if s == 0 {
+                return ok;
+            }
+            land(v, s, ok);
         }
+    }
+}
+
+/// Notes on its line what became of the request that slot `s` had: `finish` has just given it back.
+#[total]
+fn land(v: &mut Driver, s: usize, ok: bool)
+    requires { 1 ≤ s × s < 5 }
+    ensures {
+        (l : Row) × get_elem? v.old.lines (s - 1) ≡ Some l
+        × v.new ≡ record v.old { lines = set v.old.lines (s - 1) (record l { state = cond ok types.Full types.Bad }) }
+    }
+{
+    v.lines[s - 1].state = if ok { State::Full } else { State::Bad };
+}
+
+/// Takes back every request that the disk has finished, until it has looked and found none. It is for when `transfer` waits for nothing,
+/// so what it takes back are the reads of the lines.
+pub fn collect<H: Hal>(v: &mut Driver, h: &mut H)
+    requires { Driven v.old (H-Hal.dev h.old).disk }
+    ensures driven { Driven v.new (H-Hal.dev h.new).disk × Lands v.old v.new }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures all {
+        (H-Hal.dev h.new).disk.ready ≡ (H-Hal.dev h.new).disk.popped × (H-Hal.dev h.old).disk.asked < (H-Hal.dev h.new).disk.asked
+        × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity × (H-Hal.dev h.new).disk.refused 0 ≡ (H-Hal.dev h.old).disk.refused 0
+    }
+{
+    while let Some((s, ok)) = finish(v, h) {
+        land(v, s, ok);
+    }
+}
+
+/// Whether `sector` is on its way to a line.
+#[total]
+pub fn arrives(v: &Driver, sector: u64) -> bool
+    ensures { result ≡ coming v.now.lines sector }
+{
+    let mut i: usize = 0;
+    while i < LINES {
+        if let State::Coming = v.lines[i].state {
+            if v.lines[i].sector == sector {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Takes off a line what became of `sector`: Some(true) if it has come, and is in the caller's buffer now, and Some(false) if the disk
+/// refused it. None if no line says either.
+pub fn take<H: Hal>(v: &mut Driver, h: &mut H, sector: u64, buffer: &mut [u64; 64]) -> Option<bool>
+    requires { Driven v.old (H-Hal.dev h.old).disk }
+    ensures driven { Driven v.new (H-Hal.dev h.new).disk }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures others { (b : ℕ) → coming v.new.lines b ≡ coming v.old.lines b }
+    ensures read { result ≡ Some true → (w : ℕ) → w < 64 → get_elem? buffer.new w ≡ Some ((H-Hal.dev h.old).disk.sectors sector w) }
+    ensures bad { result ≡ Some false → Stopped v.old sector }
+    ensures none {
+        result ≡ None → v.new ≡ v.old × buffer.new ≡ buffer.old
+            × ((i : ℕ) (st : Is) → get_elem? v.old.lines i ≡ Some (on_line st sector) → (st ≢ types.Full) × (st ≢ types.Bad))
+    }
+{
+    let mut i: usize = 0;
+    while i < LINES {
+        let line = v.lines[i];
+        if line.sector == sector {
+            match line.state {
+                State::Full => {
+                    let mut w: usize = 0;
+                    while w < 64 {
+                        buffer[w] = h.dma_read(8192 + 512 * (i as u64 + 1) + 8 * w as u64);
+                        w += 1;
+                    }
+                    v.lines[i].state = State::Empty;
+                    return Some(true);
+                }
+                State::Bad => {
+                    v.lines[i].state = State::Empty;
+                    return Some(false);
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The line that the next sector goes to, or `LINES` if a sector is on its way to every one: one that is empty, or else the last that
+/// is not waited for. A sector that has come and that nobody took is given up so, and whoever wanted it asks again. It is always the
+/// last that goes, so that when more threads read than there are lines, those with the others find what they waited for.
+#[total]
+fn room(v: &Driver) -> usize
+    ensures some { result < 4 → (l : Row) × get_elem? v.now.lines result ≡ Some l × l.state ≢ types.Coming }
+    ensures none { result < 4 ⊎ (result ≡ 4 × ((i : ℕ) (l : Row) → get_elem? v.now.lines i ≡ Some l → l.state ≡ types.Coming)) }
+{
+    let mut free = LINES;
+    let mut i: usize = 0;
+    while i < LINES {
+        match v.lines[i].state {
+            State::Empty => return i,
+            State::Coming => {}
+            _ => free = i,
+        }
+        i += 1;
+    }
+    free
+}
+
+/// What `fetch` finds.
+pub enum Found {
+    /// The sector is in the caller's buffer.
+    Read,
+    /// It is on its way.
+    Later,
+    /// `transfer` has to read it: the disk refused it, or every line is taken by a sector that is on its way.
+    Ask,
+}
+
+/// Looks for `sector` on the lines, and asks the disk for it if it is on none. It never waits. What it gives the caller, it takes off
+/// the line, and so it does with a refusal.
+pub fn fetch<H: Hal>(v: &mut Driver, h: &mut H, sector: u64, buffer: &mut [u64; 64]) -> Found
+    requires { Driven v.old (H-Hal.dev h.old).disk × sector < (H-Hal.dev h.old).disk.capacity }
+    ensures driven { Driven v.new (H-Hal.dev h.new).disk }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new)
+        × (H-Hal.dev h.new).disk.refused ≡ (H-Hal.dev h.old).disk.refused
+    }
+    ensures others { (b : ℕ) → b ≢ sector → Comes v.old b → Comes v.new b }
+    ensures read { result ≡ types.Read → (w : ℕ) → w < 64 → get_elem? buffer.new w ≡ Some ((H-Hal.dev h.old).disk.sectors sector w) }
+    ensures later { result ≡ types.Later → Comes v.new sector × buffer.new ≡ buffer.old }
+    ensures there { (i : ℕ) → get_elem? v.old.lines i ≡ Some (on_line types.Full sector) → result ≡ types.Later → Comes v.old sector }
+    ensures ask {
+        result ≡ types.Ask → (Comes v.new sector → ⊥)
+            × (Stopped v.old sector ⊎ ((i : ℕ) (l : Row) → get_elem? v.old.lines i ≡ Some l → l.state ≡ types.Coming × l.sector ≢ sector))
+    }
+{
+    if arrives(v, sector) {
+        return Found::Later;
+    }
+    match take(v, h, sector, buffer) {
+        Some(true) => return Found::Read,
+        Some(false) => return Found::Ask,
+        None => {}
+    }
+    let i = room(v);
+    if i == LINES {
+        return Found::Ask;
+    }
+    submit(v, h, i + 1, false, sector, i as u64 + 1);
+    v.lines[i] = Line { state: State::Coming, sector };
+    Found::Later
+}
+
+/// Takes `sector` off the lines, before it is written. If it is on its way, this waits until it has come.
+pub fn forget<H: Hal>(v: &mut Driver, h: &mut H, sector: u64)
+    requires { Driven v.old (H-Hal.dev h.old).disk }
+    ensures driven { Driven v.new (H-Hal.dev h.new).disk × Unlined v.new sector }
+    ensures others { (b : ℕ) → b ≢ sector → Comes v.new b → Comes v.old b }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new)
+        × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity × (H-Hal.dev h.new).disk.refused 0 ≡ (H-Hal.dev h.old).disk.refused 0
+    }
+{
+    while arrives(v, sector) {
+        collect(v, h);
+    }
+    let mut i: usize = 0;
+    while i < LINES {
+        if v.lines[i].sector == sector {
+            v.lines[i].state = State::Empty;
+        }
+        i += 1;
     }
 }
 

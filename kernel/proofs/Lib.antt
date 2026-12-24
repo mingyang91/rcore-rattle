@@ -16,6 +16,8 @@ pub mod Pipe
 pub mod Args
 -- The console's bytes, interrupts, and the calls on standard input.
 pub mod Devices
+-- The disk driver, and the requests that nobody waits for in a loop.
+pub mod Disk
 
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other, at_bound, at_take, has_some
@@ -5407,9 +5409,9 @@ disk-submit-returns-clause-tied gen known =
   let torn : Torn old q sec = rw (e3) at pub4.1 in
   let is : gen.H-Hal.dev known.args.h.new ≡ on_disk io (record (lend (described old w.0 s) q sec) { fenced = true }) =
     known.notify.ensures.value.2 ∙ (known.fence-2.ensures.value.2 ∙ rw (pub4.2, e3) refl) in
-  rw (is, known.end-v)
-    (tied_lent v _ old (record (lend (described old w.0 s) q sec) { fenced = true }) known.args.write s known.args.sector known.args.buffer known.element-v-jobs.value known.requires.0 known.if-s-ge5.is known.element-v-jobs.is
-      known.if-busy.is known.if-buffer-ge16.is (λ s' j' has. (free s' j' has).0) refl refl refl refl refl (lent_out old w.0 s q sec))
+  rw (is)
+    (tied_lent v known.args.v.new old (record (lend (described old w.0 s) q sec) { fenced = true }) known.args.write s known.args.sector known.args.buffer known.element-v-jobs.value known.requires.0 known.if-s-ge5.is known.element-v-jobs.is
+      known.if-busy.is known.if-buffer-ge16.is (λ s' j' has. (free s' j' has).0) (rw (known.end-v) refl) (rw (known.end-v) refl) (rw (known.end-v) refl) refl refl (lent_out old w.0 s q sec))
 
 pub disk-submit-returns-clause-dev {𝓁} : disk-submit-returns-clause-dev-goal {𝓁}
 disk-submit-returns-clause-dev gen known =
@@ -5438,7 +5440,7 @@ disk-finish-returns-clause-tied gen known =
   let u = known.used.ensures.value.2 in
   let e2 = known.fence.ensures.value.2 in
   let x = known.used_elem.ensures.value.2 in
-  let mid : (gen.H-Hal.dev known.borrow-fence.new).disk ≡ record old { ready = u.0; fenced = true } = grind (u.5, e2) in
+  let mid : (gen.H-Hal.dev known.borrow-fence.new).disk ≡ record old { ready = u.0; asked = old.asked + 1; fenced = true } = grind (u.5, e2) in
   let was : old.out known.used_elem.result ≡ Some x.0 = grind (x.3, mid) in
   let t = known.requires.3 known.used_elem.result x.0 was in
   let slot : known.s.result ≡ t.0 = omega (known.s.is, t.3) in
@@ -5447,8 +5449,8 @@ disk-finish-returns-clause-tied gen known =
   let first : known.used_elem.result ≡ 3 * known.s.result = omega (slot, t.3) in
   let end : gen.H-Hal.dev known.args.h.new ≡ gen.H-Hal.dev known.borrow-used_elem.new = known.dma_read-status.ensures.value.3 in
   let more : old.popped < old.queued = grind (u.1, u.2, u.3, known.if-used-truncating_cast.is, known.requires.1) in
-  rw (known.end-v, end, x.5)
-    (tied_back v _ old (given_back (gen.H-Hal.dev known.borrow-fence.new).disk known.used_elem.result x.0 x.1 x.2) known.s.result t.1 _ known.requires has refl refl refl refl (grind (mid)) (grind (mid)) more
+  rw (end, x.5)
+    (tied_back v known.args.v.new old (given_back (gen.H-Hal.dev known.borrow-fence.new).disk known.used_elem.result x.0 x.1 x.2) known.s.result t.1 (record known.element-v-jobs.value { busy = false }) known.requires has refl (rw (known.end-v) refl) (rw (known.end-v) refl) (rw (known.end-v) refl) (grind (mid)) (grind (mid)) more
       (λ h. grind (mid, first)))
 
 pub disk-finish-returns-clause-some {𝓁} : disk-finish-returns-clause-some-goal {𝓁}
@@ -5458,7 +5460,7 @@ disk-finish-returns-clause-some gen known s ok e =
   let u = known.used.ensures.value.2 in
   let e2 = known.fence.ensures.value.2 in
   let x = known.used_elem.ensures.value.2 in
-  let mid : (gen.H-Hal.dev known.borrow-fence.new).disk ≡ record old { ready = u.0; fenced = true } = grind (u.5, e2) in
+  let mid : (gen.H-Hal.dev known.borrow-fence.new).disk ≡ record old { ready = u.0; asked = old.asked + 1; fenced = true } = grind (u.5, e2) in
   let was : old.out known.used_elem.result ≡ Some x.0 = grind (x.3, mid) in
   let t = known.requires.3 known.used_elem.result x.0 was in
   let slot : known.s.result ≡ t.0 = omega (known.s.is, t.3) in
@@ -5473,13 +5475,13 @@ disk-finish-returns-clause-some gen known s ok e =
   let sec : (gen.H-Hal.dev known.args.h.new).disk.sectors ≡ x.2 = rw (end, x.5) refl in
   let qs : x.0.status ≡ 4352 + 8 * known.s.result = grind (q) in
   let good : ok ≡ eqb (x.1 x.0.status % 256) 0 = grind (e, read, qs) in
-  ( t.1, rw (es) has, rw (es, known.end-v, same) refl
+  ( t.1, rw (es) has, rw (es, known.end-v, same) refl, rw (known.end-v) refl
   , λ a nm nb. rw (new) (x.4.0 a (λ f. elim (subst (λ z. Fills z a) q f) [
       | inl y ↦ elim nb [ | inl writes ↦ absurd (grind (writes, y.0)) | inr out ↦ out y.1 ]
       | inr y ↦ nm (rw (es) (inr (inr y))) ]) ∙ rw (mid) refl)
   , λ n i off. rw (sec) (x.4.1 n i (elim off [ | inl r ↦ inl (grind (q, r)) | inr ne ↦ inr (grind (q, ne)) ]) ∙ rw (mid) refl)
   , λ done i lt. rw (new, sec) (grind (x.4.2, q, qs, good, done, lt))
-  , rw (end, x.5, mid) (grind (good, q)) )
+  , rw (end, x.5, mid) (grind (good, q, es, known.end-v)) )
 
 pub disk-start-returns-clause-live {𝓁} : disk-start-returns-clause-live-goal {𝓁}
 disk-start-returns-clause-live gen known _ =

@@ -182,7 +182,7 @@ pub trait Hal {
             mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
             × ((n : ℕ) × (result ≡ n % 65536) × ((dev self.old).disk.popped ≤ n) × (n ≤ (dev self.old).disk.queued)
                × ((dev self.old).disk.popped < n → Busy (dev self.old).disk)
-               × (dev self.new ≡ on (dev self.old) (record (dev self.old).disk { ready = n; fenced = false })))
+               × (dev self.new ≡ on (dev self.old) (record (dev self.old).disk { ready = n; asked = (dev self.old).disk.asked + 1; fenced = false })))
         };
     /// The first descriptor of the request that the device finished as number `turn`. The loan of its memory ends.
     fn used_elem(&mut self, turn: u64) -> u32
@@ -196,11 +196,12 @@ pub trait Hal {
                × (dev self.new ≡ on (dev self.old) (given_back (dev self.old).disk result q ram s)))
         };
 
-    /// Has the PLIC tell this hart's S-mode of the console's interrupts, source 10: its priority is 1, above the threshold 0, and its enable bit is set
-    /// (PLIC specification, "Interrupt Priorities", "Interrupt Enables", "Priority Thresholds"). The glue also has the UART
-    /// interrupt while it has a byte (16550: IER bit 0). `boot` calls it before paging is on, since the kernel's space maps none of these registers.
+    /// Has the PLIC tell this hart's S-mode of the interrupts of the console, source 10, or the disk, source 8: its priority is 1, above the threshold 0,
+    /// and its enable bit is set (PLIC specification, "Interrupt Priorities", "Interrupt Enables", "Priority Thresholds"). For the console the glue also
+    /// has the UART interrupt while it has a byte (16550: IER bit 0). `boot` calls it before paging is on, since the kernel's space maps none of these
+    /// registers.
     fn heed(&mut self, source: u32)
-        requires { source ≡ 10 }
+        requires { source ≡ 8 ⊎ source ≡ 10 }
         ensures {
             mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ specs.console.heeding (dev self.old) source
         };
@@ -217,6 +218,14 @@ pub trait Hal {
         requires { (dev self.old).claimed source ≡ true }
         ensures {
             mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ specs.console.completed (dev self.old) source
+        };
+    /// Tells the disk that its interrupt is seen: the glue reads InterruptStatus and writes what it read to InterruptACK (virtio 1.2, 4.2.2). The
+    /// interrupts of what the disk finishes from here on come again (TRUST.md, A51). The notice says how often the kernel had looked for
+    /// finished requests by then.
+    fn disk_ack(&mut self)
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ specs.console.noted (dev self.old) (specs.console.Acked (dev self.old).disk.asked)
         };
 
     /// The physical address of the page that device `q`, 0 the keyboard and 1 the mouse, shares with the kernel (specs/Queue.antt), in the kernel
