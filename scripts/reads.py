@@ -72,13 +72,23 @@ def draws(machine: Machine, file: pathlib.Path) -> None:
     print(f"reads: they took, and the display meanwhile showed whole pictures, {said}")
 
 
+def gone(machine: Machine) -> None:
+    """In at least half of the 12 processes a thread's block was still on its way when the process ended. The program counts only those of which the times
+    say so. It has counted 10 to 12, and none when the disk is not slow."""
+    (waited,) = (int(line.split()[1]) for line in part(machine, "gone").splitlines() if line.startswith("waited "))
+    if waited < 6:
+        machine.fail(f"only {waited} of 12 processes ended while the block for one of their threads was on its way")
+    print(f"reads: {waited} of 12 processes ended while the block for one of their threads was on its way")
+
+
 def slow(machine: Machine, file: pathlib.Path) -> None:
     part(machine, "make")
     computes(machine)
     draws(machine, file)
     pace(machine, 50)
-    for name in "cut", "shut", "gone":
+    for name in "cut", "shut":
         part(machine, name)
+    gone(machine)
     pace(machine, 500)
     for name in "crowd", "mixed", "programs":
         part(machine, name)

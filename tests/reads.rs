@@ -11,7 +11,7 @@ extern crate user_lib;
 use core::convert::TryInto;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use user_lib::{
-    close, console::getchar, exec, exit, fork, get_time, kill, open, pipe, read, sleep_blocking, thread_create, unlink, waitpid, waittid, write, OpenFlags,
+    close, console::getchar, exec, exit, fork, get_time, kill, open, pipe, read, sleep_blocking, thread_create, unlink, waitpid, waittid, write, yield_, OpenFlags,
 };
 
 const BLOCK: usize = 512;
@@ -335,33 +335,84 @@ fn mixed() {
     makes(NAMES[1], 1);
 }
 
-/// Processes are killed, or end with their main threads, while a thread waits for a block. There are more of them than the driver has requests.
+/// The pipe that `tells` writes to, how many reads it has begun, and when the last of them began.
+static OUT: AtomicU64 = AtomicU64::new(0);
+static READS: AtomicU64 = AtomicU64::new(0);
+static LAST: AtomicU64 = AtomicU64::new(0);
+
+/// Reads a file block by block. It writes the time to the pipe before each read and after it.
+fn tells(fd: usize) -> ! {
+    let tell = |now: isize| check!(write(OUT.load(SeqCst) as usize, &now.to_le_bytes()) == 8);
+    loop {
+        let start = get_time();
+        tell(start);
+        LAST.store(start as u64, SeqCst);
+        READS.fetch_add(1, SeqCst);
+        next(fd);
+        tell(get_time());
+    }
+}
+
+/// The next time that `tells` wrote, unless the pipe is empty and nobody can write any more.
+fn told(fd: usize) -> Option<isize> {
+    let mut bytes = [0; 8];
+    let answer = read(fd, &mut bytes);
+    check!(answer == 8 || answer == 0);
+    (answer == 8).then(|| isize::from_le_bytes(bytes))
+}
+
+/// Lets the others run for 2 ms, and then says how long ago that was.
+fn later(start: isize) -> isize {
+    let now = get_time();
+    while get_time() < now + 2 {
+        yield_();
+    }
+    get_time() - start
+}
+
+/// Processes are killed, or end with their main threads, while a thread waits for a block. There are more of them than the driver has requests. Each ends
+/// 2 ms after its thread began the fourth read, as even a slow disk may answer the first one at once. It prints in how many of them the block was still on
+/// its way then: the thread was in the read, and had been for less than half as long as the read before took. `scripts/reads.py` says how many that must be.
 fn gone() {
+    let mut waited = 0;
     for i in 0..12 {
         let mut fds = [0; 2];
         check!(pipe(&mut fds) == 0);
         let child = fork();
         if child == 0 {
-            check!(thread_create(reader as usize, opened(NAMES[i % NAMES.len()], OpenFlags::RDONLY)) > 0);
-            while !BEGAN.load(SeqCst) {}
-            sleep_blocking(1);
+            OUT.store(fds[1] as u64, SeqCst);
+            check!(thread_create(tells as usize, opened(NAMES[i % NAMES.len()], OpenFlags::RDONLY)) > 0);
             if i % 3 == 0 {
-                exit(5);
+                while READS.load(SeqCst) < 4 {
+                    yield_();
+                }
+                let start = LAST.load(SeqCst) as isize;
+                exit(later(start) as i32);
             }
-            check!(write(fds[1], &[1]) == 1);
+            // Whole blocks, for which the kernel never watches the disk itself, so the others run at once; and not of the next child's file, which should
+            // not be in the cache.
             loop {
-                holds((i + 1) % NAMES.len());
+                let fd = opened(NAMES[(i + 3) % NAMES.len()], OpenFlags::RDONLY);
+                while next(fd).0 == WHOLE {}
+                check!(close(fd) == 0);
             }
         }
+        check!(close(fds[1]) == 0);
+        // Four reads begin and three are over.
+        let times = [0; 7].map(|_| told(fds[0]).unwrap());
+        let mut late = -1;
         if i % 3 == 0 {
-            ends(child, 5);
+            check!(waitpid(child as usize, &mut late) == child);
         } else {
-            check!(read(fds[0], &mut [0]) == 1);
+            late = later(times[6]) as i32;
             check!(kill(child as usize, 9) == 0);
             ends(child, -9);
         }
-        check!(close(fds[0]) == 0 && close(fds[1]) == 0);
+        check!(late >= 2);
+        waited += (told(fds[0]).is_none() && 2 * late < (times[5] - times[4]) as i32) as usize;
+        check!(close(fds[0]) == 0);
     }
+    println!("waited {}", waited);
     crowd();
 }
 

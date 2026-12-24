@@ -109,22 +109,26 @@ for chapter in ch6b ch6 ch8b; do
   done
 done
 # Files that are made and unlinked again and again leave no block behind. The blocks in use are the marks in the bitmap, without those of the root directory,
-# which gets another one for every sixteenth name and keeps it.
-used() {
+# which gets another one for every sixteenth name and keeps it. The size of the root directory comes second: a name takes the place of one that is gone.
+usage() {
   python3 -I -c 'import struct, sys
 image = open(sys.argv[1], "rb").read()
 _, _, inode_bitmap, inodes, bitmap, blocks = struct.unpack_from("<6I", image)
 (root,) = struct.unpack_from("<I", image, 512 * (1 + inode_bitmap))
 start = 512 * (1 + inode_bitmap + inodes)
-print(sum(byte.bit_count() for byte in image[start : start + 512 * bitmap]) - -(-root // 512))' "$image"
+print(sum(byte.bit_count() for byte in image[start : start + 512 * bitmap]) - -(-root // 512), root)' "$image"
 }
+used() { usage | cut -d' ' -f1; }
 packed ch6_file3
 blocks=$(used)
+sizes=()
 for time in first second; do
   ran ch6_file3
   grep -q "Test mass open/unlink OK" "$work/qemu-ch6_file3.log"
   [ "$(used)" -eq "$blocks" ]
+  sizes+=("$(usage | cut -d' ' -f2)")
 done
+[ "${sizes[0]}" -eq "${sizes[1]}" ] || { echo "ch6_file3: the root directory had ${sizes[0]} bytes after the first run and has ${sizes[1]} after the second" >&2; exit 1; }
 packed links
 ran links
 grep -q "the links are as they should be" "$work/qemu-links.log"
