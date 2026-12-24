@@ -1,0 +1,60 @@
+//! Looks for events of the keyboard and the mouse as often as it is told to. `scripts/input.py` starts this as the initial process, sends the events, and
+//! checks what this prints. A line `look 3` has it call event_get three times and print each answer; `sum 3` has it print how many of the answers are
+//! not 0, and their sum; `end` has it exit.
+
+#![no_std]
+#![no_main]
+
+#[macro_use]
+extern crate user_lib;
+
+use user_lib::console::getchar;
+
+const EVENT_GET: usize = 3000;
+
+fn event_get() -> u64 {
+    let answer: u64;
+    // SAFETY: the call changes no memory.
+    unsafe { core::arch::asm!("ecall", lateout("a0") answer, in("a7") EVENT_GET) };
+    answer
+}
+
+/// Reads a line into `line`, and returns its words before and after the first space.
+fn command(line: &mut [u8; 32]) -> (&str, &str) {
+    let mut n = 0;
+    loop {
+        match getchar() {
+            b'\n' => break,
+            byte => line[n] = byte,
+        }
+        n += 1;
+    }
+    let text = core::str::from_utf8(&line[..n]).unwrap();
+    text.split_once(' ').unwrap_or((text, ""))
+}
+
+#[no_mangle]
+pub fn main() -> i32 {
+    println!("ready for events");
+    loop {
+        let mut line = [0; 32];
+        match command(&mut line) {
+            ("look", times) => {
+                for _ in 0..times.parse().unwrap() {
+                    println!("event {:016x}", event_get());
+                }
+            }
+            ("sum", times) => {
+                let (mut some, mut sum) = (0, 0u64);
+                for _ in 0..times.parse().unwrap() {
+                    let event = event_get();
+                    some += (event != 0) as u64;
+                    sum = sum.wrapping_add(event);
+                }
+                println!("events {} sum {:016x}", some, sum);
+            }
+            _ => return 0,
+        }
+        println!("looked");
+    }
+}
