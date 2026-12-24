@@ -1,6 +1,6 @@
 //! Looks for events of the keyboard and the mouse as often as it is told to. `scripts/input.py` starts this as the initial process, sends the events, and
 //! checks what this prints. A line `look 3` has it call event_get three times and print each answer; `sum 3` has it print how many of the answers are
-//! not 0, and their sum; `end` has it exit.
+//! not 0, and their sum; `rest 3` has it sleep so many milliseconds, for which no process runs, and make another call; `end` has it exit.
 
 #![no_std]
 #![no_main]
@@ -8,7 +8,7 @@
 #[macro_use]
 extern crate user_lib;
 
-use user_lib::console::getchar;
+use user_lib::{console::getchar, getpid, sleep_blocking};
 
 const EVENT_GET: usize = 3000;
 
@@ -52,6 +52,10 @@ pub fn main() -> i32 {
                     sum = sum.wrapping_add(event);
                 }
                 println!("events {} sum {:016x}", some, sum);
+            }
+            ("rest", time) => {
+                sleep_blocking(time.parse().unwrap());
+                println!("process {}", getpid());
             }
             _ => return 0,
         }

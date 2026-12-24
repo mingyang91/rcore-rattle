@@ -114,6 +114,11 @@ class Machine:
         if got != list(expected):
             self.fail(f"{what}: expected {[f'{e:016x}' for e in expected]}, got {[f'{e:016x}' for e in got]}")
 
+    def rest(self) -> None:
+        """The program sleeps for some ticks of the timer, and calls getpid."""
+        if not self.order("rest 50").startswith(b"process "):
+            self.fail("the program did not come back from its sleep")
+
     def sum(self, what: str, times: int, events: int, total: int) -> None:
         """The program looks so many times, and gets so many events that are not 0, with this sum."""
         printed = self.order(f"sum {times}").split()
@@ -125,6 +130,11 @@ def keyboard(machine: Machine) -> None:
     machine.send(key("a", True))
     machine.send(key("a", False))
     machine.look("a key that is pressed and let go", event(TYPE_KEY, 30, 1), ZERO, event(TYPE_KEY, 30, 0), ZERO, ZERO)
+
+    # What waits in the queue is not touched by the timer, by a kernel that has nothing to run, or by another system call.
+    machine.send(key("d", True))
+    machine.rest()
+    machine.look("a key from before the program slept", event(TYPE_KEY, KEYS["d"], 1), ZERO, ZERO)
 
     names = list(KEYS)
     # Two groups are 4 events, so these go round the ring of 64 more than three times.
@@ -154,6 +164,9 @@ def keyboard(machine: Machine) -> None:
 
 
 def mouse(machine: Machine) -> None:
+    machine.send(move("y", 9))
+    machine.rest()
+    machine.look("a move from before the program slept", event(TYPE_MOVE, 1, 9), ZERO, ZERO)
     machine.send(move("x", 5), move("y", -7))
     machine.send(button(True))
     machine.look(
