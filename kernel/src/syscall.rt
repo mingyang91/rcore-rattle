@@ -1,4 +1,4 @@
-//! The system calls of ch5, those on descriptors, files and pipes, sleep and those about threads, mutexes, semaphores, condition variables and
+//! The system calls of ch5, those on descriptors, files and pipes, sleep, kill and those about threads, mutexes, semaphores, condition variables and
 //! deadlocks. Each works on the calling process: its memory, its TrapContext page, its records in the process table, its descriptors
 //! and its threads.
 
@@ -23,6 +23,7 @@ use crate::trap::TrapContext;
 ghost { from Rattle.kernel.types use frame-Frames as Allocator };
 ghost { from Rattle.kernel.specs.Space use Space, Lent, Step, TimeVal, OnlyBytes, UserChecked, Intact };
 ghost { from Rattle.kernel.specs.Process use Tree, Reclaimed };
+ghost { from Rattle.kernel.specs.Signal use Fatal, Victim };
 ghost { from Rattle.kernel.specs.Pipe use FromPipe, MakesPipe, Piping, Plumbed, ReadsPipe, Settles, Sizes, ToPipe, WritesPipe, need };
 ghost { from Rattle.kernel.types use pipe-Flow as Moves, pipe-Ring as Bytes, sync-Wait as Waiting };
 ghost { from Rattle.fs.specs use octet };
@@ -49,6 +50,7 @@ pub const SYSCALL_FSTAT: u64 = 80;
 pub const SYSCALL_EXIT: u64 = 93;
 pub const SYSCALL_SLEEP: u64 = 101;
 pub const SYSCALL_YIELD: u64 = 124;
+pub const SYSCALL_KILL: u64 = 129;
 pub const SYSCALL_SET_PRIORITY: u64 = 140;
 pub const SYSCALL_GET_TIME: u64 = 169;
 pub const SYSCALL_GETPID: u64 = 172;
@@ -127,7 +129,7 @@ pub fn dispatch<H: Hal>(
     ensures store { Stored store.new family.new.life (H-Hal.dev h.new) × store.new.volume ≡ store.old.volume }
     ensures plumbed { Plumbed store.new.pipes store.new.table }
     ensures files {
-        (get_elem? ctx.old.x 17 ≡ Some 93 → store.new ≡ store.old × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk)
+        ((get_elem? ctx.old.x 17 ≡ Some 93) ⊎ (get_elem? ctx.old.x 17 ≡ Some 129) → store.new ≡ store.old × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk)
         × ((id a0 a1 a2 a3 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1
             → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? ctx.old.x 13 ≡ Some a3 → get_elem? ctx.new.x 10 ≡ Some r →
             Filing store.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root store.old.table store.new.table
@@ -157,10 +159,18 @@ pub fn dispatch<H: Hal>(
             (id ≡ 93 → (sched.old.thread ≡ me → result ≡ types.Exit) × (sched.old.thread ≢ me → result ≡ types.Quit))
             × (id ≡ 124 → result ≡ types.Yield × ctx.new.x ≡ set ctx.old.x 10 0)
             × (Later id → result ≡ types.Resume × ctx.new.x ≡ ctx.old.x)
-            × (id ≢ 93 → id ≢ 124 → id ≢ 63 → id ≢ 59 → (id ≡ 64 → ToPipe store.old.table me a0 → ⊥) → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
+            × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 63 → id ≢ 59 → (id ≡ 64 → ToPipe store.old.table me a0 → ⊥) → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
                  (r : ℕ) × Goes id a0 result × (ctx.new.x ≡ set ctx.old.x 10 r)
                  × Answer (Writes store.old.table me a0 types.Stdout) (ToFile store.old.table me a0) (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
     }
+    ensures kills {
+        (a0 a1 : ℕ) → get_elem? ctx.old.x 17 ≡ Some 129 → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1 →
+            ((j : ℕ) × Victim family.old j a0 × j ≢ me × Fatal (a1 % 2 ^ 32) × result ≡ types.Kill j × ctx.new.x ≡ set ctx.old.x 10 0)
+            ⊎ ((Victim family.old me a0 × Fatal (a1 % 2 ^ 32) × result ≡ types.Exit)
+            ⊎ (result ≡ types.Resume × ctx.new.x ≡ set ctx.old.x 10 18446744073709551615
+               × ((Fatal (a1 % 2 ^ 32) → ⊥) ⊎ ((j : ℕ) → Victim family.old j a0 → ⊥))))
+    }
+    ensures victim { (j : ℕ) → result ≡ types.Kill j → get_elem? ctx.old.x 17 ≡ Some 129 }
     ensures sync {
         (id a0 a1 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1 →
             ((Syncing id → ⊥) →
@@ -247,6 +257,16 @@ pub fn dispatch<H: Hal>(
         SYSCALL_SBRK => sbrk(h, frames, task, a0),
         SYSCALL_WAITPID => waitpid(h, task, family, me, a0, a1),
         SYSCALL_GETPID => family.pid[me],
+        SYSCALL_KILL => match process::victim(family, a0, a1 as u32) {
+            Some(j) => {
+                if j == me {
+                    return Outcome::Exit;
+                }
+                ctx.x[10] = 0;
+                return Outcome::Kill(j);
+            }
+            None => FAIL,
+        },
         SYSCALL_SET_PRIORITY => {
             if a0 >= 2 && a0 < 1 << 63 {
                 ctx.x[10] = a0;

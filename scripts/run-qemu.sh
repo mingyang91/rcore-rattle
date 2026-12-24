@@ -177,6 +177,9 @@ grep -q "thread calls test passed" "$work/qemu-threads.log"
 boot early_exit
 grep -q "main thread exits" "$work/qemu-early_exit.log"
 absent early_exit "woke too late"
+boot kill
+grep -q "kill does what it should" "$work/qemu-kill.log"
+absent kill "kill came back"
 boot barrier
 grep -q "barrier test passed" "$work/qemu-barrier.log"
 boot args

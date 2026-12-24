@@ -161,7 +161,7 @@ fn main() -> i32 {
         assert_eq!(in_child(leaves_sleeper), 7);
         assert_eq!(in_child(many), 0);
         assert_eq!(in_child(crowd), 9);
-        assert_eq!(in_child(dies_by_thread), -2);
+        assert_eq!(in_child(dies_by_thread), -11);
         assert_eq!(in_child(works_on), 0);
     }
     assert_eq!(numbers(), 0);
