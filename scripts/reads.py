@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Run the parts of tests/reads.rs on a disk that is slow, or on one that cannot read some blocks.
+
+Usage: python3 -I scripts/reads.py slow|errors IMAGE LOG QEMU [ARGUMENT]...
+
+QEMU with its arguments boots a kernel whose initial process is the program, without a disk; the script adds the disk, which is IMAGE, and a QMP monitor.
+`slow` has the program write its files, and then lets the disk begin only so many reads in a second; writes are as fast as ever. `errors` takes the disk
+that `slow` left, finds two blocks of the files on it, and has QEMU refuse to read them. The serial output goes to LOG.
+"""
+
+import pathlib
+import struct
+import sys
+
+# With -I Python does not look here by itself.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from machine import Machine  # noqa: E402
+
+BLOCK = 512
+# The time from one read of the disk to the next, in milliseconds, while the program measures.
+APART = 200
+
+
+def pace(machine: Machine, reads: int) -> None:
+    """The disk begins so many reads in a second; 0 is as many as it can."""
+    machine.ask("block_set_io_throttle", device="disk", bps=0, bps_rd=0, bps_wr=0, iops=0, iops_rd=reads, iops_wr=0)
+
+
+def part(machine: Machine, name: str) -> str:
+    machine.type(name + "\n")
+    printed = machine.expect(b"done\r\n").decode()
+    print(f"reads: {name}")
+    return printed
+
+
+def spans(printed: str, word: str) -> list[tuple[int, int]]:
+    return [(int(line[1]), int(line[2])) for line in map(str.split, printed.splitlines()) if line and line[0] == word]
+
+
+def computes(machine: Machine) -> None:
+    """While one process waits for the disk, another one computes. Each read takes about APART, and in most of them the other process never stands still for
+    half of that time. A kernel that looks at the disk again and again until the block is there stands still for all of it. On a busy computer some reads may
+    look like that by chance, so only half of them count."""
+    pace(machine, 1000 // APART)
+    printed = part(machine, "computes")
+    still = spans(printed, "still")
+    rows = [(end - start, max([min(end, e) - max(start, s) for s, e in still], default=0)) for start, end in spans(printed, "read")]
+    said = ", ".join(f"{took} ms ({max(stood, 0)})" for took, stood in rows)
+    slow = [(took, stood) for took, stood in rows if took >= APART / 2]
+    if not rows or 2 * len(slow) < len(rows):
+        machine.fail(f"the disk was not slow, so nothing was measured; the reads took {said}")
+    if 2 * sum(2 * stood < took for took, stood in slow) < len(slow):
+        machine.fail(f"the process that computes stood still while another one waited for the disk; the reads took, and it stood still for, {said}")
+    print(f"reads: they took, and the process that computes stood still for, {said}")
+
+
+def slow(machine: Machine) -> None:
+    part(machine, "make")
+    computes(machine)
+    pace(machine, 50)
+    for name in "cut", "shut", "gone":
+        part(machine, name)
+    pace(machine, 500)
+    for name in "crowd", "mixed", "programs":
+        part(machine, name)
+    pace(machine, 0)
+    for name in "crowd", "mixed", "gone":
+        part(machine, name)
+
+
+def sector(image: bytes, file: int, block: int) -> int:
+    """Where a block of a file is. tests/reads.rs says what is in it."""
+    content = struct.pack("<Q", 0x7265_6164_0000_0000 | file << 24 | block) * (BLOCK // 8)
+    if image.count(content) != 1:
+        raise SystemExit(f"block {block} of file {file} is on the disk {image.count(content)} times")
+    return image.index(content) // BLOCK
+
+
+def main() -> None:
+    kind, path, log, *command = sys.argv[1:]
+    drive = f"if=none,id=disk,driver=raw,file.driver=file,file.filename={path}"
+    if kind == "errors":
+        image = pathlib.Path(path).read_bytes()
+        drive = f"if=none,id=disk,driver=raw,file.driver=blkdebug,file.image.driver=file,file.image.filename={path}"
+        for i, (where, once) in enumerate([(sector(image, 0, 3), "off"), (sector(image, 1, 5), "on")]):
+            drive += f",file.inject-error.{i}.event=read_aio,file.inject-error.{i}.sector={where},file.inject-error.{i}.once={once}"
+    machine = Machine([*command, "-drive", drive])
+    try:
+        machine.ready(b"ready to read")
+        if kind == "slow":
+            slow(machine)
+        else:
+            part(machine, "errors")
+        machine.type("end\n")
+        machine.expect(b"the initial process exited")
+        machine.qemu.wait(60)
+    finally:
+        machine.end(log)
+    print(f"the program read what it should ({kind})")
+
+
+if __name__ == "__main__":
+    main()

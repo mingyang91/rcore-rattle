@@ -10,14 +10,13 @@ put the events into the queue of the device, so the program is asked to look whe
 The serial output goes to LOG.
 """
 
-import json
 import pathlib
-import socket
-import subprocess
 import sys
-import threading
-import time
-from typing import Any, NoReturn
+from typing import Any
+
+# With -I Python does not look here by itself.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from machine import Machine  # noqa: E402
 
 # The devices of each machine, by their slots.
 DEVICES = {
@@ -52,66 +51,13 @@ def button(down: bool) -> dict[str, Any]:
     return {"type": "btn", "data": {"down": down, "button": "left"}}
 
 
-class Machine:
-    def __init__(self, arguments: list[str], devices: dict[int, str]) -> None:
-        self.monitor, theirs = socket.socketpair()
-        self.monitor.settimeout(60)
-        with theirs:
-            command = [*arguments, "-chardev", f"socket,id=qmp,fd={theirs.fileno()}", "-mon", "chardev=qmp,mode=control"]
-            for slot, device in devices.items():
-                command += ["-device", f"virtio-{device}-device,bus=virtio-mmio-bus.{slot}"]
-            self.qemu = subprocess.Popen(
-                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=[theirs.fileno()]
-            )
-        self.answers = self.monitor.makefile()
-        self.seen = bytearray()
-        self.at = 0
-        self.listener = threading.Thread(target=self.listen, daemon=True)
-        self.listener.start()
-
-    def listen(self) -> None:
-        while piece := self.qemu.stdout.read1():
-            self.seen.extend(piece)
-
-    def fail(self, what: str) -> NoReturn:
-        self.listener.join(1)
-        raise SystemExit(f"{what}; the end of the output is {bytes(self.seen[-500:])!r}")
-
-    def expect(self, text: bytes) -> bytes:
-        """Waits for the text, and returns what came before it."""
-        deadline = time.monotonic() + 60
-        while (found := self.seen.find(text, self.at)) < 0:
-            if time.monotonic() > deadline or self.qemu.poll() is not None:
-                self.fail(f"the machine did not print {text!r}")
-            time.sleep(0.01)
-        before = bytes(self.seen[self.at : found])
-        self.at = found + len(text)
-        return before
-
-    def ask(self, command: str, **arguments: Any) -> None:
-        """One QMP command. QEMU also sends events of its own, which are passed over."""
-        try:
-            self.monitor.sendall(json.dumps({"execute": command, "arguments": arguments}).encode() + b"\n")
-            while line := self.answers.readline():
-                answer = json.loads(line)
-                if "error" in answer:
-                    self.fail(f"QEMU refuses {command}: {answer['error']}")
-                if "return" in answer:
-                    return
-        except OSError as error:
-            self.fail(f"QEMU does not answer {command}: {error}")
-        self.fail(f"QEMU ended before it answered {command}")
-
+class Typist(Machine):
     def send(self, *events: dict[str, Any]) -> None:
         """One group of events for each device: QEMU ends it with an event that is all zeros."""
         self.ask("input-send-event", events=list(events))
 
     def order(self, line: str) -> bytes:
-        try:
-            self.qemu.stdin.write(line.encode() + b"\n")
-            self.qemu.stdin.flush()
-        except BrokenPipeError:
-            self.fail(f"QEMU ended before {line!r} was typed")
+        self.type(line + "\n")
         return self.expect(b"looked\r\n")
 
     def look(self, what: str, *expected: int) -> None:
@@ -127,9 +73,8 @@ class Machine:
             self.fail("the program did not come back from its sleep, or a byte came that nobody typed")
 
     def ahead(self) -> None:
-        """The next command is typed while the program sleeps. It is there when the program wakes, and still there after another call for events."""
-        if not self.order("rest 50\nlook 1\nlook 1").endswith(b" byte 1\r\n"):
-            self.fail("the program did not come back from its sleep, or the kernel has no byte of the next command")
+        """More commands are typed while the program sleeps, again and again until one of their bytes has come. The byte is then there to be read."""
+        self.order("hold\nlook 1\nlook 1")
 
     def sum(self, what: str, times: int, events: int, total: int) -> None:
         """The program looks so many times, and gets so many events that are not 0, with this sum."""
@@ -138,7 +83,7 @@ class Machine:
             self.fail(f"{what}: expected {events} events with the sum {total % 2**64:016x}, got {b' '.join(printed)!r}")
 
 
-def keyboard(machine: Machine) -> None:
+def keyboard(machine: Typist) -> None:
     machine.send(key("a", True))
     machine.send(key("a", False))
     machine.look("a key that is pressed and let go", event(TYPE_KEY, 30, 1), ZERO, event(TYPE_KEY, 30, 0), ZERO, ZERO)
@@ -182,7 +127,7 @@ def keyboard(machine: Machine) -> None:
     machine.look("after many events", ZERO)
 
 
-def mouse(machine: Machine) -> None:
+def mouse(machine: Typist) -> None:
     machine.send(move("y", 9))
     machine.rest()
     machine.look("a move from before the program slept", event(TYPE_MOVE, 1, 9), ZERO, ZERO)
@@ -197,7 +142,7 @@ def mouse(machine: Machine) -> None:
     machine.look("after the mouse", ZERO)
 
 
-def both(machine: Machine) -> None:
+def both(machine: Typist) -> None:
     """The mouse is looked at only when the keyboard has nothing."""
     machine.send(move("y", 3))
     machine.send(key("s", True))
@@ -210,12 +155,10 @@ def both(machine: Machine) -> None:
 
 def main() -> None:
     devices = DEVICES[sys.argv[1]]
-    machine = Machine(sys.argv[3:], devices)
+    slots = [f"virtio-{device}-device,bus=virtio-mmio-bus.{slot}" for slot, device in devices.items()]
+    machine = Typist(sys.argv[3:] + [word for slot in slots for word in ("-device", slot)])
     try:
-        machine.expect(b"ready for events")
-        # It is QEMU that greets first.
-        machine.answers.readline()
-        machine.ask("qmp_capabilities")
+        machine.ready(b"ready for events")
         machine.look("before any event", ZERO, ZERO)
         if "keyboard" in devices.values():
             keyboard(machine)
@@ -224,15 +167,11 @@ def main() -> None:
         if devices == DEVICES["both"]:
             both(machine)
         machine.sum("at the end", 1000, 0, 0)
-        machine.qemu.stdin.write(b"end\n")
-        machine.qemu.stdin.flush()
+        machine.type("end\n")
         machine.expect(b"the initial process exited")
         machine.qemu.wait(60)
     finally:
-        machine.qemu.kill()
-        machine.qemu.wait()
-        machine.listener.join(1)
-        pathlib.Path(sys.argv[2]).write_bytes(machine.seen)
+        machine.end(sys.argv[2])
     print(f"the program got the events that it should ({sys.argv[1]})")
 
 

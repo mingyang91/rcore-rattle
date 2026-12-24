@@ -11,10 +11,11 @@
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
 # system call trace, which ch5 has no more. It boots with ch8b_race_adder_atomic, which ch8 leaves out, with two tests of
 # pipes of ch7, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process, whose shell is that of ch7, and
-# with the shell of ch8 and types commands into both shells (scripts/shell.py), and it types to tests/keys.rs too. For tests/input.rs scripts/input.py presses keys and moves the mouse. The serial output is left in WORKDIR/qemu-NAME.log.
+# with the shell of ch8 and types commands into both shells (scripts/shell.py), and it types to tests/keys.rs too. For tests/input.rs scripts/input.py presses keys and moves the mouse,
+# and for tests/reads.rs scripts/reads.py makes the disk slow. The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
-# read; one of those boots finds it write-protected. The checker's ch6b, ch6 and ch8b, ch6_file3, tests/writes.rs and tests/links.rs write
+# read; one of those boots finds it write-protected. The checker's ch6b, ch6 and ch8b, ch6_file3, tests/writes.rs, tests/links.rs and tests/reads.rs write
 # files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound.
 # tests/stuck.rs writes over the start of a file, and nothing else may change; it boots twice more. A kernel that cannot write to its disk
 # must stop. A kernel that finds no disk, or one that fails to read, or an image that is broken (scripts/bad-images.py), must say so and
@@ -198,6 +199,12 @@ for devices in both keyboard mouse none other; do
   python3 -I scripts/input.py $devices "$work/qemu-input-$devices.log" "${machine[@]}" "${disk[@]}"
   unchanged "input-$devices"
 done
+# Files are read from a slow disk, while others compute, read, write, and end; then from the disk that this leaves, which now cannot read two of the blocks.
+packed reads
+python3 -I scripts/reads.py slow "$image" "$work/qemu-reads-slow.log" "${machine[@]}" "${slot[@]}"
+before=$(sha256sum "$image")
+python3 -I scripts/reads.py errors "$image" "$work/qemu-reads-errors.log" "${machine[@]}" "${slot[@]}"
+unchanged reads-errors
 # Two processes read each other's empty pipes. A third one sleeps, and until it ends the kernel must not give up.
 packed crossed
 run crossed
