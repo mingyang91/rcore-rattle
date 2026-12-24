@@ -2,7 +2,7 @@
 //! `blocks::Device`, which borrows the driver and the platform for one call.
 
 use crate::blocks::{self, Device};
-use crate::disk::Driver;
+use crate::disk::{self, Driver, Found};
 use crate::files::{self, Closed, Object, Table};
 use crate::hal::Hal;
 use crate::keys::Keys;
@@ -10,6 +10,7 @@ use crate::page_table::{PERM_R, PERM_W};
 use crate::pipe::Ring;
 use crate::queue::Queues;
 use crate::space;
+use fs::ahead;
 use fs::cache::Cache;
 use fs::check;
 use fs::device::Got;
@@ -25,7 +26,7 @@ ghost { from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal, on };
 ghost { from Rattle.kernel.specs.Perform use FileAt };
 ghost { from Rattle.kernel.specs.Space use Lent, OnlyBytes, Space, Step, UserChecked };
 ghost { from Rattle.fs.specs.Write use BadName, Cleared, Created, Freed, Linked, NoEntry, NoInode, Purged, Put, SameMarks, SameStore, Stretched, Unlinked };
-ghost { from Rattle.kernel.specs.Store use Leaves, Links, Mounted, Opens, Placed, ReadsFile, Stats, Stored, Unlinks, Unmounted, WritesFile, empties, stat_byte };
+ghost { from Rattle.kernel.specs.Store use Fetching, Leaves, Links, Mounted, Opens, Placed, ReadsFile, Stats, Stored, Unlinks, Unmounted, WritesFile, empties, stat_byte };
 ghost { from Rattle.kernel.specs.Files use At, Closes, Vacated, opened };
 
 /// The longest program: exec reads it whole before it lets go of the old one.
@@ -401,6 +402,41 @@ fn piece<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k:
     let n = if room < n as u64 { room as usize } else { n };
     space::write_user(h, root, va, &bytes[..n]);
     Got::Here(n)
+}
+
+/// Before a read of `len` bytes to user address `va` from file `k`, which the open object `j` is: gets the blocks that its first piece needs into the
+/// cache, as far as that goes without waiting. If a block has to come from the disk, this asks for it and returns it, and the caller has to wait
+/// for it. It is None if the cache has them all, or if the read reads nothing or fails; and also if the disk refused a block, or if a
+/// sector is on its way to every line. Then `read` waits for the disk itself.
+pub fn prepare<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u64, va: u64, len: u64) -> Option<u32>
+    requires {
+        ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old))
+        × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+        × ((e : Entry) × (get_elem? s.old.table.opens j ≡ Some e) × (1 ≤ e.refs) × (e.object ≡ types.File k))
+    }
+    ensures stored { (life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new) }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new)
+        × (H-Hal.dev h.new).disk.refused 0 ≡ (H-Hal.dev h.old).disk.refused 0 × s.new ≡ record s.old { cache = s.new.cache; driver = s.new.driver }
+    }
+    ensures waits {
+        (b : ℕ) → result ≡ Some b → (e : Entry) → get_elem? s.old.table.opens j ≡ Some e →
+            Fetching s.old s.new (H-Hal.mem h.old) (H-Hal.mem h.new) root (H-Hal.dev h.old) (H-Hal.dev h.new) k e.offset va len b
+    }
+{
+    if len == 0 || !space::check_user(h, root, va, len, PERM_W) {
+        return None;
+    }
+    let at = s.table.opens[j].offset;
+    let mut words = [0u64; 64];
+    while let Some(b) = ahead::lacks(&s.cache, &s.volume, k, at) {
+        match disk::fetch(&mut s.driver, h, b as u64, &mut words) {
+            Found::Read => ahead::adopt(&mut s.cache, b, &words),
+            Found::Later => return Some(b),
+            Found::Ask => return None,
+        }
+    }
+    None
 }
 
 /// read, of `len` bytes to user address `va`, from file `k`, which the open object `j` is: None if it fails. It makes sure first

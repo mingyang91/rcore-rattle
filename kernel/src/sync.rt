@@ -1,13 +1,14 @@
-//! Mutexes, semaphores and condition variables, and the threads that wait for them, for a time, for the console or for a pipe. A thread waits for at most one
+//! Mutexes, semaphores and condition variables, and the threads that wait for them, for a time, for the console, for a pipe or for the disk. A thread waits for at most one
 //! thing, which its entry of `wait` names, and those that wait for the same thing are served in the order of their tickets.
 //!
 //! No thread is left with work to do in the kernel when it wakes: whoever wakes it has done the rest. So the call's answer,
-//! 0, can go into the caller's registers when it begins to wait. One that waits for the console or a pipe is not in a queue. It makes its call again,
+//! 0, can go into the caller's registers when it begins to wait. One that waits for the console, a pipe or the disk is not in a queue. It makes its call again,
 //! from the start, when it is woken, and may have to wait once more.
 //!
 //! Each process has 8 mutexes, 8 semaphores and 8 condition variables at most, and its n-th is number 8 * p + n here. Those that it
 //! has not created mean nothing, whatever their entries say: a call that creates one sets its entry.
 
+use crate::disk;
 use crate::files::{self, Object};
 use crate::pipe::SIZE;
 use crate::sched;
@@ -19,7 +20,7 @@ ghost { from Rattle.kernel.specs.Pipe use Fits, Ripe, Sized, Sizes, Stirred };
 ghost { from Rattle.kernel.types use pipe-Ring as Bytes };
 
 /// What a thread waits for: nothing, so that it can run; a mutex; a condition variable, after which it needs the mutex; a
-/// semaphore; a time; a byte from the console; bytes in this pipe; or room for so many bytes in this pipe. For the last two, that an end of the pipe is closed
+/// semaphore; a time; a byte from the console; bytes in this pipe; room for so many bytes in this pipe; or this sector, which is on its way from the disk. For the two of a pipe, that an end of the pipe is closed
 /// will do as well.
 #[derive(Clone, Copy)]
 pub enum Wait {
@@ -31,6 +32,7 @@ pub enum Wait {
     Key,
     Bytes(usize),
     Room(usize, usize),
+    Sector(u64),
 }
 
 /// What wakes the eldest thread that waits for it.
@@ -300,7 +302,7 @@ pub fn tick(s: &mut Sync, now: u64)
     }
 }
 
-/// Whether no thread waits for a time or for the console, so that none that waits will run again unless another runs first.
+/// Whether no thread waits for a time, for the console or for the disk, so that none that waits will run again unless another runs first.
 #[total]
 pub fn hopeless(s: &Sync) -> bool
     ensures {
@@ -310,7 +312,7 @@ pub fn hopeless(s: &Sync) -> bool
 {
     let mut i: usize = 0;
     while i < 128 {
-        if let Wait::Until(_) | Wait::Key = s.wait[i] {
+        if let Wait::Until(_) | Wait::Key | Wait::Sector(_) = s.wait[i] {
             return false;
         }
         i += 1;
@@ -423,7 +425,7 @@ pub fn park(s: &mut Sync, me: usize, w: Wait)
     s.wait[me] = w;
 }
 
-/// Whether a thread that waits for `w` need not wait any longer, as far as the console and the pipes go.
+/// Whether a thread that waits for `w` need not wait any longer, as far as the console, the pipes and the disk go.
 #[total]
 fn ripe(k: &Store, w: Wait) -> bool
     requires { ((q : ℕ) (r : Bytes) → get_elem? k.now.pipes q ≡ Some r → Fits r) × Sizes w }
@@ -431,6 +433,7 @@ fn ripe(k: &Store, w: Wait) -> bool
 {
     let (q, ready) = match w {
         Wait::Key => return k.keys.count > 0,
+        Wait::Sector(b) => return !disk::arrives(&k.driver, b),
         Wait::Bytes(q) => (q, k.pipes[q].len > 0),
         Wait::Room(q, n) => (q, k.pipes[q].len + n <= SIZE),
         _ => return false,
@@ -438,8 +441,8 @@ fn ripe(k: &Store, w: Wait) -> bool
     ready || !files::standing(&k.table, Object::Reader(q)) || !files::standing(&k.table, Object::Writer(q))
 }
 
-/// Wakes the threads that wait for the console or a pipe and need not any longer. The kernel calls it at the end of every trap and of every
-/// interrupt, so it does not matter what filled or emptied a pipe, closed an end of one or brought a byte.
+/// Wakes the threads that wait for the console, a pipe or the disk and need not any longer. The kernel calls it at the end of every trap and of every
+/// interrupt, so it does not matter what filled or emptied a pipe, closed an end of one, brought a byte or took in a sector.
 #[total]
 pub fn stir(s: &mut Sync, k: &Store)
     requires { ((q : ℕ) (r : Bytes) → get_elem? k.now.pipes q ≡ Some r → Fits r) × Sized s.old.wait }

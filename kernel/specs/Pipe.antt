@@ -1,14 +1,15 @@
 -- Pipes: a queue of bytes in a ring, what the calls on it do, and who waits for it.
 
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, leb, length, min, true, ℕ, ◌∷◌, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, leb, length, min, true, ℕ, ⊤, ◌∷◌, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_elem?-eq-none, get_or, get_elem?-eq-get_or, set
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_elements
 from native.Nat use add-zero
 from std.List use ◌++◌
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym, ◌∙◌
-from Rattle.kernel.types use Alive, store-Store, pipe-Flow, Moved, Fails, Parks, pipe-Ring, files-Object, files-Open, files-Table, File, Reader, Writer, Stdin, Stdout, process-Life, sync-Sync, sync-Wait, No, Cond, Lock, Sem, Until, Key, Bytes, Room, Done, Waits, Refused, sched-Outcome, Resume, Block
+from Rattle.kernel.types use Alive, store-Store, pipe-Flow, Moved, Fails, Parks, pipe-Ring, files-Object, files-Open, files-Table, File, Reader, Writer, Stdin, Stdout, process-Life, sync-Sync, sync-Wait, No, Cond, Lock, Sem, Until, Key, Bytes, Room, Sector, Done, Waits, Refused, sched-Outcome, Resume, Block
+from Rattle.kernel.specs.Blocks use Comes, coming
 from Rattle.kernel.specs.Console use Io, typed, user_span
 from Rattle.kernel.specs.Files use after_row, Fresh, Least, NamedBefore, Names, Reads, Recounted, Shaped, Standing, Tabled, TwoFree, TwoVacant, Writes, holder_of, named_or_not, names_one, recounted_back
 from Rattle.kernel.specs.Files use held as counted
@@ -167,7 +168,8 @@ Plumbed rs t = ((q : ℕ) (r : pipe-Ring) → get_elem? rs q ≡ Some r → Fits
 
 -- Who waits. A thread that waits for the console need not wait any longer once the kernel has a byte from there (src/keys.rt). One that waits
 -- for bytes in a pipe, or for room for n more, need not either: there are some, or there is; or an end of the pipe is closed. If it is the other one, there never will be. If it is the thread's own, which another thread of its process closed, its call
--- fails when it is made again.
+-- fails when it is made again. One that waits for a sector of the disk need not once the sector is not on its way any more, whether it has come, or the
+-- disk refused it, or the line that it was to come into was cleared: its call looks again.
 abbrev pub Severed : files-Table → ℕ → Type 0
 Severed t q = (Standing t (Reader q) → ⊥) ⊎ (Standing t (Writer q) → ⊥)
 
@@ -175,6 +177,7 @@ abbrev pub Ripe : store-Store → sync-Wait → Type 0
 Ripe s Key = typed s.keys ≢ []
 Ripe s (Bytes q) = (r : pipe-Ring) × (get_elem? s.pipes q ≡ Some r) × ((held r ≢ []) ⊎ Severed s.table q)
 Ripe s (Room q n) = (r : pipe-Ring) × (get_elem? s.pipes q ≡ Some r) × ((length (held r) + n ≤ 4096) ⊎ Severed s.table q)
+Ripe s (Sector b) = coming s.driver.lines b ≡ false
 Ripe s _ = ⊥
 
 -- stir: each of the entries below k that need not wait any longer does not, and nothing else changes. Those that it wakes make their call again.
@@ -186,9 +189,20 @@ Stirred k old new s =
 
 -- Whoever waits for the console or a pipe has to: no wake-up is ever lost, whoever filled or emptied the pipe or closed an end, and however, and
 -- whichever interrupt brought the byte. What waits for a pipe waits for one that there is, and for no more room than one has.
+-- Who waits for the disk is the one exception (`OnDisk`), and has `Awake` instead.
+abbrev pub OnDisk : sync-Wait → Type 0
+OnDisk (Sector b) = ⊤
+OnDisk _ = ⊥
+
 abbrev pub Parked : store-Store → List sync-Wait → Type 0
 Parked s wait = (i : ℕ) (w : sync-Wait) → get_elem? wait i ≡ Some w →
-  (Ripe s w → ⊥) × ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
+  (Ripe s w → OnDisk w) × ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
+
+-- Every sector that a thread waits for is on its way, so that the disk's interrupt will come and wake the thread. This holds at the end of every trap and
+-- of every interrupt. When exec or spawn reads a program and waits for the disk itself, it takes in what else has come, and between that and the
+-- end of the next trap or interrupt a thread may wait for a sector that is there.
+abbrev pub Awake : store-Store → List sync-Wait → Type 0
+Awake s wait = (i b : ℕ) → get_elem? wait i ≡ Some (Sector b) → Comes s.driver b
 
 -- No end is open that was not: so it is when a descriptor is closed or copied, or when a process ends or starts with the standard ones. The lengths
 -- are those of the Rust types.
@@ -221,21 +235,22 @@ plumbed_less rs t t' less p = (p.0, λ q s. p.1 q (elim s [
 
 -- While no end is closed, whoever has to wait for a pipe still has to. So it is for dup, openat, pipe, fork and spawn, and nobody need be woken.
 pub parked_more : (s s' : store-Store) (wait : List sync-Wait) → s'.pipes ≡ s.pipes → s'.keys ≡ s.keys → NoNewEnd s'.table s.table → Parked s wait → Parked s' wait
-parked_more s s' wait pipes keys more parked i w at = let p = parked i w at in (λ ripe. p.0 (back w ripe), p.1, p.2)
+parked_more s s' wait pipes keys more parked i w at = let p = parked i w at in (back w p.0, p.1, p.2)
   where
     cut : (q : ℕ) → Severed s'.table q → Severed s.table q
     cut q x = elim x [
       | inl shut ↦ inl (λ up. shut (more (Reader q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) up))
       | inr shut ↦ inr (λ up. shut (more (Writer q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) up)) ]
-    back : (w : sync-Wait) → Ripe s' w → Ripe s w
-    back No r = r
-    back (Until n) r = r
-    back (Lock m) r = r
-    back (Cond c m) r = r
-    back (Sem q) r = r
-    back Key r = rw (keys) at r
-    back (Bytes q) r = (r.0, rw (pipes) at r.1, elim r.2 [ | inl some ↦ inl some | inr x ↦ inr (cut q x) ])
-    back (Room q n) r = (r.0, rw (pipes) at r.1, elim r.2 [ | inl some ↦ inl some | inr x ↦ inr (cut q x) ])
+    back : (w : sync-Wait) → (Ripe s w → OnDisk w) → Ripe s' w → OnDisk w
+    back No p r = r
+    back (Until n) p r = r
+    back (Lock m) p r = r
+    back (Cond c m) p r = r
+    back (Sem q) p r = r
+    back Key p r = p (rw (keys) at r)
+    back (Bytes q) p r = p (r.0, rw (pipes) at r.1, elim r.2 [ | inl some ↦ inl some | inr x ↦ inr (cut q x) ])
+    back (Room q n) p r = p (r.0, rw (pipes) at r.1, elim r.2 [ | inl some ↦ inl some | inr x ↦ inr (cut q x) ])
+    back (Sector b) p r = tt
 
 -- The same if the pipes, the descriptors and the bytes from the console are what they were, whatever became of the files.
 pub parked_on : (s s' : store-Store) (wait : List sync-Wait) → s'.pipes ≡ s.pipes → s'.table ≡ s.table → s'.keys ≡ s.keys → Parked s wait → Parked s' wait
@@ -252,9 +267,23 @@ born_apart s s' life life' wait q row pipes keys old new free slots same before 
   , parked_more s s' wait pipes keys (standing_before t' t life' life new old shape' (recounted_back t t' (shape'.2 ∙ sym shape.2) same)
       (after_row t t' q row slots (λ fd j at. absurd (free (old.living q fd j at))))) parked )
 
+pub none_ripe : (s : store-Store) (wait : List sync-Wait) → Parked s wait → Awake s wait → (i : ℕ) (w : sync-Wait) → get_elem? wait i ≡ Some w → Ripe s w → ⊥
+none_ripe s wait parked awake i w at = go w at (parked i w at).0
+  where
+    go : (w : sync-Wait) → get_elem? wait i ≡ Some w → (Ripe s w → OnDisk w) → Ripe s w → ⊥
+    go No at p r = r
+    go (Until n) at p r = r
+    go (Lock m) at p r = r
+    go (Cond c m) at p r = r
+    go (Sem q) at p r = r
+    go Key at p r = p r
+    go (Bytes q) at p r = p r
+    go (Room q n) at p r = p r
+    go (Sector b) at p r = absurd (grind (awake i b at, r))
+
 -- Nobody waits who need not, so stir changes nothing.
-pub stirred_none : (k : ℕ) (old new : sync-Sync) (s : store-Store) → Parked s old.wait → Stirred k old new s → new ≡ old
-stirred_none k old new s parked done =
+pub stirred_none : (k : ℕ) (old new : sync-Sync) (s : store-Store) → Parked s old.wait → Awake s old.wait → Stirred k old new s → new ≡ old
+stirred_none k old new s parked awake done =
   let same : new.wait ≡ old.wait = same_elements new.wait old.wait (λ i. at i (get_elem? old.wait i) refl) in
   done.0 ∙ (rw (same) refl)
   where
@@ -264,16 +293,17 @@ stirred_none k old new s parked done =
     beyond l i e = elim (inside i (length l)) [ | inl lt ↦ absurd (grind ((has_some l i lt).1, e)) | inr ge ↦ ge ]
     at : (i : ℕ) (o : Option sync-Wait) → get_elem? old.wait i ≡ o → get_elem? new.wait i ≡ get_elem? old.wait i
     at i None e = get_elem?-eq-none new.wait {n = i} (rw (done.1) (beyond old.wait i e)) ∙ sym e
-    at i (Some w) e = elim (done.2 i w e) [ | inl up ↦ absurd ((parked i w e).0 up.1) | inr stay ↦ stay.1 ∙ sym e ]
+    at i (Some w) e = elim (done.2 i w e) [ | inl up ↦ absurd (none_ripe s old.wait parked awake i w e up.1) | inr stay ↦ stay.1 ∙ sym e ]
 
 -- And that stir changes nothing is one of the things that it may do then.
-pub stirred_quiet : (k : ℕ) (x : sync-Sync) (s : store-Store) → Parked s x.wait → Stirred k x x s
-stirred_quiet k x s parked = (refl, refl, λ i w at. inr (inr (parked i w at).0, at))
+pub stirred_quiet : (k : ℕ) (x : sync-Sync) (s : store-Store) → Parked s x.wait → Awake s x.wait → Stirred k x x s
+stirred_quiet k x s parked awake = (refl, refl, λ i w at. inr (inr (none_ripe s x.wait parked awake i w at), at))
 
 pub ripe_repeats : (s : store-Store) (w : sync-Wait) → Ripe s w → Repeats w
 ripe_repeats s Key r = tt
 ripe_repeats s (Bytes q) r = tt
 ripe_repeats s (Room q n) r = tt
+ripe_repeats s (Sector b) r = tt
 ripe_repeats s No r = r
 ripe_repeats s (Until n) r = r
 ripe_repeats s (Lock m) r = r
@@ -284,22 +314,26 @@ ripe_repeats s (Sem q) r = r
 pub stirred_freed : (k : ℕ) (old new : sync-Sync) (s : store-Store) → Stirred k old new s → Freed old new
 stirred_freed k old new s done = (done.0, done.1, λ i w at. elim (done.2 i w at) [ | inl up ↦ inr (ripe_repeats s w up.1, up.2) | inr stay ↦ inl stay.1 ])
 
--- Nobody began to wait for the console or a pipe: so it is for the clock, for the calls on mutexes, semaphores and condition variables, and when a thread or a process ends.
+-- Nobody began to wait for the console, a pipe or the disk: so it is for the clock, for the calls on mutexes, semaphores and condition variables, and when a thread or a process ends.
 abbrev pub NoneBegan : List sync-Wait → List sync-Wait → Type 0
 NoneBegan old new = (i : ℕ) (w : sync-Wait) → get_elem? new i ≡ Some w → (get_elem? old i ≡ Some w) ⊎ (Repeats w → ⊥)
 
 pub parked_less : (s : store-Store) (old new : List sync-Wait) → NoneBegan old new → Parked s old → Parked s new
 parked_less s old new none parked i w at = elim (none i w at) [ | inl was ↦ parked i w was | inr dry ↦ clear w dry ]
   where
-    clear : (w : sync-Wait) → (Repeats w → ⊥) → (Ripe s w → ⊥) × ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
+    clear : (w : sync-Wait) → (Repeats w → ⊥) → (Ripe s w → OnDisk w) × ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
     clear Key dry = absurd (dry tt)
     clear (Bytes q) dry = absurd (dry tt)
     clear (Room q n) dry = absurd (dry tt)
+    clear (Sector b) dry = absurd (dry tt)
     clear No dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
     clear (Until n) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
     clear (Lock m) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
     clear (Cond c m) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
     clear (Sem q) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
+
+pub awake_less : (s : store-Store) (old new : List sync-Wait) → NoneBegan old new → Awake s old → Awake s new
+awake_less s old new none awake i b at = elim (none i (Sector b) at) [ | inl was ↦ awake i b was | inr dry ↦ absurd (dry tt) ]
 
 pub ticked_none : (old new : sync-Sync) (now : ℕ) → Ticked 128 old new now → NoneBegan old.wait new.wait
 ticked_none old new now t i w at =
@@ -548,28 +582,41 @@ sized_less old new none sized i w at = elim (none i w at) [
   | inl was ↦ sized i w was
   | inr dry ↦ (λ q e. absurd (dry (subst (λ z. Repeats z) (sym e) tt)), λ q n e. absurd (dry (subst (λ z. Repeats z) (sym e) tt))) ]
 
-pub parked_put : (s : store-Store) (l : List sync-Wait) (n : ℕ) (x : sync-Wait) → Parked s l → (Ripe s x → ⊥) → Sizes x → Parked s (set l n x)
+pub parked_put : (s : store-Store) (l : List sync-Wait) (n : ℕ) (x : sync-Wait) → Parked s l → (Ripe s x → OnDisk x) → Sizes x → Parked s (set l n x)
 parked_put s l n x parked dry fits i w at = elim (at_set l n i x at) [ | inl here ↦ rw (here.1) (dry, fits.0, fits.1) | inr far ↦ parked i w far.1 ]
 
 pub key_sized : Sizes Key
 key_sized = (λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
 
+pub sector_sized : (b : ℕ) → Sizes (Sector b)
+sector_sized b = (λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
+
 pub sized_put : (l : List sync-Wait) (n : ℕ) (x : sync-Wait) → Sized l → Sizes x → Sized (set l n x)
 sized_put l n x sized fits i w at = elim (at_set l n i x at) [ | inl here ↦ rw (here.1) fits | inr far ↦ sized i w far.1 ]
 
--- After stir everybody who still waits for the console or a pipe has to, whatever happened to them and the descriptors before.
+-- After stir everybody who still waits for the console, a pipe or the disk has to, whatever happened to them and the descriptors before.
 
-pub stirred_parked : (k : ℕ) (old new : sync-Sync) (s : store-Store) → length old.wait ≤ k → Sized old.wait → Stirred k old new s → Parked s new.wait
-stirred_parked k old new s all sized done i w at =
+stirred_dry : (k : ℕ) (old new : sync-Sync) (s : store-Store) → length old.wait ≤ k → Sized old.wait → Stirred k old new s →
+    (i : ℕ) (w : sync-Wait) → get_elem? new.wait i ≡ Some w → (Ripe s w → ⊥) × Sizes w
+stirred_dry k old new s all sized done i w at =
   let lt : i < length old.wait = rw (← done.1) (at_bound new.wait i at) in
   let was = has_some old.wait i lt in
   elim (done.2 i was.0 was.1) [
   | inl up ↦ let free : w ≡ No = grind (at, up.2) in
-      rw (free) ((λ r. r), (λ q e. absurd (grind (e))), (λ q n e. absurd (grind (e))))
+      rw (free) ((λ r. r), ((λ q e. absurd (grind (e))), (λ q n e. absurd (grind (e)))))
   | inr stay ↦ let same : was.0 ≡ w = grind (at, stay.1) in
       let not : Ripe s w → ⊥ = elim stay.0 [ | inl far ↦ absurd (omega (far, lt, all)) | inr n ↦ rw (same) at n ] in
-      let fits = sized i w (rw (same) at was.1) in
-      (not, fits.0, fits.1) ]
+      (not, sized i w (rw (same) at was.1)) ]
+
+pub stirred_parked : (k : ℕ) (old new : sync-Sync) (s : store-Store) → length old.wait ≤ k → Sized old.wait → Stirred k old new s → Parked s new.wait
+stirred_parked k old new s all sized done i w at = let y = stirred_dry k old new s all sized done i w at in (λ ripe. absurd (y.0 ripe), y.1.0, y.1.1)
+
+pub stirred_awake : (k : ℕ) (old new : sync-Sync) (s : store-Store) → length old.wait ≤ k → Sized old.wait → Stirred k old new s → Awake s new.wait
+stirred_awake k old new s all sized done i b at = there (coming s.driver.lines b) (stirred_dry k old new s all sized done i (Sector b) at).0
+  where
+    there : (c : Bool) → (c ≡ false → ⊥) → c ≡ true
+    there true n = refl
+    there false n = absurd (n refl)
 
 -- A reader and a writer never wait for the same pipe at once: so of the threads that use a pipe with both ends open, not all are
 -- stopped by the pipe itself.
