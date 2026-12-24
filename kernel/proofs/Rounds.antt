@@ -53,11 +53,12 @@ from Rattle.fs.specs use octet
 from Rattle.kernel.specs.Paging use IsTable, Unread, byte, satp, slot, translate, unread_by, unread_refl
 from Rattle.kernel.specs.Process use Added, Collected, Holds, Left, Tree
 from Rattle.kernel.specs.Signal use Fatal, Kills, Upon, Victim, at_upon, code_of, upon
-from Rattle.kernel.specs.Space use aside_refl, pool_back, Owned, Space, UserAt, UserByte, UserBytes, lent_high, local_data, user_not_lent
+from Rattle.kernel.specs.Space use Screen as OnScreen
+from Rattle.kernel.specs.Space use aside_refl, confined_data, pool_back, translate_same, Owned, Space, Unseen, UserAt, UserByte, UserBytes, lent_high, local_data, user_not_lent
 from Rattle.kernel.specs.Waiting use
     Abandoned, Carries, Ended, Freed, Holds as Has, bare_counts, carries_ended, counts_same, local_freed, sound_freed, Move, Pauses, Piped, Queued, Runs, Stirs, Syncing, Ticks, Towards, clock_wakes, local_parked, sound_parked, syncing_or_not, towards, towards_abandoned, towards_ended, wait_called
 from Rattle.kernel.specs.Trampoline use
-    Current, Enters, Placed, Restored, context_at, satp_root, trampoline_at, user_accounted, user_data, user_keeps, user_runs
+    Current, Enters, Placed, Restored, context_at, satp_root, trampoline_at, user_accounted, user_data, user_keeps, user_low, user_runs
 from Rattle.fs.specs.Store use Finds, Live as LiveFile
 from Rattle.fs.specs.Write use SameFile, linked, same_file_refl, same_file_trans
 from Rattle.fs.types use volume-Volume
@@ -282,7 +283,23 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     untouched_trans m w.0 mn k.frames k.frames u.root (cur.0.2 j u lj uj).0.0 refl refl (st.2 j u ne lj uj)
       (user_others n w.0 mn k i j t u (user_keeps m w.0 k i t cur w.1) w.2 ne lj uj)
 
-  -- What a turn of task i, which is t, comes to. This and `user_others` are all that the theorems below know of the CPU
+  -- And it changes nothing on the screen if its space does not show it.
+  pub user_screen : (n : ℕ) (m mn : ℕ → ℕ) (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) → Current m k i t → WritesFor n m t.root mn → Unseen m t.root →
+      (a : ℕ) → OnScreen k.frames (a / 4096) → mn a ≡ m a
+  user_screen zero m mn k i t cur w un a on = rw (w) refl
+  user_screen (suc n) m mn k i t cur w un a on =
+    let space = (cur.0.2 i t cur.2 cur.3).0.0 in
+    let same = (confined_data m w.0 k.frames t.root space (user_data m w.0 k i t cur w.1)).1 in
+    let first : w.0 a ≡ m a = elim (w.1 a) [
+      | inl kept ↦ kept
+      | inr u ↦ elim (user_low m k i t cur u.0 (a / 4096) u.1 u.2 u.4) [
+        | inl low ↦ absurd (omega ((space.4 u.0 (a / 4096) u.1 u.2 low).0, on.1))
+        | inr s ↦
+            let v : ℕ = 4503599627368448 + (u.0 % 2 ^ 27 - (2 ^ 27 - 2048)) in
+            absurd (grind (un v (omega, omega (s.0, s.1)), translate_same m t.root u.0 v (omega (s.0, s.1)), u.2)) ] ] in
+    user_screen n w.0 mn k i t (user_keeps m w.0 k i t cur w.1) w.2 (λ v f. same v ∙ un v f) a on ∙ first
+
+  -- What a turn of task i, which is t, comes to. This, `user_others` and `user_screen` are all that the theorems below know of the CPU
   -- model.
   pub record Turned (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) (m m' : ℕ → ℕ) (y : Turn k t m m') : Type 0 where
     pub keeps : Current m' k i t
@@ -295,6 +312,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     -- User mode's memory is that of the task's invariants, and `__alltraps` writes only the page.
     pub user : Current y.u.mem k i t × ((a : ℕ) → a / 4096 ≢ t.trap_frame → m' a ≡ y.u.mem a)
     pub others : (j : ℕ) (u : kernel-Task) → j ≢ i → Live k.sched.live j → get_elem? k.tasks j ≡ Some u → Untouched m k.frames m' u.root
+    pub screen : Unseen m t.root → (a : ℕ) → OnScreen k.frames (a / 4096) → m' a ≡ m a
 
   pub turned : (k : kernel-Kernel) (i : ℕ) (t : kernel-Task) (m m' : ℕ → ℕ) → Laid k → Current m k i t → NoLeak m k → (y : Turn k t m m') →
       Turned k i t m m' y
@@ -324,7 +342,10 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       user = (user, only);
       others = λ j u ne lj uj. untouched_trans m y.u.mem m' k.frames k.frames u.root (cur.0.2 j u lj uj).0.0 refl refl
         (user_others y.ran.0.0 m y.u.mem k i j t u cur writes ne lj uj)
-        ((trap_write y.u.mem m' k.frames k.kernel_root k.machine i k.sched.live k.tasks t user.0 user.2 user.3 only).2 j u ne lj uj) }
+        ((trap_write y.u.mem m' k.frames k.kernel_root k.machine i k.sched.live k.tasks t user.0 user.2 user.3 only).2 j u ne lj uj);
+      screen = λ un a on.
+        let page : a / 4096 ≢ t.trap_frame = λ e. absurd (omega (e, on.1, (cur.0.2 i t cur.2 cur.3).0.2.0)) in
+        only a page ∙ user_screen y.ran.0.0 m y.u.mem k i t cur writes un a on }
 
   -- After the current task's turn, with its page lent, trap may be called.
   pub trap_ready : (k : kernel-Kernel) (h h1 : H) (i : ℕ) (t : kernel-Task) → Rests h k (Run i) → get_elem? k.tasks k.sched.current ≡ Some t →
@@ -825,6 +846,105 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   after_events k0 h0 next0 _ _ _ _ rests (Else n k k' h h' next run y) never q lt =
     let polled = y.polls (poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y).0 in
     ap (λ z. z.queues q) polled.dev ∙ (ap (λ z. z.queues q) y.quiet ∙ after_events k0 h0 next0 n k h Wait rests run never q lt)
+
+  -- What the display does in one step. If the trap is a framebuffer_flush, the program gets in a0 what `Flushes` says, of the memory that it left; and if
+  -- not, the display gets no command and shows what it showed. After the trap it gets none either.
+  pub step_display : (k k' : kernel-Kernel) (h h' : H) (i : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      (y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≡ Some 2001 →
+         (r : ℕ) × (y.ctx'.x ≡ set y.ctx.x 10 r) × Flushes (screen_at k.frames.base) (I.mem y.h1) (I.dev h) (I.dev y.h2) r)
+      × ((y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≢ Some 2001) → ((I.dev y.h2).panel ≡ (I.dev h).panel) × ((I.dev y.h2).queues 2 ≡ (I.dev h).queues 2))
+      × ((I.dev h').panel ≡ (I.dev y.h2).panel) × ((I.dev h').queues 2 ≡ (I.dev y.h2).queues 2)
+  step_display k k' h h' i next rests y =
+    let r = step_rests k k' h h' i next rests y in
+    let gives = y.traps r.0 in
+    let done = y.reaps r.1 in
+    let after = reaped y.k1.sched.reaping (I.dev y.h3) (I.dev h') done.dev.0 done.dev.4 in
+    ( λ call e. rw (y.quiet.0) at (gives.flushes call e)
+    , λ other.
+        let apart : (y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≢ Some 3000) → ((I.dev y.h2).panel ≡ (I.dev h).panel) × ((I.dev y.h2).queues 2 ≡ (I.dev h).queues 2) = λ deaf.
+          let same = (gives.deaf deaf).2 other in
+          (same.2 ∙ ap (λ z. z.panel) y.quiet.0, ap (λ z. z 2) same.1 ∙ ap (λ z. z.queues 2) y.quiet.0) in
+        elim (called y.cause) [
+        | inr none ↦ apart (λ call. absurd (none call))
+        | inl call ↦ elim (same_or_not (I.mem y.h1 (y.t.trap_frame * 4096 + 8 * 17)) 3000) [
+          | inr ne ↦ apart (λ _ e. absurd (ne (grind only (e, y.lends.1.5 17 omega))))
+          | inl id ↦
+              let hears = (gives.hears call (grind only (id, y.lends.1.5 17 omega))) in
+              ( ap (λ z. z.panel) (hears_rest (I.dev y.h1) (I.dev y.h2) hears.0 hears.2) ∙ ap (λ z. z.panel) y.quiet.0
+              , hears_others (I.dev y.h1) (I.dev y.h2) hears.0 hears.2 ∙ ap (λ z. z.queues 2) y.quiet.0 ) ] ]
+    , after.0 ∙ ap (λ z. z.panel) y.quiet.1, after.1 ∙ ap (λ z. z.queues 2) y.quiet.1 )
+    where
+      reaped : (o : Option ℕ) (old new : Io) → (o ≢ Some 0 → OnlyRead old new) → (o ≡ Some 0 → Logs old new) → (new.panel ≡ old.panel) × (new.queues 2 ≡ old.queues 2)
+      reaped None old new read logs = let a = (read (λ q. absurd (grind (q)))).0 in (ap (λ z. z.panel) a, ap (λ z. z.queues 2) a)
+      reaped (Some zero) old new read logs = let a = (logs refl).2 in (ap (λ z. z.panel) a, ap (λ z. z.queues 2) a)
+      reaped (Some (suc n)) old new read logs = let a = (read (λ q. absurd (grind (q)))).0 in (ap (λ z. z.panel) a, ap (λ z. z.queues 2) a)
+      called : (c : trap-Cause) → (c ≡ UserEcall) ⊎ (c ≢ UserEcall)
+      called UserEcall = inl refl
+      called PageFault = inr (λ e. absurd (grind (e)))
+      called IllegalInstruction = inr (λ e. absurd (grind (e)))
+      called Timer = inr (λ e. absurd (grind (e)))
+      called Other = inr (λ e. absurd (grind (e)))
+
+  abbrev pub ToShow : kernel-Kernel → H → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+  ToShow k h r id a0 a1 a2 = id ≡ 2001
+
+  -- So the picture stands, for any number of steps, until a program makes the call.
+  pub after_display : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) →
+      Rests h0 k0 next0 → (run : After k0 h0 next0 n k h next) → Never ToShow run →
+      ((I.dev h).panel ≡ (I.dev h0).panel) × ((I.dev h).queues 2 ≡ (I.dev h0).queues 2)
+  unfolding Never
+  after_display k0 h0 next0 _ _ _ _ rests Here _ = (refl, refl)
+  after_display k0 h0 next0 _ _ _ _ rests (Then n i k k' h h' next run y) never =
+    let s = step_display k k' h h' i next (after_rests k0 h0 next0 n k h (Run i) rests run).0 y in
+    let x = y.lends.1.5 in
+    let other : y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≢ Some 2001 = λ call e.
+      never.1 call 2001 _ _ _ e (x 10 omega) (x 11 omega) (x 12 omega) refl in
+    let was = after_display k0 h0 next0 n k h (Run i) rests run never.0 in
+    (s.2 ∙ ((s.1 other).0 ∙ was.0), s.3 ∙ ((s.1 other).1 ∙ was.1))
+  after_display k0 h0 next0 _ _ _ _ rests (Else n k k' h h' next run y) never =
+    let polled = y.polls (poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y).0 in
+    let was = after_display k0 h0 next0 n k h Wait rests run never in
+    ( ap (λ z. z.panel) polled.dev ∙ (ap (λ z. z.panel) y.quiet ∙ was.0)
+    , ap (λ z. z.queues 2) polled.dev ∙ (ap (λ z. z.queues 2) y.quiet ∙ was.1) )
+
+  -- A process whose space does not show the screen changes nothing on it in its turn, and nor does the kernel, whatever the trap is.
+  pub step_screen : (k k' : kernel-Kernel) (h h' : H) (i : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) → Unseen (I.mem h) y.t.root →
+      ((a : ℕ) → OnScreen k.frames (a / 4096) → I.mem h' a ≡ I.mem h a) × (k'.frames.base ≡ k.frames.base)
+  step_screen k k' h h' i next rests y un =
+    let r = step_rests k k' h h' i next rests y in
+    let gives = y.traps r.0 in
+    let done = y.reaps r.1 in
+    let st = (rests.2 i refl).0 in
+    let me = k.sched.current in
+    let live = current_live k.sched st.0 in
+    let hart = turned k me y.t (I.mem h) (I.mem y.h1) rests.1 (st.1, st.2, live, y.at) st.4 y.turn in
+    ( λ a on.
+        let page : a / 4096 ≢ y.t.trap_frame = λ e. absurd (omega (e, on.1, (st.1.2 me y.t live y.at).0.2.0)) in
+        done.screen a (λ lo hi. absurd (omega (lo, on.1, gives.pool.0)))
+          ∙ (y.returns.2 a page ∙ (gives.screen a (λ lo hi. absurd (omega (lo, on.1))) ∙ hart.screen un a on))
+    , done.pool.0 ∙ gives.pool.0 )
+
+  -- In none of these steps does the space of the process that runs show the screen.
+  pub Blind : {k0 : kernel-Kernel} {h0 : H} {next0 : sched-Next} {n : ℕ} {k : kernel-Kernel} {h : H} {next : sched-Next} → After k0 h0 next0 n k h next → Type 0
+  Blind Here = ⊤
+  Blind (Then n i k k' h h' next run y) = Blind run × Unseen (I.mem h) y.t.root
+  Blind (Else n k k' h h' next run y) = Blind run
+
+  -- So what is drawn on the screen stays, for any number of steps, until a process runs that sees it.
+  pub after_screen : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) →
+      Rests h0 k0 next0 → (run : After k0 h0 next0 n k h next) → Blind run →
+      ((a : ℕ) → OnScreen k0.frames (a / 4096) → I.mem h a ≡ I.mem h0 a) × (k.frames.base ≡ k0.frames.base)
+  unfolding Blind
+  after_screen k0 h0 next0 _ _ _ _ rests Here _ = (λ a _. refl, refl)
+  after_screen k0 h0 next0 _ _ _ _ rests (Then n i k k' h h' next run y) blind =
+    let was = after_screen k0 h0 next0 n k h (Run i) rests run blind.0 in
+    let s = step_screen k k' h h' i next (after_rests k0 h0 next0 n k h (Run i) rests run).0 y blind.1 in
+    (λ a on. s.0 a (rw (was.1) on) ∙ was.0 a on, s.1 ∙ was.1)
+  after_screen k0 h0 next0 _ _ _ _ rests (Else n k k' h h' next run y) blind =
+    let was = after_screen k0 h0 next0 n k h Wait rests run blind in
+    let polled = y.polls (poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y).0 in
+    ( λ a on. polled.screen a (λ lo hi. absurd (omega (lo, on.1, was.1))) ∙ (ap (λ z. z a) y.waits.0 ∙ was.0 a on)
+    , ap (λ z. z.base) polled.still.1 ∙ was.1 )
 
   -- What a step writes to pipe q, and what it reads from it. The trap is a system call, id with the arguments a0 to a2, and it is done with the answer
   -- n: the caller goes on after its ecall. (One that waits makes the call again.)
