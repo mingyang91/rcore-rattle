@@ -9,7 +9,8 @@
 # process, and fails unless every pattern of the checker's ch5b and ch5 files matches. Those run neither
 # every test of the earlier chapters nor every pattern of their files, so it then boots with each test
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
-# system call trace, which ch5 has no more. It boots with this repository's own test, tests/sleep.rs, too. Before all of these it boots with the real initial process and
+# system call trace, which ch5 has no more. It boots with eleven tests of ch8, whose checker needs a file system, and
+# with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process and
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew. The kernel only reads from
@@ -63,13 +64,16 @@ for bad in $broken; do
   stops "$(basename "$bad" .img)" "no easy-fs image that is sound" -drive "file=$bad,if=none,format=raw,id=disk" "${slot[@]}"
 done
 
-boot() { # <name of the program to run as the initial process> [<argument of QEMU>...]
+start() { # <name of the program to run as the initial process> [<argument of QEMU>...]
   cp "$work/elf/$1.elf" "$work/elf/ch6b_initproc.elf"
   pack
   # The kernel shuts the machine down through SBI SRST when the initial process exits; the timeout stops a
   # kernel that hangs.
   timeout 180 "${machine[@]}" "${disk[@]}" "${@:2}" | tee "$work/qemu-$1.log"
   unchanged "$1"
+}
+boot() { # <name> [<argument of QEMU>...]
+  start "$@"
   grep -q "the initial process exited" "$work/qemu-$1.log"
   grep -q "Sectors of the disk: 0x00000000000036b0" "$work/qemu-$1.log"
 }
@@ -94,4 +98,38 @@ boot ch5b_forktree
 boot sleep
 grep -q "sleep test passed" "$work/qemu-sleep.log"
 [ "$(grep -oE 'woke after [0-9]+' "$work/qemu-sleep.log" | tr -dc '0-9\n' | tr '\n' ' ')" = "300 600 900 " ]
+# Threads, mutexes, semaphores, condition variables and deadlocks. All patterns but the one about atomic are from the checker's ch8.py.
+ch8() { # <name> <pattern>
+  boot "$1"
+  grep -q "$2" "$work/qemu-$1.log"
+}
+ch8 ch8b_threads "threads test passed"
+ch8 ch8b_threads_arg "threads with arg test passed"
+ch8 ch8b_race_adder_atomic "race adder using atomic test passed"
+ch8 ch8b_race_adder_mutex_spin "race adder using spin mutex test passed"
+ch8 ch8b_mpsc_sem "mpsc_sem passed"
+ch8 ch8b_sync_sem "sync_sem passed"
+ch8 ch8b_test_condvar "test_condvar passed"
+ch8 ch8b_phil_din_mutex "philosopher dining problem with mutex test passed"
+ch8 ch8_deadlock_mutex1 "deadlock test mutex 1 OK"
+ch8 ch8_deadlock_sem1 "deadlock test semaphore 1 OK"
+ch8 ch8_deadlock_sem2 "deadlock test semaphore 2 OK"
+boot threads
+grep -q "thread calls test passed" "$work/qemu-threads.log"
+# The process ends with its main thread, whatever its other threads do.
+boot early_exit
+grep -q "main thread exits" "$work/qemu-early_exit.log"
+absent early_exit "woke too late"
+boot barrier
+grep -q "barrier test passed" "$work/qemu-barrier.log"
+boot locks
+grep -q "lock calls test passed" "$work/qemu-locks.log"
+boot deadlock
+grep -q "deadlock calls test passed" "$work/qemu-deadlock.log"
+# Every thread waits for another. The kernel says so, once the last one that sleeps has woken, and stops the machine. It gives the
+# firmware a failure as the reason, but QEMU exits with 0 here all the same.
+start stuck
+grep -A1 "the main thread woke" "$work/qemu-stuck.log" | grep -q "every thread waits for another; nothing can run"
+absent stuck "the initial process exited"
+absent stuck "[Pp]anicked"
 echo "every boot passed"

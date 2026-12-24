@@ -1,0 +1,431 @@
+-- The threads of a process beside what the scheduler knows of them (src/thread.rt): the numbers by which the process knows them, what they
+-- exited with, and the registers of those that do not run. A process has one TrapContext page, and it holds the registers of the thread
+-- that has the process's seat. The registers of every other thread are in the kernel's table (`RegsAt`).
+--
+-- A trap changes no seat, so what it leaves in the page is for the thread that trapped. Before the process runs again, `reap` or `poll`
+-- gives the seat to the thread that is to run (`Sat`): no page is lent then, so the kernel may write any process's.
+
+from RattleGenerated.Prelude use List, None, Option, Some, cond, length, ltb, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, length-set, replicate, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, same_or_not
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym, ◌∙◌
+from Rattle.kernel.specs.Isolation use Untouched
+from Rattle.kernel.specs.Paging use Same
+from Rattle.kernel.specs.Space use Clears, Fills, Intact, Outside, Owned, Wiped, pool_back
+from Rattle.kernel.specs.Stride use Enlisted, Of, of_one, of_or_not
+from Rattle.kernel.specs.Syscall use Closed, Failed, MmapFails
+from Rattle.kernel.types use frame-Frames, kernel-Task, thread-Crew, sched-Sched, sched-Status, Exited, Ready
+
+-- What the table says agrees with the scheduler, whose lists are home and st.
+abbrev pub Crewed : thread-Crew → List ℕ → List sched-Status → Type 0
+Crewed c home st =
+  -- A thread that has not exited has a number, if it is not a main thread. An entry without one is free.
+  ((t : ℕ) → 64 ≤ t → t < 128 → get_elem? st t ≢ Some Exited → (n : ℕ) × (get_elem? c.tid t ≡ Some n) × (n ≢ 0))
+  -- A thread that has a number, exited or not, is no main thread, and its process has not ended.
+  × ((t n : ℕ) → get_elem? c.tid t ≡ Some n → n ≢ 0 → (64 ≤ t) × (n ≤ 64) × (p : ℕ) × Of home t p × (get_elem? st p ≢ Some Exited))
+  -- No two threads of a process have the same.
+  × ((t u n p : ℕ) → get_elem? c.tid t ≡ Some n → get_elem? c.tid u ≡ Some n → n ≢ 0 → Of home t p → Of home u p → t ≡ u)
+  -- Who has a seat is a thread of that process and has not exited.
+  × ((p s : ℕ) → get_elem? c.seat p ≡ Some (Some s) → Of home s p × (get_elem? st s ≢ Some Exited))
+  × (length c.x ≡ 128) × (length c.sepc ≡ 128)
+
+-- Process p has its main thread alone: no other that runs or waits, or that has exited and was not waited for.
+abbrev pub Alone : thread-Crew → List ℕ → ℕ → Type 0
+Alone c home p = (t n : ℕ) → get_elem? c.tid t ≡ Some n → Of home t p → n ≡ 0
+
+-- Process p knows its thread t by the number n, which is 0 for the main thread.
+abbrev pub Named : thread-Crew → List ℕ → ℕ → ℕ → ℕ → Type 0
+Named c home p t n = Of home t p × (((t ≡ p) × (n ≡ 0)) ⊎ ((get_elem? c.tid t ≡ Some n) × (n ≢ 0)))
+
+-- n is the least number, from 1 up, that no thread of p has.
+abbrev pub Unnamed : thread-Crew → List ℕ → ℕ → ℕ → Type 0
+Unnamed c home p n = (t : ℕ) → Of home t p → get_elem? c.tid t ≢ Some n
+
+abbrev pub Next : thread-Crew → List ℕ → ℕ → ℕ → Type 0
+Next c home p n = (1 ≤ n) × (n ≤ 64) × Unnamed c home p n × ((m : ℕ) → 1 ≤ m → m < n → Unnamed c home p m → ⊥)
+
+-- The stack of the thread that a process knows by the number n: the two pages from here on, above two that stay unmapped.
+abbrev pub stack_of : ℕ → ℕ
+stack_of n = 274876858368 + (n - 1) * 16384 + 8192
+
+-- An i32 as the isize that a system call returns.
+abbrev pub extend : ℕ → ℕ
+extend code = cond (ltb code (2 ^ 31)) code (code + 18446744069414584320)
+
+-- thread_create, for process p, whose space has the root r. If it succeeds, the new thread t has the number that is returned, and starts at
+-- `entry` with `arg` in a0 and the top of its stack in sp; its other registers are 0. Its stack is readable and writable and holds zeros, and
+-- no other page changed. It is ready, with the default priority and the least pass. It fails if there is no entry, no number, or no stack.
+abbrev pub Creates : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → thread-Crew → thread-Crew → sched-Sched → sched-Sched → ℕ → ℕ → ℕ → ℕ → Type 0
+Creates mo fo mn r old new so sn p entry arg n =
+  ((t : ℕ) × (64 ≤ t) × (t < 128) × (get_elem? old.tid t ≡ Some 0) × Next old so.home p n × Enlisted so sn t p
+     × (new ≡ record old { tid = set old.tid t n; sepc = set old.sepc t entry
+                         ; x = set old.x t (set (set (replicate 32 0) 2 (stack_of n + 8192)) 10 arg) })
+     × Fills mo mn r (stack_of n / 4096) (stack_of n / 4096 + 2) 11 × Outside mo mn r (stack_of n / 4096) (stack_of n / 4096 + 2)
+     × Wiped mn r (stack_of n / 4096) (stack_of n / 4096 + 2) × Intact mo mn r)
+  ⊎ (Failed n × (new ≡ old) × (sn ≡ so) × Same mo mn r × Intact mo mn r
+     × (((t : ℕ) → 64 ≤ t → t < 128 → get_elem? old.tid t ≢ Some 0)
+        ⊎ (((m : ℕ) → 1 ≤ m → m ≤ 64 → Unnamed old so.home p m → ⊥)
+        ⊎ ((m : ℕ) × Next old so.home p m × MmapFails mo fo r (stack_of m) 8192 3))))
+
+-- waittid by the thread `me` of process p, for the thread that p knows by the number n. There is none or it is the caller: -1. It has not
+-- exited: -2. It has: its exit code is returned, and its number, its entry and its stack are free.
+abbrev pub Joins : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → thread-Crew → thread-Crew → sched-Sched → ℕ → ℕ → ℕ → ℕ → Type 0
+Joins mo mn r old new s p me n result =
+  (Failed result × (new ≡ old) × (mn ≡ mo) × ((t : ℕ) → Named old s.home p t n → t ≡ me))
+  ⊎ (((result ≡ 18446744073709551614) × (new ≡ old) × (mn ≡ mo)
+       × ((t : ℕ) × Named old s.home p t n × (t ≢ me) × (get_elem? s.status t ≢ Some Exited)))
+  ⊎ ((t : ℕ) × (code : ℕ) × Named old s.home p t n × (64 ≤ t) × (get_elem? s.status t ≡ Some Exited) × (get_elem? old.code t ≡ Some code)
+     × (result ≡ extend code) × (new ≡ record old { tid = set old.tid t 0 }) × Intact mo mn r
+     × Outside mo mn r (stack_of n / 4096) (stack_of n / 4096 + 2)
+     -- The stack is gone, unless the process had unmapped a page of it: then no page changed at all.
+     × (Clears mn r (stack_of n / 4096) (stack_of n / 4096 + 2) ⊎ (Closed mo r (stack_of n / 4096) (stack_of n / 4096 + 2) × Same mo mn r))))
+
+-- The system calls gettid, thread_create and waittid.
+abbrev pub Threading : ℕ → Type 0
+Threading id = (id ≡ 178) ⊎ ((id ≡ 460) ⊎ (id ≡ 462))
+
+-- What they do, for the thread `me` of process p, and the r that they return.
+abbrev pub Threads : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → ℕ → thread-Crew → thread-Crew → sched-Sched → sched-Sched → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Threads mo fo mn root old new so sn p me id a0 a1 r =
+  (id ≡ 178 → Named old so.home p me r × (new ≡ old) × (sn ≡ so) × (mn ≡ mo))
+  × (id ≡ 460 → Creates mo fo mn root old new so sn p a0 a1 r)
+  × (id ≡ 462 → Joins mo mn root old new so p me a0 r × (sn ≡ so))
+
+-- exit by the thread t of process p, which is not its main thread: p has no thread in its seat then. The number stays until waittid.
+abbrev pub Quits : thread-Crew → thread-Crew → ℕ → ℕ → ℕ → Type 0
+Quits old new p t code = new ≡ record old { code = set old.code t code; seat = set old.seat p None }
+
+-- Process p has ended.
+abbrev pub Disbanded : thread-Crew → thread-Crew → List ℕ → ℕ → Type 0
+Disbanded old new home p =
+  (new ≡ record old { tid = new.tid; seat = set old.seat p None }) × (length new.tid ≡ length old.tid)
+  × ((t : ℕ) → t < 128 → (Of home t p → get_elem? new.tid t ≡ Some 0) × ((Of home t p → ⊥) → get_elem? new.tid t ≡ get_elem? old.tid t))
+
+-- The TrapContext page in frame f holds the registers l and the pc.
+abbrev pub Paged : (ℕ → ℕ) → ℕ → List ℕ → ℕ → Type 0
+Paged m f l pc = ((r : ℕ) → r < 32 → get_elem? l r ≡ Some (m (f * 4096 + 8 * r))) × (pc ≡ m (f * 4096 + 264))
+
+-- The address a is not one of the 33 words of the page in frame f that hold a thread's registers.
+abbrev pub Beside : ℕ → ℕ → Type 0
+Beside f a = (a / 4096 ≢ f) ⊎ ((f * 4096 + 256 ≤ a) × (a ≢ f * 4096 + 264))
+
+-- Another task's space is as it was, but for the registers in its TrapContext page.
+abbrev pub Unstirred : (ℕ → ℕ) → frame-Frames → (ℕ → ℕ) → kernel-Task → Type 0
+Unstirred mo fo mn t = Same mo mn t.root × ((a : ℕ) → Owned mo fo t.root (a / 4096) → Beside t.trap_frame a → mn a ≡ mo a)
+
+-- Thread t takes the seat of its process p, whose TrapContext page is the frame f. If another has it, that one's registers go from the page to
+-- the table; and t's go from the table to the page. If t has it already, nothing changes.
+abbrev pub Sat : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → thread-Crew → thread-Crew → ℕ → ℕ → Type 0
+Sat mo mn f old new p t =
+  ((get_elem? old.seat p ≡ Some (Some t)) × (new ≡ old) × (mn ≡ mo))
+  ⊎ ((o : Option ℕ) × (get_elem? old.seat p ≡ Some o) × (o ≢ Some t)
+     × (new.seat ≡ set old.seat p (Some t)) × (new.tid ≡ old.tid) × (new.code ≡ old.code)
+     × elim o [
+       | Some s ↦ (l : List ℕ) × (pc : ℕ) × Paged mo f l pc × (new.x ≡ set old.x s l) × (new.sepc ≡ set old.sepc s pc)
+       | None ↦ (new.x ≡ old.x) × (new.sepc ≡ old.sepc) ]
+     × ((l : List ℕ) × (pc : ℕ) × (get_elem? old.x t ≡ Some l) × (get_elem? old.sepc t ≡ Some pc) × Paged mn f l pc)
+     × ((a : ℕ) → Beside f a → mn a ≡ mo a))
+
+-- Thread t of process p, whose page is the frame f, has the registers x and the pc pc.
+abbrev pub RegsAt : (ℕ → ℕ) → thread-Crew → ℕ → ℕ → ℕ → (ℕ → ℕ) → ℕ → Type 0
+RegsAt m c f p t x pc =
+  ((get_elem? c.seat p ≡ Some (Some t)) × ((r : ℕ) → r < 32 → m (f * 4096 + 8 * r) ≡ x r) × (m (f * 4096 + 264) ≡ pc))
+  ⊎ ((get_elem? c.seat p ≢ Some (Some t)) × ((l : List ℕ) × (get_elem? c.x t ≡ Some l) × ((r : ℕ) → r < 32 → get_elem? l r ≡ Some (x r)))
+     × (get_elem? c.sepc t ≡ Some pc))
+
+pub mild : (mo mn : ℕ → ℕ) (fo : frame-Frames) (t : kernel-Task) → Untouched mo fo mn t.root → Unstirred mo fo mn t
+mild mo mn fo t u = (u.0, λ a own _. u.1 a own)
+
+-- What a space owns depends on the allocator's range, and not on what it has handed out.
+pub owned_moved : (m : ℕ → ℕ) (f0 f1 : frame-Frames) (r x : ℕ) → f1.base ≡ f0.base → f1.count ≡ f0.count → Owned m f0 r x → Owned m f1 r x
+owned_moved m f0 f1 r x eb ec own = elim own [ | inl tab ↦ inl tab | inr d ↦ inr (d.0, d.1, d.2, pool_back f0 f1 x eb ec d.3) ]
+
+-- Nothing else is written.
+pub sat_beside : (mo mn : ℕ → ℕ) (f : ℕ) (old new : thread-Crew) (p t : ℕ) → Sat mo mn f old new p t → (a : ℕ) → Beside f a → mn a ≡ mo a
+sat_beside mo mn f old new p t sat a b = elim sat [ | inl same ↦ rw (same.2) refl | inr go ↦ go.8 a b ]
+
+-- Then t has the seat.
+pub sat_seated : (mo mn : ℕ → ℕ) (f : ℕ) (old new : thread-Crew) (p t : ℕ) → Sat mo mn f old new p t → get_elem? new.seat p ≡ Some (Some t)
+sat_seated mo mn f old new p t sat = elim sat [
+  | inl same ↦ rw (same.1) same.0
+  | inr go ↦ rw (go.3) (at_set_same old.seat p (Some t) (at_bound old.seat p go.1)) ]
+
+-- And no thread's registers are lost or mixed up, whichever process it belongs to: each has what it had. g is the page of its process q.
+pub sat_keeps : (mo mn : ℕ → ℕ) (f g : ℕ) (old new : thread-Crew) (home : List ℕ) (st : List sched-Status) (p q t u pc : ℕ) (x : ℕ → ℕ) →
+    Sat mo mn f old new p t → Crewed old home st → Of home t p → Of home u q → (p ≢ q → f ≢ g) → (p ≡ q → f ≡ g) →
+    RegsAt mo old g q u x pc → RegsAt mn new g q u x pc
+sat_keeps mo mn f g old new home st p q t u pc x sat crewed tp uq apart same regs = elim sat [
+  | inl s ↦ rw (s.1, s.2) regs
+  | inr go ↦ moved go ]
+  where
+    seat_eq : (a b : ℕ) → Some a ≡ Some b → a ≡ b
+    seat_eq a b e = grind (e)
+    small : u < 128
+    small = elim uq.1 [ | inl a ↦ omega (a.0) | inr a ↦ a.1 ]
+    inside : u < length old.x
+    inside = omega (small, crewed.4)
+    below : u < length old.sepc
+    below = omega (small, crewed.5)
+    -- The seat of p was o's.
+    moved : ((o : Option ℕ) × (get_elem? old.seat p ≡ Some o) × (o ≢ Some t)
+        × (new.seat ≡ set old.seat p (Some t)) × (new.tid ≡ old.tid) × (new.code ≡ old.code)
+        × elim o [
+          | Some s ↦ (l : List ℕ) × (pc : ℕ) × Paged mo f l pc × (new.x ≡ set old.x s l) × (new.sepc ≡ set old.sepc s pc)
+          | None ↦ (new.x ≡ old.x) × (new.sepc ≡ old.sepc) ]
+        × ((l : List ℕ) × (pc : ℕ) × (get_elem? old.x t ≡ Some l) × (get_elem? old.sepc t ≡ Some pc) × Paged mn f l pc)
+        × ((a : ℕ) → Beside f a → mn a ≡ mo a)) → RegsAt mn new g q u x pc
+    moved go = elim (same_or_not u t) [
+      | inl ut ↦
+          -- u is the thread that takes the seat, so it is p's, and had its registers in the table.
+          let pq : p ≡ q = of_one home t p q tp (rw (← ut) uq) in
+          let fg : f ≡ g = same pq in
+          let loaded = go.7 in
+          elim regs [
+          | inl seated ↦ absurd (go.2 (grind (go.1, seated.0, pq, ut)))
+          | inr filed ↦
+              let ll : loaded.0 ≡ filed.1.0 = grind (loaded.2, filed.1.1, ut) in
+              inl ( rw (← pq, ut) (sat_seated mo mn f old new p t (inr go))
+                  , λ r lt. let a = loaded.4.0 r lt in let b = filed.1.2 r lt in grind (a, b, ll, fg)
+                  , grind (loaded.4.1, loaded.3, filed.2, ut, fg) ) ]
+      | inr ne ↦ elim (same_or_not p q) [
+          | inl pq ↦
+              let fg : f ≡ g = same pq in
+              let out : get_elem? new.seat q ≢ Some (Some u) = λ e.
+                ne (grind (e, sat_seated mo mn f old new p t (inr go), pq)) in
+              elim regs [
+              | inl seated ↦ let v = saved go.0 go.6 (grind (go.1, seated.0, pq)) fg seated.1 seated.2 in inr (out, v.0, v.1)
+              | inr filed ↦ let v = unsaved go.0 go.6 (λ e. filed.0 (grind (e, go.1, pq))) filed.1 filed.2 in inr (out, v.0, v.1) ]
+          | inr pq ↦
+              let fg = apart pq in
+              let seat : get_elem? new.seat q ≡ get_elem? old.seat q = rw (go.3) (at_set_other old.seat p q (Some t) (λ e. pq (sym e))) in
+              elim regs [
+              | inl seated ↦ inl
+                  ( seat ∙ seated.0
+                  , λ r lt. let far : (g * 4096 + 8 * r) / 4096 ≡ g = omega (lt) in go.8 (g * 4096 + 8 * r) (inl (λ e. fg (sym (sym far ∙ e)))) ∙ seated.1 r lt
+                  , let far : (g * 4096 + 264) / 4096 ≡ g = omega in go.8 (g * 4096 + 264) (inl (λ e. fg (sym (sym far ∙ e)))) ∙ seated.2 )
+              | inr filed ↦
+                  let v = unsaved go.0 go.6 (λ e. pq (of_one home u p q (crewed.3 p u (rw (e) at go.1)).0 uq)) filed.1 filed.2 in
+                  inr (λ e. filed.0 (sym seat ∙ e), v.0, v.1) ] ] ]
+      where
+        -- u had the seat, and its registers go to the table.
+        saved : (o : Option ℕ) → elim o [
+            | Some s ↦ (l : List ℕ) × (pc : ℕ) × Paged mo f l pc × (new.x ≡ set old.x s l) × (new.sepc ≡ set old.sepc s pc)
+            | None ↦ (new.x ≡ old.x) × (new.sepc ≡ old.sepc) ] → o ≡ Some u → f ≡ g →
+          ((r : ℕ) → r < 32 → mo (g * 4096 + 8 * r) ≡ x r) → mo (g * 4096 + 264) ≡ pc →
+          ((l : List ℕ) × (get_elem? new.x u ≡ Some l) × ((r : ℕ) → r < 32 → get_elem? l r ≡ Some (x r))) × (get_elem? new.sepc u ≡ Some pc)
+        saved None w e fg xs pcs = absurd (grind (e))
+        saved (Some s) w e fg xs pcs =
+          let su : s ≡ u = seat_eq s u e in
+          ( ( w.0, rw (w.3, su) (at_set_same old.x u w.0 inside), λ r lt. grind (w.2.0 r lt, xs r lt, fg) )
+          , rw (w.4, su) (at_set_same old.sepc u w.1 below ∙ grind (w.2.1, pcs, fg)) )
+        -- Another had it, or nobody, so u's entry stays.
+        unsaved : (o : Option ℕ) → elim o [
+            | Some s ↦ (l : List ℕ) × (pc : ℕ) × Paged mo f l pc × (new.x ≡ set old.x s l) × (new.sepc ≡ set old.sepc s pc)
+            | None ↦ (new.x ≡ old.x) × (new.sepc ≡ old.sepc) ] → o ≢ Some u →
+          ((l : List ℕ) × (get_elem? old.x u ≡ Some l) × ((r : ℕ) → r < 32 → get_elem? l r ≡ Some (x r))) → get_elem? old.sepc u ≡ Some pc →
+          ((l : List ℕ) × (get_elem? new.x u ≡ Some l) × ((r : ℕ) → r < 32 → get_elem? l r ≡ Some (x r))) × (get_elem? new.sepc u ≡ Some pc)
+        unsaved None w ne xs pcs = ((xs.0, rw (w.0) xs.1, xs.2), rw (w.1) pcs)
+        unsaved (Some s) w ne xs pcs =
+          let us : u ≢ s = λ e. ne (rw (e) refl) in
+          ((xs.0, grind (w.3, at_set_other old.x s u w.0 us, xs.1), xs.2), grind (w.4, at_set_other old.sepc s u w.1 us, pcs))
+
+-- What a trap or a fork does to the table spares the thread s, of process j, if its registers are there: they stay, and s gets no seat.
+abbrev pub Files : thread-Crew → thread-Crew → ℕ → ℕ → Type 0
+Files old new j s = (get_elem? new.x s ≡ get_elem? old.x s) × (get_elem? new.sepc s ≡ get_elem? old.sepc s)
+  × (get_elem? old.seat j ≢ Some (Some s) → get_elem? new.seat j ≢ Some (Some s))
+
+pub files_same : (old new : thread-Crew) (j s : ℕ) → new ≡ old → Files old new j s
+files_same old new j s e = rw (e) (refl, refl, λ n. n)
+
+pub files_disbanded : (old new : thread-Crew) (home : List ℕ) (p j s : ℕ) → Disbanded old new home p → Files old new j s
+files_disbanded old new home p j s d =
+  let seat : new.seat ≡ set old.seat p None = grind (d.0) in
+  (grind (d.0), grind (d.0), λ n e. elim (at_set old.seat p j None (rw (seat) at e)) [ | inl a ↦ absurd (grind (a.1)) | inr b ↦ n b.1 ])
+
+pub files_quits : (old new : thread-Crew) (p t code j s : ℕ) → Quits old new p t code → Files old new j s
+files_quits old new p t code j s d = rw (d) (refl, refl, λ n e. elim (at_set old.seat p j None e) [ | inl a ↦ absurd (grind (a.1)) | inr b ↦ n b.1 ])
+
+-- The entry that thread_create takes was free, so it is not s's.
+pub files_creates : (mo mn : ℕ → ℕ) (fo : frame-Frames) (r : ℕ) (old new : thread-Crew) (so sn : sched-Sched) (p entry arg n j s : ℕ) →
+    Creates mo fo mn r old new so sn p entry arg n → Crewed old so.home so.status → Of so.home s j → get_elem? so.status s ≢ Some Exited → Files old new j s
+files_creates mo mn fo r old new so sn p entry arg n j s did crewed of alive = elim did [
+  | inr bad ↦ files_same old new j s bad.1
+  | inl ok ↦
+      let t = ok.0 in
+      let ne : s ≢ t = λ e. elim of.1 [
+        | inl a ↦ absurd (omega (a.0, e, ok.1))
+        | inr a ↦ let m = crewed.0 s a.0 a.1 alive in absurd (m.2 (grind (e, m.1, ok.3))) ] in
+      rw (ok.6) (at_set_other old.x t s _ ne, at_set_other old.sepc t s entry ne, λ n. n) ]
+
+pub files_joins : (mo mn : ℕ → ℕ) (r : ℕ) (old new : thread-Crew) (so : sched-Sched) (p me n result j s : ℕ) → Joins mo mn r old new so p me n result → Files old new j s
+files_joins mo mn r old new so p me n result j s did = elim did [
+  | inl a ↦ files_same old new j s a.1
+  | inr b ↦ elim b [ | inl a ↦ files_same old new j s a.1 | inr c ↦ rw (c.7) (refl, refl, λ n. n) ] ]
+
+pub files_born : (old new : thread-Crew) (c j s : ℕ) → new ≡ record old { seat = set old.seat c (Some c) } → j ≢ c → Files old new j s
+files_born old new c j s e ne = rw (e) (refl, refl, λ n x. n (grind (at_set_other old.seat c j (Some c) ne, x)))
+
+-- Only who has exited matters to the table.
+pub crewed_held : (c : thread-Crew) (home : List ℕ) (st st' : List sched-Status) → Crewed c home st →
+    ((i : ℕ) → (get_elem? st i ≡ Some Exited → get_elem? st' i ≡ Some Exited) × (get_elem? st' i ≡ Some Exited → get_elem? st i ≡ Some Exited)) →
+    Crewed c home st'
+crewed_held c home st st' crewed same =
+  ( λ t lo hi alive. crewed.0 t lo hi (λ e. alive ((same t).0 e))
+  , λ t n e nz. let w = crewed.1 t n e nz in (w.0, w.1, w.2, w.3, λ x. w.4 ((same w.2).1 x))
+  , crewed.2
+  , λ p s e. let w = crewed.3 p s e in (w.0, λ x. w.1 ((same s).1 x))
+  , crewed.4, crewed.5 )
+
+-- Before any thread has run, the table is empty.
+pub crewed_none : (c : thread-Crew) (home : List ℕ) (st : List sched-Status) → ((t n : ℕ) → get_elem? c.tid t ≡ Some n → n ≡ 0) →
+    ((p s : ℕ) → get_elem? c.seat p ≢ Some (Some s)) → ((t : ℕ) → t < 128 → get_elem? st t ≡ Some Exited) → length c.x ≡ 128 → length c.sepc ≡ 128 → Crewed c home st
+crewed_none c home st tids seats gone lx lp =
+  ( λ t _ hi alive. absurd (alive (gone t hi)), λ t n e nz. absurd (nz (tids t n e)), λ t u n p a b nz _ _. absurd (nz (tids t n a))
+  , λ p s e. absurd (seats p s e), lx, lp )
+
+-- A new process, whose main thread has its seat.
+pub crewed_born : (c c' : thread-Crew) (home : List ℕ) (st st' : List sched-Status) (i : ℕ) → Crewed c home st → i < 64 → i < length st →
+    st' ≡ set st i Ready → c' ≡ record c { seat = set c.seat i (Some i) } → Crewed c' home st'
+crewed_born c c' home st st' i crewed li bs es ec =
+  let here : get_elem? st' i ≢ Some Exited = λ e. absurd (grind (e, es, at_set_same st i Ready bs)) in
+  let alive : (j : ℕ) → get_elem? st j ≢ Some Exited → get_elem? st' j ≢ Some Exited = λ j a. elim (same_or_not j i) [
+    | inl q ↦ rw (q) here
+    | inr ne ↦ λ e. a (grind (es, at_set_other st i j Ready ne, e)) ] in
+  rw (ec)
+    ( λ t lo hi a. crewed.0 t lo hi (λ e. a (grind (es, at_set_other st i t Ready (λ q. absurd (omega (q, lo, li))), e)))
+    , λ t n e nz. let w = crewed.1 t n e nz in (w.0, w.1, w.2, w.3, alive w.2 w.4)
+    , crewed.2
+    , λ p s e. elim (at_set c.seat i p (Some i) e) [
+        | inl a ↦ let q : s ≡ i = grind (a.1) in rw (q, a.0) ((li, inl (li, refl)), here)
+        | inr b ↦ let w = crewed.3 p s b.1 in (w.0, alive s w.1) ]
+    , crewed.4, crewed.5 )
+
+-- Each thing that happens to the table can happen: it keeps `Crewed`, together with what happens to the scheduler.
+mod _ (old new : thread-Crew) (home : List ℕ) (st st' : List sched-Status) (crewed : Crewed old home st) where
+  -- An extra thread t exits. If the seat of p stayed with it, it would name a thread that has exited.
+  pub crewed_quits : (p t code : ℕ) → Quits old new p t code → Of home t p → get_elem? st t ≢ Some Exited → 64 ≤ t →
+      ((u : ℕ) → u ≢ t → get_elem? st' u ≡ get_elem? st u) → get_elem? st' t ≡ Some Exited → Crewed new home st'
+  crewed_quits p t code q of alive big others gone = rw (q)
+    ( λ u lo hi here. crewed.0 u lo hi (λ e. here (elim (same_or_not u t) [ | inl s ↦ rw (s) gone | inr ne ↦ others u ne ∙ e ]))
+    , λ u n e nz. let c = crewed.1 u n e nz in
+        (c.0, c.1, c.2, c.3, λ x. c.4 (sym (others c.2 (λ s. absurd (omega (s, big, c.3.0)))) ∙ x))
+    , crewed.2
+    , λ r s e. elim (at_set old.seat p r None e) [
+        | inl a ↦ absurd (grind (a.1))
+        | inr b ↦
+            let c = crewed.3 r s b.1 in
+            (c.0, λ x. c.1 (sym (others s (λ y. b.0 (of_one home s r p c.0 (rw (y) of)))) ∙ x)) ]
+    , crewed.4, crewed.5 )
+
+  -- Process p ends, and its threads with it, whatever they waited for.
+  pub crewed_disbanded : (p : ℕ) → Disbanded old new home p → length old.tid ≡ 128 → p < 64 →
+      ((u : ℕ) → u < 128 → (Of home u p → get_elem? st' u ≡ Some Exited) × ((Of home u p → ⊥) → get_elem? st' u ≡ get_elem? st u)) → Crewed new home st'
+  crewed_disbanded p d len lp fin =
+    let seat : new.seat ≡ set old.seat p None = grind (d.0) in
+    let left : (u n : ℕ) → get_elem? new.tid u ≡ Some n → n ≢ 0 → (get_elem? old.tid u ≡ Some n) × (Of home u p → ⊥) = λ u n e nz.
+      let lt : u < 128 = omega (at_bound new.tid u e, d.1, len) in
+      elim (of_or_not home u p) [
+      | inl o ↦ absurd (nz (grind ((d.2 u lt).0 o, e)))
+      | inr no_ ↦ (grind ((d.2 u lt).1 no_, e), no_) ] in
+    ( λ u lo hi here.
+        let no_ : Of home u p → ⊥ = λ o. here ((fin u hi).0 o) in
+        let c = crewed.0 u lo hi (λ e. here ((fin u hi).1 no_ ∙ e)) in
+        (c.0, (d.2 u hi).1 no_ ∙ c.1, c.2)
+    , λ u n e nz.
+        let w = left u n e nz in
+        let c = crewed.1 u n w.0 nz in
+        (c.0, c.1, c.2, c.3, λ x. c.4 (sym ((fin c.2 (omega (c.3.0))).1 (λ o.
+          let same : c.2 ≡ p = elim o.1 [ | inl a ↦ a.1 | inr a ↦ absurd (omega (a.0, c.3.0)) ] in w.1 (subst (λ z. Of home u z) same c.3))) ∙ x))
+    , λ t u n q a b nz. crewed.2 t u n q (left t n a nz).0 (left u n b nz).0 nz
+    , λ r s e. elim (at_set old.seat p r None (rw (seat) at e)) [
+        | inl a ↦ absurd (grind (a.1))
+        | inr b ↦
+            let c = crewed.3 r s b.1 in
+            let no_ : Of home s p → ⊥ = λ o. b.0 (of_one home s r p c.0 o) in
+            (c.0, λ x. c.1 (sym ((fin s (elim c.0.1 [ | inl a ↦ omega (a.0) | inr a ↦ a.1 ])).1 no_) ∙ x)) ]
+    , grind (d.0, crewed.4), grind (d.0, crewed.5) )
+
+  -- Thread t of process p takes its seat.
+  pub crewed_sat : (mo mn : ℕ → ℕ) (f p t : ℕ) → Sat mo mn f old new p t → Of home t p → get_elem? st t ≢ Some Exited → Crewed new home st
+  crewed_sat mo mn f p t sat of alive = elim sat [
+    | inl same ↦ rw (same.1) crewed
+    | inr go ↦
+        let ln = lengths go.0 go.6 in
+        ( rw (go.4) crewed.0, rw (go.4) crewed.1, rw (go.4) crewed.2
+        , λ r s e. elim (at_set old.seat p r (Some t) (rw (go.3) at e)) [
+            | inl a ↦ let same : s ≡ t = grind (a.1) in (rw (same, a.0) of, rw (same) alive)
+            | inr b ↦ crewed.3 r s b.1 ]
+        , ln.0, ln.1 ) ]
+    where
+      lengths : (o : Option ℕ) → elim o [
+          | Some s ↦ (l : List ℕ) × (pc : ℕ) × Paged mo f l pc × (new.x ≡ set old.x s l) × (new.sepc ≡ set old.sepc s pc)
+          | None ↦ (new.x ≡ old.x) × (new.sepc ≡ old.sepc) ] → (length new.x ≡ 128) × (length new.sepc ≡ 128)
+      lengths None w = (rw (w.0) crewed.4, rw (w.1) crewed.5)
+      lengths (Some s) w = (rw (w.3) (length-set old.x s w.0 ∙ crewed.4), rw (w.4) (length-set old.sepc s w.1 ∙ crewed.5))
+
+  -- The number and the entry of a thread that has exited are free again.
+  pub crewed_joins : (mo mn : ℕ → ℕ) (r p me n result : ℕ) (so : sched-Sched) → so.home ≡ home → so.status ≡ st → Joins mo mn r old new so p me n result → Crewed new home st
+  crewed_joins mo mn r p me n result so eh es did = elim did [
+    | inl a ↦ rw (a.1) crewed
+    | inr b ↦ elim b [
+      | inl a ↦ rw (a.1) crewed
+      | inr g ↦
+          let t = g.0 in
+          let gone : get_elem? st t ≡ Some Exited = rw (← es) g.4 in
+          let other : (u m : ℕ) → get_elem? (set old.tid t 0) u ≡ Some m → m ≢ 0 → get_elem? old.tid u ≡ Some m = λ u m e nz.
+            elim (at_set old.tid t u 0 e) [ | inl a ↦ absurd (nz a.1) | inr b ↦ b.1 ] in
+          rw (g.7)
+            ( λ u lo hi here. let c = crewed.0 u lo hi here in
+                (c.0, grind (at_set_other old.tid t u 0 (λ e. here (rw (e) gone)), c.1), c.2)
+            , λ u m e nz. crewed.1 u m (other u m e nz) nz
+            , λ u v m q a b nz. crewed.2 u v m q (other u m a nz) (other v m b nz) nz
+            , crewed.3, crewed.4, crewed.5 ) ] ]
+
+-- A new thread t of the live process p. Its number is one that no other of p has, and its entry belonged to nobody, whatever `home` said.
+pub crewed_creates : (mo mn : ℕ → ℕ) (fo : frame-Frames) (r : ℕ) (old new : thread-Crew) (so sn : sched-Sched) (p entry arg n : ℕ) →
+    Creates mo fo mn r old new so sn p entry arg n → Crewed old so.home so.status → p < 64 → get_elem? so.status p ≢ Some Exited →
+    length old.tid ≡ 128 → length so.home ≡ 128 → length so.status ≡ 128 → Crewed new sn.home sn.status
+crewed_creates mo mn fo r old new so sn p entry arg n did crewed lp alive lt lh ls = elim did [
+  | inr bad ↦ rw (bad.1, bad.2) crewed
+  | inl ok ↦
+      let t = ok.0 in
+      let home : sn.home ≡ set so.home t p = rw (ok.5.2) refl in
+      let status : sn.status ≡ set so.status t Ready = rw (ok.5.2) refl in
+      let mine : Of (set so.home t p) t p = (lp, inr (ok.1, ok.2, at_set_same so.home t p (omega (ok.2, lh)))) in
+      let of_other : (u q : ℕ) → u ≢ t → Of (set so.home t p) u q → Of so.home u q = λ u q ne o. (o.0, elim o.1 [
+        | inl a ↦ inl a
+        | inr a ↦ inr (a.0, a.1, sym (at_set_other so.home t u p ne) ∙ a.2) ]) in
+      let to_other : (u q : ℕ) → u ≢ t → Of so.home u q → Of (set so.home t p) u q = λ u q ne o. (o.0, elim o.1 [
+        | inl a ↦ inl a
+        | inr a ↦ inr (a.0, a.1, at_set_other so.home t u p ne ∙ a.2) ]) in
+      let st_other : (u : ℕ) → u ≢ t → get_elem? (set so.status t Ready) u ≡ get_elem? so.status u = λ u ne. at_set_other so.status t u Ready ne in
+      let nz : n ≢ 0 = λ e. absurd (omega (e, ok.4.0)) in
+      rw (home, status, ok.6)
+        ( λ u lo hi here. elim (same_or_not u t) [
+            | inl e ↦ (n, rw (e) (at_set_same old.tid t n (omega (ok.2, lt))), nz)
+            | inr ne ↦ let c = crewed.0 u lo hi (λ x. here (st_other u ne ∙ x)) in (c.0, at_set_other old.tid t u n ne ∙ c.1, c.2) ]
+        , λ u m e mz. elim (at_set old.tid t u n e) [
+            | inl a ↦ rw (a.0, a.1) (ok.1, ok.4.1, p, mine, λ x. alive (sym (st_other p (λ q. absurd (omega (q, lp, ok.1)))) ∙ x))
+            | inr b ↦
+                let c = crewed.1 u m b.1 mz in
+                (c.0, c.1, c.2, to_other u c.2 b.0 c.3, λ x. c.4 (sym (st_other c.2 (λ q. absurd (omega (q, c.3.0, ok.1)))) ∙ x)) ]
+        , λ u v m q a b mz ou ov. elim (at_set old.tid t u n a) [
+            | inl x ↦ elim (at_set old.tid t v n b) [
+                | inl z ↦ x.0 ∙ sym z.0
+                | inr z ↦
+                    let pq : q ≡ p = of_one (set so.home t p) t q p (subst (λ z. Of (set so.home t p) z q) x.0 ou) mine in
+                    absurd (ok.4.2 v (rw (← pq) (of_other v q z.0 ov)) (rw (← x.1) z.1)) ]
+            | inr x ↦ elim (at_set old.tid t v n b) [
+                | inl z ↦
+                    let pq : q ≡ p = of_one (set so.home t p) t q p (subst (λ z. Of (set so.home t p) z q) z.0 ov) mine in
+                    absurd (ok.4.2 u (rw (← pq) (of_other u q x.0 ou)) (rw (← z.1) x.1))
+                | inr z ↦ crewed.2 u v m q x.1 z.1 mz (of_other u q x.0 ou) (of_other v q z.0 ov) ] ]
+        , λ q s e.
+            let c = crewed.3 q s e in
+            -- Nobody in a seat has the entry, since it was free.
+            let ne : s ≢ t = λ st. elim c.0.1 [
+              | inl a ↦ absurd (omega (a.0, st, ok.1))
+              | inr a ↦ let w = crewed.0 s a.0 a.1 c.1 in absurd (w.2 (grind (st, w.1, ok.3))) ] in
+            (to_other s q ne c.0, λ x. c.1 (sym (st_other s ne) ∙ x))
+        , length-set old.x t _ ∙ crewed.4, length-set old.sepc t entry ∙ crewed.5 ) ]

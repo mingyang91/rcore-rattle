@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Build the ch5 user tests, the ch6 base tests and the checker from the reference repositories, at pinned commits.
+# Build the ch5 user tests, the ch6 base tests, eleven of ch8 and the checker from the reference repositories, at pinned commits.
 #
 # Usage: scripts/build-user.sh WORKDIR
 #
 # WORKDIR/user and WORKDIR/checker are clones of the two repositories; the script clones them if
 # they are missing and checks out the pinned commits. It then builds the tests offline, with the
 # crates and Cargo.lock that the checker ships, and leaves:
-#   WORKDIR/elf/NAME.elf   the ch2 to ch5 tests (what the checker's `make test CHAPTER=5` builds) and the ch6b ones
+#   WORKDIR/elf/NAME.elf   the ch2 to ch5 tests (what the checker's `make test CHAPTER=5` builds), the ch6b ones, and those
+#                          of ch8 that its ch8.py looks for, with ch8b_race_adder_atomic
 #   WORKDIR/check/         the checker's patterns, with ch5b.py and ch5.py the ones for this chapter
 # It builds this repository's own tests, tests/*.rs, beside them.
 # As the checker does, every "OK" and "passed" in the tests and patterns gets a random suffix, so
@@ -49,7 +50,7 @@ find "$build/src/bin" "$work/check" -type f \( -name '*.rs' -o -name '*.py' \) \
 
 (cd "$build" && cargo "+$TOOLCHAIN" build --quiet --release --offline)
 
-for source in "$build"/src/bin/ch[2345]*.rs "$build"/src/bin/ch6b_*.rs tests/*.rs; do
+for source in "$build"/src/bin/{ch[2345]*,ch6b_*,ch8b_{threads,threads_arg,race_adder_atomic,race_adder_mutex_spin,mpsc_sem,sync_sem,test_condvar,phil_din_mutex},ch8_deadlock_{mutex1,sem1,sem2}}.rs tests/*.rs; do
   name=$(basename "$source" .rs)
   cp "$build/target/$TARGET/release/$name" "$work/elf/$name.elf"
 done
