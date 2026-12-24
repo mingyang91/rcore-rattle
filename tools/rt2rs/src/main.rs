@@ -174,7 +174,7 @@ fn annotations(tokens: &[Token]) -> Result<Vec<(usize, usize)>, String> {
     let mut at = 0;
     while at < tokens.len() {
         let token = &tokens[at];
-        if is(tokens, at, Kind::Ident, "fn") && punct(tokens, at + 2, "<") {
+        if is(tokens, at, Kind::Ident, "fn") && tokens.get(at + 1).is_some_and(|t| t.kind == Kind::Ident) && punct(tokens, at + 2, "<") {
             drops.extend(drop_bounds(tokens, at + 2));
         } else if is(tokens, at, Kind::Ident, "impl") && punct(tokens, at + 1, "<") {
             drops.extend(drop_bounds(tokens, at + 1));
@@ -455,6 +455,12 @@ mod tests {
         for source in ["fn f<T: A>() { g(a + Drop, b); let c = a < b + Drop; }", "fn f<T: Into<dyn A + Drop>>() {}", "struct S<T: A + Drop>(T);"] {
             assert_eq!(erased(source), source);
         }
+    }
+
+    #[test]
+    fn keeps_drop_after_a_function_pointer() {
+        let source = "fn f(g: fn(<dyn A + Drop>::X) -> u8) {}";
+        assert_eq!(erased(source), source);
     }
 
     #[test]

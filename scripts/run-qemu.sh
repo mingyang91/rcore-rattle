@@ -14,10 +14,11 @@
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
-# read; one of those boots finds it write-protected. The checker's ch6b and ch6, ch6_file3, tests/writes.rs,
-# tests/links.rs and tests/stuck.rs write files. They boot a second time on the disk that the first run left, which the kernel accepts only
-# if the whole image is still sound. A kernel that cannot write to its disk must stop. A kernel that finds no disk, or one that fails to read, or an
-# image that is broken (scripts/bad-images.py), must say so and stop, and must not have written to the disk.
+# read; one of those boots finds it write-protected. The checker's ch6b and ch6, ch6_file3, tests/writes.rs and tests/links.rs write
+# files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound.
+# tests/stuck.rs writes over the start of a file, and nothing else may change; it boots twice more. A kernel that cannot write to its disk
+# must stop. A kernel that finds no disk, or one that fails to read, or an image that is broken (scripts/bad-images.py), must say so and
+# stop, and must not have written to the disk.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # As scripts/build-kernel.sh does, but before scripts/build-user.sh may fail.
@@ -42,7 +43,7 @@ unchanged() { # <name of the boot> [<image>]
 }
 
 scripts/build-kernel.sh
-# tests/files.rs and ch6b_cat read it: 200 numbers, which take three blocks.
+# tests/files.rs and ch6b_cat read it, and tests/stuck.rs writes over it: 200 numbers, which take three blocks.
 for i in $(seq 0 199); do printf '[%04d]' "$i"; done > "$work/elf/filea"
 pack
 python3 -I scripts/shell.py "$work/qemu-shell.log" "${machine[@]}" "${disk[@]}"
@@ -178,15 +179,29 @@ boot deadlock
 grep -q "deadlock calls test passed" "$work/qemu-deadlock.log"
 # Every thread waits for another. The kernel says so, once the last one that sleeps has woken, and stops the machine. It gives the
 # firmware a failure as the reason, but QEMU exits with 0 here all the same.
-# They have a file of 5000 bytes open that has no name, so ten blocks are in use until the next boot, which frees them before it makes such a
-# file again.
-packed stuck
-blocks=$(used)
-for time in first second; do
+waits_for_ever() {
   run stuck
   grep -A1 "the main thread woke" "$work/qemu-stuck.log" | grep -q "every thread waits for another; nothing can run"
   absent stuck "the initial process exited"
   absent stuck "[Pp]anicked"
-  [ "$(used)" -eq $((blocks + 10)) ]
-done
+}
+packed stuck
+blocks=$(used)
+# The disk must then be as it was, but for the write that returned before: 600 bytes of `w` at the start of filea.
+python3 -I -c '
+import sys
+disk, file = (open(path, "rb").read() for path in sys.argv[1:3])
+for block, new in (file[:512], b"w" * 512), (file[512:1024], b"w" * 88 + file[600:1024]):
+    assert disk.count(block) == 1, "a block of filea is not on the disk once"
+    disk = disk.replace(block, new)
+open(sys.argv[3], "wb").write(disk)' "$image" "$work/elf/filea" "$work/stuck.img"
+waits_for_ever
+cmp "$work/stuck.img" "$image"
+# From the second boot on the threads also have a file of 5000 bytes open that has no name, so ten blocks more are in use. The third boot
+# frees them before it makes such a file again, in the same place.
+waits_for_ever
+[ "$(used)" -eq $((blocks + 10)) ]
+cp "$image" "$work/stuck.img"
+waits_for_ever
+cmp "$work/stuck.img" "$image"
 echo "every boot passed"
