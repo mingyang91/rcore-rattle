@@ -1,12 +1,14 @@
 # rcore-rattle
 
-Personal experiment: formal verification of rCore ch4, ch5 and parts of ch9 with Rattle (`anthropics/rattle@3237c1496`,
+Personal experiment: formal verification of rCore ch4, ch5 and parts of ch9, now its disk, with Rattle (`anthropics/rattle@3237c1496`,
 community build). `.rt` files are the only source; `tools/rt2rs` erases contracts and ghost code to
 produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 -machine virt`.
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
 - `kernel/`: the kernel, ch5 with threads, `sleep`, `dup` and `close`, as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `fs/`: the block cache, bitmaps and fields that the file system is built from, a crate of its own. The kernel uses only its
+  device interface so far.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
 - `sail/`: the trampoline on Sail's RISC-V model. `sail/step` proves that a step of the kernel's CPU model is a step of
   Sail's, as far as the two tables use that model, and `sail/whole` that the two tables run on Sail's model from end
@@ -23,5 +25,6 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/m0-report.md` to `docs/m4-report.md`: milestone reports; M4's ends with a summary of ch4 and the known gaps.
 - `docs/ch5-report.md`: processes, waitpid and stride scheduling.
 - `docs/rounds-report.md`: what follows from the contracts for any number of traps in a row.
+- `docs/disk-report.md`: the virtio block driver and the `fs` crate.
 - `docs/io-report.md`: what `write` prints and `read` takes, and the shell.
 - `docs/descriptors-report.md`: the descriptor table, dup and close.
