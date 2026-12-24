@@ -27,7 +27,7 @@ from Rattle.kernel.crate.needs use
     queue-attach-loop-b-init-goal, queue-attach-give-requires-goal, queue-attach-loop-b-preserved-goal,
     queue-attach-returns-clause-tracks-goal, queue-attach-returns-clause-same-goal, queue-attach-returns-clause-ears-goal,
     queue-attach-returns-clause-not-goal, store-vacate-returns-clause-queues-goal, syscall-dispatch-returns-in-None-clause-listening-goal,
-    syscall-dispatch-returns-clause-listening-goal, kernel-trap-returns-clause-listening-goal, kernel-reap-returns-in-Nothing-clause-listening-goal,
+    syscall-dispatch-returns-clause-listening-goal, syscall-dispatch-returns-clause-deaf-goal, syscall-dispatch-returns-in-None-clause-deaf-goal, kernel-trap-returns-clause-deaf-goal, kernel-trap-returns-clause-listening-goal, kernel-reap-returns-in-Nothing-clause-listening-goal,
     kernel-reap-returns-clause-listening-goal,
     syscall-read-returns-clause-queues-goal, syscall-write-returns-clause-queues-goal,
     syscall-dispatch-at-returns-clause-listening, kernel-trap-at-returns-clause-listening
@@ -180,9 +180,12 @@ pub syscall-dispatch-returns-in-None-clause-listening {𝓁} : syscall-dispatch-
 syscall-dispatch-returns-in-None-clause-listening gen known =
   let e = known.read.ensures.queues in listening_on known.args.store.old.queues known.args.store.new.queues (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.new) known.requires.14 e.0 e.1
 
+pub syscall-dispatch-returns-in-None-clause-deaf {𝓁} : syscall-dispatch-returns-in-None-clause-deaf-goal {𝓁}
+syscall-dispatch-returns-in-None-clause-deaf gen known _ = known.read.ensures.queues
+
 quiet_call {𝓁} : (gen : _) (known : syscall-dispatch-at-returns-clause-listening {𝓁} gen) →
     ((known.args.store.new.queues ≡ known.args.store.old.queues) × ((gen.H-Hal.dev known.args.h.new).queues ≡ (gen.H-Hal.dev known.args.h.old).queues))
-    ⊎ Listening known.args.store.new.queues (gen.H-Hal.dev known.args.h.new)
+    ⊎ ((get_elem? known.args.ctx.old.x 17 ≡ Some 3000) × Listening known.args.store.new.queues (gen.H-Hal.dev known.args.h.new))
 quiet_call gen known =
   let old = gen.H-Hal.dev known.args.h.old in let new = gen.H-Hal.dev known.args.h.new in
   let same : new ≡ on old new.disk → new.queues ≡ old.queues = λ e. ap (λ z. z.queues) e in
@@ -229,13 +232,16 @@ quiet_call gen known =
   | inr r15 ↦ elim r15 [
   | inl way ↦ inl (ap (λ z. z.queues) way.pipe-result.ensures.store.1, same (rw (way.pipe-result.ensures.same.1) refl))
   | inr r3000 ↦ elim r3000 [
-  | inl way ↦ rw (way.end-store) (inr way.hear-result.ensures.listening)
+  | inl way ↦ rw (way.end-store) (inr (grind (known.element-ctx-x.is, way.in_3000.is), way.hear-result.ensures.listening))
   | inr way ↦ inl (rw (way.end-store) refl, same (rw (way.end-h) refl)) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
 
 pub syscall-dispatch-returns-clause-listening {𝓁} : syscall-dispatch-returns-clause-listening-goal {𝓁}
 syscall-dispatch-returns-clause-listening gen known = elim (quiet_call gen known) [
   | inl e ↦ listening_on known.args.store.old.queues known.args.store.new.queues (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.new) known.requires.14 e.0 e.1
-  | inr heard ↦ heard ]
+  | inr heard ↦ heard.1 ]
+
+pub syscall-dispatch-returns-clause-deaf {𝓁} : syscall-dispatch-returns-clause-deaf-goal {𝓁}
+syscall-dispatch-returns-clause-deaf gen known other = elim (quiet_call gen known) [ | inl e ↦ e | inr heard ↦ absurd (other heard.0) ]
 
 -- trap: only the call may touch the devices. What follows it, the end of a process, does not.
 ends_quiet {𝓁} : (gen : _) (known : kernel-trap-at-returns-clause-listening {𝓁} gen) → known.match-outcome.k-store.queues ≡ known.match-cause.k-store.queues
@@ -260,6 +266,21 @@ kernel-trap-returns-clause-listening gen known =
     | inr way ↦ rw (way.k-store-is) (listening_on k.store.queues k.store.queues old mid known.requires.10 refl (rw (way.h-is) (ap (λ z. z.queues) way.send-in-Other.ensures.dev.2))) ] ] ] ] in
   rw (known.end-k) (listening_on s1.queues known.match-outcome.k-store.queues mid (gen.H-Hal.dev known.args.h.new) before (ends_quiet gen known)
     (ap (λ z. z.queues) (after_exit gen known).2))
+
+pub kernel-trap-returns-clause-deaf {𝓁} : kernel-trap-returns-clause-deaf-goal {𝓁}
+kernel-trap-returns-clause-deaf gen known other =
+  let k = known.args.k.old in let old = gen.H-Hal.dev known.args.h.old in
+  let s1 = known.match-cause.k-store in let mid = gen.H-Hal.dev known.match-cause.h in
+  let before : (s1.queues ≡ k.store.queues) × (mid.queues ≡ old.queues) = elim known.match-cause.branch [
+    | inl way ↦ rw (way.k-store-is, way.h-is) (way.dispatch-outcome.ensures.deaf (other way.in-UserEcall.is))
+    | inr r1 ↦ elim r1 [
+    | inl way ↦ (rw (way.k-store-is) refl, rw (way.h-is) (ap (λ z. z.queues) way.arm_timer-now.ensures.dev))
+    | inr r2 ↦ elim r2 [
+    | inl way ↦ (rw (way.k-store-is) refl, rw (way.h-is) (ap (λ z. z.queues) way.send.ensures.dev.2))
+    | inr r3 ↦ elim r3 [
+    | inl way ↦ (rw (way.k-store-is) refl, rw (way.h-is) (ap (λ z. z.queues) way.send-in-IllegalInstruction.ensures.dev.2))
+    | inr way ↦ (rw (way.k-store-is) refl, rw (way.h-is) (ap (λ z. z.queues) way.send-in-Other.ensures.dev.2)) ] ] ] ] in
+  rw (known.end-k) (ends_quiet gen known ∙ before.0, ap (λ z. z.queues) (after_exit gen known).2 ∙ before.1)
 
 -- reap: burying the initial process prints a line, and that is all that burying does to the devices.
 buried : (o : Option ℕ) (old new : Io) → (o ≢ Some 0 → new ≡ old) × (o ≡ Some 0 → Logs old new) → new.queues ≡ old.queues
