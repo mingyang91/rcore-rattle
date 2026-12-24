@@ -419,6 +419,32 @@ reads_stand t life p fd x old lp shape r = rw (r.3) at (names_stand t life p fd 
 pub writes_stand : (t : files-Table) (life : List process-Life) (p fd : ℕ) (x : files-Object) → Tabled t life → p < 64 → Shaped t → Writes t p fd x → Standing t x
 writes_stand t life p fd x old lp shape r = rw (r.3) at (names_stand t life p fd r.0 r.1 old lp shape r.2)
 
+-- What a thread that waits for a pipe waits for is one of the pipes that there are, and no more room than one has.
+abbrev pub Sizes : sync-Wait → Type 0
+Sizes w = ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
+
+bytes_one : {a b : ℕ} → Bytes a ≡ Bytes b → a ≡ b
+bytes_one e = grind (e)
+room_one : {a b m n : ℕ} → Room a m ≡ Room b n → (a ≡ b) × (m ≡ n)
+room_one e = (grind (e), grind (e))
+-- A write of up to 4096 bytes is made whole, so it needs room for all of them; of a longer one, some bytes may go in.
+pub need_cases : (len : ℕ) → ((len ≤ 4096) × (need len ≡ len)) ⊎ ((4096 < len) × (need len ≡ 1))
+need_cases len = elim (bool_split (leb len 4096)) [ | inl y ↦ inl (grind (y), rw (y) refl) | inr n ↦ inr (grind (n), rw (n) refl) ]
+
+need_few : (n : ℕ) → need n ≤ 4096
+need_few n = elim (need_cases n) [ | inl y ↦ omega (y.0, y.1) | inr y ↦ omega (y.1) ]
+
+pub bytes_sized : (q : ℕ) → q < 16 → Sizes (Bytes q)
+bytes_sized q few = (λ p e. rw (← bytes_one e) few, λ p n e. absurd (grind only (e)))
+
+pub room_sized : (q len : ℕ) → q < 16 → Sizes (Room q (need len))
+room_sized q len few = (λ p e. absurd (grind only (e)), λ p n e. let y = room_one e in rw (← y.0, ← y.1) (few, need_few len))
+
+set_back : (l : List pipe-Ring) (i : ℕ) (r : pipe-Ring) → get_elem? l i ≡ Some r → set l i r ≡ l
+set_back [] i r e = refl
+set_back (x ∷ xs) zero r e = grind (e)
+set_back (x ∷ xs) (suc i) r e = grind (set_back xs i r e)
+
 -- What the trap makes of a call on a pipe, from what dispatch does: the outcome is one that switch carries out, and the thread that waits still does.
 settles_as : (F G : sched-Outcome → Type 0) (S T : sync-Wait → Type 0) (w : sync-Wait) (got : pipe-Flow) (x x' : List ℕ) (pc pc' : ℕ) →
     ((o : sched-Outcome) → F o → G o) → (F Block → S w → T w) → Settles F S w got x x' pc pc' → Settles G T w got x x' pc pc'
@@ -446,16 +472,34 @@ mod _ {mo mn : ℕ → ℕ} {root : ℕ} {t t' : files-Table} {rs rs' : List pip
   piping_goes F S y (inl r) = let z = y.1 r.0 r.1.0 r.1.1 in elim (settles_goes F S (Bytes r.1.0) z.2 x x' pc pc' z.7) [ | inl on ↦ inl on | inr halts ↦ inr (halts.1, halts.3) ]
   piping_goes F S y (inr r) = let z = y.2 r.0 r.1.0 r.1.1 in elim (settles_goes F S (Room r.1.0 (need a2)) z.2 x x' pc pc' z.7) [ | inl on ↦ inl on | inr halts ↦ inr (halts.1, halts.3) ]
 
+  -- A read or a write that leaves the caller at its ecall waits, and has done nothing.
+  pub piping_halts : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Piping F S mo mn root t t' rs rs' old new p id a0 a1 a2 x x' pc pc' →
+      ((id ≡ 63) × FromPipe t p a0) ⊎ ((id ≡ 64) × ToPipe t p a0) → pc' ≡ pc → F Block × (x' ≡ x) × (rs' ≡ rs) × (id ≡ 63 → mn ≡ mo)
+  piping_halts F S y (inl r) stays =
+    let z = y.1 r.0 r.1.0 r.1.1 in
+    elim z.6 [
+    | inl m ↦ let g = rw (m.1) at z.7 in absurd (omega (g.2, stays))
+    | inr rest ↦ elim rest [
+      | inl w ↦ let g = rw (w.0) at z.7 in (g.0, g.2, z.4 ∙ (rw (w.1) (set_back rs r.1.0 z.0 z.3)), λ _. w.2)
+      | inr f ↦ let g = rw (f.0) at z.7 in absurd (omega (g.2, stays)) ] ]
+  piping_halts F S y (inr r) stays =
+    let z = y.2 r.0 r.1.0 r.1.1 in
+    elim z.6 [
+    | inl m ↦ let g = rw (m.1) at z.7 in absurd (omega (g.2, stays))
+    | inr rest ↦ elim rest [
+      | inl w ↦ let g = rw (w.0) at z.7 in (g.0, g.2, z.4 ∙ (rw (w.1) (set_back rs r.1.0 z.0 z.3)), λ e. absurd (omega (e, r.0)))
+      | inr f ↦ let g = rw (f.0) at z.7 in absurd (omega (g.2, stays)) ] ]
+
   -- A read or a write of a pipe goes on or waits, and one that waits does so for what is not there, with both ends open.
   pub piping_waits : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) (life : List process-Life) → Piping F S mo mn root t t' rs rs' old new p id a0 a1 a2 x x' pc pc' →
-      ((id ≡ 63) × FromPipe t p a0) ⊎ ((id ≡ 64) × ToPipe t p a0) → t' ≡ t → Tabled t life → p < 64 → Shaped t →
-      F Resume ⊎ (F Block × ((w : sync-Wait) × S w × Piped w × (Ripe rs' t' w → ⊥)))
-  piping_waits F S life y (inl r) same tabled lp shape =
+      ((id ≡ 63) × FromPipe t p a0) ⊎ ((id ≡ 64) × ToPipe t p a0) → t' ≡ t → Tabled t life → p < 64 → Shaped t → Plumbed rs t →
+      F Resume ⊎ (F Block × ((w : sync-Wait) × S w × Piped w × Sizes w × (Ripe rs' t' w → ⊥)))
+  piping_waits F S life y (inl r) same tabled lp shape plumbed =
     let q = r.1.0 in
     let z = y.1 r.0 q r.1.1 in
     elim (settles_goes F S (Bytes q) z.2 x x' pc pc' z.7) [
     | inl on ↦ inl on
-    | inr halts ↦ inr (halts.1, (Bytes q, halts.2, tt, λ ripe. elim (rw (halts.0) at z.6) [
+    | inr halts ↦ inr (halts.1, (Bytes q, halts.2, tt, bytes_sized q (plumbed.1 q (inl (reads_stand t life p a0 (Reader q) tabled lp shape r.1.1))), λ ripe. elim (rw (halts.0) at z.6) [
         | inl m ↦ absurd (grind (m.1))
         | inr rest ↦ elim rest [
           | inr f ↦ absurd (grind (f.0))
@@ -466,12 +510,12 @@ mod _ {mo mn : ℕ → ℕ} {root : ℕ} {t t' : files-Table} {rs rs' : List pip
               | inr cut ↦ elim (rw (same) at cut) [
                 | inl shut ↦ shut (reads_stand t life p a0 (Reader q) tabled lp shape r.1.1)
                 | inr shut ↦ shut w.4 ] ] ] ])) ]
-  piping_waits F S life y (inr r) same tabled lp shape =
+  piping_waits F S life y (inr r) same tabled lp shape plumbed =
     let q = r.1.0 in
     let z = y.2 r.0 q r.1.1 in
     elim (settles_goes F S (Room q (need a2)) z.2 x x' pc pc' z.7) [
     | inl on ↦ inl on
-    | inr halts ↦ inr (halts.1, (Room q (need a2), halts.2, tt, λ ripe. elim (rw (halts.0) at z.6) [
+    | inr halts ↦ inr (halts.1, (Room q (need a2), halts.2, tt, room_sized q a2 (plumbed.1 q (inr (writes_stand t life p a0 (Writer q) tabled lp shape r.1.1))), λ ripe. elim (rw (halts.0) at z.6) [
         | inl m ↦ absurd (grind (m.1))
         | inr rest ↦ elim rest [
           | inr f ↦ absurd (grind (f.0))
@@ -483,10 +527,6 @@ mod _ {mo mn : ℕ → ℕ} {root : ℕ} {t t' : files-Table} {rs rs' : List pip
                 | inl shut ↦ shut w.2
                 | inr shut ↦ shut (writes_stand t life p a0 (Writer q) tabled lp shape r.1.1) ] ] ] ])) ]
 
--- What a thread that waits for a pipe waits for is one of the pipes that there are, and no more room than one has.
-abbrev pub Sizes : sync-Wait → Type 0
-Sizes w = ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
-
 abbrev pub Sized : List sync-Wait → Type 0
 Sized wait = (i : ℕ) (w : sync-Wait) → get_elem? wait i ≡ Some w → Sizes w
 
@@ -497,6 +537,9 @@ pub sized_less : (old new : List sync-Wait) → NoneBegan old new → Sized old 
 sized_less old new none sized i w at = elim (none i w at) [
   | inl was ↦ sized i w was
   | inr dry ↦ (λ q e. absurd (dry (subst (λ z. Piped z) (sym e) tt)), λ q n e. absurd (dry (subst (λ z. Piped z) (sym e) tt))) ]
+
+pub parked_put : (rs : List pipe-Ring) (t : files-Table) (l : List sync-Wait) (n : ℕ) (x : sync-Wait) → Parked rs t l → (Ripe rs t x → ⊥) → Sizes x → Parked rs t (set l n x)
+parked_put rs t l n x parked dry fits i w at = elim (at_set l n i x at) [ | inl here ↦ rw (here.1) (dry, fits.0, fits.1) | inr far ↦ parked i w far.1 ]
 
 pub sized_put : (l : List sync-Wait) (n : ℕ) (x : sync-Wait) → Sized l → Sizes x → Sized (set l n x)
 sized_put l n x sized fits i w at = elim (at_set l n i x at) [ | inl here ↦ rw (here.1) fits | inr far ↦ sized i w far.1 ]
