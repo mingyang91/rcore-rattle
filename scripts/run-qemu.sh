@@ -11,7 +11,7 @@
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
 # system call trace, which ch5 has no more. It boots with ch8b_race_adder_atomic, which ch8 leaves out, with two tests of
 # pipes of ch7, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process, whose shell is that of ch7, and
-# with the shell of ch8 and types commands into both shells (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
+# with the shell of ch8 and types commands into both shells (scripts/shell.py), and it types to tests/keys.rs too. The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
 # read; one of those boots finds it write-protected. The checker's ch6b, ch6 and ch8b, ch6_file3, tests/writes.rs and tests/links.rs write
@@ -53,6 +53,9 @@ packed() { # <name of the program to run as the initial process>
 }
 packed ch8b_user_shell
 python3 -I scripts/shell.py pipes "$work/qemu-shell-pipes.log" "${machine[@]}" "${disk[@]}"
+packed keys
+python3 -I scripts/shell.py keys "$work/qemu-keys.log" "${machine[@]}" "${disk[@]}"
+unchanged keys
 
 absent() { # <name> <pattern>
   if grep -q -- "$2" "$work/qemu-$1.log"; then echo "$1: found <$2>" >&2; exit 1; fi

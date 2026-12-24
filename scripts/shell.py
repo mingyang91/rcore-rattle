@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Type commands into the user shell and check what it prints.
+"""Type commands into the user shell, or what a test asks for, and check what comes back.
 
 Usage: python3 -I scripts/shell.py SESSION LOG QEMU [ARGUMENT]...
 
 QEMU with its arguments boots a kernel that runs a shell, on a disk that has filea as scripts/run-qemu.sh makes it. For the session `files` that is the shell of
 ch7, which ch7b_initproc starts. For `pipes` it is that of ch8, which is the initial process and shows its prompt only at the end of the next line. The shell
-never exits, so the script stops QEMU once it has seen everything. The serial output goes to LOG.
+never exits, so the script stops QEMU once it has seen everything. For `keys` tests/keys.rs is the initial process, which says what it wants typed, and the script waits
+a while before it types, so that the program does first what it does without. The serial output goes to LOG.
 """
 
 import pathlib
@@ -21,7 +22,7 @@ HELLO = b"Hello, world from user mode program!"
 NEVER = b"this line must not appear"
 # What is in filea.
 NUMBERS = "".join(f"[{i:04}]" for i in range(200)).encode()
-# For each session, what is typed at a prompt, and what must come before the prompts that answer it, in this order.
+# For each shell, what is typed at a prompt, and what must come before the prompts that answer it, in this order.
 FILES = [
     (b"", []),
     (b"\n", []),
@@ -75,7 +76,24 @@ COMMANDS = [
 ]
 # The empty line after each command has the shell show the prompt that follows the answers.
 PIPES = [(b"\n", []), *((command + b"\n\n", [command, *answers]) for command, answers in COMMANDS)]
-SESSIONS = {"files": FILES, "pipes": PIPES}
+# tests/keys.rs: a thousand bytes at once, which are more than the kernel keeps, and bytes for two processes that read at once.
+ASKS = b": \r\n"
+THOUSAND = "".join(f"{i:04}" for i in range(250)).encode()
+KEYS = [
+    (b"a", [ASKS]),
+    (THOUSAND, [b"nobody read, and the program went on", ASKS]),
+    (THOUSAND, [ASKS]),
+    (bytes(range(32, 232)), [ASKS]),
+    (b"z", [b"the console is heard as it should be", b"the initial process exited"]),
+]
+
+
+def shell(commands: list) -> tuple:
+    return b"Rust user shell", 0, [(typed, [*answers, PROMPT]) for typed, answers in commands]
+
+
+# What each session begins with, how long the script waits before it types, and what it types and must see then.
+SESSIONS = {"files": shell(FILES), "pipes": shell(PIPES), "keys": (b"one letter" + ASKS, 0.5, KEYS)}
 
 
 def main() -> None:
@@ -95,7 +113,7 @@ def main() -> None:
         deadline = time.monotonic() + 60
         while (found := seen.find(text, at)) < 0:
             if time.monotonic() > deadline or qemu.poll() is not None:
-                fail(f"the shell did not print {text!r}")
+                fail(f"{text!r} did not come")
             time.sleep(0.01)
         at = found + len(text)
 
@@ -104,8 +122,10 @@ def main() -> None:
         raise SystemExit(f"{what}; the end of its output is {bytes(seen[-500:])!r}")
 
     try:
-        expect(b"Rust user shell")
-        for typed, answers in SESSIONS[sys.argv[1]]:
+        start, pause, steps = SESSIONS[sys.argv[1]]
+        expect(start)
+        for typed, answers in steps:
+            time.sleep(pause)
             try:
                 qemu.stdin.write(typed)
                 qemu.stdin.flush()
@@ -113,7 +133,6 @@ def main() -> None:
                 fail(f"QEMU ended before {typed!r} was typed")
             for answer in answers:
                 expect(answer)
-            expect(PROMPT)
     finally:
         qemu.kill()
         qemu.wait()
@@ -121,7 +140,7 @@ def main() -> None:
         pathlib.Path(sys.argv[2]).write_bytes(seen)
     if NEVER in seen:
         raise SystemExit(f"the output has {NEVER!r}")
-    print("the shell did everything it was told")
+    print("everything that was typed was answered")
 
 
 if __name__ == "__main__":
