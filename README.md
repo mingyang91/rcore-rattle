@@ -6,7 +6,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the kernel, ch5 and `sleep`, as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the kernel, ch5, `sleep`, `dup` and `close`, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
 - `sail/`: the trampoline on Sail's RISC-V model. `sail/step` proves that a step of the kernel's CPU model is a step of
   Sail's, as far as the two tables use that model, and `sail/whole` that the two tables run on Sail's model from end
@@ -24,3 +24,4 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/ch5-report.md`: processes, waitpid and stride scheduling.
 - `docs/rounds-report.md`: what follows from the contracts for any number of traps in a row.
 - `docs/io-report.md`: what `write` prints and `read` takes, and the shell.
+- `docs/descriptors-report.md`: the descriptor table, dup and close.

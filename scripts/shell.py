@@ -16,6 +16,8 @@ from typing import NoReturn
 
 PROMPT = b">> "
 HELLO = b"Hello, world from user mode program!"
+# What tests/descriptors.rs writes to descriptors that are closed or for reading.
+NEVER = b"this line must not appear"
 # What is typed at a prompt, and what must come before the prompts that answer it, in this order.
 STEPS = [
     (b"\n", []),
@@ -23,6 +25,9 @@ STEPS = [
     # 127 takes back the letter before it.
     (b"ch2b_hello_worlx\x7fd\n", [HELLO, b"exited with code 0"]),
     (b"no_such_program\n", [b"Error when executing!", b"exited with code -4"]),
+    # tests/descriptors.rs: standard output is closed, and what dup made of it goes on.
+    (b"descriptors\n", [b"descriptor 3 still prints", b"the child has descriptor 3", b"the parent kept it", HELLO,
+                        b"the descriptors are as they should be", b"exited with code 0"]),
     # Typed at once, so most of it comes while the programs run. None of it may be lost.
     (b"ch3_sleep\n" + b"ch2b_hello_world\n" * 12, [b"exited with code 0"] + [HELLO, b"exited with code 0"] * 12),
 ]
@@ -69,6 +74,8 @@ def main() -> None:
         qemu.wait()
         listener.join(1)
         pathlib.Path(sys.argv[1]).write_bytes(seen)
+    if NEVER in seen:
+        raise SystemExit(f"the output has {NEVER!r}")
     print("the shell did everything it was told")
 
 
