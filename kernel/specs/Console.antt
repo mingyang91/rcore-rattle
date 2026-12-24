@@ -1,18 +1,24 @@
--- The devices as the contracts see them: the timer's deadline, the bytes that the console wrote and read, the disk, and the queues of the
--- keyboard and the mouse.
+-- The devices as the contracts see them: the timer's deadline, the bytes that the console wrote and read, the disk, the queues of the
+-- keyboard and the mouse, and what the kernel did at the PLIC.
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, length, true, ℕ, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other
 from native.Nat use add-suc, add-zero
 from std.List use append-nil, append_assoc, ◌++◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, ◌∙◌
 from Rattle.kernel.specs.Paging use byte, translate
-from Rattle.kernel.specs.Space use OnlyBytes, UserAt, UserByte, UserChecked
+from Rattle.kernel.specs.Space use UserAt, UserChecked
 from Rattle.kernel.specs.Virtio use Disk
 from Rattle.kernel.specs.Queue use Queue
-from Rattle.kernel.types use sched-Outcome, Resume, Yield
+from Rattle.kernel.types use keys-Keys
+
+-- What the kernel did at the PLIC: it claimed an interrupt, and got this source, or 0 if none was left; and it completed one.
+pub data Notice : Type 0 where
+  Claimed : ℕ → Notice
+  Finished : ℕ → Notice
 
 pub record Io : Type 0 where
   -- The deadline that `set_timer` was last given.
@@ -26,6 +32,10 @@ pub record Io : Type 0 where
   pub disk : Disk
   -- The queues of the keyboard, 0, and the mouse, 1 (Queue.antt).
   pub queues : ℕ → Queue
+  -- The PLIC: the sources that the kernel asked to hear of, those that it claimed and has not completed, and all that it did, the first first.
+  pub heeded : ℕ → Bool
+  pub claimed : ℕ → Bool
+  pub notices : List Notice
 
 abbrev pub say : Io → List ℕ → Io
 say io bytes = record io { console = io.console ++ bytes }
@@ -38,6 +48,23 @@ due io deadline = record io { timer = deadline }
 
 abbrev pub on : Io → Disk → Io
 on io d = record io { disk = d }
+
+abbrev pub noted : Io → Notice → Io
+noted io n = record io { notices = io.notices ++ (n ∷ []) }
+
+abbrev pub flag : (ℕ → Bool) → ℕ → Bool → ℕ → Bool
+flag f n b x = cond (eqb x n) b (f x)
+
+-- The sources of which the kernel hears from here on include this one.
+abbrev pub heeding : Io → ℕ → Io
+heeding io source = record io { heeded = flag io.heeded source true }
+
+-- An interrupt is claimed, or completed.
+abbrev pub claiming : Io → ℕ → Io
+claiming io source = record (noted io (Claimed source)) { claimed = flag io.claimed source true }
+
+abbrev pub completed : Io → ℕ → Io
+completed io source = record (noted io (Finished source)) { claimed = flag io.claimed source false }
 
 abbrev pub queue : Io → ℕ → Queue → Io
 queue io q d = record io { queues = λ x. cond (eqb x q) d (io.queues x) }
@@ -104,42 +131,19 @@ Prints m r va len old new ok =
   × (ok ≡ true → (n ≡ len) × (va < 2 ^ 38) × (len < 2 ^ 38))
   × (ok ≡ false → ((va < 2 ^ 38) × (len < 2 ^ 38) × (n < len) × ((pa : ℕ) → UserAt m r (va + n) 1 pa → ⊥)) ⊎ ((n ≡ 0) × ((2 ^ 38 ≤ va) ⊎ (2 ^ 38 ≤ len))))
 
--- read, of len bytes to user address va, in memory mo. `input` is that the descriptor is standard input (`Reads`,
--- Files.antt). It fails if it is not, if len is not 1, or if user mode cannot write to va; then it changes nothing and does not ask the console. Otherwise it asks
--- once. If the console gives a byte b, then b is at va afterwards, no other byte of memory changed, and the call returns
--- 1. If it has none yet, memory stays as it is and the call does not return (None). So every byte that the console gives
--- reaches the caller, and a read waits only because there was nothing.
-abbrev pub Takes : Type 0 → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → Option ℕ → Type 0
-Takes input mo mn r old new va len got =
-  ((got ≡ Some 18446744073709551615) × (new ≡ old) × (mn ≡ mo)
-     × ((input → ⊥) ⊎ ((len ≢ 1) ⊎ ((pa : ℕ) → UserAt mo r va 2 pa → ⊥))))
-  ⊎ (input × (len ≡ 1) × ((pa : ℕ) × UserAt mo r va 2 pa)
-     × (((got ≡ None) × (new ≡ heard old None) × (mn ≡ mo))
-        ⊎ ((b : ℕ) × (got ≡ Some 1) × (new ≡ heard old (Some b)) × UserByte mn r va b × OnlyBytes mo mn r va 1)))
+-- The bytes that came from the console and that no read has taken yet (src/keys.rt), the oldest first.
+abbrev pub byte_in : List ℕ → ℕ → ℕ
+byte_in bytes i = elim (get_elem? bytes i) [ | Some b ↦ b | None ↦ 0 ]
 
--- What a trap makes of a read of len bytes to va: once it returns, its answer goes into a0 and the process runs
--- on after the ecall. While it waits, the registers and sepc stay as they are and the process yields, so that its next
--- turn makes the same call again. `Goes` says what the scheduler was asked to do. `file` is that the descriptor is a file that may
--- be read. Such a read never waits; its answer and what it did are in `ReadsFile` (Store.antt).
-abbrev pub Reading : (sched-Outcome → Type 0) → Type 0 → Type 0 → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
-Reading Goes input file mo mn r old new va len x x' pc pc' =
-  (got : Option ℕ) × ((file → ⊥) → Takes input mo mn r old new va len got) × (file → got ≢ None)
-  × elim got [
-    | Some v ↦ Goes Resume × (x' ≡ set x 10 v) × (pc' ≡ pc + 4)
-    | None ↦ Goes Yield × (x' ≡ x) × (pc' ≡ pc) ]
+unfoldable pub row : List ℕ → ℕ → ℕ → List ℕ
+row bytes first zero = []
+row bytes first (suc n) = byte_in bytes (first % 128) ∷ row bytes (first + 1) n
 
-mod _ {input file : Type 0} {mo mn : ℕ → ℕ} {r : ℕ} {old new : Io} {va len : ℕ} {x x' : List ℕ} {pc pc' : ℕ} where
-  pub reading_as : (F G : sched-Outcome → Type 0) → ((o : sched-Outcome) → F o → G o) →
-      Reading F input file mo mn r old new va len x x' pc pc' → Reading G input file mo mn r old new va len x x' pc pc'
-  reading_as F G to (Some v, t, n, w) = (Some v, t, n, (to Resume w.0, w.1, w.2))
-  reading_as F G to (None, t, n, w) = (None, t, n, (to Yield w.0, w.1, w.2))
-
-  pub reading_goes : (F : sched-Outcome → Type 0) → Reading F input file mo mn r old new va len x x' pc pc' → F Resume ⊎ F Yield
-  reading_goes F (Some v, t, n, w) = inl w.0
-  reading_goes F (None, t, n, w) = inr w.0
+abbrev pub typed : keys-Keys → List ℕ
+typed k = row k.bytes k.first k.count
 
 -- What system call id does to the devices. `output` is that its descriptor is standard output (`Writes`, Files.antt). Then
--- write prints, and succeeds if a0 then holds the length. What read does is in `Takes`. No other call does anything to the timer
+-- write prints, and succeeds if a0 then holds the length. What read does is in `Takes` (Devices.antt). No other call does anything to the timer
 -- or the console; what becomes of the disk is in `Filing` (Store.antt), and what event_get does in `Hears` (Input.antt).
 abbrev pub Shows : Type 0 → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → List ℕ → Type 0
 Shows output m r old new id a1 a2 x' =
@@ -165,3 +169,36 @@ say_twice io a b = rw (append_assoc io.console a b) refl
 pub say_none : (io : Io) (m : ℕ → ℕ) (r va : ℕ) → say io (user_span m r va 0) ≡ io
 unfolding user_span
 say_none io m r va = rw (append-nil io.console) refl
+
+-- The ring of the console's bytes.
+pub row_more : (bytes : List ℕ) (f n : ℕ) → row bytes f (n + 1) ≡ row bytes f n ++ (byte_in bytes ((f + n) % 128) ∷ [])
+unfolding row
+row_more bytes f zero = rw (add-zero f) refl
+row_more bytes f (suc n) =
+  let next : suc n + 1 ≡ suc (n + 1) = omega in
+  rw (next, row_more bytes (f + 1) n) (ap (λ z. byte_in bytes (f % 128) ∷ row bytes (f + 1) n ++ (byte_in bytes (z % 128) ∷ [])) omega)
+
+pub row_off : (bytes : List ℕ) (p b f n : ℕ) → ((i : ℕ) → i < n → (f + i) % 128 ≢ p) → row (set bytes p b) f n ≡ row bytes f n
+unfolding row
+row_off bytes p b f zero off = refl
+row_off bytes p b f (suc n) off =
+  let ne : f % 128 ≢ p = λ e. off 0 omega (rw (add-zero f) e) in
+  let head : byte_in (set bytes p b) (f % 128) ≡ byte_in bytes (f % 128) = rw (at_set_other bytes p (f % 128) b ne) refl in
+  rw (head, row_off bytes p b (f + 1) n (λ i lt e. off (suc i) (omega (lt)) (ap (λ z. z % 128) omega ∙ e))) refl
+
+row_around : (bytes : List ℕ) (f g n : ℕ) → f % 128 ≡ g % 128 → row bytes f n ≡ row bytes g n
+unfolding row
+row_around bytes f g zero e = refl
+row_around bytes f g (suc n) e = rw (e, row_around bytes (f + 1) (g + 1) n (omega (e))) refl
+
+pub nothing_typed : (k : keys-Keys) → (k.count ≡ 0 → typed k ≡ []) × (typed k ≡ [] → k.count ≡ 0)
+unfolding row
+nothing_typed (record { bytes = bs; first = f; count = zero; paused = p }) = (λ _. refl, λ _. refl)
+nothing_typed (record { bytes = bs; first = f; count = suc n; paused = p }) = (λ e. absurd (omega (e)), λ e. absurd (grind (e)))
+
+pub row_first : (bytes : List ℕ) (f n b : ℕ) → n ≢ 0 → byte_in bytes (f % 128) ≡ b → row bytes f n ≡ b ∷ row bytes ((f + 1) % 128) (n - 1)
+unfolding row
+row_first bytes f zero b nz head = absurd (nz refl)
+row_first bytes f (suc n) b nz head =
+  let less : suc n - 1 ≡ n = omega in
+  rw (less, head, ← row_around bytes ((f + 1) % 128) (f + 1) n omega) refl

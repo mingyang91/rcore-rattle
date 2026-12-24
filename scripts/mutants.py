@@ -8,8 +8,8 @@ A line of a mutants file is: a file of a crate (kernel/... or fs/...), a sed exp
 must fail, and what the mutant breaks, separated by tabs, none of them empty. A goal is named as in proofs/: a
 function and its goal, such as `space-mmap-returns-clause-mapped`, which Rattle reports as not proved; or an
 answer in proofs/Lib.antt, a loop invariant in proofs/Invariants.antt or a lemma in specs/, which Rattle reports
-as no longer checking. Without a file, every mutant of mutants/ runs. --part 1/6 to --part 6/6 split them between six
-machines.
+as no longer checking. Without a file, every mutant of mutants/ runs. --part 1/10 to --part 10/10 split them between
+ten machines.
 
 The real proof is `bazel build //kernel`, which proves fs too. It starts from an empty cache of AnTT and never reads
 the ones below; Bazel skips it if nothing that it reads has changed since it last passed. Beside it, the script fills

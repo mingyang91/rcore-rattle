@@ -1,8 +1,8 @@
 //! The kernel's HAL on QEMU virt: physical memory through raw pointers, the console and timer
-//! through SBI, the `time` CSR, the registers of the disk, the keyboard and the mouse, and the memory shared with them.
+//! through SBI, the `time` CSR, the registers of the disk, the keyboard and the mouse, the memory shared with them, the PLIC, and the UART's interrupt.
 
 use core::arch::asm;
-use kernel::config::{DISK_REGISTERS, INPUT_REGISTERS, MEMORY_END, PAGE_SIZE};
+use kernel::config::{DISK_REGISTERS, INPUT_REGISTERS, MEMORY_END, PAGE_SIZE, PLIC_CLAIM};
 use kernel::hal::Hal;
 use kernel::trap::TrapContext;
 
@@ -77,6 +77,39 @@ fn queue_register(q: u64, at: u64) -> *mut u32 {
 fn fence() {
     // SAFETY: it only orders accesses.
     unsafe { asm!("fence iorw, iorw", options(nostack)) }
+}
+
+/// The registers of the PLIC (PLIC specification, "Memory Map"). Context 1 is the S-mode of hart 0 (TRUST.md A34). Only the page
+/// PLIC_CLAIM is mapped once paging is on; the others are used before.
+const PRIORITIES: u64 = 0x0c00_0000;
+const ENABLES: u64 = 0x0c00_2080;
+const THRESHOLD: u64 = PLIC_CLAIM;
+const CLAIM: u64 = PLIC_CLAIM + 4;
+/// The UART's interrupt enable register, and its bit for a byte that has come (16550).
+const UART_INTERRUPTS: u64 = 0x1000_0001;
+const UART_RECEIVES: u8 = 1;
+
+fn read_plic(at: u64) -> u32 {
+    fence();
+    // SAFETY: a register of the PLIC, one of the constants above or a source's priority. No reference covers it.
+    let value = unsafe { core::ptr::with_exposed_provenance::<u32>(at as usize).read_volatile() };
+    fence();
+    value
+}
+
+fn write_plic(at: u64, value: u32) {
+    fence();
+    // SAFETY: as in read_plic. What it changes is which interrupts come, and those come in user mode or end a wfi (TRUST.md A1).
+    unsafe { core::ptr::with_exposed_provenance_mut::<u32>(at as usize).write_volatile(value) };
+    fence();
+}
+
+/// Has the PLIC tell this hart's S-mode of no source, whatever the firmware left: before `kernel::boot` and before paging is on.
+pub fn hush() {
+    // QEMU virt has 96 sources, a bit each.
+    for word in 0..3 {
+        write_plic(ENABLES + 4 * word, 0);
+    }
 }
 
 fn read_register(at: u64) -> u32 {
@@ -222,6 +255,24 @@ impl Hal for Platform {
     fn used_elem(&mut self, turn: u64) -> u32 {
         // SAFETY: the id in an entry of the used ring, after its flags and its index.
         unsafe { area::<u32>(USED + 4 + 8 * (turn % 16)).read_volatile() }
+    }
+
+    fn heed(&mut self, source: u32) {
+        assert!(source < 32);
+        write_plic(PRIORITIES + 4 * source as u64, 1);
+        write_plic(ENABLES, read_plic(ENABLES) | 1 << source);
+        write_plic(THRESHOLD, 0);
+        // SAFETY: a register of the UART, which OpenSBI has set up and does not write again (TRUST.md A35).
+        unsafe { core::ptr::with_exposed_provenance_mut::<u8>(UART_INTERRUPTS as usize).write_volatile(UART_RECEIVES) };
+        fence();
+    }
+
+    fn claim(&mut self) -> u32 {
+        read_plic(CLAIM)
+    }
+
+    fn complete(&mut self, source: u32) {
+        write_plic(CLAIM, source)
     }
 
     fn page_base(&self, q: u64) -> u64 {

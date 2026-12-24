@@ -43,7 +43,7 @@ pub trait Hal {
     ghost lent: { Self → Option ℕ };
     /// The value of the `time` CSR when the next method is called.
     ghost clock: { Self → ℕ };
-    /// The timer's deadline, what was written to and read from the console, the disk, and the queues of the keyboard and the mouse. Only `set_timer`, the
+    /// The timer's deadline, what was written to and read from the console, the disk, the PLIC, and the queues of the keyboard and the mouse. Only `set_timer`, the
     /// three console methods and the methods from `disk_register` on change it. The contracts say what deadline is set, and not that an interrupt
     /// comes then: nothing relates one `clock` to the next.
     ghost dev: { Self → specs.console.Io };
@@ -194,6 +194,29 @@ pub trait Hal {
             mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
             × ((q : Ask) × (ram : ℕ → ℕ) × (s : ℕ → ℕ → ℕ) × ((dev self.old).disk.out result ≡ Some q) × Filled (dev self.old).disk q ram s
                × (dev self.new ≡ on (dev self.old) (given_back (dev self.old).disk result q ram s)))
+        };
+
+    /// Has the PLIC tell this hart's S-mode of the console's interrupts, source 10: its priority is 1, above the threshold 0, and its enable bit is set
+    /// (PLIC specification, "Interrupt Priorities", "Interrupt Enables", "Priority Thresholds"). The glue also has the UART
+    /// interrupt while it has a byte (16550: IER bit 0). `boot` calls it before paging is on, since the kernel's space maps none of these registers.
+    fn heed(&mut self, source: u32)
+        requires { source ≡ 10 }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ specs.console.heeding (dev self.old) source
+        };
+    /// Claims the interrupt that waits with the highest priority at the PLIC, and returns its source, or 0 if there is none ("Interrupt Claim
+    /// Process"). A source that is claimed does not come again before it is completed.
+    fn claim(&mut self) -> u32
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × (result ≡ 0 → dev self.new ≡ specs.console.noted (dev self.old) (specs.console.Claimed 0))
+            × (result ≢ 0 → (dev self.old).heeded result ≡ true × (dev self.old).claimed result ≡ false × dev self.new ≡ specs.console.claiming (dev self.old) result)
+        };
+    /// Tells the PLIC that the source, which was claimed, is served ("Interrupt Completion").
+    fn complete(&mut self, source: u32)
+        requires { (dev self.old).claimed source ≡ true }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ specs.console.completed (dev self.old) source
         };
 
     /// The physical address of the page that device `q`, 0 the keyboard and 1 the mouse, shares with the kernel (specs/Queue.antt), in the kernel

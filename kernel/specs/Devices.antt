@@ -1,0 +1,160 @@
+-- The console as a device that interrupts: what the kernel keeps for it, what an interrupt does, and what the calls on standard input do.
+--
+-- A thread that waits for a byte is not woken by the interrupt as such. `stir` (Pipe.antt) looks at everybody who waits, at the end of every trap
+-- and of every interrupt, and wakes those whose condition holds.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.List use append-nil, append_assoc, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+from Rattle.kernel.types use keys-Keys, pipe-Flow, Moved, Fails, Parks, sched-Outcome, Block, Resume, store-Store, sync-Wait, Key
+from Rattle.kernel.specs.Console use Io, Claimed, claiming, completed, noted, typed
+from Rattle.kernel.specs.Pipe use Settles, settles_as
+from Rattle.kernel.specs.Space use OnlyBytes, UserAt, UserByte
+
+-- What holds between two calls. The kernel hears of the console, source 10, and of nothing else. No interrupt is claimed but perhaps the console's, and
+-- that one exactly if a read has to complete it (`paused`), which is so only while there is no room.
+abbrev pub Attends : keys-Keys → Io → Type 0
+Attends k io =
+  (k.first < 128) × (k.count ≤ 128) × (k.paused ≡ true → k.count ≡ 128)
+  × ((n : ℕ) → io.claimed n ≡ cond (eqb n 10) k.paused false) × ((n : ℕ) → io.heeded n ≡ eqb n 10)
+
+unfoldable pub gave : List ℕ → List (Option ℕ)
+gave [] = []
+gave (x ∷ xs) = Some x ∷ gave xs
+
+-- An external interrupt, from what the kernel keeps and the devices before it to those after it. The kernel claims one source, and serves it.
+-- * None is left: nothing changes.
+-- * The console: the kernel takes bytes xs until the console has none, and completes the interrupt; or until it has no more room, and
+--   leaves the interrupt claimed, so that it does not come again before a read has made room. No byte is lost, and none changes its place.
+abbrev pub Serves : store-Store → store-Store → Io → Io → Type 0
+Serves s s' old new =
+  ((s' ≡ s) × (new ≡ noted old (Claimed 0)))
+  ⊎ ((s' ≡ record s { keys = s'.keys }) × ((xs : List ℕ) × (typed s'.keys ≡ typed s.keys ++ xs)
+       × (((s'.keys.paused ≡ false) × (new ≡ completed (record (claiming old 10) { input = old.input ++ gave xs ++ (None ∷ []) }) 10))
+          ⊎ ((s'.keys.paused ≡ true) × (new ≡ record (claiming old 10) { input = old.input ++ gave xs })))))
+
+-- A read makes room, so if the kernel had left the console's interrupt claimed for want of room, it completes it now.
+abbrev pub Eased : keys-Keys → Io → Io → Type 0
+Eased k old new = ((k.paused ≡ false) × (new ≡ old)) ⊎ ((k.paused ≡ true) × (new ≡ completed old 10))
+
+-- read, of len bytes to user address va, in memory mo. `input` is that the descriptor is standard input (`Reads`,
+-- Files.antt). It fails if it is not, if len is not 1, or if user mode cannot write to va; then it changes nothing. Otherwise it
+-- takes the oldest of the bytes that the kernel has from the console: that is at va afterwards, no other byte of memory changed, and the call returns
+-- 1. If there is none, nothing changes and the caller waits. So every byte that the console gives reaches a caller, in the order in which they came,
+-- and a read waits only because there was nothing.
+abbrev pub Takes : Type 0 → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → keys-Keys → keys-Keys → Io → Io → ℕ → ℕ → pipe-Flow → Type 0
+Takes input mo mn r k k' old new va len got =
+  ((got ≡ Fails) × (new ≡ old) × (mn ≡ mo) × (k' ≡ k)
+     × ((input → ⊥) ⊎ ((len ≢ 1) ⊎ ((pa : ℕ) → UserAt mo r va 2 pa → ⊥))))
+  ⊎ (input × (len ≡ 1) × ((pa : ℕ) × UserAt mo r va 2 pa)
+     × (((got ≡ Parks) × (new ≡ old) × (mn ≡ mo) × (k' ≡ k) × (typed k ≡ []))
+        ⊎ ((b : ℕ) × (got ≡ Moved 1) × (typed k ≡ b ∷ typed k') × (k'.paused ≡ false) × Eased k old new × UserByte mn r va b × OnlyBytes mo mn r va 1)))
+
+-- What a trap makes of a read of len bytes to va: as of a read of a pipe (`Settles`), but what a caller that waits waits for is the console. `file` is
+-- that the descriptor is a file that may be read. Such a read never waits; its answer and what it did are in `ReadsFile` (Store.antt).
+abbrev pub Reading : (sched-Outcome → Type 0) → (sync-Wait → Type 0) → Type 0 → Type 0 → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → keys-Keys → keys-Keys → Io → Io → ℕ → ℕ →
+    List ℕ → List ℕ → ℕ → ℕ → Type 0
+Reading Goes Stops input file mo mn r k k' old new va len x x' pc pc' =
+  (got : pipe-Flow) × ((file → ⊥) → Takes input mo mn r k k' old new va len got) × (file → (got ≢ Parks) × (k' ≡ k)) × Settles Goes Stops Key got x x' pc pc'
+
+-- key_pressed: whether the kernel has a byte from the console that no read has taken yet.
+abbrev pub Pressed : keys-Keys → ℕ → Type 0
+Pressed k r = ((typed k ≡ []) × (r ≡ 0)) ⊎ ((typed k ≢ []) × (r ≡ 1))
+
+-- One byte more came.
+pub gave_more : (xs : List ℕ) (b : ℕ) → gave (xs ++ (b ∷ [])) ≡ gave xs ++ (Some b ∷ [])
+unfolding gave
+gave_more [] b = refl
+gave_more (x ∷ xs) b = ap (λ z. Some x ∷ z) (gave_more xs b)
+
+-- An interrupt changes nothing of the files and the disk.
+pub serves_rest : (s s' : store-Store) (old new : Io) → Serves s s' old new → (s' ≡ record s { keys = s'.keys }) × (new.disk ≡ old.disk)
+serves_rest s s' old new done = elim done [
+  | inl none ↦ (rw (none.0) refl, rw (none.1) refl)
+  | inr some ↦ (some.0, elim some.1.2 [ | inl all ↦ rw (all.1) refl | inr full ↦ rw (full.1) refl ]) ]
+
+-- Nor anything of the keyboard and the mouse.
+pub serves_queues : (s s' : store-Store) (old new : Io) → Serves s s' old new → (s'.queues ≡ s.queues) × (new.queues ≡ old.queues)
+serves_queues s s' old new done = elim done [
+  | inl none ↦ (ap (λ z. z.queues) none.0, ap (λ z. z.queues) none.1)
+  | inr some ↦ (ap (λ z. z.queues) some.0, elim some.1.2 [ | inl all ↦ ap (λ z. z.queues) all.1 | inr full ↦ ap (λ z. z.queues) full.1 ]) ]
+
+-- The bytes among what the console answered, the oldest first.
+unfoldable pub came : List (Option ℕ) → List ℕ
+came [] = []
+came (None ∷ l) = came l
+came (Some b ∷ l) = b ∷ came l
+
+pub came_more : (l l' : List (Option ℕ)) → came (l ++ l') ≡ came l ++ came l'
+unfolding came
+came_more [] l' = refl
+came_more (None ∷ l) l' = came_more l l'
+came_more (Some b ∷ l) l' = ap (λ z. b ∷ z) (came_more l l')
+
+pub came_gave : (xs : List ℕ) → came (gave xs) ≡ xs
+unfolding came gave
+came_gave [] = refl
+came_gave (x ∷ xs) = ap (λ z. x ∷ z) (came_gave xs)
+
+-- One byte, and then nothing.
+pub came_one : (l : List (Option ℕ)) (b : ℕ) → came (l ++ gave (b ∷ []) ++ (None ∷ [])) ≡ came l ++ (b ∷ [])
+unfolding came
+came_one l b = came_more (l ++ gave (b ∷ [])) (None ∷ []) ∙ (append-nil (came (l ++ gave (b ∷ []))) ∙ (came_more l (gave (b ∷ [])) ∙ ap (λ z. came l ++ z) (came_gave (b ∷ []))))
+
+-- Of the bytes that the console gives in an interrupt, the kernel keeps every one, in their order, behind those that it had.
+pub serves_keys : (s s' : store-Store) (old new : Io) → Serves s s' old new →
+    (xs : List ℕ) × (came new.input ≡ came old.input ++ xs) × (typed s'.keys ≡ typed s.keys ++ xs)
+unfolding came
+serves_keys s s' old new done = elim done [
+  | inl none ↦ ([], rw (none.1) (sym (append-nil (came old.input))), rw (none.0) (sym (append-nil (typed s.keys))))
+  | inr some ↦
+      let xs = some.1.0 in
+      let kept : came (old.input ++ gave xs) ≡ came old.input ++ xs = came_more old.input (gave xs) ∙ ap (λ z. came old.input ++ z) (came_gave xs) in
+      ( xs
+      , elim some.1.2 [
+        | inl all ↦ rw (all.1) (came_more (old.input ++ gave xs) (None ∷ []) ∙ (append-nil (came (old.input ++ gave xs)) ∙ kept))
+        | inr full ↦ rw (full.1) kept ]
+      , some.1.1 ) ]
+
+-- What leaves the bytes and the PLIC alone keeps `Attends`.
+abbrev pub Unheard : Io → Io → Type 0
+Unheard old new = (new.claimed ≡ old.claimed) × (new.heeded ≡ old.heeded)
+
+pub attends_on : (k k' : keys-Keys) (io io' : Io) → k' ≡ k → Unheard io io' → Attends k io → Attends k' io'
+attends_on k k' io io' same plic at = rw (same, plic.0, plic.1) at
+
+-- The console's interrupt is claimed, or completed; then its source has the new state, and no other changed.
+pub flagged : (b x o p : Bool) → o ≡ cond b p false → cond b x o ≡ cond b x false
+flagged true x o p e = refl
+flagged false x o p e = e
+
+-- A trap that carries out what a read asked for: one that waits does so for the console, which had no byte.
+mod _ {input file : Type 0} {mo mn : ℕ → ℕ} {r : ℕ} {k k' : keys-Keys} {old new : Io} {va len : ℕ} {x x' : List ℕ} {pc pc' : ℕ} where
+  pub reading_as : (F G : sched-Outcome → Type 0) (S T : sync-Wait → Type 0) → ((o : sched-Outcome) → F o → G o) → (F Block → S Key → T Key) →
+      Reading F S input file mo mn r k k' old new va len x x' pc pc' → Reading G T input file mo mn r k k' old new va len x x' pc pc'
+  reading_as F G S T goes stops y = (y.0, y.1, y.2, settles_as F G S T Key y.0 x x' pc pc' goes stops y.3)
+
+  pub reading_waits : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Reading F S input file mo mn r k k' old new va len x x' pc pc' →
+      F Resume ⊎ (F Block × S Key × (typed k' ≡ []))
+  reading_waits F S y = go y.0 y.1 y.2 y.3
+    where
+      go : (got : pipe-Flow) → ((file → ⊥) → Takes input mo mn r k k' old new va len got) → (file → (got ≢ Parks) × (k' ≡ k)) → Settles F S Key got x x' pc pc' →
+          F Resume ⊎ (F Block × S Key × (typed k' ≡ []))
+      go (Moved n) takes may s = inl s.0
+      go Fails takes may s = inl s.0
+      go Parks takes may s = inr (s.0, s.1, elim (takes (λ f. (may f).0 refl)) [
+        | inl fails ↦ absurd (grind (fails.0))
+        | inr t ↦ elim t.3 [ | inl p ↦ rw (p.3) p.4 | inr m ↦ absurd (grind (m.1)) ] ])
+
+  -- A read that leaves sepc at its ecall has done nothing: the kernel had no byte for it.
+  pub reading_halts : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Reading F S input file mo mn r k k' old new va len x x' pc pc' → (file → ⊥) → pc' ≡ pc →
+      F Block × S Key × (x' ≡ x) × (mn ≡ mo) × (k' ≡ k) × (typed k ≡ [])
+  reading_halts F S y none stays = go y.0 (y.1 none) y.3
+    where
+      go : (got : pipe-Flow) → Takes input mo mn r k k' old new va len got → Settles F S Key got x x' pc pc' → F Block × S Key × (x' ≡ x) × (mn ≡ mo) × (k' ≡ k) × (typed k ≡ [])
+      go (Moved n) takes s = absurd (omega (s.2, stays))
+      go Fails takes s = absurd (omega (s.2, stays))
+      go Parks takes s = elim takes [
+        | inl fails ↦ absurd (grind (fails.0))
+        | inr t ↦ elim t.3 [ | inl p ↦ (s.0, s.1, s.2, p.2, p.3, p.4) | inr m ↦ absurd (grind (m.1)) ] ]
