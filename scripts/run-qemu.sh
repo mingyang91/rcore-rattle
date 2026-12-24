@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the user tests and the kernel, boot it on QEMU's virt machine with the system OpenSBI, and
-# check the serial output with the reference checker's patterns for ch5.
+# check the serial output with the reference checker's patterns for ch5 and ch6.
 #
 # Usage: scripts/run-qemu.sh WORKDIR   (WORKDIR as for scripts/build-user.sh)
 # The programs are files of an easy-fs image on the disk (scripts/build-image.sh), and the kernel loads them
@@ -13,8 +13,8 @@
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
-# read; one of those boots finds it write-protected. The checker's ch6b and tests/writes.rs write files. They boot a second time on the disk
-# that the first run left, which the kernel accepts only if the whole image is still sound. A kernel that cannot write to its disk must stop. A kernel that finds no disk, or one that fails to read, or an
+# read; one of those boots finds it write-protected. The checker's ch6b and ch6, ch6_file3, tests/writes.rs and tests/links.rs write
+# files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound. A kernel that cannot write to its disk must stop. A kernel that finds no disk, or one that fails to read, or an
 # image that is broken (scripts/bad-images.py), must say so and stop.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -85,12 +85,37 @@ for chapter in ch5b ch5; do
   boot ${chapter}_usertest
   (cd "$work/check" && python3 "$chapter.py" < "$work/qemu-${chapter}_usertest.log" | tail -1)
 done
-# The checker's patterns for ch6b, on a new disk and then on the one that this leaves.
-packed ch6b_usertest
-for time in first second; do
-  run ch6b_usertest
-  (cd "$work/check" && python3 ch6b.py < "$work/qemu-ch6b_usertest.log" | tail -1)
+# The checker's patterns for ch6b and ch6, on a new disk and then on the one that this leaves.
+for chapter in ch6b ch6; do
+  packed ${chapter}_usertest
+  for time in first second; do
+    run ${chapter}_usertest
+    (cd "$work/check" && python3 $chapter.py < "$work/qemu-${chapter}_usertest.log" | tail -1)
+  done
 done
+# Files that are made and unlinked again and again leave no block behind. The blocks in use are the marks in the bitmap.
+used() {
+  python3 -I -c 'import struct, sys
+image = open(sys.argv[1], "rb").read()
+_, _, inode_bitmap, inodes, bitmap, blocks = struct.unpack_from("<6I", image)
+start = 512 * (1 + inode_bitmap + inodes)
+print(sum(byte.bit_count() for byte in image[start : start + 512 * bitmap]))' "$image"
+}
+packed ch6_file3
+blocks=$(used)
+for time in first second; do
+  run ch6_file3
+  grep -q "Test mass open/unlink OK" "$work/qemu-ch6_file3.log"
+  [ "$(used)" -eq "$blocks" ]
+done
+packed links
+run links
+grep -q "the links are as they should be" "$work/qemu-links.log"
+blocks=$(used)
+run links
+grep -q "the file without a name is gone" "$work/qemu-links.log"
+# The file had 5000 bytes, so ten blocks.
+[ "$(used)" -eq $((blocks - 10)) ]
 packed writes
 run writes
 grep -q "the files are written as they should be" "$work/qemu-writes.log"
