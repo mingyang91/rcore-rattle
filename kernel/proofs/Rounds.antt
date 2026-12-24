@@ -53,7 +53,7 @@ from Rattle.kernel.specs.Cpu use Cpu, Ran, WritesFor, run, trap
 from Rattle.kernel.specs.Files use Reads, Standing, Vacated, Writes, every_one, Shaped, holder_of, reads_one, stdout_or_not, tabled_empty, writes_one
 from Rattle.kernel.specs.Pipe use Awake, OnDisk, none_ripe, sector_sized, FromPipe, Parked, Plumbed, ToPipe, from_or_not, Piping, Stirred, Ripe, Settles, parked_put, piping_as, Sizes, piping_halts, piping_waits, reader_one, ring_length, stirred_freed, stirred_none, stirred_quiet, to_or_not, writer_one
 from Rattle.kernel.specs.Pipe use held as held_by
-from Rattle.kernel.specs.Blocks use coming
+from Rattle.kernel.specs.Blocks use Comes, coming
 from Rattle.kernel.specs.Pipe use key_sized, parked_on
 from std.List use append-nil, append_assoc, ◌++◌
 from Rattle.kernel.specs.Isolation use Entry, Inv, Live, Saved, Untouched, UserMode, frames_apart, home_lent, home_owned, iso_step, trap_entry, trap_write, untouched_trans
@@ -287,6 +287,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   abbrev pub Quieted : H → kernel-Kernel → Type 0
   Quieted h k = Inv (I.mem h) k × Entry (I.mem h) k × Procs k × NoLeak (I.mem h) k × Breaks k.sched.live k.tasks × (k.request ≡ Nothing)
     × Stored k.store k.family.life (I.dev h) × Attends k.store.keys (I.dev h) × Listening k.store.queues (I.dev h)
+    × Awake k.store k.sync.wait
 
   -- What boot and reap leave, before the next turn or the shutdown. `Settled` (Lib.antt) has the invariants: the spaces of
   -- the live tasks are apart, their TrapContext pages lead back to the kernel, and every frame has an owner. `Stored` (Store.antt) is about the files,
@@ -305,7 +306,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     ( e.value.0, laid k.new e.isolated.2
     , λ i q. let r : Resumable k.new.sched (Run i) = subst (λ z. Resumable k.new.sched z) q e.value.0 in
         ((r.0, e.isolated.0, e.entry.1, e.procs.0, e.frames, e.breaks, e.procs.3), e.procs.1, e.store, e.served.0, e.listening)
-    , λ _. (e.isolated.0, e.entry.1, e.procs.0, e.frames, e.breaks, e.procs.1, e.store, e.served.0, e.listening) )
+    , λ idle. absurd (elim idle [ | inl w ↦ grind (w, e.value.1) | inr z ↦ grind (z, e.value.1) ]) )
 
   -- User mode leaves the memory of every task but the one whose turn it is.
   pub user_others : (n : ℕ) (m mn : ℕ → ℕ) (k : kernel-Kernel) (i j : ℕ) (t u : kernel-Task) → Current m k i t → WritesFor n m t.root mn →
@@ -392,6 +393,24 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let s = gives.value in
     (s.4, s.2, s.3, all.0, back.0, all.1, s.5, gives.procs, gives.request.2, gives.frames t at (I.mem h3) back.2 now, gives.breaks, s.7, s.8, rw (quiet) gives.store.0, rw (quiet) gives.served, rw (quiet) gives.listening)
 
+  -- When no thread is to run, the trap asked reap for nothing: what asks goes on itself.
+  idle_asks : (k k1 : kernel-Kernel) (h1 h2 : H) (ctx ctx' : trap-TrapContext) (cause : trap-Cause) (stval : ℕ) (next : sched-Next) →
+      TrapGives (both k k1) (both h1 h2) (both ctx ctx') cause stval next → ((n : ℕ) → next ≢ Run n) → k1.request ≡ Nothing
+  idle_asks k k1 h1 h2 ctx ctx' cause stval next gives idle = go k1.request refl
+    where
+      none : (x : sched-Next) → next ≡ x → Picked k1.sched x → AtTrap k1.sched → ⊥
+      none (Run n) e p at = idle n e
+      none Wait e p at = p.0.1 k1.sched.thread p.0.0 at.0.2
+      none Stuck e p at = p.0.1 k1.sched.thread p.0.0 at.0.2
+      none Shutdown e p at = at.4 p
+      no : k1.request ≢ Nothing → ⊥
+      no some = none next refl gives.value.4 (gives.request.2 some).0
+      go : (a : syscall-Request) → k1.request ≡ a → k1.request ≡ Nothing
+      go Nothing e = e
+      go Fork e = absurd (no (λ n. absurd (grind (n, e))))
+      go Exec e = absurd (no (λ n. absurd (grind (n, e))))
+      go Spawn e = absurd (no (λ n. absurd (grind (n, e))))
+
   -- In a step both calls get what they require, and the step leaves what boot left.
   pub step_rests : (k k' : kernel-Kernel) (h h' : H) (i : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
       TrapNeeds (both k y.k1) (both y.h1 y.h2) (both y.ctx y.ctx') y.cause y.stval × ReapNeeds next (both y.k1 k') (both y.h3 h')
@@ -410,7 +429,9 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       , λ j e. let r : Resumable k'.sched (Run j) = subst (λ z. Resumable k'.sched z) e done.value in
           ((r.0, done.isolated.0, done.entry, done.procs.0, done.frames, done.breaks, done.seat.2 j e), done.procs.1, files (λ z. absurd (grind only (e, z))), done.served.0, done.listening.0)
       , λ rest. (done.isolated.0, done.entry, done.procs.0, done.frames, done.breaks, done.procs.1,
-          files (λ z. absurd (elim rest [ | inl w ↦ grind only (w, z) | inr s ↦ grind only (s, z) ])), done.served.0, done.listening.0) ) )
+          files (λ z. absurd (elim rest [ | inl w ↦ grind only (w, z) | inr s ↦ grind only (s, z) ])), done.served.0, done.listening.0
+          , let none = idle_asks k y.k1 y.h1 y.h2 y.ctx y.ctx' y.cause y.stval next gives (λ n e. absurd (elim rest [ | inl w ↦ grind (w, e) | inr s ↦ grind (s, e) ])) in
+            rw (done.served.1 none, done.procs.2) gives.awake) ) )
 
   -- Whose memory waits to be freed after a trap, by its outcome, and that it is so.
   pub doomed : sched-Outcome → ℕ → Option ℕ
@@ -734,7 +755,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     ( first, needs, (gives.value, rw (gives.isolated.4) c.laid
     , λ i e. let r : Resumable k'.sched (Run i) = subst (λ z. Resumable k'.sched z) e gives.value in
         ((r.0, gives.isolated.0, gives.entry, gives.procs.0, gives.frames, gives.breaks, gives.seat.2 i e), gives.procs.1, store, keys, hears)
-    , λ _. (gives.isolated.0, gives.entry, gives.procs.0, gives.frames, gives.breaks, gives.procs.1, store, keys, hears)), c )
+    , λ _. (gives.isolated.0, gives.entry, gives.procs.0, gives.frames, gives.breaks, gives.procs.1, store, keys, hears, gives.procs.2 woke.procs.1)), c )
 
   -- n steps, one after the other: turns that end in a trap, turns that an external interrupt ends, and idle ones, in any order. The first begins in
   -- k0 and h0, where the glue does next0.
@@ -1829,6 +1850,39 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   running_free k h i rests =
     let st = (rests.2 i refl).0 in (st.3.2 k.sched.thread st.0.0.0).1 (λ e. absurd (grind (e, st.0.0.2)))
 
+  -- Who waits for a sector is woken as soon as it is not on its way any more. A trap leaves nobody asleep whose sector has come, or whose request
+  -- the disk refused (`Awake`). Only reap may take in a sector for which somebody waits, while it reads a program for exec or spawn. Then a thread is
+  -- about to run, and the next trap, the clock's at the latest, wakes whoever it is. While no thread runs it is never so: `Quieted` has `Awake`.
+  pub step_awake : (k k' : kernel-Kernel) (h h' : H) (i : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      Awake y.k1.store y.k1.sync.wait × ((y.k1.request ≡ Nothing) ⊎ ((n : ℕ) → next ≢ Run n) → Awake k'.store k'.sync.wait)
+  step_awake k k' h h' i next rests y =
+    let r = step_rests k k' h h' i next rests y in
+    let gives = y.traps r.0 in
+    let done = y.reaps r.1 in
+    ( gives.awake
+    , λ quiet.
+        let none : y.k1.request ≡ Nothing = elim quiet [ | inl n ↦ n | inr idle ↦ idle_asks k y.k1 y.h1 y.h2 y.ctx y.ctx' y.cause y.stval next gives idle ] in
+        rw (done.served.1 none, done.procs.2) gives.awake )
+
+  stopped : (o : Option sched-Status) → ((o ≢ Some Blocked) → ⊥) → o ≡ Some Blocked
+  stopped None nn = absurd (nn (λ e. absurd (grind (e))))
+  stopped (Some st) nn = elim (status_cases st) [
+    | inl a ↦ absurd (nn (λ e. absurd (grind (e, a))))
+    | inr r ↦ elim r [ | inl a ↦ absurd (nn (λ e. absurd (grind (e, a)))) | inr q ↦ elim q [ | inl a ↦ absurd (nn (λ e. absurd (grind (e, a)))) | inr a ↦ ap (λ z. Some z) a ] ] ]
+
+  -- What an interrupt does for a thread i that waits for sector b: it still waits, and the sector is still on its way, or it is ready. The
+  -- lengths are those of the Rust types.
+  pub block_wakes : (k k' : kernel-Kernel) (h h' : H) (i b : ℕ) → ServeGives (both k k') (both h h') → length k.sched.status ≡ 128 → length k.sched.pass ≡ 128 →
+      length k.sync.wait ≡ 128 → Coupled k.sched.status k.sync.wait → get_elem? k.sync.wait i ≡ Some (Sector b) →
+      ((get_elem? k'.sync.wait i ≡ Some (Sector b)) × Comes k'.store.driver b) ⊎ ((get_elem? k'.sync.wait i ≡ Some No) × (get_elem? k'.sched.status i ≡ Some Ready))
+  block_wakes k k' h h' i b gives ls lp lw coupled at =
+    let lt : i < 128 = omega (at_bound k.sync.wait i at, lw) in
+    let a = roused_at k.sched k'.sched k'.sync.wait i gives.wakes.1 ls lp lt in
+    let halts : get_elem? k.sched.status i ≡ Some Blocked = stopped (get_elem? k.sched.status i) (λ ne. absurd (grind (at, (coupled i lt).1 ne))) in
+    elim (gives.wakes.0.2 i (Sector b) at) [
+    | inr stay ↦ inl (stay.1, gives.procs.1 i b stay.1)
+    | inl up ↦ inr (up.2, elim a.4 [ | inl free ↦ free.1 | inr not ↦ absurd (not.0 (grind (a.2, halts), up.2)) ]) ]
+
   -- condvar_wait returns with the mutex. Thread s of process j makes the call in the step y0, on its condition variable c and its mutex m,
   -- and does not get -1. When it runs next, any number of steps later, it holds m: not another thread that has its entry by then, because
   -- its process, which has the pid p, is there still.
@@ -1896,16 +1950,10 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let r = step_rests k k' h h' i Stuck rests y in
     let gives = y.traps r.0 in
     let done = y.reaps r.1 in
-    let none : y.k1.request ≡ Nothing = quiet y.k1.request refl (λ some. gives.value.4.0.1 y.k1.sched.thread gives.value.4.0.0 (gives.request.2 some).0.0.2) in
+    let none = idle_asks k y.k1 y.h1 y.h2 y.ctx y.ctx' y.cause y.stval Stuck gives (λ n e. absurd (grind (e))) in
     let same = (done.memory none).2 in
     ( λ i ready. gives.hopes.0 (inr refl) i (rw (same.0) at ready)
     , λ i w e. gives.hopes.2 refl i w (rw (done.procs.2) at e), ls, lp )
-    where
-      quiet : (a : syscall-Request) → y.k1.request ≡ a → (y.k1.request ≢ Nothing → ⊥) → y.k1.request ≡ Nothing
-      quiet Nothing e no_ = e
-      quiet Fork e no_ = absurd (no_ (λ n. absurd (grind (n, e))))
-      quiet Exec e no_ = absurd (no_ (λ n. absurd (grind (n, e))))
-      quiet Spawn e no_ = absurd (no_ (λ n. absurd (grind (n, e))))
 
   -- When the kernel says Stuck, it is right to shut down. Suppose that the glue waited for an interrupt and called interrupt and poll instead, as it does
   -- after Wait. Then poll would find no thread to run, say Stuck again, and leave things so that the same holds of the next call, whatever the
@@ -2674,11 +2722,6 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
             , λ i d at. elim (at_set k.sync.wait j i No at) [ | inl here ↦ absurd (grind (here.1)) | inr far ↦ awake i d far.1 ]) } in
         ( k', h'.0, gives, rw (h'.3) (came_one dev.input b), was, now ∙ rw (was) refl, free', blocked, ready, λ n. ap (λ d. d.claimed n) h'.3 ∙ quiet n ) )
     where
-      stopped : (o : Option sched-Status) → ((o ≢ Some Blocked) → ⊥) → o ≡ Some Blocked
-      stopped None nn = absurd (nn (λ e. absurd (grind (e))))
-      stopped (Some st) nn = elim (status_cases st) [
-        | inl a ↦ absurd (nn (λ e. absurd (grind (e, a))))
-        | inr r ↦ elim r [ | inl a ↦ absurd (nn (λ e. absurd (grind (e, a)))) | inr q ↦ elim q [ | inl a ↦ absurd (nn (λ e. absurd (grind (e, a)))) | inr a ↦ ap (λ z. Some z) a ] ] ]
       -- For anybody but those who wait for the console, only the pipes and the descriptors matter.
       unripe : (w : sync-Wait) → (w ≢ Key) → {ks : keys-Keys} → Ripe (record k.store { keys = ks }) w → Ripe k.store w
       unripe Key ne r = absurd (ne refl)
