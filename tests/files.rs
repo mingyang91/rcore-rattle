@@ -1,5 +1,5 @@
-//! What openat, read and close do with files of the disk that are only read, what dup and fork do with the place a file is read at, and what the
-//! kernel refuses. The disk has `filea`: the numbers [0000] to [0199], 1200 bytes. `scripts/shell.py` starts it. It says that
+//! What openat, read and close do with files of the disk that are only read, what dup, fork and threads do with the place a file is
+//! read at, and what the kernel refuses. The disk has `filea`: the numbers [0000] to [0199], 1200 bytes. `scripts/shell.py` starts it. It says that
 //! all was as it should be and exits with 0; a check that fails ends it with the number of its line.
 #![no_std]
 #![no_main]
@@ -7,7 +7,7 @@
 #[macro_use]
 extern crate user_lib;
 
-use user_lib::{close, dup, exec, exit, fork, open, read, spawn, waitpid, write, OpenFlags};
+use user_lib::{close, dup, exec, exit, fork, open, read, spawn, thread_create, waitpid, waittid, write, OpenFlags};
 
 fn check(line: u32, holds: bool) {
     if !holds {
@@ -37,6 +37,14 @@ fn number(n: usize) -> [u8; 6] {
 fn next(fd: usize, n: usize) -> bool {
     let mut bytes = [0; 6];
     read(fd, &mut bytes) == 6 && bytes == number(n)
+}
+
+/// A thread that reads on in `fd`, makes another descriptor of it and closes the first.
+fn swaps(fd: usize) -> ! {
+    check!(next(fd, 1));
+    check!(dup(fd) == 4);
+    check!(close(fd) == 0);
+    exit(0)
 }
 
 #[no_mangle]
@@ -86,7 +94,16 @@ pub fn main() -> i32 {
     // An entry of the kernel's table that is used again is read from the start.
     check!(open("filea\0", OpenFlags::RDONLY) == 3);
     check!(next(3, 0));
-    check!(close(3) == 0);
+    // The threads of a process have the same descriptors, so what one closes is closed for all, and what it opened stays when it
+    // exits. While it is there, spawn loads a program, and exec, which would take its memory away, does not.
+    let thread = thread_create(swaps as usize, 3);
+    check!(thread > 0);
+    check!(ends_well(spawn("ch2b_hello_world\0")));
+    check!(exec("ch2b_hello_world\0", &[core::ptr::null()]) == -1);
+    check!(waittid(thread as usize) == 0);
+    check!(read(3, &mut rest) == -1);
+    check!(next(4, 2));
+    check!(close(4) == 0);
     println!("the files are as they should be");
     0
 }

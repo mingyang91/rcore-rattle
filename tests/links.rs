@@ -1,4 +1,5 @@
-//! What linkat, unlinkat and fstat do, and when a file that has no name goes: with the last descriptor of all processes, and once.
+//! What linkat, unlinkat and fstat do, and when a file that has no name goes: with the last descriptor of all processes, and once. The
+//! threads of a process share its descriptors.
 //! `scripts/run-qemu.sh` boots it twice on one disk. The first run ends while a child has a file open that has no name any more, so
 //! that the kernel finds it when it checks the disk for the second. It exits with 0 if all is as it should be; a check that fails
 //! ends it with the number of its line.
@@ -9,7 +10,10 @@
 extern crate user_lib;
 
 use core::convert::TryInto;
-use user_lib::{close, dup, exit, fork, link, mmap, open, read, sleep_blocking, unlink, waitpid, write, OpenFlags};
+use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use user_lib::{
+    close, dup, exec, exit, fork, link, mmap, open, read, sleep_blocking, thread_create, unlink, waitpid, waittid, write, OpenFlags,
+};
 
 fn check(line: u32, holds: bool) {
     if !holds {
@@ -257,6 +261,113 @@ fn crowd() {
     check!(unlink("a\0") == 0);
 }
 
+/// How many numbers are in the file.
+static WROTE: AtomicUsize = AtomicUsize::new(0);
+
+/// Writes 0, 1, 2, ... until the descriptor is closed, and exits with how many went in.
+fn counts(fd: usize) -> ! {
+    let mut n = 0u64;
+    while write(fd, &n.to_le_bytes()) == 8 {
+        n += 1;
+        WROTE.store(n as usize, SeqCst);
+    }
+    exit(n as i32)
+}
+
+/// Reads them until the descriptor is closed, and exits with how many there were.
+fn follows(fd: usize) -> ! {
+    let mut n = 0u64;
+    let mut bytes = [0u8; 8];
+    loop {
+        match read(fd, &mut bytes) {
+            0 => {}
+            8 => {
+                check!(u64::from_le_bytes(bytes) == n);
+                n += 1;
+            }
+            _ => exit(n as i32),
+        }
+    }
+}
+
+fn unlinks(_: usize) -> ! {
+    exit(unlink("a\0") as i32)
+}
+
+fn faults(_: usize) -> ! {
+    // SAFETY: it is not; the kernel ends the process.
+    unsafe { core::ptr::read_volatile(NOWHERE) };
+    exit(0)
+}
+
+fn started(entry: fn(usize) -> !, arg: usize) -> usize {
+    let thread = thread_create(entry as usize, arg);
+    check!(thread > 0);
+    thread as usize
+}
+
+/// Waits until 20 more numbers are in the file.
+fn goes_on() {
+    let before = WROTE.load(SeqCst);
+    for _ in 0..500 {
+        if WROTE.load(SeqCst) >= before + 20 {
+            return;
+        }
+        sleep_blocking(10);
+    }
+    check!(false);
+}
+
+/// One thread writes a file and another reads it, while a third takes its name away and exits. It goes when the main thread closes the
+/// last descriptor under them, or when the process ends, whichever thread ends it.
+fn threads() {
+    let fd = opened("a\0", NEW);
+    let (inode, _) = stat(fd);
+    let reader = opened("a\0", OpenFlags::RDONLY);
+    let (writes, reads) = (started(counts, fd), started(follows, reader));
+    goes_on();
+    check!(waittid(started(unlinks, 0)) == 0);
+    check!(open("a\0", OpenFlags::RDONLY) == -1);
+    check!(stat(fd) == (inode, 0));
+    goes_on();
+    // While there are other threads, neither fork nor exec does anything.
+    check!(fork() == -1);
+    check!(exec("ch2b_hello_world\0", &[core::ptr::null()]) == -1);
+    check!(made("b\0") != inode);
+    goes_on();
+    check!(close(fd) == 0);
+    let wrote = waittid(writes);
+    // The writer is gone, and the file is still there for the reader.
+    check!(stat(reader) == (inode, 0));
+    check!(close(reader) == 0);
+    let there = waittid(reads);
+    check!(wrote >= 60 && 0 < there && there <= wrote);
+    check!(made("c\0") == inode);
+    for name in ["b\0", "c\0"] {
+        check!(unlink(name) == 0);
+    }
+    for (how, code) in [(0, 7), (1, -2)] {
+        let child = fork();
+        if child == 0 {
+            let fd = opened("a\0", NEW);
+            check!(stat(fd).0 == inode);
+            started(counts, fd);
+            started(follows, opened("a\0", OpenFlags::RDONLY));
+            goes_on();
+            check!(waittid(started(unlinks, 0)) == 0);
+            goes_on();
+            if how == 1 {
+                started(faults, 0);
+                sleep_blocking(5000);
+            }
+            exit(code);
+        }
+        check!(ends(child, code));
+        check!(made("a\0") == inode);
+        check!(unlink("a\0") == 0);
+    }
+}
+
 fn ends(pid: isize, with: i32) -> bool {
     let mut code = 1;
     waitpid(pid as usize, &mut code) == pid && code == with
@@ -306,6 +417,7 @@ pub fn main() -> i32 {
     refuses_stat();
     nameless();
     crowd();
+    threads();
     large();
     let note = opened("inode\0", NEW);
     if fork() == 0 {

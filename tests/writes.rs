@@ -1,5 +1,5 @@
 //! What openat, write and read do to files of the disk that are made, written, written over and emptied, and what they do when
-//! the disk is full. `scripts/run-qemu.sh` boots it twice on one disk. The first run ends with the disk full. The
+//! the disk is full or the threads of a process write to one file. `scripts/run-qemu.sh` boots it twice on one disk. The first run ends with the disk full. The
 //! second finds the file that says so, and checks that everything is as the first left it. It exits with 0 if all is as it should
 //! be; a check that fails ends it with the number of its line.
 #![no_std]
@@ -8,7 +8,7 @@
 #[macro_use]
 extern crate user_lib;
 
-use user_lib::{close, dup, exit, open, read, write, OpenFlags};
+use user_lib::{close, dup, exec, exit, fork, open, read, thread_create, waittid, write, yield_, OpenFlags};
 
 fn check(line: u32, holds: bool) {
     if !holds {
@@ -33,7 +33,7 @@ fn byte(seed: usize, i: usize) -> u8 {
 
 /// Writes bytes `from` to `to` of such a file, and returns how many went in.
 fn put(fd: usize, seed: usize, from: usize, to: usize) -> usize {
-    // SAFETY: the program has one thread, and no other borrow of BUFFER lives.
+    // SAFETY: only the main thread uses BUFFER, and no other borrow of it lives.
     let buffer = unsafe { &mut *core::ptr::addr_of_mut!(BUFFER) };
     let mut at = from;
     while at < to {
@@ -160,6 +160,73 @@ fn small() {
     check!(close(fd) == 0);
 }
 
+/// The descriptor that the threads of `together` write through.
+const SHARED: usize = 3;
+const RECORD: usize = 100;
+
+/// A thread that writes records of the byte `letter` until the descriptor is closed, and exits with how many went in.
+fn appends(letter: usize) -> ! {
+    let record = [letter as u8; RECORD];
+    let mut count = 0;
+    loop {
+        let n = write(SHARED, &record);
+        if n < 0 {
+            exit(count);
+        }
+        check!(n == RECORD as isize);
+        count += 1;
+        yield_();
+    }
+}
+
+/// Reads on in `fd` to the end, and returns how many records are zeros, of `a` and of `b`. Each must be whole, and none may be
+/// zeros after one that is not.
+fn records(fd: usize) -> [usize; 3] {
+    let mut count = [0; 3];
+    let mut record = [0u8; RECORD];
+    loop {
+        let n = read(fd, &mut record);
+        if n == 0 {
+            return count;
+        }
+        check!(n == RECORD as isize && record.iter().all(|b| *b == record[0]));
+        let kind = [0, b'a', b'b'].iter().position(|b| *b == record[0]);
+        check!(kind.is_some() && (kind != Some(0) || count[1] + count[2] == 0));
+        count[kind.unwrap()] += 1;
+    }
+}
+
+/// Two threads write through one descriptor, while the main thread reads the file, empties it and closes the descriptor.
+fn together() {
+    check!(opened("both\0", NEW) == SHARED);
+    let reader = opened("both\0", OpenFlags::RDONLY);
+    let threads = [b'a', b'b'].map(|letter| thread_create(appends as usize, letter as usize));
+    check!(threads.iter().all(|thread| *thread > 0));
+    let mut seen = [0; 3];
+    for _ in 0..20 {
+        yield_();
+        for (sum, n) in seen.iter_mut().zip(records(reader)) {
+            *sum += n;
+        }
+    }
+    check!(seen[0] == 0 && seen[1] > 0 && seen[2] > 0);
+    // While they are there, neither fork nor exec does anything.
+    check!(fork() == -1);
+    check!(exec("ch2b_hello_world\0", &[core::ptr::null()]) == -1);
+    // The place of the descriptor stays, so there are zeros up to where the next record goes.
+    let emptied = opened("both\0", OpenFlags::TRUNC);
+    for _ in 0..20 {
+        yield_();
+    }
+    check!(close(SHARED) == 0);
+    let wrote: isize = threads.iter().map(|thread| waittid(*thread as usize)).sum();
+    check!(write(SHARED, b"x") == -1);
+    let left = records(emptied);
+    check!(left.iter().all(|n| *n > 0) && left.iter().sum::<usize>() == wrote as usize);
+    check!(close(emptied) == 0);
+    check!(close(reader) == 0);
+}
+
 /// Two files that grow by turns, so that their blocks lie mixed on the disk. The sizes leave parts of blocks.
 fn large() {
     let (one, two) = (opened("one\0", NEW), opened("two\0", NEW));
@@ -231,10 +298,12 @@ pub fn main() -> i32 {
         check!(read(kept as usize, &mut size) == 8);
         check!(close(kept as usize) == 0);
         stays_full(usize::from_le_bytes(size));
+        check!(records(opened("both\0", OpenFlags::RDONLY)).iter().all(|n| *n > 0));
         println!("the disk kept every file");
         return 0;
     }
     small();
+    together();
     large();
     // This block is taken before the disk is full.
     let fd = opened("size\0", NEW);

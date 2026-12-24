@@ -9,12 +9,14 @@
 # process, and fails unless every pattern of the checker's ch5b and ch5 files matches. Those run neither
 # every test of the earlier chapters nor every pattern of their files, so it then boots with each test
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
-# system call trace, which ch5 has no more. It boots with this repository's own test, tests/sleep.rs, too. Before all of these it boots with the real initial process and
+# system call trace, which ch5 has no more. It boots with eleven tests of ch8, whose checker also needs pipes,
+# and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process and
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
-# read; one of those boots finds it write-protected. The checker's ch6b and ch6, ch6_file3, tests/writes.rs and tests/links.rs write
-# files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound. A kernel that cannot write to its disk must stop. A kernel that finds no disk, or one that fails to read, or an
+# read; one of those boots finds it write-protected. The checker's ch6b and ch6, ch6_file3, tests/writes.rs,
+# tests/links.rs and tests/stuck.rs write files. They boot a second time on the disk that the first run left, which the kernel accepts only
+# if the whole image is still sound. A kernel that cannot write to its disk must stop. A kernel that finds no disk, or one that fails to read, or an
 # image that is broken (scripts/bad-images.py), must say so and stop, and must not have written to the disk.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -70,6 +72,9 @@ run() { # <name of the program that is the initial process> [<argument of QEMU>.
   # The kernel shuts the machine down through SBI SRST when the initial process exits; the timeout stops a
   # kernel that hangs.
   timeout 180 "${machine[@]}" "${disk[@]}" "${@:2}" | tee "$work/qemu-$1.log"
+}
+ran() { # <the same> [<argument of QEMU>...]
+  run "$@"
   grep -q "the initial process exited" "$work/qemu-$1.log"
   grep -q "Sectors of the disk: 0x00000000000036b0" "$work/qemu-$1.log"
 }
@@ -79,7 +84,7 @@ packed() { # <name of the program to run as the initial process>
 }
 boot() { # <the same> [<argument of QEMU>...]
   packed "$1"
-  run "$@"
+  ran "$@"
   unchanged "$1"
 }
 
@@ -91,7 +96,7 @@ done
 for chapter in ch6b ch6; do
   packed ${chapter}_usertest
   for time in first second; do
-    run ${chapter}_usertest
+    ran ${chapter}_usertest
     (cd "$work/check" && python3 $chapter.py < "$work/qemu-${chapter}_usertest.log" | tail -1)
   done
 done
@@ -106,22 +111,22 @@ print(sum(byte.bit_count() for byte in image[start : start + 512 * bitmap]))' "$
 packed ch6_file3
 blocks=$(used)
 for time in first second; do
-  run ch6_file3
+  ran ch6_file3
   grep -q "Test mass open/unlink OK" "$work/qemu-ch6_file3.log"
   [ "$(used)" -eq "$blocks" ]
 done
 packed links
-run links
+ran links
 grep -q "the links are as they should be" "$work/qemu-links.log"
 blocks=$(used)
-run links
+ran links
 grep -q "the file without a name is gone" "$work/qemu-links.log"
 # The file had 5000 bytes, so ten blocks.
 [ "$(used)" -eq $((blocks - 10)) ]
 packed writes
-run writes
+ran writes
 grep -q "the files are written as they should be" "$work/qemu-writes.log"
-run writes
+ran writes
 grep -q "the disk kept every file" "$work/qemu-writes.log"
 packed writes
 timeout 60 "${machine[@]}" "${disk[@]}" -set drive.disk.readonly=on > "$work/qemu-read-only.log"
@@ -143,4 +148,45 @@ boot ch5b_forktree
 boot sleep
 grep -q "sleep test passed" "$work/qemu-sleep.log"
 [ "$(grep -oE 'woke after [0-9]+' "$work/qemu-sleep.log" | tr -dc '0-9\n' | tr '\n' ' ')" = "300 600 900 " ]
+# Threads, mutexes, semaphores, condition variables and deadlocks. All patterns but the one about atomic are from the checker's ch8.py.
+ch8() { # <name> <pattern>
+  boot "$1"
+  grep -q "$2" "$work/qemu-$1.log"
+}
+ch8 ch8b_threads "threads test passed"
+ch8 ch8b_threads_arg "threads with arg test passed"
+ch8 ch8b_race_adder_atomic "race adder using atomic test passed"
+ch8 ch8b_race_adder_mutex_spin "race adder using spin mutex test passed"
+ch8 ch8b_mpsc_sem "mpsc_sem passed"
+ch8 ch8b_sync_sem "sync_sem passed"
+ch8 ch8b_test_condvar "test_condvar passed"
+ch8 ch8b_phil_din_mutex "philosopher dining problem with mutex test passed"
+ch8 ch8_deadlock_mutex1 "deadlock test mutex 1 OK"
+ch8 ch8_deadlock_sem1 "deadlock test semaphore 1 OK"
+ch8 ch8_deadlock_sem2 "deadlock test semaphore 2 OK"
+boot threads
+grep -q "thread calls test passed" "$work/qemu-threads.log"
+# The process ends with its main thread, whatever its other threads do.
+boot early_exit
+grep -q "main thread exits" "$work/qemu-early_exit.log"
+absent early_exit "woke too late"
+boot barrier
+grep -q "barrier test passed" "$work/qemu-barrier.log"
+boot locks
+grep -q "lock calls test passed" "$work/qemu-locks.log"
+boot deadlock
+grep -q "deadlock calls test passed" "$work/qemu-deadlock.log"
+# Every thread waits for another. The kernel says so, once the last one that sleeps has woken, and stops the machine. It gives the
+# firmware a failure as the reason, but QEMU exits with 0 here all the same.
+# They have a file of 5000 bytes open that has no name, so ten blocks are in use until the next boot, which frees them before it makes such a
+# file again.
+packed stuck
+blocks=$(used)
+for time in first second; do
+  run stuck
+  grep -A1 "the main thread woke" "$work/qemu-stuck.log" | grep -q "every thread waits for another; nothing can run"
+  absent stuck "the initial process exited"
+  absent stuck "[Pp]anicked"
+  [ "$(used)" -eq $((blocks + 10)) ]
+done
 echo "every boot passed"
