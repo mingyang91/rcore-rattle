@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the user tests and the kernel, boot it on QEMU's virt machine with the system OpenSBI, and
-# check the serial output with the reference checker's patterns for ch5.
+# check the serial output with the reference checker's patterns for ch5 and ch6.
 #
 # Usage: scripts/run-qemu.sh WORKDIR   (WORKDIR as for scripts/build-user.sh)
 # The programs are files of an easy-fs image on the disk (scripts/build-image.sh), and the kernel loads them
@@ -14,10 +14,11 @@
 # types commands into its shell (scripts/shell.py). The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
-# read; one of those boots finds it write-protected. tests/stuck.rs writes over the start of a file, and nothing else may change. The
-# checker's ch6b and tests/writes.rs write files. They boot a second time on the disk
-# that the first run left, which the kernel accepts only if the whole image is still sound. A kernel that cannot write to its disk must stop. A kernel that finds no disk, or one that fails to read, or an
-# image that is broken (scripts/bad-images.py), must say so and stop.
+# read; one of those boots finds it write-protected. The checker's ch6b and ch6, ch6_file3, tests/writes.rs and tests/links.rs write
+# files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound.
+# tests/stuck.rs writes over the start of a file, and nothing else may change; it boots twice more. A kernel that cannot write to its disk
+# must stop. A kernel that finds no disk, or one that fails to read, or an image that is broken (scripts/bad-images.py), must say so and
+# stop, and must not have written to the disk.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # As scripts/build-kernel.sh does, but before scripts/build-user.sh may fail.
@@ -37,8 +38,8 @@ pack() { # the files of WORKDIR/elf into the image
   scripts/build-image.sh "$work" "$work/elf" "$image"
   before=$(sha256sum "$image")
 }
-unchanged() { # <name of the boot>
-  [ "$(sha256sum "$image")" = "$before" ] || { echo "$1: the kernel wrote to the disk" >&2; exit 1; }
+unchanged() { # <name of the boot> [<image>]
+  [ "$(sha256sum "${2:-$image}")" = "$before" ] || { echo "$1: the kernel wrote to the disk" >&2; exit 1; }
 }
 
 scripts/build-kernel.sh
@@ -63,7 +64,9 @@ unchanged bad-disk
 mkdir -p "$work/bad"
 broken=$(python3 -I scripts/bad-images.py "$image" "$work/bad")
 for bad in $broken; do
+  before=$(sha256sum "$bad")
   stops "$(basename "$bad" .img)" "no easy-fs image that is sound" -drive "file=$bad,if=none,format=raw,id=disk" "${slot[@]}"
+  unchanged "$(basename "$bad" .img)" "$bad"
 done
 
 run() { # <name of the program that is the initial process> [<argument of QEMU>...]
@@ -90,12 +93,37 @@ for chapter in ch5b ch5; do
   boot ${chapter}_usertest
   (cd "$work/check" && python3 "$chapter.py" < "$work/qemu-${chapter}_usertest.log" | tail -1)
 done
-# The checker's patterns for ch6b, on a new disk and then on the one that this leaves.
-packed ch6b_usertest
-for time in first second; do
-  ran ch6b_usertest
-  (cd "$work/check" && python3 ch6b.py < "$work/qemu-ch6b_usertest.log" | tail -1)
+# The checker's patterns for ch6b and ch6, on a new disk and then on the one that this leaves.
+for chapter in ch6b ch6; do
+  packed ${chapter}_usertest
+  for time in first second; do
+    ran ${chapter}_usertest
+    (cd "$work/check" && python3 $chapter.py < "$work/qemu-${chapter}_usertest.log" | tail -1)
+  done
 done
+# Files that are made and unlinked again and again leave no block behind. The blocks in use are the marks in the bitmap.
+used() {
+  python3 -I -c 'import struct, sys
+image = open(sys.argv[1], "rb").read()
+_, _, inode_bitmap, inodes, bitmap, blocks = struct.unpack_from("<6I", image)
+start = 512 * (1 + inode_bitmap + inodes)
+print(sum(byte.bit_count() for byte in image[start : start + 512 * bitmap]))' "$image"
+}
+packed ch6_file3
+blocks=$(used)
+for time in first second; do
+  ran ch6_file3
+  grep -q "Test mass open/unlink OK" "$work/qemu-ch6_file3.log"
+  [ "$(used)" -eq "$blocks" ]
+done
+packed links
+ran links
+grep -q "the links are as they should be" "$work/qemu-links.log"
+blocks=$(used)
+ran links
+grep -q "the file without a name is gone" "$work/qemu-links.log"
+# The file had 5000 bytes, so ten blocks.
+[ "$(used)" -eq $((blocks - 10)) ]
 packed writes
 ran writes
 grep -q "the files are written as they should be" "$work/qemu-writes.log"
@@ -150,9 +178,16 @@ grep -q "lock calls test passed" "$work/qemu-locks.log"
 boot deadlock
 grep -q "deadlock calls test passed" "$work/qemu-deadlock.log"
 # Every thread waits for another. The kernel says so, once the last one that sleeps has woken, and stops the machine. It gives the
-# firmware a failure as the reason, but QEMU exits with 0 here all the same. The disk must then be as it was, but for the write that
-# returned before: 600 bytes of `w` at the start of filea.
+# firmware a failure as the reason, but QEMU exits with 0 here all the same.
+waits_for_ever() {
+  run stuck
+  grep -A1 "the main thread woke" "$work/qemu-stuck.log" | grep -q "every thread waits for another; nothing can run"
+  absent stuck "the initial process exited"
+  absent stuck "[Pp]anicked"
+}
 packed stuck
+blocks=$(used)
+# The disk must then be as it was, but for the write that returned before: 600 bytes of `w` at the start of filea.
 python3 -I -c '
 import sys
 disk, file = (open(path, "rb").read() for path in sys.argv[1:3])
@@ -160,9 +195,13 @@ for block, new in (file[:512], b"w" * 512), (file[512:1024], b"w" * 88 + file[60
     assert disk.count(block) == 1, "a block of filea is not on the disk once"
     disk = disk.replace(block, new)
 open(sys.argv[3], "wb").write(disk)' "$image" "$work/elf/filea" "$work/stuck.img"
-run stuck
+waits_for_ever
 cmp "$work/stuck.img" "$image"
-grep -A1 "the main thread woke" "$work/qemu-stuck.log" | grep -q "every thread waits for another; nothing can run"
-absent stuck "the initial process exited"
-absent stuck "[Pp]anicked"
+# From the second boot on the threads also have a file of 5000 bytes open that has no name, so ten blocks more are in use. The third boot
+# frees them before it makes such a file again, in the same place.
+waits_for_ever
+[ "$(used)" -eq $((blocks + 10)) ]
+cp "$image" "$work/stuck.img"
+waits_for_ever
+cmp "$work/stuck.img" "$image"
 echo "every boot passed"

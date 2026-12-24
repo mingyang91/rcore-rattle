@@ -6,7 +6,7 @@
 
 use crate::config::CLOCK_FREQ;
 use crate::deadlock;
-use crate::files::{self, Closed, Object, Table};
+use crate::files::{self, Object, Table};
 use crate::frame::Frames;
 use crate::hal::Hal;
 use crate::kernel::Task;
@@ -25,7 +25,7 @@ ghost { from Rattle.kernel.specs.Process use Tree, Reclaimed };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Barred, Goes, Later, Past, Quiet, Sbrk, Waits };
 ghost { from Rattle.kernel.specs.Console use OnlyRead, Prints, Reading, Shows, Takes, on };
 ghost { from Rattle.kernel.types use files-Open as Entry };
-ghost { from Rattle.kernel.specs.Files use Close, Dups, Reads, Tabled, Writes };
+ghost { from Rattle.kernel.specs.Files use Dups, Reads, Tabled, Writes };
 ghost { from Rattle.kernel.specs.Store use Filing, FromFile, Opens, ReadsFile, Stored, ToFile, WritesFile, answer };
 ghost { from Rattle.kernel.specs.Files use Names };
 ghost { from native.List use get_elem?, set };
@@ -34,10 +34,13 @@ ghost { from Rattle.kernel.specs.Deadlock use Detects };
 ghost { from Rattle.kernel.specs.Thread use Crewed, Threading, Threads };
 
 pub const SYSCALL_DUP: u64 = 24;
+pub const SYSCALL_UNLINKAT: u64 = 35;
+pub const SYSCALL_LINKAT: u64 = 37;
 pub const SYSCALL_OPENAT: u64 = 56;
 pub const SYSCALL_CLOSE: u64 = 57;
 pub const SYSCALL_READ: u64 = 63;
 pub const SYSCALL_WRITE: u64 = 64;
+pub const SYSCALL_FSTAT: u64 = 80;
 pub const SYSCALL_EXIT: u64 = 93;
 pub const SYSCALL_SLEEP: u64 = 101;
 pub const SYSCALL_YIELD: u64 = 124;
@@ -116,11 +119,11 @@ pub fn dispatch<H: Hal>(
     }
     ensures store { Stored store.new family.new.life (H-Hal.dev h.new) × store.new.volume ≡ store.old.volume }
     ensures files {
-        (id a0 a1 a2 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1
-            → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? ctx.new.x 10 ≡ Some r →
-            (id ≡ 93 → store.new ≡ store.old)
+        (id a0 a1 a2 a3 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1
+            → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? ctx.old.x 13 ≡ Some a3 → get_elem? ctx.new.x 10 ≡ Some r →
+            (id ≡ 93 → store.new ≡ store.old × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk)
             × Filing store.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root store.old.table store.new.table
-                (H-Hal.dev h.old) (H-Hal.dev h.new) me id a0 a1 a2 r
+                (H-Hal.dev h.old) (H-Hal.dev h.new) me id a0 a1 a2 a3 r
     }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
@@ -189,7 +192,7 @@ pub fn dispatch<H: Hal>(
     }
 {
     let id = ctx.x[17];
-    let (a0, a1, a2) = (ctx.x[10], ctx.x[11], ctx.x[12]);
+    let (a0, a1, a2, a3) = (ctx.x[10], ctx.x[11], ctx.x[12], ctx.x[13]);
     ctx.sepc += 4;
     let result = match id {
         SYSCALL_EXIT => return if sched.thread == me { Outcome::Exit } else { Outcome::Quit },
@@ -202,7 +205,10 @@ pub fn dispatch<H: Hal>(
             Some(fd) => fd as u64,
             None => FAIL,
         },
-        SYSCALL_CLOSE => close(&mut store.table, me, a0),
+        SYSCALL_CLOSE => status(store::close(store, h, me, a0 as usize)),
+        SYSCALL_UNLINKAT => status(store::unlink(store, h, task.root, a1)),
+        SYSCALL_LINKAT => status(store::link(store, h, task.root, a1, a3)),
+        SYSCALL_FSTAT => status(store::stat(store, h, me, task.root, a0 as usize, a1)),
         SYSCALL_READ => match read(h, store, me, task, a0, a1, a2) {
             Some(answer) => answer,
             None => {
@@ -367,18 +373,6 @@ fn dup(table: &mut Table, me: usize, fd: u64) -> u64
     match files::give(table, me, object) {
         Some(new) => new as u64,
         None => FAIL,
-    }
-}
-
-/// Takes the descriptor `fd` from the process and returns 0.
-fn close(table: &mut Table, me: usize, fd: u64) -> u64
-    requires { ((life : List types.process-Life) × Tabled table.old life) × me < 64 }
-    ensures table { (life : List types.process-Life) → Tabled table.old life → Tabled table.new life }
-    ensures closed { Close table.old table.new me fd result }
-{
-    match files::close(table, me, fd as usize) {
-        Closed::Bad => FAIL,
-        Closed::Shared | Closed::Last(_) => 0,
     }
 }
 

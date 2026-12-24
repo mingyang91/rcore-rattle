@@ -9,7 +9,7 @@ use crate::volume::{self, Volume};
 
 ghost { from native.List use get_elem? };
 ghost { from Rattle.fs.specs use Clean };
-ghost { from Rattle.fs.specs.Store use Absent, Called, Filed, Finds, Live, Reports, Sound, byte as byte_of, number as number_of, size };
+ghost { from Rattle.fs.specs.Store use Absent, Called, Filed, Finds, Live, Reports, Sound, byte as byte_of, links, names_it, number as number_of, size };
 ghost { from Rattle.fs.specs.Volume use Laid, Reached, block as block_of, field as field_of };
 
 /// The bytes of a directory entry, and the longest name in one.
@@ -180,6 +180,56 @@ pub fn find<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, name: &[u8]) -
         Got::Here(None) => Got::Here(None),
         Got::Refused(b) => Got::Refused(b),
     }
+}
+
+/// Whether entry `n` of the directory names file `k`.
+fn names<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, n: u32, k: u32) -> Got<bool>
+    requires {
+        D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Filed l.now (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old)
+        × 32 * n + 32 ≤ size l.now (D-BlockDevice.disk d.old) 0
+    }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures names { (b : Bool) → result ≡ types.Here b → b ≡ names_it l.now (D-BlockDevice.disk d.old) k n }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    match byte(d, c, l, 0, ENTRY * n) {
+        Got::Here(0) => Got::Here(false),
+        Got::Here(_) => match number(d, c, l, n) {
+            Got::Here(j) => Got::Here(j == k),
+            Got::Refused(b) => Got::Refused(b),
+        },
+        Got::Refused(b) => Got::Refused(b),
+    }
+}
+
+/// How many names file `k` has.
+pub fn names_of<D: BlockDevice>(d: &mut D, c: &mut Cache, l: &Volume, k: u32) -> Got<u32>
+    requires { D-BlockDevice.ready d.old × Clean c.old (D-BlockDevice.disk d.old) (D-BlockDevice.capacity d.old) × Sound l.now (D-BlockDevice.disk d.old) × l.now.data + l.now.blocks ≤ D-BlockDevice.capacity d.old }
+    ensures kept {
+        D-BlockDevice.ready d.new × D-BlockDevice.rest d.new ≡ D-BlockDevice.rest d.old × D-BlockDevice.capacity d.new ≡ D-BlockDevice.capacity d.old
+        × D-BlockDevice.disk d.new ≡ D-BlockDevice.disk d.old × Clean c.new (D-BlockDevice.disk d.new) (D-BlockDevice.capacity d.new)
+    }
+    ensures links { (n : ℕ) → result ≡ types.Here n → n ≡ links l.now (D-BlockDevice.disk d.old) k }
+    ensures refused { Reports result (D-BlockDevice.refused d.old) (D-BlockDevice.refused d.new) }
+{
+    let size = match field(d, c, l, 0, 0) {
+        Got::Here(size) => size,
+        Got::Refused(b) => return Got::Refused(b),
+    };
+    let mut count: u32 = 0;
+    let mut n: u32 = 0;
+    while n < size / ENTRY {
+        match names(d, c, l, n, k) {
+            Got::Here(true) => count += 1,
+            Got::Here(false) => {}
+            Got::Refused(b) => return Got::Refused(b),
+        }
+        n += 1;
+    }
+    Got::Here(count)
 }
 
 /// How many bytes file `k` has.

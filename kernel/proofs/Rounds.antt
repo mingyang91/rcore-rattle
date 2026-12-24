@@ -38,13 +38,13 @@ from Rattle.kernel.types use
     sched-Next, Run, Wait, Stuck, Shutdown, sched-Sched, Block, Exited, Ready, sync-Wait, No, Lock, Sem, Until, syscall-Request, Nothing, Fork, Exec, Spawn, process-Family, process-Life, Free, Alive, Zombie, store-Store, File, Stdout,
     trampoline-Code, trampoline-Instr
 from Rattle.kernel.specs use Fated, LiveUnlessExited, Manned, Picked, Settled, Sleepless, Resumable, Procs, current_live, current_stays, roused_at, small_of
-from Rattle.kernel.specs.Store use Alters, Filing, Spares, Stored, ToFile, Touches, filing_spares, filing_still, spares_same, stored_on
+from Rattle.kernel.specs.Store use Alters, Filing, Leaves, Removes, Spares, Stays, Stored, ToFile, Touches, filing_spares, filing_still, leaves_spares, leaves_still, spares_same, stored_on
 from Rattle.kernel.specs.Stride use Admitted, Of, Passed, Reaped, RousedTo, of_one
 from Rattle.kernel.specs.Thread use Disbanded, Files, RegsAt, Sat, Unstirred, mild, files_born, files_creates, files_disbanded, files_joins, files_quits, files_same, sat_keeps
 from Rattle.kernel.specs.Account use Breaks, NoLeak, accounted_page
 from Rattle.kernel.specs.Console use Io, on
 from Rattle.kernel.specs.Cpu use Cpu, Ran, WritesFor, run, trap
-from Rattle.kernel.specs.Files use Writes, every_one, tabled_empty, writes_one
+from Rattle.kernel.specs.Files use Vacated, Writes, every_one, tabled_empty, writes_one
 from Rattle.kernel.specs.Isolation use Entry, Inv, Live, Saved, Untouched, UserMode, frames_apart, home_lent, home_owned, iso_step, trap_entry, trap_write, untouched_trans
 from Rattle.fs.specs use octet
 from Rattle.kernel.specs.Paging use IsTable, Unread, byte, satp, slot, translate, unread_by, unread_refl
@@ -55,7 +55,8 @@ from Rattle.kernel.specs.Waiting use
 from Rattle.kernel.specs.Trampoline use
     Current, Enters, Placed, Restored, context_at, satp_root, trampoline_at, user_accounted, user_data, user_keeps, user_runs
 from Rattle.fs.specs.Store use Finds, Live as LiveFile
-from Rattle.fs.specs.Write use SameFile, same_file_refl, same_file_trans
+from Rattle.fs.specs.Write use SameFile, linked, same_file_refl, same_file_trans
+from Rattle.fs.types use volume-Volume
 from Rattle.kernel.specs.Stride use RousedTo
 from Rattle.kernel.specs.Syscall use Later, OnFiles
 from Rattle.kernel.specs.Virtio use Untried
@@ -508,42 +509,71 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     asks k y.h1 y.t.root id a0 a1 a2 → ⊥)
   Never asks (Else n k k' h h' next run y) = Never asks run
 
-  -- To change file f, and to change the disk at all.
+  -- After the trap of each of these steps, `holds` is so of what it leaves.
+  pub Always : (holds : kernel-Kernel → H → Type 0) {k0 : kernel-Kernel} {h0 : H} {next0 : sched-Next} {n : ℕ} {k : kernel-Kernel} {h : H} {next : sched-Next} →
+      After k0 h0 next0 n k h next → Type 0
+  Always holds Here = ⊤
+  Always holds (Then n i k k' h h' next run y) = Always holds run × holds y.k1 y.h2
+  Always holds (Else n k k' h h' next run y) = Always holds run
+
+  -- To take the name s away, to change file f, and to change the disk at all.
+  abbrev pub ToRemove : List ℕ → kernel-Kernel → H → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+  ToRemove s k h r id a0 a1 a2 = Removes (I.mem h) r id a1 s
+
   abbrev pub ToTouch : ℕ → kernel-Kernel → H → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
   ToTouch f k h r id a0 a1 a2 = Touches k.store.volume (I.dev h).disk.sectors (I.mem h) r k.store.table k.sched.current id a0 a1 a2 f
 
   abbrev pub ToAlter : kernel-Kernel → H → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
   ToAlter k h r id a0 a1 a2 = Alters k.store.table k.sched.current id a0 a2
 
+  -- File f of the volume l has a name, or some process has it open.
+  abbrev pub Stay : volume-Volume → ℕ → kernel-Kernel → H → Type 0
+  Stay l f k h = Stays l (I.dev h).disk.sectors k.store.table f
+
   -- The trap of a step is a system call that does.
   abbrev pub Asked : (ℕ → ℕ → ℕ → ℕ → Type 0) → trap-Cause → trap-TrapContext → Type 0
   Asked asks cause ctx = (cause ≡ UserEcall) × ((id : ℕ) × (a0 : ℕ) × (a1 : ℕ) × (a2 : ℕ)
     × (get_elem? ctx.x 17 ≡ Some id) × (get_elem? ctx.x 10 ≡ Some a0) × (get_elem? ctx.x 11 ≡ Some a1) × (get_elem? ctx.x 12 ≡ Some a2) × asks id a0 a1 a2)
 
-  -- One step loses no name, changes no file that it does not touch, and no sector if it asks for no change.
-  pub step_files : (k k' : kernel-Kernel) (h h' : H) (i : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
-      (k'.store.volume ≡ k.store.volume)
-      × Spares k.store.volume (I.dev h).disk.sectors (I.dev h').disk.sectors (λ f. Asked (ToTouch f k y.h1 y.t.root) y.cause y.ctx)
-      × ((Asked (ToAlter k y.h1 y.t.root) y.cause y.ctx → ⊥) → (I.dev h').disk.sectors ≡ (I.dev h).disk.sectors)
+  -- What becomes of the files in one step is what its trap does. That loses no name but one that it is asked to remove, changes no file
+  -- that it is not asked to touch and that has a name or is open afterwards, and no sector if it is asked for no change and every file
+  -- has a name or is open afterwards.
+  pub step_files : (k k' : kernel-Kernel) (h h' : H) (i : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) → let l = k.store.volume in
+      let v = (I.dev h).disk.sectors in let w = (I.dev y.h2).disk.sectors in
+      (k'.store.volume ≡ l) × ((I.dev h').disk.sectors ≡ w)
+      × Spares l v w y.k1.store.table (λ s. Asked (ToRemove s k y.h1 y.t.root) y.cause y.ctx) (λ f. Asked (ToTouch f k y.h1 y.t.root) y.cause y.ctx)
+      × ((Asked (ToAlter k y.h1 y.t.root) y.cause y.ctx → ⊥) → ((f : ℕ) → LiveFile l v f → f ≢ 0 → Stay l f y.k1 y.h2) → w ≡ v)
   step_files k k' h h' i next rests y =
     let r = step_rests k k' h h' i next rests y in
     let gives = y.traps r.0 in
     let done = y.reaps r.1 in
-    let l = k.store.volume in
-    let before : (I.dev y.h1).disk.sectors ≡ (I.dev h).disk.sectors = ap (λ z. z.disk.sectors) y.quiet.0 in
-    let after : (I.dev h').disk.sectors ≡ (I.dev y.h2).disk.sectors = done.disk ∙ ap (λ z. z.disk.sectors) y.quiet.1 in
+    let l = k.store.volume in let t' = y.k1.store.table in
+    let v = (I.dev h).disk.sectors in let w = (I.dev y.h2).disk.sectors in
+    let before : (I.dev y.h1).disk.sectors ≡ v = ap (λ z. z.disk.sectors) y.quiet.0 in
+    let after : (I.dev h').disk.sectors ≡ w = done.disk ∙ ap (λ z. z.disk.sectors) y.quiet.1 in
+    let R : List ℕ → Type 0 = λ s. Asked (ToRemove s k y.h1 y.t.root) y.cause y.ctx in
+    let T : ℕ → Type 0 = λ f. Asked (ToTouch f k y.h1 y.t.root) y.cause y.ctx in
+    let Done : Type 0 = Spares l v w t' R T × ((Asked (ToAlter k y.h1 y.t.root) y.cause y.ctx → ⊥) → ((f : ℕ) → LiveFile l v f → f ≢ 0 → Stay l f y.k1 y.h2) → w ≡ v) in
+    let left : Leaves l t' (I.dev y.h1).disk.sectors w → Done = λ e. let p = rw (before) at e in (leaves_spares l v w t' R T p, λ _. leaves_still l v w t' p) in
     let x = y.lends.1.5 in
-    let both : Spares l (I.dev h).disk.sectors (I.dev h').disk.sectors (λ f. Asked (ToTouch f k y.h1 y.t.root) y.cause y.ctx)
-        × ((Asked (ToAlter k y.h1 y.t.root) y.cause y.ctx → ⊥) → (I.dev h').disk.sectors ≡ (I.dev h).disk.sectors) = elim (called y.cause) [
-      | inr other ↦ let same = after ∙ (ap (λ z. z.sectors) (gives.disk other) ∙ before) in (spares_same l _ _ _ same, λ _. same)
+    let both : Done = elim (called y.cause) [
+      | inr other ↦ elim (timed y.cause) [
+        | inl timer ↦ let same = ap (λ z. z.sectors) (gives.disk timer) ∙ before in (spares_same l v w t' R T same, λ _ _. same)
+        | inr ends ↦ left (gives.files.1 ends other).1 ]
       | inl call ↦
-          let filing = (gives.files.2 call y.t y.at _ _ _ _ _ (x 17 omega) (x 10 omega) (x 11 omega) (x 12 omega) (y.returns.1.5 10 omega)).2 in
-          let s = filing_spares l (I.mem y.h1) (I.mem y.h2) y.t.root k.store.table y.k1.store.table (I.dev y.h1) (I.dev y.h2) k.sched.current _ _ _ _ _ filing in
-          let still = filing_still l (I.mem y.h1) (I.mem y.h2) y.t.root k.store.table y.k1.store.table (I.dev y.h1) (I.dev y.h2) k.sched.current _ _ _ _ _ filing in
-          rw (after, ← before)
-            ( (s.0, λ f live nz spared. s.1 f live nz (λ t. spared (call, (_, _, _, _, x 17 omega, x 10 omega, x 11 omega, x 12 omega, t))))
-            , λ calm. still (λ t. calm (call, (_, _, _, _, x 17 omega, x 10 omega, x 11 omega, x 12 omega, t))) ) ] in
-    (done.store.1 ∙ gives.store.1, both.0, both.1)
+          let files = gives.files.2 call y.t y.at _ _ _ _ _ _ (x 17 omega) (x 10 omega) (x 11 omega) (x 12 omega) (x 13 omega) (y.returns.1.5 10 omega) in
+          elim (same_or_not (I.mem y.h1 (y.t.trap_frame * 4096 + 8 * 17)) 93) [
+          | inl exit ↦ elim (same_or_not k.sched.thread k.sched.current) [
+            | inl main ↦ left (files.0 exit main).1
+            | inr more ↦ let same = ap (λ z. z.sectors) (files.1 exit more).1 ∙ before in (spares_same l v w t' R T same, λ _ _. same) ]
+          | inr running ↦
+              let s = filing_spares l (I.mem y.h1) (I.mem y.h2) y.t.root k.store.table t' (I.dev y.h1) (I.dev y.h2) k.sched.current _ _ _ _ _ _ files.2 running in
+              let still = filing_still l (I.mem y.h1) (I.mem y.h2) y.t.root k.store.table t' (I.dev y.h1) (I.dev y.h2) k.sched.current _ _ _ _ _ _ files.2 running in
+              rw (← before)
+                ( ( λ n f found spared. s.0 n f found (λ t. spared (call, (_, _, _, _, x 17 omega, x 10 omega, x 11 omega, x 12 omega, t)))
+                  , λ f live nz spared. s.1 f live nz (λ t. spared (call, (_, _, _, _, x 17 omega, x 10 omega, x 11 omega, x 12 omega, t))) )
+                , λ calm. still (λ t. calm (call, (_, _, _, _, x 17 omega, x 10 omega, x 11 omega, x 12 omega, t))) ) ] ] in
+    (done.store.1 ∙ gives.store.1, after, both.0, both.1)
     where
       called : (c : trap-Cause) → (c ≡ UserEcall) ⊎ (c ≢ UserEcall)
       called UserEcall = inl refl
@@ -551,27 +581,44 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       called IllegalInstruction = inr (λ e. absurd (grind (e)))
       called Timer = inr (λ e. absurd (grind (e)))
       called Other = inr (λ e. absurd (grind (e)))
+      timed : (c : trap-Cause) → (c ≡ Timer) ⊎ (c ≢ Timer)
+      timed Timer = inl refl
+      timed PageFault = inr (λ e. absurd (grind (e)))
+      timed IllegalInstruction = inr (λ e. absurd (grind (e)))
+      timed UserEcall = inr (λ e. absurd (grind (e)))
+      timed Other = inr (λ e. absurd (grind (e)))
 
-  -- After any number of steps the parts of the image are where they were, every name that boot found leads to the same file, and
-  -- a file that no system call asked to change has the same bytes. If no system call made or emptied a file or wrote to one, every
-  -- sector is what it was.
+  -- After any number of steps the parts of the image are where they were. A name that boot found and that no system call was asked to
+  -- remove leads to the same file, which so had a name all along. A file that had a name or was open all along, and that no system
+  -- call was asked to change, has the same bytes. If no system call was asked to change the disk, and every file had a name or was open all
+  -- along, every sector is what it was.
   pub after_files : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) →
-      Rests h0 k0 next0 → (run : After k0 h0 next0 n k h next) → let l = k0.store.volume in
-      (k.store.volume ≡ l) × ((s : List ℕ) (f : ℕ) → Finds l (I.dev h0).disk.sectors s f → Finds l (I.dev h).disk.sectors s f)
-      × ((f : ℕ) → LiveFile l (I.dev h0).disk.sectors f → f ≢ 0 → Never (ToTouch f) run → SameFile l (I.dev h0).disk.sectors (I.dev h).disk.sectors f)
-      × (Never ToAlter run → (I.dev h).disk.sectors ≡ (I.dev h0).disk.sectors)
-  unfolding Never
-  after_files k0 h0 next0 _ _ _ _ rests Here = (refl, λ _ _ a. a, λ f _ _ _. same_file_refl k0.store.volume (I.dev h0).disk.sectors f, λ _. refl)
+      Rests h0 k0 next0 → (run : After k0 h0 next0 n k h next) → let l = k0.store.volume in let v = (I.dev h0).disk.sectors in let w = (I.dev h).disk.sectors in
+      (k.store.volume ≡ l)
+      × ((s : List ℕ) (f : ℕ) → Finds l v s f → Never (ToRemove s) run → Finds l w s f × Always (Stay l f) run)
+      × ((f : ℕ) → LiveFile l v f → f ≢ 0 → Never (ToTouch f) run → Always (Stay l f) run → SameFile l v w f)
+      × (Never ToAlter run → ((f : ℕ) → LiveFile l v f → f ≢ 0 → Always (Stay l f) run) → w ≡ v)
+  unfolding Never Always
+  after_files k0 h0 next0 _ _ _ _ rests Here = (refl, λ _ _ a _. (a, tt), λ f _ _ _ _. same_file_refl k0.store.volume (I.dev h0).disk.sectors f, λ _ _. refl)
   after_files k0 h0 next0 _ _ _ _ rests (Then n i k k' h h' next run y) =
     let so = after_files k0 h0 next0 n k h (Run i) rests run in
     let s = step_files k k' h h' i next (after_rests k0 h0 next0 n k h (Run i) rests run).0 y in
-    let more = rw (so.0) at s.1 in
-    ( s.0 ∙ so.0, λ name f found. more.0 name f (so.1 name f found)
-    , λ f live nz spared.
-        let was = so.2 f live nz spared.0 in
-        same_file_trans k0.store.volume (I.dev h0).disk.sectors (I.dev h).disk.sectors (I.dev h').disk.sectors f was (more.1 f (live.0, was.0 ∙ live.1) nz (λ t.
-          spared.1 t.0 t.1.0 t.1.1 t.1.2 t.1.3 t.1.4 t.1.5 t.1.6 t.1.7 (rw (so.0) t.1.8)))
-    , λ calm. s.2 (λ t. calm.1 t.0 t.1.0 t.1.1 t.1.2 t.1.3 t.1.4 t.1.5 t.1.6 t.1.7 t.1.8) ∙ so.3 calm.0 )
+    let l = k0.store.volume in
+    let more = rw (so.0) at s.2 in
+    let still = rw (so.0) at s.3 in
+    rw (s.1)
+      ( s.0 ∙ so.0
+      , λ name f found kept.
+          let was = so.1 name f found kept.0 in
+          let now = more.0 name f was.0 (λ t. kept.1 t.0 t.1.0 t.1.1 t.1.2 t.1.3 t.1.4 t.1.5 t.1.6 t.1.7 t.1.8) in
+          (now, (was.1, inl (linked l (I.dev y.h2).disk.sectors name f now)))
+      , λ f live nz spared stays.
+          let was = so.2 f live nz spared.0 stays.0 in
+          same_file_trans l (I.dev h0).disk.sectors (I.dev h).disk.sectors (I.dev y.h2).disk.sectors f was (more.1 f (live.0, was.0 ∙ live.1) nz
+            (λ t. spared.1 t.0 t.1.0 t.1.1 t.1.2 t.1.3 t.1.4 t.1.5 t.1.6 t.1.7 (rw (so.0) t.1.8)) stays.1)
+      , λ calm stays.
+          let was = so.3 calm.0 (λ f live nz. (stays f live nz).0) in
+          still (λ t. calm.1 t.0 t.1.0 t.1.1 t.1.2 t.1.3 t.1.4 t.1.5 t.1.6 t.1.7 t.1.8) (λ f live nz. (stays f (rw (was) at live) nz).1) ∙ was )
   after_files k0 h0 next0 _ _ _ _ rests (Else n k k' h h' next run y) =
     let so = after_files k0 h0 next0 n k h Wait rests run in
     let polled = y.polls (poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y).0 in
@@ -626,6 +673,24 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
               ( rw (other.1) (gives.family.2 other.0)
               , gives.request.1 (λ u. absurd (elim other.0 [ | inl a ↦ grind (u, a) | inr a ↦ grind (u, a) ])) ) ] ] in
     subst (λ f. Left k.family f i c) (sym ((y.reaps r.1).memory left.1).1) (subst (λ z. Left k.family y.k1.family z c) rests.0.1 left.0)
+
+  -- What exit does to the descriptors, when the step is over. If the main thread calls it, its process has none left, and those of
+  -- every other process name what they named. If another thread calls it, its process goes on, and the table is what it was.
+  pub exit_closes : (k k' : kernel-Kernel) (h h' : H) (i : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≡ Some 93 →
+      (k.sched.thread ≡ k.sched.current → Vacated k.store.table k'.store.table i) × (k.sched.thread ≢ k.sched.current → k'.store.table ≡ k.store.table)
+  exit_closes k k' h h' i next rests y call e17 =
+    let r = step_rests k k' h h' i next rests y in
+    let gives = y.traps r.0 in
+    let done = y.reaps r.1 in
+    let x = y.lends.1.5 in
+    let files = gives.files.2 call y.t y.at _ _ _ _ _ _ e17 (x 10 omega) (x 11 omega) (x 12 omega) (x 13 omega) (y.returns.1.5 10 omega) in
+    let none : y.k1.request ≡ Nothing = (gives.request.0 call 93 e17).3 (λ l. elim l [ | inl a ↦ omega (a) | inr m ↦ elim m [ | inl a ↦ omega (a) | inr a ↦ omega (a) ] ]) in
+    let same : k'.store.table ≡ y.k1.store.table = elim done.files [
+      | inl kept ↦ kept.1
+      | inr more ↦ absurd (omega (more.1.5, ap (λ f. f.next_pid) (done.memory none).1)) ] in
+    ( λ main. subst (λ z. Vacated k.store.table k'.store.table z) rests.0.1 (subst (λ t. Vacated k.store.table t k.sched.current) (sym same) (files.0 refl main).0)
+    , λ more. same ∙ (files.1 refl more).0 )
 
   -- The exit code reaches the parent. The process p in entry i ends with the code c in the step y0. If waitpid returns p in
   -- a step y, n steps later, then the four bytes of c are at the address that its caller gave, as trap leaves memory.
@@ -1529,34 +1594,35 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
                                ; k1 = k1; h2 = h2; ctx' = ctx'; traps = λ _. gives; h3 = h3.0; returns = back; reaps = λ _. done
                                ; quiet = (h1.3, h3.3) } ) )
 
-  -- What `Filing` (Store.antt) lets dup, openat, close and a write to a file do conflicts with no other clause of trap. From
-  -- every state in which trap may be called for one of the four, for every store s' and answer r and every state h' of the
+  -- What `Filing` (Store.antt) lets the calls that it is about (`OnFiles`) and a write to a file do conflicts with no other clause of
+  -- trap, as long as the memory stays as it is. So of fstat this covers only the calls that fail and those that find the 80 bytes there
+  -- already; a read of a file, which writes to memory too, is not covered. From every state in which trap may be called for one of them, for every store s' and answer r and every state h' of the
   -- platform, with the same memory and lent page, that `Filing` allows, if nothing of the devices but the disk changed and
   -- `Stored` holds, there is an outcome of trap that its whole contract allows and that has them: the caller runs on past its
   -- ecall with r in a0, and the kernel object is as it was but for the store. That there are such s', h' and r is what
   -- src/files.rt and src/store.rt show. But for `files`, `store` and `disk`, no clause says anything of the new store; `dev`,
   -- `reads` and `answer` read the old one.
-  pub filing_open : (k : kernel-Kernel) (h h' : H) (ctx : trap-TrapContext) (stval id a0 a1 a2 r : ℕ) (t : kernel-Task) (s' : store-Store) → OnFiles id ⊎ ((id ≡ 64) × ToFile k.store.table k.sched.current a0) →
-      get_elem? ctx.x 17 ≡ Some id → get_elem? ctx.x 10 ≡ Some a0 → get_elem? ctx.x 11 ≡ Some a1 → get_elem? ctx.x 12 ≡ Some a2 →
+  pub filing_open : (k : kernel-Kernel) (h h' : H) (ctx : trap-TrapContext) (stval id a0 a1 a2 a3 r : ℕ) (t : kernel-Task) (s' : store-Store) → OnFiles id ⊎ ((id ≡ 64) × ToFile k.store.table k.sched.current a0) →
+      get_elem? ctx.x 17 ≡ Some id → get_elem? ctx.x 10 ≡ Some a0 → get_elem? ctx.x 11 ≡ Some a1 → get_elem? ctx.x 12 ≡ Some a2 → get_elem? ctx.x 13 ≡ Some a3 →
       get_elem? k.tasks k.sched.current ≡ Some t → I.mem h' ≡ I.mem h → I.lent h' ≡ I.lent h → I.dev h' ≡ on (I.dev h) (I.dev h').disk →
       TrapNeeds (both k k) (both h h) (both ctx ctx) UserEcall stval →
-      Filing k.store.volume (I.mem h) (I.mem h) t.root k.store.table s'.table (I.dev h) (I.dev h') k.sched.current id a0 a1 a2 r →
+      Filing k.store.volume (I.mem h) (I.mem h) t.root k.store.table s'.table (I.dev h) (I.dev h') k.sched.current id a0 a1 a2 a3 r →
       Stored s' k.family.life (I.dev h') → s'.volume ≡ k.store.volume →
       let k1 : kernel-Kernel = record k { store = s' } in
       let ctx' : trap-TrapContext = record ctx { x = set ctx.x 10 r; sepc = ctx.sepc + 4 } in
       TrapGives (both k k1) (both h h') (both ctx ctx') UserEcall stval (Run k.sched.current)
-  filing_open k h h' ctx stval id a0 a1 a2 r t s' on e17 e10 e11 e12 at mem lent dev needs filing stored volume =
+  filing_open k h h' ctx stval id a0 a1 a2 a3 r t s' on e17 e10 e11 e12 e13 at mem lent dev needs filing stored volume =
     let s = needs.0 in
     let c = k.sched.current in
     let live = current_live k.sched s in
-    let not : (n : ℕ) → n ≢ 24 → n ≢ 56 → n ≢ 57 → n ≢ 64 → (i : ℕ) → get_elem? ctx.x 17 ≡ Some i → i ≢ n = λ n a b c d i ei e.
+    let not : (n : ℕ) → 81 ≤ n → (i : ℕ) → get_elem? ctx.x 17 ≡ Some i → i ≢ n = λ n far i ei e.
       let same : id ≡ n = grind only (e, ei, e17) in
-      elim on [ | inl f ↦ elim f [ | inl x ↦ a (sym same ∙ x) | inr y ↦ elim y [ | inl x ↦ b (sym same ∙ x) | inr x ↦ c (sym same ∙ x) ] ] | inr w ↦ d (sym same ∙ w.0) ] in
+      elim on [ | inl f ↦ omega (f, same, far) | inr w ↦ omega (w.0, same, far) ] in
     -- A write here is to a file, so not to standard output.
     let write : (i b : ℕ) → get_elem? ctx.x 17 ≡ Some i → get_elem? ctx.x 10 ≡ Some b → i ≡ 64 → (Writes k.store.table c b Stdout → ⊥) × ToFile k.store.table c b = λ i b ei eb e.
       let same : id ≡ 64 = grind only (e, ei, e17) in
       let to : ToFile k.store.table c a0 = elim on [
-        | inl f ↦ absurd (elim f [ | inl x ↦ omega (x, same) | inr y ↦ elim y [ | inl x ↦ omega (x, same) | inr x ↦ omega (x, same) ] ]) | inr w ↦ w.1 ] in
+        | inl f ↦ absurd (omega (f, same)) | inr w ↦ w.1 ] in
       let x0 : b ≡ a0 = grind only (eb, e10) in
       rw (x0) (λ out. absurd (grind only (writes_one k.store.table c a0 Stdout (File to.0) out to.1)), to) in
     -- The call wakes nobody: a task is blocked only while it waits for something.
@@ -1567,25 +1633,26 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
               | inr ge ↦ inl ge ]
           , at', p ) ) in
     let later : (i : ℕ) → get_elem? ctx.x 17 ≡ Some i → Later i → ⊥ = λ i ei l. elim l [
-      | inl x ↦ not 220 omega omega omega omega i ei x
-      | inr y ↦ elim y [ | inl x ↦ not 221 omega omega omega omega i ei x | inr x ↦ not 400 omega omega omega omega i ei x ] ] in
+      | inl x ↦ not 220 omega i ei x
+      | inr y ↦ elim y [ | inl x ↦ not 221 omega i ei x | inr x ↦ not 400 omega i ei x ] ] in
     let syncs : (i : ℕ) → get_elem? ctx.x 17 ≡ Some i → Syncing i → ⊥ = λ i ei x. let e : i ≡ id = grind only (ei, e17) in
       elim on [ | inl f ↦ omega (x, e, f) | inr w ↦ omega (x, e, w.0) ] in
     record {
       hopes = (λ x. absurd (elim x [ | inl a ↦ grind (a) | inr a ↦ grind (a) ]), λ x. absurd (grind (x)), λ x. absurd (grind (x)));
       value = ((λ _ _ e. e), refl, s.1, rw (s.2) tt, (refl, s.0, s.4), s.3, (λ _ _ _ a. a), s.5, s.6, λ _ _ _ of alive _. (of, alive));
       store = (stored, volume);
-      disk = λ ne. absurd (ne refl);
+      disk = λ e. absurd (grind (e));
       files =
         ( λ e. absurd (grind (e)), λ _ ne. absurd (ne refl)
-        , λ _ u au i b0 b1 b2 q ei eb0 eb1 eb2 eq.
+        , λ _ u au i b0 b1 b2 b3 q ei eb0 eb1 eb2 eb3 eq.
             let eu : u ≡ t = grind only (au, at) in
             let xi : i ≡ id = grind only (ei, e17) in
             let x0 : b0 ≡ a0 = grind only (eb0, e10) in
             let x1 : b1 ≡ a1 = grind only (eb1, e11) in
             let x2 : b2 ≡ a2 = grind only (eb2, e12) in
+            let x3 : b3 ≡ a3 = grind only (eb3, e13) in
             let answer : q ≡ r = elim (at_set ctx.x 10 10 r eq) [ | inl a ↦ a.1 | inr a ↦ absurd (a.0 refl) ] in
-            (λ x. absurd (not 93 omega omega omega omega i ei x), λ x. absurd (not 93 omega omega omega omega i ei x), rw (mem, eu, xi, x0, x1, x2, answer) filing) );
+            (λ x. absurd (not 93 omega i ei x), λ x. absurd (not 93 omega i ei x), rw (mem, eu, xi, x0, x1, x2, x3, answer) filing) );
       dev =
         ( λ e. absurd (grind (e)), λ _ ne. absurd (ne refl)
         , λ _ u _ i b0 b1 b2 ei eb _ _. (λ x out. absurd ((write i b0 ei eb x).0 out), λ _ _. dev) );
@@ -1594,8 +1661,8 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       procs = needs.4;
       family =
         ( λ e. absurd (grind (e)), λ e. absurd (grind (e)), λ e. absurd (elim e [ | inl x ↦ grind (x) | inr x ↦ grind (x) ])
-        , λ _ i b ei _. (λ x. absurd (not 93 omega omega omega omega i ei x), λ _ _. refl) );
-      waits = λ _ u _ b0 b1 ei _ _. absurd (not 260 omega omega omega omega 260 ei refl);
+        , λ _ i b ei _. (λ x. absurd (not 93 omega i ei x), λ _ _. refl) );
+      waits = λ _ u _ b0 b1 ei _ _. absurd (not 260 omega 260 ei refl);
       breaks = needs.7;
       request =
         ( λ _ i ei. (λ x. absurd (later i ei (inl x)), λ x. absurd (later i ei (inr (inl x))), λ x. absurd (later i ei (inr (inr x))), λ _. needs.5)
@@ -1603,31 +1670,31 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       fate =
         ( λ e. absurd (grind (e)), λ _ ne. absurd (ne refl)
         , λ _ i ei.
-            ( λ x. absurd (not 93 omega omega omega omega i ei x), λ x. absurd (not 93 omega omega omega omega i ei x), λ x. absurd (not 124 omega omega omega omega i ei x), λ _ _ _ _ _ _. (k.sched, asleep, refl)
-            , λ x. absurd (not 140 omega omega omega omega i ei x), λ x. absurd (syncs i ei x) ) );
-      detects = λ _ i b ei _ which. absurd (elim which [ | inl x ↦ not 464 omega omega omega omega i ei x | inr x ↦ not 470 omega omega omega omega i ei x ]);
-      sync = (λ e. absurd (grind (e)), λ _ ne. absurd (ne refl), λ _ i ei. (λ _ _. refl, λ x. absurd (not 93 omega omega omega omega i ei x), λ x. absurd (not 93 omega omega omega omega i ei x)));
+            ( λ x. absurd (not 93 omega i ei x), λ x. absurd (not 93 omega i ei x), λ x. absurd (not 124 omega i ei x), λ _ _ _ _ _ _. (k.sched, asleep, refl)
+            , λ x. absurd (not 140 omega i ei x), λ x. absurd (syncs i ei x) ) );
+      detects = λ _ i b ei _ which. absurd (elim which [ | inl x ↦ not 464 omega i ei x | inr x ↦ not 470 omega i ei x ]);
+      sync = (λ e. absurd (grind (e)), λ _ ne. absurd (ne refl), λ _ i ei. (λ _ _. refl, λ x. absurd (not 93 omega i ei x), λ x. absurd (not 93 omega i ei x)));
       crew =
         ( λ e. absurd (grind (e)), λ _ ne. absurd (ne refl)
-        , λ _ i _ ei _. (λ _ _ _. refl, λ x. absurd (not 93 omega omega omega omega i ei x), λ x. absurd (not 93 omega omega omega omega i ei x)) );
+        , λ _ i _ ei _. (λ _ _ _. refl, λ x. absurd (not 93 omega i ei x), λ x. absurd (not 93 omega i ei x)) );
       threads = λ _ _ _ i _ _ ei _ _ x. absurd (elim x [
-        | inl a ↦ not 178 omega omega omega omega i ei a
-        | inr y ↦ elim y [ | inl a ↦ not 460 omega omega omega omega i ei a | inr a ↦ not 462 omega omega omega omega i ei a ] ]);
+        | inl a ↦ not 178 omega i ei a
+        | inr y ↦ elim y [ | inl a ↦ not 460 omega i ei a | inr a ↦ not 462 omega i ei a ] ]);
       isolated = rw (mem) (needs.1, lent, refl, unread_refl (I.mem h) k.kernel_root needs.1.0.0);
       others = λ _ _ _ _ _ _. rw (mem) refl;
       bytes = λ _ _ _ _ _ _ _. rw (mem) refl;
       context = (refl, refl, refl, refl, refl);
       resume = ((λ _ _ _ _. refl), λ ne. absurd (ne refl));
-      reads = λ _ u _ b0 b1 b2 ei _ _ _. absurd (not 63 omega omega omega omega 63 ei refl);
+      reads = λ _ u _ b0 b1 b2 ei _ _ _. absurd (let same : id ≡ 63 = grind only (ei, e17) in elim on [ | inl f ↦ omega (f, same) | inr w ↦ omega (w.0, same) ]);
       registers = λ ne. absurd (ne refl);
       answer = λ _ u u' _ _ i b0 b1 b2 pid ei eb _ _ _.
-        ( λ x. absurd (not 124 omega omega omega omega i ei x), λ x. absurd (later i ei x)
+        ( λ x. absurd (not 124 omega i ei x), λ x. absurd (later i ei x)
         , λ _ _ _ _ _ _.
             ( r, refl
-            , ( λ x out. absurd ((write i b0 ei eb x).0 out), λ x _ none. absurd (none (write i b0 ei eb x).1), λ x. absurd (not 169 omega omega omega omega i ei x), λ x. absurd (not 169 omega omega omega omega i ei x)
-              , λ x. absurd (not 222 omega omega omega omega i ei x), λ x. absurd (not 215 omega omega omega omega i ei x), λ x. absurd (not 214 omega omega omega omega i ei x)
-              , λ x. absurd (elim x [ | inl y ↦ not 222 omega omega omega omega i ei y | inr y ↦ elim y [ | inl z ↦ not 215 omega omega omega omega i ei z | inr z ↦ not 214 omega omega omega omega i ei z ] ])
-              , λ x. absurd (not 172 omega omega omega omega i ei x), λ x. absurd (not 140 omega omega omega omega i ei x)
+            , ( λ x out. absurd ((write i b0 ei eb x).0 out), λ x _ none. absurd (none (write i b0 ei eb x).1), λ x. absurd (not 169 omega i ei x), λ x. absurd (not 169 omega i ei x)
+              , λ x. absurd (not 222 omega i ei x), λ x. absurd (not 215 omega i ei x), λ x. absurd (not 214 omega i ei x)
+              , λ x. absurd (elim x [ | inl y ↦ not 222 omega i ei y | inr y ↦ elim y [ | inl z ↦ not 215 omega i ei z | inr z ↦ not 214 omega i ei z ] ])
+              , λ x. absurd (not 172 omega i ei x), λ x. absurd (not 140 omega i ei x)
               , λ no_write _ _ _ _ _ _ _ _ other. absurd (let same : id ≡ i = grind (ei, e17) in elim on [
                   | inl f ↦ other (subst (λ z. OnFiles z) same f) | inr w ↦ no_write (sym same ∙ w.0) ]) ) ) );
       entry = λ u eu m only saved.

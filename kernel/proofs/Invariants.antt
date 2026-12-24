@@ -13,20 +13,20 @@ from Rattle.kernel.crate.given use
     page_table-map_mid-given, page_table-map_leaf-given, page_table-unmap_leaf-given, page_table-prune-given, page_table-destroy-given, space-print_user-given, space-write_user-given, space-map_fresh-given, space-unmap_fresh-given, space-munmap-given, space-identity-given, loader-map_segments-given, loader-copy_segment-given,
     sched-rouse-given, sched-finish-given, sync-first-given, sync-tick-given, sync-timeless-given, sync-abandon-given, sync-forget-given, sync-end-given, deadlock-held-given, deadlock-sieve-given, deadlock-jammed-given, thread-alone-given, thread-find-given, thread-unused-given, thread-vacant-given,
     thread-disband-given, thread-file-given, thread-fetch-given, sched-pick-given, sched-lowest-given, process-room-given, process-disown-given, process-look-given, space-copy_page-given, space-copy_user-given, space-read_name-given, space-read_user-given, space-check_user-given, store-load-given, store-read-given, store-write-given,
-    files-vacant-given, files-room-given, files-copy-given, files-vacate-given
+    files-vacant-given, files-room-given, files-copy-given, files-opens-given, store-vacate-given, store-stat_bytes-given
 from Rattle.kernel.specs use hex_digit
 from Rattle.kernel.specs.Console use Io, OnlyRead, say, user_byte, user_span
 from Rattle.kernel.specs.Paging use entry, index, valid, t1, t0
 from Rattle.kernel.specs.Space use IdMap, Keeps, AllTables, OnlyBytes, Grows, Zeroed, Outwith, Copied, Wrote, High, FreedOwned, TopGone, MidGone, LeavesGone, UserChecked, WriteInv, LentHigh, MapFreshInv, UnmapFreshInv, Still, UserMapped, Local, LowWrites
 from Rattle.fs.specs use octet
 from Rattle.fs.specs.Store use byte as file_byte, size as file_size
-from Rattle.kernel.specs.Store use Filled, Mounted, Placed
+from Rattle.kernel.specs.Store use Filled, Leaves, Mounted, Placed, Stored
 from Rattle.kernel.specs.Paging use Good, translate
 from Rattle.kernel.specs.Elf use le as specs-le, SegmentAt, Loaded, Highest, InSegment, Pages
 from Rattle.kernel.types use elf-Segment
 from native.List use length
 from Rattle.kernel.types use Alive, Free, No, Until, process-Life
-from Rattle.kernel.specs.Files use Became, Tabled, Vacant, Free as Unused
+from Rattle.kernel.specs.Files use Became, Tabled, Vacant, Free as Unused, open_on
 from Rattle.kernel.specs.Stride use FinishedTo, LowestTo, Of, RousedTo, Sought, Up
 from Rattle.kernel.specs.Process use Looked
 from Rattle.kernel.specs.Copy use PageCopy, CopyInv, NoUser
@@ -35,7 +35,7 @@ from Rattle.kernel.specs.Count use free, pages
 from Rattle.kernel.specs.Deadlock use Closed, Finds, In, Left, size
 from Rattle.kernel.specs.Waiting use Forgot, Found, Ticked, share
 from Rattle.kernel.specs.Thread use Beside, Unnamed
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, length, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, false, length, ltb, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_or, set
 
 -- The digits before i are written, and every byte outside them is the line's on entry.
@@ -558,13 +558,31 @@ files-copy = record {
   loop-fd-measure = λ now. 16 - now.fd;
 }
 
--- vacate: p has no descriptor before fd.
-abbrev pub files-vacate {𝓁} : files-vacate-given {𝓁, _}
-files-vacate = record {
+-- opens: no entry before j is open on the file.
+abbrev pub files-opens {𝓁} : files-opens-given {𝓁, _}
+files-opens = record {
+  loop-j = λ now. (now.j ≤ 128) × ((i : ℕ) → i < now.j → open_on now.k (get_elem? now.t.now.opens i) ≡ false);
+  loop-j-measure = λ now. 128 - now.j;
+}
+
+-- vacate: p has no descriptor before fd, and the files that only those had open are gone if they have no name.
+abbrev pub store-vacate {𝓁} : (generics : _) → store-vacate-given {𝓁, _} generics
+store-vacate gen = record {
   loop-fd = λ now.
-    ((life : List process-Life) → Tabled now.args.t.old life → Tabled now.t.old life)
-    × ((row : List (Option ℕ)) × Became now.args.t.old now.t.old now.p row × ((i : ℕ) → i < now.fd → get_elem? row i ≡ Some None));
-  loop-fd-measure = λ now. 16 - now.fd;
+    let old = gen.H-Hal.dev now.args.h.old in let io = gen.H-Hal.dev now.h.old in
+    ((life : List process-Life) → Stored now.args.s.old life old → Stored now.s.old life io) × (now.s.old.volume ≡ now.args.s.old.volume)
+    × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (io ≡ on old io.disk)
+    × ((row : List (Option ℕ)) × Became now.args.s.old.table now.s.old.table now.p row × ((i : ℕ) → i < now.fd → get_elem? row i ≡ Some None))
+    × Leaves now.args.s.old.volume now.s.old.table old.disk.sectors io.disk.sectors;
+}
+
+-- stat_bytes: the first i bytes of the inode's number and of the number of names are there.
+abbrev pub store-stat_bytes {𝓁} : store-stat_bytes-given {𝓁, _}
+store-stat_bytes = record {
+  loop-i = λ now.
+    (now.i ≤ 4) × ((j : ℕ) → j < 80 → get_elem? now.bytes j ≡ Some
+      (cond (ltb j 8) 0 (cond (ltb j (8 + now.i)) (octet now.k (j - 8)) (cond (ltb j 20) 0 (cond (ltb j (20 + now.i)) (octet now.n (j - 20)) 0)))));
+  loop-i-measure = λ now. 4 - now.i;
 }
 
 -- check_user: the bytes from va up to at are user memory, and at is the start of a page or va.

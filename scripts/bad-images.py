@@ -44,6 +44,10 @@ def main() -> None:
     def lost(image: bytearray) -> None:  # the last data block is marked, and no file has it
         flip(image, data + data_area - 1)
 
+    def lost_and_nameless(image: bytearray) -> None:  # the same, and there is a file without a name, which the kernel would free
+        lost(image)
+        image[entry(1)] = 0
+
     def shared(image: bytearray) -> None:  # two files have the same block, and the marks are right for the rest
         struct.pack_into("<I", image, inode(second) + 4, word(inode(first) + 4))
         flip(image, word(inode(second) + 4))
@@ -51,13 +55,10 @@ def main() -> None:
     def same_name(image: bytearray) -> None:
         image[entry(1) : entry(1) + 28] = good[entry(0) : entry(0) + 28]
 
-    def nameless(image: bytearray) -> None:  # a file that no entry names
-        image[entry(1)] = 0
-
     def too_long(image: bytearray) -> None:  # a size that reaches past the blocks of the file
         struct.pack_into("<I", image, inode(first), word(inode(first)) + BLOCK)
 
-    for break_it in (unmarked, lost, shared, same_name, nameless, too_long):
+    for break_it in (unmarked, lost, lost_and_nameless, shared, same_name, too_long):
         image = bytearray(good)
         break_it(image)
         path = pathlib.Path(sys.argv[2]) / f"{break_it.__name__}.img"
