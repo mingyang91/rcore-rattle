@@ -83,7 +83,7 @@ KEYS = [
     (b"a", [ASKS]),
     (THOUSAND, [b"nobody read, and the program went on", ASKS]),
     (THOUSAND, [ASKS]),
-    (bytes(range(32, 232)), [ASKS]),
+    (bytes([0, *range(32, 231)]), [ASKS]),
     (b"z", [b"the console is heard as it should be", b"the initial process exited"]),
 ]
 

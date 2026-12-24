@@ -8,7 +8,7 @@
 #[macro_use]
 extern crate user_lib;
 
-use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::SeqCst};
 use user_lib::{close, exit, fork, get_time, pipe, read, sleep_blocking, thread_create, wait, waittid, write, yield_};
 
 /// key_pressed (3001), which the library does not have: 1 if a byte of the console is there to read, and 0 if none is.
@@ -51,18 +51,27 @@ fn numbers() {
 
 static TURNS: AtomicUsize = AtomicUsize::new(0);
 static READ: AtomicUsize = AtomicUsize::new(0);
+static BYTE: AtomicU8 = AtomicU8::new(7);
 
-/// Counts until the main thread has read its byte.
+/// Counts until the main thread has read its byte, whose place stays as it was until then.
 fn count() {
     while READ.load(SeqCst) == 0 {
+        assert!([7, b'z'].contains(&BYTE.load(SeqCst)));
         TURNS.fetch_add(1, SeqCst);
     }
     exit(0)
 }
 
+/// Has no standard input: its process has closed it.
+fn deaf() {
+    assert_eq!(read(0, &mut [0]), -1);
+    exit(0)
+}
+
 #[no_mangle]
 pub fn main() -> i32 {
-    // Nothing is there, and then one byte is, until it is read. A read that fails takes none: into memory that is not the program's, or of two bytes.
+    // Nothing is there, and then one byte is, until it is read. A read that fails takes none: into memory that is not the program's, of two bytes, or
+    // from a descriptor that is not standard input.
     assert_eq!(key_pressed(), 0);
     println!("one letter: ");
     while key_pressed() == 0 {
@@ -71,7 +80,11 @@ pub fn main() -> i32 {
     assert_eq!(key_pressed(), 1);
     // SAFETY: no Rust code reads or writes through the slice; the kernel, which gets its address, refuses it.
     assert_eq!(read(0, unsafe { core::slice::from_raw_parts_mut(0x1000_0000 as *mut u8, 1) }), -1);
-    assert_eq!(read(0, &mut [0; 2]), -1);
+    let mut two = [7; 2];
+    assert_eq!(read(0, &mut two), -1);
+    assert_eq!(two, [7; 2]);
+    assert_eq!(read(1, &mut [0]), -1);
+    assert_eq!(read(9, &mut [0]), -1);
     assert_eq!(key_pressed(), 1);
     assert_eq!(key(), b'a');
     assert_eq!(key_pressed(), 0);
@@ -92,11 +105,11 @@ pub fn main() -> i32 {
     assert_eq!(pipe(&mut ends), 0);
     for _ in 0..2 {
         if fork() == 0 {
-            let mut last = 0;
+            let mut next = 0;
             for _ in 0..100 {
                 let byte = key();
-                assert!(byte > last);
-                last = byte;
+                assert!(byte >= next);
+                next = byte + 1;
                 assert_eq!(write(ends[1], &[byte]), 1);
             }
             exit(0);
@@ -104,25 +117,37 @@ pub fn main() -> i32 {
     }
     assert_eq!(close(ends[1]), 0);
     sleep_blocking(50);
-    println!("after a while, the bytes from 32 to 231: ");
+    println!("after a while, a zero and the bytes from 32 to 230: ");
     let mut seen = [false; 256];
     let mut byte = [0];
     while read(ends[0], &mut byte) == 1 {
         assert!(!seen[byte[0] as usize]);
         seen[byte[0] as usize] = true;
     }
-    assert!((0..256).all(|b| seen[b] == (32..232).contains(&b)));
+    assert!((0..256).all(|b| seen[b] == (b == 0 || (32..231).contains(&b))));
     for _ in 0..2 {
         let mut code = -1;
         assert!(wait(&mut code) > 0);
         assert_eq!(code, 0);
     }
 
+    // A thread that is not the main one reads through the descriptors of its own process, not of this one, whose standard input is open.
+    if fork() == 0 {
+        assert_eq!(close(0), 0);
+        assert_eq!(waittid(thread_create(deaf as usize, 0) as usize), 0);
+        exit(0);
+    }
+    let mut code = -1;
+    assert!(wait(&mut code) > 0);
+    assert_eq!(code, 0);
+
     // One thread waits, and another of the same process runs.
     let counter = thread_create(count as usize, 0) as usize;
     println!("after a while, one more letter: ");
     let before = TURNS.load(SeqCst);
-    assert_eq!(key(), b'z');
+    // SAFETY: only the kernel writes through the slice.
+    assert_eq!(read(0, unsafe { core::slice::from_raw_parts_mut(BYTE.as_ptr(), 1) }), 1);
+    assert_eq!(BYTE.load(SeqCst), b'z');
     assert!(TURNS.load(SeqCst) > before + 1000);
     READ.store(1, SeqCst);
     assert_eq!(waittid(counter), 0);
