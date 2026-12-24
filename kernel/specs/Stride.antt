@@ -1,6 +1,6 @@
--- Stride scheduling. Each task has a priority, at least 2, and a pass. The ready task whose pass is least
--- runs next, and its pass goes up by its stride, which is the smaller the higher the priority: so tasks
--- run in proportion to their priorities.
+-- Stride scheduling. Each thread has a priority, at least 2, and a pass. The ready thread whose pass is least
+-- runs next, and its pass goes up by its stride, which is the smaller the higher the priority: so threads
+-- run in proportion to their priorities, whichever processes they belong to.
 --
 -- A pass is a u64 and wraps around, so two of them are compared by how far each is ahead of `floor`, the
 -- pass that the last task picked had when it was picked. This is an honest order because no pass of a task
@@ -16,7 +16,7 @@ from native.Nat use mul-div-le, mul-le-mul_right
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set, at_set_other, same_or_not
 from std.Logic use inl, inr
 from std.Path use refl, subst
-from Rattle.kernel.types use sched-Sched, sched-Status, Ready, Running, Blocked, sync-Wait, No, sched-Next, Run, Wait, Shutdown
+from Rattle.kernel.types use sched-Sched, sched-Status, Ready, Running, Blocked, Exited, sync-Wait, No, sched-Next, Run, Wait, Shutdown
 
 -- How far a pass is ahead of the floor, modulo 2^64.
 abbrev pub ahead : ℕ → ℕ → ℕ
@@ -26,7 +26,7 @@ ahead floor pass = (pass + 2 ^ 64 - floor) % 2 ^ 64
 abbrev pub stride : ℕ → ℕ
 stride p = cond (eqb (2 ^ 62 / p) 0) 1 (2 ^ 62 / p)
 
--- Task i runs or is ready to: it neither waits for anything nor has exited.
+-- Thread i runs or is ready to: it neither waits for anything nor has exited.
 abbrev pub Up : List sched-Status → ℕ → Type 0
 Up st i = (get_elem? st i ≡ Some Ready) ⊎ (get_elem? st i ≡ Some Running)
 
@@ -38,61 +38,97 @@ Paced s =
   × ((i x : ℕ) → Up s.status i → get_elem? s.pass i ≡ Some x → ahead s.floor x ≤ 2 ^ 61)
   × ((i x : ℕ) → get_elem? s.status i ≡ Some Blocked → get_elem? s.pass i ≡ Some x → x ≤ 2 ^ 61)
 
+-- Thread t is one of process p's: its main thread, which has the process's number, or another, from 64 up.
+abbrev pub Of : List ℕ → ℕ → ℕ → Type 0
+Of home t p = (p < 64) × (((t < 64) × (t ≡ p)) ⊎ ((64 ≤ t) × (t < 128) × (get_elem? home t ≡ Some p)))
+
+-- A thread is one of one process at most.
+pub of_one : (home : List ℕ) (i p q : ℕ) → Of home i p → Of home i q → p ≡ q
+of_one home i p q a b = elim a.1 [
+  | inl x ↦ elim b.1 [ | inl y ↦ omega (x.1, y.1) | inr y ↦ absurd (omega (x.0, y.0)) ]
+  | inr x ↦ elim b.1 [ | inl y ↦ absurd (omega (x.0, y.0)) | inr y ↦ grind (x.2, y.2) ] ]
+
+pub of_or_not : (home : List ℕ) (i p : ℕ) → Of home i p ⊎ (Of home i p → ⊥)
+of_or_not home i p = elim (below p 64) [
+  | inr big ↦ inr (λ o. big o.0)
+  | inl lp ↦ elim (below i 64) [
+      | inl small ↦ elim (same_or_not i p) [ | inl e ↦ inl (lp, inl (small, e)) | inr ne ↦ inr (λ o. elim o.1 [ | inl a ↦ ne a.1 | inr a ↦ absurd (omega (a.0, small)) ]) ]
+      | inr more ↦ elim (below i 128) [
+          | inr far ↦ inr (λ o. elim o.1 [ | inl a ↦ more a.0 | inr a ↦ far a.1 ])
+          | inl near ↦ go (get_elem? home i) refl lp more near ] ] ]
+  where
+    below : (a b : ℕ) → (a < b) ⊎ (a < b → ⊥)
+    below a b = elim (order a b) [ | inl l ↦ inl l | inr g ↦ inr (λ l. absurd (omega (l, g))) ]
+      where
+        order : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+        order a b = omega
+    go : (x : Option ℕ) → get_elem? home i ≡ x → p < 64 → (i < 64 → ⊥) → i < 128 → Of home i p ⊎ (Of home i p → ⊥)
+    go None e lp more near = inr (λ o. elim o.1 [ | inl a ↦ more a.0 | inr a ↦ absurd (grind (a.2, e)) ])
+    go (Some h) e lp more near = elim (same_or_not h p) [
+      | inl same ↦ inl (lp, inr (atleast i more, near, grind (e, same)))
+      | inr ne ↦ inr (λ o. elim o.1 [ | inl a ↦ more a.0 | inr a ↦ ne (grind (a.2, e)) ]) ]
+      where
+        atleast : (i : ℕ) → (i < 64 → ⊥) → 64 ≤ i
+        atleast i nl = elim (order i) [ | inl l ↦ absurd (nl l) | inr g ↦ g ]
+          where
+            order : (i : ℕ) → (i < 64) ⊎ (64 ≤ i)
+            order i = omega
+
 -- Among the tasks at steps 1 to k - 1 after `from`, n is ready, its pass is x, and no ready one's is less;
--- of those with the same, it is the first. `from` itself comes last, at step 64.
+-- of those with the same, it is the first. `from` itself comes last, at step 128.
 abbrev pub LeastTo : ℕ → List sched-Status → List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
 LeastTo k st pass floor from n x =
-  (d : ℕ) × (1 ≤ d) × (d < k) × (n ≡ (from + d) % 64) × (get_elem? st n ≡ Some Ready) × (get_elem? pass n ≡ Some x)
-  × ((e y : ℕ) → 1 ≤ e → e < k → get_elem? st ((from + e) % 64) ≡ Some Ready → get_elem? pass ((from + e) % 64) ≡ Some y →
+  (d : ℕ) × (1 ≤ d) × (d < k) × (n ≡ (from + d) % 128) × (get_elem? st n ≡ Some Ready) × (get_elem? pass n ≡ Some x)
+  × ((e y : ℕ) → 1 ≤ e → e < k → get_elem? st ((from + e) % 128) ≡ Some Ready → get_elem? pass ((from + e) % 128) ≡ Some y →
        (ahead floor x < ahead floor y) ⊎ ((ahead floor x ≡ ahead floor y) × (d ≤ e)))
 
 -- pick: what it knows after k - 1 steps.
 abbrev pub Sought : ℕ → List sched-Status → List ℕ → ℕ → ℕ → Option ℕ → Type 0
 Sought k st pass floor from best = elim best [
   | Some n ↦ (x : ℕ) × LeastTo k st pass floor from n x
-  | None ↦ (e : ℕ) → 1 ≤ e → e < k → get_elem? st ((from + e) % 64) ≢ Some Ready ]
+  | None ↦ (e : ℕ) → 1 ≤ e → e < k → get_elem? st ((from + e) % 128) ≢ Some Ready ]
 
 -- One step: the task at step k is not ready; or it is, and is the first, or closer to the floor than the
 -- best so far; or it is not closer.
 pub sought_skip : (k : ℕ) (st : List sched-Status) (pass : List ℕ) (floor from : ℕ) (best : Option ℕ) → Sought k st pass floor from best →
-    get_elem? st ((from + k) % 64) ≢ Some Ready → Sought (k + 1) st pass floor from best
+    get_elem? st ((from + k) % 128) ≢ Some Ready → Sought (k + 1) st pass floor from best
 sought_skip k st pass floor from (Some n) w idle =
   let l = w.1 in
   ( w.0
   , ( l.0, l.1, omega (l.2), l.3, l.4, l.5
     , λ e y lo hi r p. elim (same_or_not e k) [
-        | inl ek ↦ absurd (idle (subst (λ z. get_elem? st ((from + z) % 64) ≡ Some Ready) ek r))
+        | inl ek ↦ absurd (idle (subst (λ z. get_elem? st ((from + z) % 128) ≡ Some Ready) ek r))
         | inr ne ↦ l.6 e y lo (omega (hi, ne)) r p ] ) )
 sought_skip k st pass floor from None w idle = λ e lo hi r. elim (same_or_not e k) [
-  | inl ek ↦ idle (subst (λ z. get_elem? st ((from + z) % 64) ≡ Some Ready) ek r)
+  | inl ek ↦ idle (subst (λ z. get_elem? st ((from + z) % 128) ≡ Some Ready) ek r)
   | inr ne ↦ w e lo (omega (hi, ne)) r ]
 
 pub sought_first : (k : ℕ) (st : List sched-Status) (pass : List ℕ) (floor from x : ℕ) → 1 ≤ k → Sought k st pass floor from None →
-    get_elem? st ((from + k) % 64) ≡ Some Ready → get_elem? pass ((from + k) % 64) ≡ Some x →
-    Sought (k + 1) st pass floor from (Some ((from + k) % 64))
+    get_elem? st ((from + k) % 128) ≡ Some Ready → get_elem? pass ((from + k) % 128) ≡ Some x →
+    Sought (k + 1) st pass floor from (Some ((from + k) % 128))
 sought_first k st pass floor from x one w here at =
   ( x
   , ( k, one, omega, refl, here, at
     , λ e y lo hi r p. elim (same_or_not e k) [
-        | inl ek ↦ inr (grind (subst (λ z. get_elem? pass ((from + z) % 64) ≡ Some y) ek p, at), omega (ek))
+        | inl ek ↦ inr (grind (subst (λ z. get_elem? pass ((from + z) % 128) ≡ Some y) ek p, at), omega (ek))
         | inr ne ↦ absurd (w e lo (omega (hi, ne)) r) ] ) )
 
 pub sought_closer : (k : ℕ) (st : List sched-Status) (pass : List ℕ) (floor from n x b : ℕ) → 1 ≤ k → Sought k st pass floor from (Some n) →
-    get_elem? pass n ≡ Some b → get_elem? st ((from + k) % 64) ≡ Some Ready → get_elem? pass ((from + k) % 64) ≡ Some x →
-    ahead floor x < ahead floor b → Sought (k + 1) st pass floor from (Some ((from + k) % 64))
+    get_elem? pass n ≡ Some b → get_elem? st ((from + k) % 128) ≡ Some Ready → get_elem? pass ((from + k) % 128) ≡ Some x →
+    ahead floor x < ahead floor b → Sought (k + 1) st pass floor from (Some ((from + k) % 128))
 sought_closer k st pass floor from n x b one w was here at less =
   let l = w.1 in
   let wb : w.0 ≡ b = grind (l.5, was) in
   ( x
   , ( k, one, omega, refl, here, at
     , λ e y lo hi r p. elim (same_or_not e k) [
-        | inl ek ↦ inr (grind (subst (λ z. get_elem? pass ((from + z) % 64) ≡ Some y) ek p, at), omega (ek))
+        | inl ek ↦ inr (grind (subst (λ z. get_elem? pass ((from + z) % 128) ≡ Some y) ek p, at), omega (ek))
         | inr ne ↦
             let o : (ahead floor b < ahead floor y) ⊎ ((ahead floor b ≡ ahead floor y) × (l.0 ≤ e)) = rw (wb) at (l.6 e y lo (omega (hi, ne)) r p) in
             inl (elim o [ | inl a ↦ omega (a, less) | inr c ↦ omega (c.0, less) ]) ] ) )
 
 pub sought_keep : (k : ℕ) (st : List sched-Status) (pass : List ℕ) (floor from n x b : ℕ) → Sought k st pass floor from (Some n) →
-    get_elem? pass n ≡ Some b → get_elem? pass ((from + k) % 64) ≡ Some x → ahead floor b ≤ ahead floor x →
+    get_elem? pass n ≡ Some b → get_elem? pass ((from + k) % 128) ≡ Some x → ahead floor b ≤ ahead floor x →
     Sought (k + 1) st pass floor from (Some n)
 sought_keep k st pass floor from n x b w was at more =
   let l = w.1 in
@@ -101,7 +137,7 @@ sought_keep k st pass floor from n x b w was at more =
   , ( l.0, l.1, omega (l.2), l.3, l.4, l.5
     , λ e y lo hi r p. elim (same_or_not e k) [
         | inl ek ↦
-            let xy : y ≡ x = grind (subst (λ z. get_elem? pass ((from + z) % 64) ≡ Some y) ek p, at) in
+            let xy : y ≡ x = grind (subst (λ z. get_elem? pass ((from + z) % 128) ≡ Some y) ek p, at) in
             let le : ahead floor w.0 ≤ ahead floor y = rw (wb, xy) more in
             let cases : (ahead floor w.0 < ahead floor y) ⊎ (ahead floor w.0 ≡ ahead floor y) = omega (le) in
             elim cases [ | inl a ↦ inl a | inr c ↦ inr (c, omega (ek, l.2)) ]
@@ -111,15 +147,15 @@ sought_keep k st pass floor from n x b w was at more =
 -- now, and it is charged one stride.
 abbrev pub Turn : List sched-Status → sched-Sched → sched-Sched → Type 0
 Turn st old new =
-  (x : ℕ) × (p : ℕ) × LeastTo 65 st old.pass old.floor old.current new.current x × (get_elem? old.prio new.current ≡ Some p)
-  × (new.floor ≡ x) × (new.prio ≡ old.prio) × (new.pass ≡ set old.pass new.current ((x + stride p) % 2 ^ 64))
-  × (new.status ≡ set st new.current Running)
+  (x : ℕ) × (p : ℕ) × LeastTo 129 st old.pass old.floor old.thread new.thread x × (get_elem? old.prio new.thread ≡ Some p)
+  × (new.floor ≡ x) × (new.prio ≡ old.prio) × (new.pass ≡ set old.pass new.thread ((x + stride p) % 2 ^ 64))
+  × (new.status ≡ set st new.thread Running) × (new.home ≡ old.home) × Of old.home new.thread new.current
 
 -- None of the tasks of the states st is ready, so none runs.
 abbrev pub Rest : List sched-Status → sched-Sched → sched-Sched → Type 0
 Rest st old new =
   ((i : ℕ) → get_elem? st i ≢ Some Ready) × (new.status ≡ st) × (new.current ≡ old.current) × (new.floor ≡ old.floor)
-  × (new.prio ≡ old.prio) × (new.pass ≡ old.pass)
+  × (new.prio ≡ old.prio) × (new.pass ≡ old.pass) × (new.thread ≡ old.thread) × (new.home ≡ old.home)
 
 abbrev pub Passed : List sched-Status → sched-Sched → sched-Sched → sched-Next → Type 0
 Passed st old new (Run n) = Turn st old new × (new.current ≡ n) × (new.live ≡ old.live) × (new.reaping ≡ old.reaping)
@@ -128,28 +164,29 @@ Passed st old new Shutdown = ⊥
 
 pub turn_or_rest : (old new : sched-Sched) (n : sched-Next) → Passed old.status old new n → Turn old.status old new ⊎ Rest old.status old new
 turn_or_rest old new (Run n) p = inl p.0
-turn_or_rest old new Wait p = inr (rw (p.0) (p.1, refl, refl, refl, refl, refl))
+turn_or_rest old new Wait p = inr (rw (p.0) (p.1, refl, refl, refl, refl, refl, refl, refl))
 turn_or_rest old new Shutdown p = absurd p
 
 pub passed_keeps : (old new : sched-Sched) (n : sched-Next) → Passed old.status old new n → (new.reaping ≡ old.reaping)
     × ((i : ℕ) (x : sched-Status) → get_elem? old.status i ≡ Some x → x ≢ Ready → get_elem? new.status i ≡ Some x)
 passed_keeps old new (Run n) p =
   let t = p.0 in
-  (p.3, λ i x e nr. grind (t.7, at_set_other old.status new.current i Running (λ q. nr (grind (q, e, t.2.4))), e))
+  (p.3, λ i x e nr. grind (t.7, at_set_other old.status new.thread i Running (λ q. nr (grind (q, e, t.2.4))), e))
 passed_keeps old new Wait p = rw (p.0) (refl, λ i x e nr. e)
 passed_keeps old new Shutdown p = absurd p
 
--- A turn changes only the state of the task that it picks, from ready to running.
-pub stays_put : (old new : sched-Sched) (n : sched-Next) → Passed old.status old new n → (i : ℕ) (x : sched-Status) → x ≢ Ready → x ≢ Running →
-    (get_elem? old.status i ≡ Some x → get_elem? new.status i ≡ Some x) × (get_elem? new.status i ≡ Some x → get_elem? old.status i ≡ Some x)
-stays_put old new n p i x nr nn = (λ e. (passed_keeps old new n p).1 i x e nr, back n p)
-  where
-    back : (n : sched-Next) → Passed old.status old new n → get_elem? new.status i ≡ Some x → get_elem? old.status i ≡ Some x
-    back (Run n) p e =
-      let t = p.0 in
-      elim (at_set old.status new.current i Running (grind (t.7, e))) [ | inl a ↦ absurd (nn a.1) | inr a ↦ a.1 ]
-    back Wait p e = rw (p.0) at e
-    back Shutdown p e = absurd p
+-- From the states st to the states st' the same threads wait and the same have exited, so nobody but ready and running ones changed.
+abbrev pub Held : List sched-Status → List sched-Status → Type 0
+Held st st' = (i : ℕ) (x : sched-Status) → x ≢ Ready → x ≢ Running →
+  (get_elem? st i ≡ Some x → get_elem? st' i ≡ Some x) × (get_elem? st' i ≡ Some x → get_elem? st i ≡ Some x)
+
+pub held_over : (st : List sched-Status) (old new : sched-Sched) → Turn st old new ⊎ Rest st old new → Held st new.status × (new.home ≡ old.home)
+held_over st old new (inr r) = rw (r.1) (λ i x nr nn. (λ e. e, λ e. e), r.7)
+held_over st old new (inl t) =
+  ( λ i x nr nn.
+      ( λ e. grind (t.7, at_set_other st new.thread i Running (λ q. nr (grind (q, e, t.2.4))), e)
+      , λ e. elim (at_set st new.thread i Running (grind (t.7, e))) [ | inl a ↦ absurd (nn a.1) | inr a ↦ a.1 ] )
+  , t.8 )
 
 -- rouse: of the tasks below k, those that wait for nothing any more are ready, as far ahead of the floor as they were.
 abbrev pub Freed : List sync-Wait → ℕ → sched-Status → Type 0
@@ -174,25 +211,25 @@ stride_range p two =
 
 -- A turn keeps the passes together, if every other task that can run was ready.
 pub paced_turn : (st : List sched-Status) (old new : sched-Sched) → Turn st old new →
-    ((i p : ℕ) → get_elem? old.prio i ≡ Some p → 2 ≤ p) → old.floor < 2 ^ 64 → ((i y : ℕ) → get_elem? old.pass i ≡ Some y → (y < 2 ^ 64) × (i < 64)) →
+    ((i p : ℕ) → get_elem? old.prio i ≡ Some p → 2 ≤ p) → old.floor < 2 ^ 64 → ((i y : ℕ) → get_elem? old.pass i ≡ Some y → (y < 2 ^ 64) × (i < 128)) →
     ((i x : ℕ) → Up st i → get_elem? old.pass i ≡ Some x → ahead old.floor x ≤ 2 ^ 61) →
-    ((i : ℕ) → i ≢ new.current → Up new.status i → i < 64 → get_elem? st i ≡ Some Ready) →
-    ((i x : ℕ) → get_elem? new.status i ≡ Some Blocked → get_elem? new.pass i ≡ Some x → x ≤ 2 ^ 61) → old.current < 64 → Paced new
+    ((i : ℕ) → i ≢ new.thread → Up new.status i → i < 128 → get_elem? st i ≡ Some Ready) →
+    ((i x : ℕ) → get_elem? new.status i ≡ Some Blocked → get_elem? new.pass i ≡ Some x → x ≤ 2 ^ 61) → old.thread < 128 → Paced new
 paced_turn st old new t prios small words close ready blocked here =
   let l = t.2 in
-  let px = words new.current t.0 l.5 in
+  let px = words new.thread t.0 l.5 in
   ( λ i p e. prios i p (grind (t.5, e))
-  , λ i y alive e. elim (at_set old.pass new.current i ((t.0 + stride t.1) % 2 ^ 64) (grind (t.6, e))) [
+  , λ i y alive e. elim (at_set old.pass new.thread i ((t.0 + stride t.1) % 2 ^ 64) (grind (t.6, e))) [
       | inl mine ↦
-          let s = stride_range t.1 (prios new.current t.1 t.3) in
+          let s = stride_range t.1 (prios new.thread t.1 t.3) in
           let ey : y ≡ (t.0 + stride t.1) % 2 ^ 64 = mine.1 in
           rw (t.4, ey) (omega (s.1, px.0))
       | inr other ↦
           let py = words i y other.1 in
           let r = ready i other.0 alive py.1 in
-          let e1 : ℕ = (i + 63 - old.current) % 64 + 1 in
-          let at : (old.current + ((i + 63 - old.current) % 64 + 1)) % 64 ≡ i = omega (py.1, here) in
-          let le = l.6 ((i + 63 - old.current) % 64 + 1) y omega omega (rw (at) r) (rw (at) other.1) in
+          let e1 : ℕ = (i + 127 - old.thread) % 128 + 1 in
+          let at : (old.thread + ((i + 127 - old.thread) % 128 + 1)) % 128 ≡ i = omega (py.1, here) in
+          let le = l.6 ((i + 127 - old.thread) % 128 + 1) y omega omega (rw (at) r) (rw (at) other.1) in
           let far = close i y (inl r) other.1 in
           let near : ahead old.floor t.0 ≤ ahead old.floor y = elim le [ | inl a ↦ omega (a) | inr b ↦ omega (b.0) ] in
           rw (t.4) (omega (near, far, px.0, py.0, small)) ]
@@ -206,14 +243,32 @@ LowestTo k st pass floor x =
 
 abbrev pub Lowest : List sched-Status → List ℕ → ℕ → ℕ → Type 0
 Lowest st pass floor x =
-  LowestTo 64 st pass floor x ⊎ ((x ≡ floor) × ((j : ℕ) → j < 64 → Up st j → ⊥))
+  LowestTo 128 st pass floor x ⊎ ((x ≡ floor) × ((j : ℕ) → j < 128 → Up st j → ⊥))
 
 -- A new task in entry i is ready and has its memory, the default priority and the least pass.
 abbrev pub Admitted : sched-Sched → sched-Sched → ℕ → Type 0
 Admitted old new i =
   (new.status ≡ set old.status i Ready) × (new.live ≡ set old.live i true) × (new.current ≡ old.current)
   × (new.reaping ≡ old.reaping) × (new.floor ≡ old.floor) × (new.prio ≡ set old.prio i 16)
-  × (x : ℕ) × Lowest old.status old.pass old.floor x × (new.pass ≡ set old.pass i x)
+  × (x : ℕ) × Lowest old.status old.pass old.floor x × (new.pass ≡ set old.pass i x) × (new.thread ≡ old.thread) × (new.home ≡ old.home)
+
+-- thread_create: process p has a new thread in entry t, which is ready, with the default priority and the least pass, as the main thread
+-- of a new process is.
+abbrev pub Enlisted : sched-Sched → sched-Sched → ℕ → ℕ → Type 0
+Enlisted old new t p =
+  (x : ℕ) × Lowest old.status old.pass old.floor x
+  × (new ≡ record old { status = set old.status t Ready; home = set old.home t p; prio = set old.prio t 16; pass = set old.pass t x })
+
+-- The process p has ended, and all its threads with it.
+abbrev pub Finished : List ℕ → List sched-Status → List sched-Status → ℕ → Type 0
+Finished home st st' p = (length st' ≡ length st)
+  × ((t : ℕ) → t < 128 → (Of home t p → get_elem? st' t ≡ Some Exited) × ((Of home t p → ⊥) → get_elem? st' t ≡ get_elem? st t))
+
+-- finish: so it is of the threads below k.
+abbrev pub FinishedTo : ℕ → List ℕ → List sched-Status → List sched-Status → ℕ → Type 0
+FinishedTo k home st st' p = (length st' ≡ length st)
+  × ((t : ℕ) → t < 128 → ((t < k) × Of home t p → get_elem? st' t ≡ Some Exited)
+       × ((k ≤ t) ⊎ (Of home t p → ⊥) → get_elem? st' t ≡ get_elem? st t))
 
 -- `reap` frees the waiting memory, if any, and changes nothing else: nobody's priority or pass.
 abbrev pub Reaped : sched-Sched → sched-Sched → Type 0
@@ -224,4 +279,4 @@ Reaped old new =
   × elim old.reaping [
     | Some gone ↦ new.live ≡ set old.live gone false
     | None ↦ new.live ≡ old.live ]
-  × (new.prio ≡ old.prio) × (new.pass ≡ old.pass) × (new.floor ≡ old.floor)
+  × (new.prio ≡ old.prio) × (new.pass ≡ old.pass) × (new.floor ≡ old.floor) × (new.thread ≡ old.thread) × (new.home ≡ old.home)

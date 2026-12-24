@@ -1,18 +1,19 @@
--- Tasks that wait. So far they wait for a time only. Each function of src/sync.rt has its relation here, from the state
+-- Threads that wait. So far they wait for a time only. Each function of src/sync.rt has its relation here, from the state
 -- before the call to the state after it.
 
 from RattleGenerated.Prelude use List, None, Option, Some, length, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, set
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same
 from std.Logic use inl, inr
-from std.Path use refl
-from Rattle.kernel.types use sync-Sync, sync-Wait, No, Until, sched-Outcome, Resume, Block
+from std.Path use refl, ◌∙◌
+from Rattle.kernel.specs.Stride use Of, of_or_not
+from Rattle.kernel.types use sync-Sync, sync-Wait, No, Until, sched-Outcome, Resume, Block, Exit
 
--- sleep: task me waits until the clock reads t.
+-- sleep: thread me waits until the clock reads t.
 abbrev pub Slept : sync-Sync → sync-Sync → ℕ → ℕ → Type 0
 Slept old new me t = new ≡ record old { wait = set old.wait me (Until t) }
 
--- The clock: each task below k whose time has come may run, and nothing else changes.
+-- The clock: each thread below k whose time has come may run, and nothing else changes.
 abbrev pub Due : sync-Wait → ℕ → Type 0
 Due w now = (t : ℕ) × (w ≡ Until t) × (t ≤ now)
 
@@ -23,22 +24,29 @@ Ticked k old new now =
        ((i < k) × Due w now × (get_elem? new.wait i ≡ Some No))
        ⊎ (((k ≤ i) ⊎ (Due w now → ⊥)) × (get_elem? new.wait i ≡ Some w)))
 
+-- Process p has ended: none of its threads (below k) waits. Nothing else changes.
+abbrev pub Ended : ℕ → sync-Sync → sync-Sync → ℕ → List ℕ → Type 0
+Ended k old new p home =
+  (new ≡ record old { wait = new.wait }) × (length new.wait ≡ length old.wait)
+  × ((i : ℕ) → i < 128 → ((i < k) × Of home i p → get_elem? new.wait i ≡ Some No)
+       × (((k ≤ i) ⊎ (Of home i p → ⊥)) → get_elem? new.wait i ≡ get_elem? old.wait i))
+
 -- The system calls that work on this state: sleep.
 abbrev pub Syncing : ℕ → Type 0
 Syncing id = id ≡ 101
 
--- sleep for a0 milliseconds, made by task me when the clock reads `clock`, 10000 ticks to a millisecond. `got` is the
+-- sleep for a0 milliseconds, made by thread me when the clock reads `clock`, 10000 ticks to a millisecond. `got` is the
 -- answer: -1 at once, which changes nothing, for 2^40 ms or more; or None, since the caller waits.
 abbrev pub Called : sync-Sync → sync-Sync → ℕ → ℕ → ℕ → Option ℕ → Type 0
 Called old new me a0 clock got =
   ((got ≡ Some 18446744073709551615) × (new ≡ old) × (2 ^ 40 ≤ a0))
   ⊎ ((got ≡ None) × (a0 < 2 ^ 40) × Slept old new me (clock + a0 * 10000))
 
--- Task i waits for nothing.
+-- Thread i waits for nothing.
 abbrev pub Runs : sync-Sync → ℕ → Type 0
 Runs s i = get_elem? s.wait i ≡ Some No
 
--- What a trap by the task `me` keeps, if the scheduler is then asked for o: nobody else begins to wait, and the caller
+-- What a trap by the thread `me` keeps, if the scheduler is then asked for o: nobody else begins to wait, and the caller
 -- waits exactly if it is blocked.
 abbrev pub Carries : sync-Sync → sync-Sync → ℕ → sched-Outcome → Type 0
 Carries old new me o =
@@ -54,8 +62,20 @@ kept_called old new me a0 clock got o runs (inr slept) way =
   , λ _ e. absurd (grind (e, slept.2, at_set_same old.wait me w (at_bound old.wait me runs)))
   , λ nb. absurd (elim way [ | inl v ↦ grind (v.0.1, slept.0) | inr v ↦ nb v.1 ]) )
 
-pub ticked_runs : (old new : sync-Sync) (now i : ℕ) → Ticked 64 old new now → Runs old i → Runs new i
+pub ticked_runs : (old new : sync-Sync) (now i : ℕ) → Ticked 128 old new now → Runs old i → Runs new i
 ticked_runs old new now i t r = elim (t.2 i No r) [ | inl due ↦ due.2 | inr not ↦ not.1 ]
+
+-- So it is still if the caller's process ended.
+pub carries_ended : (old mid new : sync-Sync) (me p : ℕ) (home : List ℕ) → length old.wait ≡ 128 → Of home me p → Carries old mid me Exit → Ended 128 mid new p home →
+    Carries old new me Exit × ((i : ℕ) → Of home i p → Runs new i)
+carries_ended old mid new me p home len of was ends =
+  let small : (i : ℕ) → Of home i p → i < 128 = λ i o. elim o.1 [ | inl a ↦ omega (a.0) | inr a ↦ a.1 ] in
+  let on : (i : ℕ) → i < 128 → Runs mid i → Runs new i = λ i li r. elim (of_or_not home i p) [
+    | inl o ↦ (ends.2 i li).0 (li, o)
+    | inr n ↦ (ends.2 i li).1 (inr n) ∙ r ] in
+  let gone : (i : ℕ) → Of home i p → Runs new i = λ i o. (ends.2 i (small i o)).0 (small i o, o) in
+  ( (λ i ne r. on i (omega (at_bound old.wait i r, len)) (was.0 i ne r), λ b. absurd (grind (b)), λ _. gone me of)
+  , gone )
 
 -- A call's answer, and what the scheduler is asked for.
 pub answers : (got : Option ℕ) (G : sched-Outcome → Type 0) {X : ℕ → Type 0} {Y : Type 0} →

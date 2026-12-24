@@ -29,6 +29,9 @@ global_asm!(include_str!(env!("RCORE_LINK_APP")));
 static mut KERNEL: Kernel = Kernel::EMPTY;
 static mut PLATFORM: Platform = Platform { frames_start: 0 };
 
+/// The word that trap_return's store-conditional names, and nothing else reads or writes. What it holds means nothing.
+static mut SCRATCH: u64 = 0;
+
 /// The pattern the unused part of the kernel stack holds, to measure how deep the stack grew.
 const STACK_PAINT: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 
@@ -233,18 +236,24 @@ fn decode(scause: u64) -> Cause {
 }
 
 /// Switches to the task's address space at the trampoline's __restore, which restores the task's
-/// registers from its TrapContext page and enters user mode.
+/// registers from its TrapContext page and enters user mode. Before that it gives up the hart's load reservation: a thread
+/// that was stopped between its lr and its sc must not find it still valid, since another thread of its process may
+/// have written the word meanwhile, and a store of the same hart need not end a reservation (TRUST.md A25).
 fn trap_return(satp: u64) -> ! {
     let restore = code(__restore) - code(__alltraps) + TRAMPOLINE;
     // SAFETY: __restore is mapped at the same address in the kernel's and every live task's address
     // space, and the task that run resumes is live (Resumable; specs.isolation.Inv: KernelMap and
     // Home, TRUST.md A2). a0 to a2 are what its theorem asks for (specs.trampoline.Enters).
     // __restore points stvec at the trampoline itself. fence.i makes the loaded user code visible to
-    // instruction fetch.
+    // instruction fetch. An sc ends any reservation of the hart, whether it succeeds or fails; if it succeeds, it writes
+    // 0 to SCRATCH, which is aligned, in the BSS, and so mapped writable (KernelMap), and which no reference points to.
+    // Neither the jr nor __restore executes an lr. scripts/check-trampoline.py looks for these three instructions.
     unsafe {
         asm!(
             "fence.i",
+            "sc.d zero, zero, ({scratch})",
             "jr {restore}",
+            scratch = in(reg) &raw mut SCRATCH,
             restore = in(reg) restore as usize,
             in("a0") TRAP_CONTEXT_BASE as usize,
             in("a1") satp as usize,

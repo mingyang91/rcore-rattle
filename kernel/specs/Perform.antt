@@ -24,6 +24,7 @@ from Rattle.kernel.specs.Elf use Image, LoadFails, le
 from Rattle.kernel.specs.Count use free, pages, Short
 from Rattle.kernel.specs.Process use Added, Full
 from Rattle.kernel.specs.Stride use Admitted
+from Rattle.kernel.specs.Thread use Alone
 
 -- The applications that the glue links in (Hal.apps): for each its name, then its ELF image. d is the
 -- image of the first one that is called `name`; or there is none.
@@ -73,21 +74,23 @@ Others mo ko mn kn = (j : ℕ) (u : kernel-Task) → j ≢ ko.sched.current → 
 abbrev pub Refused : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
 Refused mo ko mn kn t r =
   (r ≡ 18446744073709551615) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ ko.tasks)
+  × (kn.crew ≡ ko.crew)
   × Untouched mo ko.frames mn t.root
 
 -- A new process in the free entry i, whose task is t'. The answer is its pid, and its parent is the
 -- current process, whose task t is untouched. The scheduler gains it, with the default priority and the
--- least pass, and is otherwise as it was (`Admitted`, Stride.antt).
+-- least pass, and is otherwise as it was (`Admitted`, Stride.antt). The new process's page holds the registers of its main thread.
 abbrev pub Newborn : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → kernel-Task → ℕ → Type 0
 Newborn mo ko mn kn t i t' r =
   Added ko.family kn.family ko.sched.current i × (r ≡ ko.family.next_pid)
   × Admitted ko.sched kn.sched i
   × (kn.tasks ≡ set ko.tasks i t') × Untouched mo ko.frames mn t.root
+  × (kn.crew ≡ record ko.crew { seat = set ko.crew.seat i (Some i) })
 
 -- fork: the child has a copy of its parent's user memory, the same heap, and the same registers but a0,
 -- which is 0.
 abbrev pub Forks : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
-Forks mo ko mn kn t r = (i : ℕ) × (t' : kernel-Task) × Newborn mo ko mn kn t i t' r
+Forks mo ko mn kn t r = Alone ko.crew ko.sched.home ko.sched.current × (i : ℕ) × (t' : kernel-Task) × Newborn mo ko mn kn t i t' r
   × (t'.heap_bottom ≡ t.heap_bottom) × (t'.brk ≡ t.brk) × Twin mo t.root mn t'.root (2 ^ 26)
   × ((j : ℕ) → j < 512 → j ≢ 10 → entry mn t'.trap_frame j ≡ entry mo t.trap_frame j) × (entry mn t'.trap_frame 10 ≡ 0)
 
@@ -98,22 +101,30 @@ Spawns apps mo ko mn kn t r = (i : ℕ) × (t' : kernel-Task) × (d : List ℕ) 
 
 -- exec: the process stays the same one, and starts the program that it named, with the sstatus it had.
 abbrev pub Execs : List (List ℕ) → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
-Execs apps mo ko mn kn t r = (t' : kernel-Task) × (d : List ℕ)
-  × (r ≡ 0) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ set ko.tasks ko.sched.current t')
+Execs apps mo ko mn kn t r = Alone ko.crew ko.sched.home ko.sched.current × (t' : kernel-Task) × (d : List ℕ)
+  × (r ≡ 0) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ set ko.tasks ko.sched.current t') × (kn.crew ≡ ko.crew)
   × Named apps mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256))
 
--- fork fails if the table has no entry for a child, or for want of frames: for a copy of each page of the
+-- The calling process has more threads than its main one, some of them perhaps exited and not waited for. A copy of its space, or a new one,
+-- would be made for one thread only.
+abbrev pub Crowded : kernel-Kernel → Type 0
+Crowded ko = Alone ko.crew ko.sched.home ko.sched.current → ⊥
+
+-- fork fails if the caller has other threads, if the table has no entry for a child, or for want of frames: for a copy of each page of the
 -- caller's user memory, the TrapContext page and the trampoline's (loader::fork).
 abbrev pub ForkFails : (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
-ForkFails mo ko t = Full ko.family ⊎ Short ko.frames (pages mo t.root (2 ^ 26) + 2)
+ForkFails mo ko t = Crowded ko ⊎ Full ko.family ⊎ Short ko.frames (pages mo t.root (2 ^ 26) + 2)
 
--- exec fails if the caller named no application, or one that cannot be loaded, which `LoadFails` (Elf.antt)
+-- The caller named no application, or one that cannot be loaded, which `LoadFails` (Elf.antt)
 -- explains. The caller's old space is still there then, so its frames are not among the free ones.
+abbrev pub Unloadable : List (List ℕ) → (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
+Unloadable apps mo ko t = Unnamed apps mo t ⊎ ((d : List ℕ) × Named apps mo t d × LoadFails d (free ko.frames))
+
 abbrev pub ExecFails : List (List ℕ) → (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
-ExecFails apps mo ko t = Unnamed apps mo t ⊎ ((d : List ℕ) × Named apps mo t d × LoadFails d (free ko.frames))
+ExecFails apps mo ko t = Crowded ko ⊎ Unloadable apps mo ko t
 
 abbrev pub SpawnFails : List (List ℕ) → (ℕ → ℕ) → kernel-Kernel → kernel-Task → Type 0
-SpawnFails apps mo ko t = Full ko.family ⊎ ExecFails apps mo ko t
+SpawnFails apps mo ko t = Full ko.family ⊎ Unloadable apps mo ko t
 
 abbrev pub Performed : List (List ℕ) → syscall-Request → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → ℕ → Type 0
 Performed apps q mo ko mn kn r =
