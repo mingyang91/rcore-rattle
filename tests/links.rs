@@ -1,4 +1,5 @@
-//! What linkat, unlinkat and fstat do, and when a file that has no name goes: with the last descriptor of all processes, and once. The
+//! What linkat, unlinkat and fstat do, and when a file that has no name goes: with the last descriptor of all processes, also of one that is killed,
+//! and once. The
 //! threads of a process share its descriptors.
 //! `scripts/run-qemu.sh` boots it twice on one disk. The first run ends while a child has a file open that has no name any more, so
 //! that the kernel finds it when it checks the disk for the second. It exits with 0 if all is as it should be; a check that fails
@@ -12,7 +13,8 @@ extern crate user_lib;
 use core::convert::TryInto;
 use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use user_lib::{
-    close, dup, exec, exit, fork, link, mmap, open, read, sleep_blocking, thread_create, unlink, waitpid, waittid, write, OpenFlags,
+    close, dup, exec, exit, fork, kill, link, mmap, open, pipe, read, sleep_blocking, thread_create, unlink, waitpid, waittid, write,
+    OpenFlags,
 };
 
 fn check(line: u32, holds: bool) {
@@ -154,6 +156,24 @@ fn refuses_stat() {
     check!(unlink("a\0") == 0);
 }
 
+fn ends_of_pipe() -> [usize; 2] {
+    let mut fds = [0; 2];
+    check!(pipe(&mut fds) == 0);
+    fds
+}
+
+/// Tells the parent, and waits to be killed by it.
+fn stays(to: usize) -> ! {
+    check!(write(to, &[1]) == 1);
+    sleep_blocking(1 << 30);
+    exit(1)
+}
+
+fn kills(child: isize, from: usize) {
+    check!(read(from, &mut [0]) == 1);
+    check!(kill(child as usize, 9) == 0);
+}
+
 /// A file without a name stays until its last descriptor goes, whoever has it and however it was opened.
 fn nameless() {
     let one = opened("a\0", NEW);
@@ -187,8 +207,9 @@ fn nameless() {
     check!(made("c\0") == inode);
     let next = made("d\0");
     check!(next != inode);
-    for (how, code) in [(0, 7), (1, -2)] {
+    for (how, code) in [(0, 7), (1, -11), (2, -9)] {
         check!(unlink("d\0") == 0);
+        let [from, to] = ends_of_pipe();
         let child = fork();
         if child == 0 {
             let fd = opened("d\0", NEW);
@@ -199,9 +220,16 @@ fn nameless() {
             if how == 0 {
                 exit(code);
             }
+            if how == 2 {
+                stays(to);
+            }
             // SAFETY: it is not; the kernel ends the process.
             unsafe { core::ptr::read_volatile(NOWHERE) };
         }
+        if how == 2 {
+            kills(child, from);
+        }
+        check!(close(from) == 0 && close(to) == 0);
         check!(ends(child, code));
         check!(made("d\0") == next);
         check!(made("e\0") != next);
@@ -346,7 +374,8 @@ fn threads() {
     for name in ["b\0", "c\0"] {
         check!(unlink(name) == 0);
     }
-    for (how, code) in [(0, 7), (1, -2)] {
+    for (how, code) in [(0, 7), (1, -11), (2, -9)] {
+        let [from, to] = ends_of_pipe();
         let child = fork();
         if child == 0 {
             let fd = opened("a\0", NEW);
@@ -360,8 +389,15 @@ fn threads() {
                 started(faults, 0);
                 sleep_blocking(5000);
             }
+            if how == 2 {
+                stays(to);
+            }
             exit(code);
         }
+        if how == 2 {
+            kills(child, from);
+        }
+        check!(close(from) == 0 && close(to) == 0);
         check!(ends(child, code));
         check!(made("a\0") == inode);
         check!(unlink("a\0") == 0);

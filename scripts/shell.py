@@ -47,6 +47,9 @@ FILES = [
     # The shell puts the output of a program into a file.
     (b"cmdline_args to a file > said\n", [b"exited with code 0"]),
     (b"ch7b_cat said\n", [b"argc = 4", b"argv[3] = file\r\n", b"exited with code 0"]),
+    # tests/until_timeout.rs, with a program that ends in time and one that never ends.
+    (b"until_timeout ch2b_hello_world 5000\n", [HELLO, b"the child exited in time, exit code = 0", b"exited with code 0"]),
+    (b"until_timeout infloop 300\n", [b"the child has run for 300ms, kill it!", b"the exit code of the child is -2", b"exited with code 0"]),
     # Typed at once, so most of it comes while the programs run. None of it may be lost.
     (b"ch3_sleep\n" + b"ch2b_hello_world\n" * 12, [b"exited with code 0"] + [HELLO, b"exited with code 0"] * 12),
 ]
