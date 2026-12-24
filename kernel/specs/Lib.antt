@@ -6,7 +6,7 @@ from std.Logic use inl, inr
 from std.Path use refl, subst, sym, ◌∙◌
 from Rattle.kernel.types use
     frame-Frames, sched-Sched, sched-Status, Ready, Running, Blocked, Exited, sched-Next, Run, Wait, Stuck, Shutdown,
-    sched-Outcome, Resume, Weigh, Yield, Block, Quit, Kill, Exit, kernel-Kernel, process-Family, process-Life, Alive, Free, Zombie, sync-Sync, sync-Wait, No, Until, thread-Crew
+    sched-Outcome, Resume, Weigh, Yield, Block, Quit, Kill, Exit, kernel-Kernel, process-Family, process-Life, Alive, Free, Zombie, sync-Sync, sync-Wait, No, thread-Crew
 
 -- Which task runs next.
 pub mod Stride
@@ -75,6 +75,9 @@ pub use Rattle.kernel.specs.Console as console
 pub mod Files
 pub use Rattle.kernel.specs.Files as files
 pub mod Pipe
+
+-- What interrupts: what the kernel keeps for the console, an interrupt, and the calls on standard input.
+pub mod Devices
 pub use Rattle.kernel.specs.Pipe as pipe
 pub mod Store
 pub use Rattle.kernel.specs.Store as store
@@ -101,9 +104,9 @@ from Rattle.kernel.specs.Account use NoLeak, Breaks
 from Rattle.kernel.specs.Stride use Paced, Reaped, Turn, Rest, Passed, Held, held_over, passed_keeps, turn_or_rest, Enlisted, Lowest, Admitted, Finished, Freed, Of, RousedTo, ahead, of_one, of_or_not, stride, paced_turn
 from Rattle.kernel.specs.Thread use
     Creates, Crewed, Disbanded, Quits, Threading, Threads, crewed_creates, crewed_disbanded, crewed_held, crewed_joins, crewed_quits
-from Rattle.kernel.specs.Pipe use Parked, Plumbed
+from Rattle.kernel.specs.Pipe use Parked, Plumbed, parked_on
 from Rattle.kernel.specs.Waiting use
-    Abandoned, Bare, Counts, Ended, Local, Sound, Ticked, abandoned_keeps, bare_counts, bare_ended, ended_keeps, local_alive, local_enlisted, local_ticked, sound_ticked, ticked_runs
+    Abandoned, Bare, Counts, Ended, Hopeful, Local, Sound, Ticked, abandoned_keeps, bare_counts, bare_ended, ended_keeps, local_alive, local_enlisted, local_ticked, sound_ticked, ticked_runs
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
 
 -- fmt: ASCII '0' to '9', then 'a' to 'f'.
@@ -205,21 +208,21 @@ Picked s Wait = Nobody s × get_elem? s.status 0 ≢ Some Exited
 Picked s Stuck = Nobody s × get_elem? s.status 0 ≢ Some Exited
 Picked s Shutdown = get_elem? s.status 0 ≡ Some Exited
 
--- When no thread runs: none is ready. If the hart is to wait for an interrupt, a thread waits for a time; and if the kernel is to report that
--- nothing will ever run again, none does, so that no thread is left that could wake another.
+-- When no thread runs: none is ready. If the hart is to wait for an interrupt, a thread waits for a time or for the console; and if the kernel is to
+-- report that nothing will ever run again, none does, so that no thread is left that could wake another.
 abbrev pub Hopes : kernel-Kernel → sched-Next → Type 0
 Hopes k next =
   ((next ≡ Wait) ⊎ (next ≡ Stuck) → (i : ℕ) → get_elem? k.sched.status i ≢ Some Ready)
-  × (next ≡ Wait → (i : ℕ) × (t : ℕ) × (get_elem? k.sync.wait i ≡ Some (Until t)))
-  × (next ≡ Stuck → (i t : ℕ) → get_elem? k.sync.wait i ≢ Some (Until t))
+  × (next ≡ Wait → (i : ℕ) × (w : sync-Wait) × (get_elem? k.sync.wait i ≡ Some w) × Hopeful w)
+  × (next ≡ Stuck → (i : ℕ) (w : sync-Wait) → get_elem? k.sync.wait i ≡ Some w → Hopeful w → ⊥)
 
 -- kernel: from what the scheduler says to that.
 abbrev pub Judged : List sync-Wait → sched-Next → sched-Next → Type 0
 Judged wait next result =
   ((next ≢ Wait) × (next ≢ Stuck) × (result ≡ next))
   ⊎ (((next ≡ Wait) ⊎ (next ≡ Stuck))
-     × (((result ≡ Wait) × (i : ℕ) × (t : ℕ) × (get_elem? wait i ≡ Some (Until t)))
-        ⊎ ((result ≡ Stuck) × ((i t : ℕ) → get_elem? wait i ≢ Some (Until t)))))
+     × (((result ≡ Wait) × (i : ℕ) × (w : sync-Wait) × (get_elem? wait i ≡ Some w) × Hopeful w)
+        ⊎ ((result ≡ Stuck) × ((i : ℕ) (w : sync-Wait) → get_elem? wait i ≡ Some w → Hopeful w → ⊥))))
 
 -- sched: what the outcome does to the thread that trapped. One that yields, waits or exits hands over to the
 -- ready thread with the least pass, if one is ready (`Turn` and `Rest`, Stride.antt), and one that yields is itself among those. After
@@ -546,7 +549,14 @@ Stripped life s = (p : ℕ) → p < 64 → get_elem? life p ≢ Some Alive → B
 abbrev pub Procs : kernel-Kernel → Type 0
 Procs k = Tree k.family × Matched k.family.life k.sched.status × Coupled k.sched.status k.sync.wait × Sound k.sync
   × Local k.sched.home k.sched.status k.sync × Crewed k.crew k.sched.home k.sched.status × Stripped k.family.life k.sync
-  × Plumbed k.store.pipes k.store.table × Parked k.store.pipes k.store.table k.sync.wait
+  × Plumbed k.store.pipes k.store.table × Parked k.store k.sync.wait
+
+-- They do not mention the files, nor who has which memory.
+pub procs_on : (k k' : kernel-Kernel) → k'.family ≡ k.family → k'.sched ≡ k.sched → k'.sync ≡ k.sync → k'.crew ≡ k.crew →
+    k'.store.pipes ≡ k.store.pipes → k'.store.table ≡ k.store.table → k'.store.keys ≡ k.store.keys → Procs k → Procs k'
+procs_on k k' family sched sync crew pipes table keys p =
+  let plumbed : Plumbed k'.store.pipes k'.store.table = rw (pipes, table) p.7 in
+  rw (family, sched, sync, crew) (p.0, p.1, p.2, p.3, p.4, p.5, p.6, plumbed, parked_on k.store k'.store k.sync.wait pipes table keys p.8)
 
 -- The TrapContext page of the process that runs holds the registers of the thread that does.
 abbrev pub Seated : kernel-Kernel → Type 0
@@ -911,7 +921,7 @@ judged_hopes k next result j none = elim j [
       ( λ way. absurd (elim way [ | inl a ↦ runs.0 (grind (a, runs.2)) | inr a ↦ runs.1 (grind (a, runs.2)) ])
       , λ e. absurd (runs.0 (grind (e, runs.2))), λ e. absurd (runs.1 (grind (e, runs.2))) )
   | inr rest ↦ elim rest.1 [
-      | inl a ↦ (λ _. none rest.0, λ _. (a.1, a.2, a.3), λ e. absurd (grind (e, a.0)))
+      | inl a ↦ (λ _. none rest.0, λ _. (a.1, a.2, a.3, a.4), λ e. absurd (grind (e, a.0)))
       | inr a ↦ (λ _. none rest.0, λ e. absurd (grind (e, a.0)), λ _. a.1) ] ]
 
 -- sched: if no thread runs after a trap, it is because none is ready.

@@ -1,0 +1,54 @@
+//! The bytes that came from the console and that no read has taken yet, 128 of them at most, in the order in which they came.
+
+ghost { from Rattle.kernel.specs.Console use typed };
+ghost { from std.List use ◌++◌ };
+
+pub const ROOM: usize = 128;
+
+/// The console's source at the PLIC, on QEMU's virt machine.
+pub const CONSOLE: u32 = 10;
+
+#[derive(Drop)]
+pub struct Keys {
+    pub bytes: [u8; 128],
+    /// Where the oldest byte is, and how many there are from there on.
+    pub first: usize,
+    pub count: usize,
+    /// There was no room for more, so the console's interrupt is claimed still, and the next read that takes a byte completes it. Until then
+    /// the UART keeps what comes, and tells who sends to wait, if it can.
+    pub paused: bool,
+}
+
+impl Keys {
+    pub const EMPTY: Keys = Keys { bytes: [0; 128], first: 0, count: 0, paused: false };
+}
+
+/// Puts `byte` behind the others.
+#[total]
+pub fn put(k: &mut Keys, byte: u8)
+    requires { k.old.count < 128 × k.old.first < 128 }
+    ensures { k.new ≡ record k.old { bytes = k.new.bytes; count = k.old.count + 1 } }
+    ensures typed { typed k.new ≡ typed k.old ++ (byte ∷ []) }
+{
+    k.bytes[(k.first + k.count) % ROOM] = byte;
+    k.count += 1;
+}
+
+/// Takes the oldest one.
+#[total]
+pub fn take(k: &mut Keys) -> Option<u8>
+    requires { k.old.first < 128 }
+    ensures none { result ≡ None → typed k.old ≡ [] × k.new ≡ k.old }
+    ensures some {
+        (b : ℕ) → result ≡ Some b →
+            typed k.old ≡ b ∷ typed k.new × k.new ≡ record k.old { first = k.new.first; count = k.old.count - 1 } × k.new.first < 128
+    }
+{
+    if k.count == 0 {
+        return None;
+    }
+    let byte = k.bytes[k.first];
+    k.first = (k.first + 1) % ROOM;
+    k.count -= 1;
+    Some(byte)
+}

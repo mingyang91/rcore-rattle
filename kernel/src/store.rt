@@ -5,6 +5,7 @@ use crate::blocks::{self, Device};
 use crate::disk::Driver;
 use crate::files::{self, Closed, Object, Table};
 use crate::hal::Hal;
+use crate::keys::Keys;
 use crate::page_table::{PERM_R, PERM_W};
 use crate::pipe::Ring;
 use crate::space;
@@ -35,6 +36,7 @@ const BLOCK: usize = 512;
 pub struct Store {
     pub table: Table,
     pub pipes: [Ring; 16],
+    pub keys: Keys,
     pub volume: Volume,
     pub cache: Cache,
     pub driver: Driver,
@@ -52,6 +54,7 @@ impl Store {
         Store {
             table: Table::EMPTY,
             pipes: [NO_BYTES; 16],
+            keys: Keys::EMPTY,
             volume: Volume::NONE,
             cache: NO_BLOCKS,
             driver: Driver::RESTING,
@@ -64,7 +67,7 @@ impl Store {
 pub fn start<H: Hal + Drop>(s: &mut Store, h: &mut H) -> u64
     requires { specs.virtio.Untried (H-Hal.dev h.old).disk × Unmounted s.old }
     ensures { result ≡ (H-Hal.dev h.old).disk.capacity }
-    ensures mounted { Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.pipes ≡ s.old.pipes }
+    ensures mounted { Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures dev { H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk }
     ensures purged {
@@ -257,7 +260,7 @@ fn release<H: Hal + Drop>(s: &mut Store, h: &mut H, k: u32)
         × ((j : ℕ) → Live s.old.volume (H-Hal.dev h.old).disk.sectors j → j ≢ 0 → j ≢ k →
              (1 ≤ links s.old.volume (H-Hal.dev h.old).disk.sectors j) ⊎ (opened s.old.table j ≡ true))
     }
-    ensures mounted { Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes }
+    ensures mounted { Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
@@ -273,7 +276,7 @@ fn release<H: Hal + Drop>(s: &mut Store, h: &mut H, k: u32)
 pub fn load<H: Hal + Drop>(s: &mut Store, h: &mut H, name: &[u8]) -> Option<usize>
     requires { Mounted s.old.driver s.old.cache s.old.volume (H-Hal.dev h.old) }
     ensures mounted {
-        Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes
+        Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
     }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
     ensures some {
@@ -326,7 +329,7 @@ pub fn open<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u6
     }
     ensures stored {
         ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → get_elem? life p ≡ Some types.Alive → Stored s.new life (H-Hal.dev h.new))
-        × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes
+        × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
     }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
@@ -401,7 +404,7 @@ pub fn read<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u64
         × ((e : Entry) × (get_elem? s.old.table.opens j ≡ Some e) × (1 ≤ e.refs) × (e.object ≡ types.File k))
     }
     ensures stored {
-        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
     }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step {
@@ -444,7 +447,7 @@ pub fn write<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u6
         × ((e : Entry) × (get_elem? s.old.table.opens j ≡ Some e) × (1 ≤ e.refs) × (e.object ≡ types.File k))
     }
     ensures stored {
-        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
     }
     ensures memory { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures writes {
@@ -486,7 +489,7 @@ pub fn write<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u6
 pub fn close<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, fd: usize) -> bool
     requires { ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old)) × p < 64 }
     ensures stored {
-        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
     }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
@@ -509,7 +512,7 @@ pub fn close<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, fd: usize) -> bo
 pub fn vacate<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize)
     requires { ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old)) × p < 64 }
     ensures stored {
-        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
     }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
@@ -531,7 +534,7 @@ pub fn link<H: Hal + Drop>(s: &mut Store, h: &mut H, root: u64, old: u64, new: u
         × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
     }
     ensures stored {
-        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
     }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
@@ -561,7 +564,7 @@ pub fn unlink<H: Hal + Drop>(s: &mut Store, h: &mut H, root: u64, va: u64) -> bo
         × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
     }
     ensures stored {
-        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
     }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
@@ -606,7 +609,7 @@ pub fn stat<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, fd: us
         × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
     }
     ensures stored {
-        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes
+        ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
     }
     ensures table { s.new.table ≡ s.old.table }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
