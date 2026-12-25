@@ -3,13 +3,13 @@
 //! of specs/Space.antt: an operation on one space is `Local` to it, and the pages it maps or
 //! unmaps are named by `Fills`, `Clears` and `Outside`.
 
-use crate::config::{DISK_REGISTERS, INPUT_REGISTERS, PAGE_SIZE, PLIC_CLAIM, TRAMPOLINE, USER_END};
+use crate::config::{DISK_REGISTERS, PAGE_SIZE, PLIC_CLAIM, QUEUE_REGISTERS, TRAMPOLINE, USER_END};
 use crate::frame::Frames;
 use crate::hal::{Hal, Machine};
 use crate::page_table::{self, PERM_R as R, PERM_U as U, PERM_W as W, PERM_X as X};
 
 ghost { from Rattle.kernel.types use frame-Frames as Allocator };
-ghost { from Rattle.kernel.specs.Paging use translate, taken, Good, Same, Others, LentTab, LentTaken, LentOff };
+ghost { from Rattle.kernel.specs.Paging use Aside, translate, taken, Good, Same, Others, LentTab, LentTaken, LentOff };
 ghost {
     from Rattle.kernel.specs.Space use
         InPool, Space, Local, Lent, LentHigh, High, LentRange, MapFreshPost, UnmapFreshPost, Outside, Fills, Clears,
@@ -49,6 +49,7 @@ fn identity<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, start: u64, end: 
         result ≡ true →
             IdMap (H-Hal.mem h.new) root (start / 4096) ((end + 4095) / 4096) perm × Keeps (H-Hal.mem h.old) (H-Hal.mem h.new) root
     }
+    ensures aside { Aside frames.old (H-Hal.mem h.old) (H-Hal.mem h.new) }
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let mut vpn = floor(start);
@@ -78,6 +79,7 @@ pub fn map_trampoline<H: Hal>(h: &mut H, frames: &mut Frames, root: u64, m: &Mac
         Good (H-Hal.mem h.old) frames.old root → AllTables (H-Hal.mem h.old) frames.old root → AllTables (H-Hal.mem h.new) frames.new root
     }
     ensures others { Good (H-Hal.mem h.old) frames.old root → Others (H-Hal.mem h.old) (H-Hal.mem h.new) root 4503599627370495 }
+    ensures aside { Good (H-Hal.mem h.old) frames.old root → Aside frames.old (H-Hal.mem h.old) (H-Hal.mem h.new) }
     ensures used { free frames.old ≤ free frames.new + 2 }
     ensures reason {
         Good (H-Hal.mem h.old) frames.old root → result ≡ false →
@@ -111,6 +113,7 @@ pub fn kernel_space<H: Hal>(h: &mut H, frames: &mut Frames, m: &Machine) -> Opti
     ensures tables {
         ((f : ℕ) → taken frames.old f ≡ false) → (r : ℕ) → result ≡ Some r → AllTables (H-Hal.mem h.new) frames.new r
     }
+    ensures aside { (r : ℕ) → result ≡ Some r → Aside frames.old (H-Hal.mem h.old) (H-Hal.mem h.new) × 0 < frames.old.count }
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
 {
     let root = page_table::new_root(h, frames)?;
@@ -120,7 +123,7 @@ pub fn kernel_space<H: Hal>(h: &mut H, frames: &mut Frames, m: &Machine) -> Opti
         && identity(h, frames, root, m.sdata, m.edata, R + W)
         && identity(h, frames, root, m.sbss_with_stack, m.ebss, R + W)
         && identity(h, frames, root, m.ekernel, crate::config::MEMORY_END, R + W)
-        && identity(h, frames, root, INPUT_REGISTERS, INPUT_REGISTERS + 2 * PAGE_SIZE, R + W)
+        && identity(h, frames, root, QUEUE_REGISTERS, QUEUE_REGISTERS + 3 * PAGE_SIZE, R + W)
         && identity(h, frames, root, DISK_REGISTERS, DISK_REGISTERS + PAGE_SIZE, R + W)
         && identity(h, frames, root, PLIC_CLAIM, PLIC_CLAIM + PAGE_SIZE, R + W);
     if ok { Some(root) } else { None }
