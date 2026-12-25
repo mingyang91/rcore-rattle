@@ -53,26 +53,26 @@ pub enum Answer {
 
 #[derive(Drop)]
 pub struct Sync {
-    pub wait: [Wait; 128],
+    pub wait: [Wait; 192],
     /// When the thread began to wait: every ticket so far is below `next`.
-    pub ticket: [u64; 128],
+    pub ticket: [u64; 192],
     pub next: u64,
     /// The thread that holds each mutex, or `GONE`.
-    pub holder: [Option<usize>; 512],
-    pub count: [u64; 512],
+    pub holder: [Option<usize>; 1024],
+    pub count: [u64; 1024],
     /// How many mutexes, semaphores and condition variables each process has created.
-    pub locks: [usize; 64],
-    pub sems: [usize; 64],
-    pub conds: [usize; 64],
+    pub locks: [usize; 128],
+    pub sems: [usize; 128],
+    pub conds: [usize; 128],
     /// Entry 8 * t + n: how many permits of its process's n-th semaphore thread t has got by semaphore_down and not given back by
     /// semaphore_up. Only the search for deadlocks (deadlock.rt) reads it.
-    pub taken: [u64; 1024],
+    pub taken: [u64; 1536],
     /// Whether each process has asked that a call by which a thread would wait for ever fails instead (enable_deadlock_detect).
-    pub watch: [bool; 64],
+    pub watch: [bool; 128],
 }
 
 /// The holder of a mutex whose holder ended without giving it up. No thread has this number, so the mutex stays taken.
-pub const GONE: usize = 128;
+pub const GONE: usize = 192;
 /// How many mutexes a process may have, and how many semaphores and condition variables.
 pub const EACH: usize = 8;
 const FAIL: u64 = u64::MAX;
@@ -81,16 +81,16 @@ const MOST: u64 = (1 << 63) - 1;
 
 impl Sync {
     pub const EMPTY: Sync = Sync {
-        wait: [Wait::No; 128],
-        ticket: [0; 128],
+        wait: [Wait::No; 192],
+        ticket: [0; 192],
         next: 1,
-        holder: [None; 512],
-        count: [0; 512],
-        locks: [0; 64],
-        sems: [0; 64],
-        conds: [0; 64],
-        taken: [0; 1024],
-        watch: [false; 64],
+        holder: [None; 1024],
+        count: [0; 1024],
+        locks: [0; 128],
+        sems: [0; 128],
+        conds: [0; 128],
+        taken: [0; 1536],
+        watch: [false; 128],
     };
 }
 
@@ -109,11 +109,11 @@ fn concerns(e: Event, w: Wait) -> bool
 /// The thread that has waited longest for `e`.
 #[total]
 fn first(s: &Sync, e: Event) -> Option<usize>
-    ensures { Found 128 s.now e result }
+    ensures { Found 192 s.now e result }
 {
     let mut best: Option<usize> = None;
     let mut i: usize = 0;
-    while i < 128 {
+    while i < 192 {
         if concerns(e, s.wait[i]) {
             let older = match best {
                 Some(b) => s.ticket[i] < s.ticket[b],
@@ -131,7 +131,7 @@ fn first(s: &Sync, e: Event) -> Option<usize>
 /// Thread `i` waits for `w`, behind all others.
 #[total]
 fn queue(s: &mut Sync, i: usize, w: Wait)
-    requires { i < 128 × s.old.next < 2 ^ 64 - 1 }
+    requires { i < 192 × s.old.next < 2 ^ 64 - 1 }
     ensures { s.new ≡ queued s.old i w }
 {
     s.wait[i] = w;
@@ -142,8 +142,8 @@ fn queue(s: &mut Sync, i: usize, w: Wait)
 /// The mutex `m` goes to the thread that has waited longest for it, or is free.
 #[total]
 fn hand(s: &mut Sync, m: usize)
-    requires { m < 512 }
-    ensures { (who : Option ℕ) × Found 128 s.old (types.Unlocked m) who × (s.new ≡ handed s.old m who) }
+    requires { m < 1024 }
+    ensures { (who : Option ℕ) × Found 192 s.old (types.Unlocked m) who × (s.new ≡ handed s.old m who) }
 {
     let who = first(s, Event::Unlocked(m));
     if let Some(n) = who {
@@ -155,7 +155,7 @@ fn hand(s: &mut Sync, m: usize)
 /// mutex_lock. A thread that has the mutex already is refused: it would wait for itself.
 #[total]
 pub fn lock(s: &mut Sync, me: usize, m: usize) -> Answer
-    requires { me < 128 × m < 512 }
+    requires { me < 192 × m < 1024 }
     ensures { Took s.old s.new me m result }
 {
     match s.holder[m] {
@@ -176,7 +176,7 @@ pub fn lock(s: &mut Sync, me: usize, m: usize) -> Answer
 /// mutex_unlock: fails if `me` does not hold the mutex.
 #[total]
 pub fn unlock(s: &mut Sync, me: usize, m: usize) -> bool
-    requires { m < 512 }
+    requires { m < 1024 }
     ensures { Gave s.old s.new me m result }
 {
     match s.holder[m] {
@@ -191,7 +191,7 @@ pub fn unlock(s: &mut Sync, me: usize, m: usize) -> bool
 /// condvar_wait: `me` gives up the mutex and waits, in one trap; fails if it does not hold the mutex.
 #[total]
 pub fn wait(s: &mut Sync, me: usize, c: usize, m: usize) -> bool
-    requires { me < 128 × m < 512 }
+    requires { me < 192 × m < 1024 }
     ensures { Awaited s.old s.new me c m result }
 {
     match s.holder[m] {
@@ -207,7 +207,7 @@ pub fn wait(s: &mut Sync, me: usize, c: usize, m: usize) -> bool
 /// condvar_signal: the thread that has waited longest gets its mutex back, or waits for it now, with the ticket that it has.
 #[total]
 pub fn signal(s: &mut Sync, c: usize)
-    requires { (i d m : ℕ) → get_elem? s.old.wait i ≡ Some (types.Cond d m) → m < 512 }
+    requires { (i d m : ℕ) → get_elem? s.old.wait i ≡ Some (types.Cond d m) → m < 1024 }
     ensures { Rang s.old s.new c }
 {
     if let Some(n) = first(s, Event::Signalled(c)) {
@@ -225,7 +225,7 @@ pub fn signal(s: &mut Sync, c: usize)
 /// Thread `t` has got one more permit of semaphore `q`. The count stops at 2^64 - 1.
 #[total]
 fn get(s: &mut Sync, t: usize, q: usize)
-    requires { t < 128 }
+    requires { t < 192 }
     ensures { s.new ≡ record s.old { taken = got s.old.taken t q } }
 {
     let i = t * EACH + q % EACH;
@@ -235,7 +235,7 @@ fn get(s: &mut Sync, t: usize, q: usize)
 /// semaphore_down.
 #[total]
 pub fn down(s: &mut Sync, me: usize, q: usize) -> Answer
-    requires { me < 128 × q < 512 }
+    requires { me < 192 × q < 1024 }
     ensures { Lowered s.old s.new me q result }
 {
     if s.count[q] > 0 {
@@ -254,7 +254,7 @@ pub fn down(s: &mut Sync, me: usize, q: usize) -> Answer
 /// has got permits of the semaphore, it has given one back; any other thread may call this too.
 #[total]
 pub fn up(s: &mut Sync, me: usize, q: usize) -> bool
-    requires { me < 128 × q < 512 }
+    requires { me < 192 × q < 1024 }
     ensures { Lifted s.old s.new me q result }
 {
     let who = first(s, Event::Raised(q));
@@ -276,7 +276,7 @@ pub fn up(s: &mut Sync, me: usize, q: usize) -> bool
 /// sleep: `me` waits until the clock reads `at`.
 #[total]
 pub fn sleep(s: &mut Sync, me: usize, at: u64) -> bool
-    requires { me < 128 }
+    requires { me < 192 }
     ensures { Slept s.old s.new me at result }
 {
     if s.next == u64::MAX {
@@ -289,10 +289,10 @@ pub fn sleep(s: &mut Sync, me: usize, at: u64) -> bool
 /// Wakes the threads whose time has come.
 #[total]
 pub fn tick(s: &mut Sync, now: u64)
-    ensures { Ticked 128 s.old s.new now }
+    ensures { Ticked 192 s.old s.new now }
 {
     let mut i: usize = 0;
-    while i < 128 {
+    while i < 192 {
         if let Wait::Until(t) = s.wait[i] {
             if t <= now {
                 s.wait[i] = Wait::No;
@@ -311,7 +311,7 @@ pub fn hopeless(s: &Sync) -> bool
     }
 {
     let mut i: usize = 0;
-    while i < 128 {
+    while i < 192 {
         if let Wait::Until(_) | Wait::Key | Wait::Sector(_) = s.wait[i] {
             return false;
         }
@@ -323,7 +323,7 @@ pub fn hopeless(s: &Sync) -> bool
 /// mutex_create: the number of the new mutex, which is free, or -1.
 #[total]
 pub fn new_lock(s: &mut Sync, p: usize) -> u64
-    requires { p < 64 }
+    requires { p < 128 }
     ensures { NewLock s.old s.new p result }
 {
     let n = s.locks[p];
@@ -338,7 +338,7 @@ pub fn new_lock(s: &mut Sync, p: usize) -> u64
 /// semaphore_create, with `permits` permits: its number, or -1.
 #[total]
 pub fn new_sem(s: &mut Sync, p: usize, permits: u64) -> u64
-    requires { p < 64 }
+    requires { p < 128 }
     ensures { NewSem s.old s.new p permits result }
 {
     let n = s.sems[p];
@@ -353,7 +353,7 @@ pub fn new_sem(s: &mut Sync, p: usize, permits: u64) -> u64
 /// condvar_create: its number, or -1.
 #[total]
 pub fn new_cond(s: &mut Sync, p: usize) -> u64
-    requires { p < 64 }
+    requires { p < 128 }
     ensures { NewCond s.old s.new p result }
 {
     let n = s.conds[p];
@@ -367,7 +367,7 @@ pub fn new_cond(s: &mut Sync, p: usize) -> u64
 /// Thread `t` has exited: it has no permits any more, so whoever gets its entry starts with none.
 #[total]
 fn forget(s: &mut Sync, t: usize)
-    requires { t < 128 }
+    requires { t < 192 }
     ensures { s.new ≡ record s.old { taken = s.new.taken } × Forgot 8 s.old.taken s.new.taken t }
 {
     let mut n: usize = 0;
@@ -380,11 +380,11 @@ fn forget(s: &mut Sync, t: usize)
 /// Thread `t` has exited, and its process goes on: the mutexes that it holds stay taken, and so do its permits.
 #[total]
 pub fn abandon(s: &mut Sync, t: usize)
-    requires { t < 128 }
-    ensures { Abandoned 512 s.old s.new t }
+    requires { t < 192 }
+    ensures { Abandoned 1024 s.old s.new t }
 {
     let mut m: usize = 0;
-    while m < 512 {
+    while m < 1024 {
         if let Some(h) = s.holder[m] {
             if h == t {
                 s.holder[m] = Some(GONE);
@@ -398,12 +398,12 @@ pub fn abandon(s: &mut Sync, t: usize)
 /// Process `p` has ended: none of its threads waits or has permits, it has no mutex, semaphore or condition variable, and deadlocks are not
 /// looked for.
 #[total]
-pub fn end(s: &mut Sync, p: usize, home: &[usize; 128])
-    requires { p < 64 }
-    ensures { Ended 128 s.old s.new p home.now }
+pub fn end(s: &mut Sync, p: usize, home: &[usize; 192])
+    requires { p < 128 }
+    ensures { Ended 192 s.old s.new p home.now }
 {
     let mut t: usize = 0;
-    while t < 128 {
+    while t < 192 {
         if sched::home_of(home, t) == p {
             s.wait[t] = Wait::No;
             forget(s, t);
@@ -419,7 +419,7 @@ pub fn end(s: &mut Sync, p: usize, home: &[usize; 128])
 /// Thread `me` waits for `w`, the console or something about a pipe.
 #[total]
 pub fn park(s: &mut Sync, me: usize, w: Wait)
-    requires { me < 128 }
+    requires { me < 192 }
     ensures { s.new ≡ record s.old { wait = set s.old.wait me w } }
 {
     s.wait[me] = w;
@@ -446,10 +446,10 @@ fn ripe(k: &Store, w: Wait) -> bool
 #[total]
 pub fn stir(s: &mut Sync, k: &Store)
     requires { ((q : ℕ) (r : Bytes) → get_elem? k.now.pipes q ≡ Some r → Fits r) × Sized s.old.wait }
-    ensures { Stirred 128 s.old s.new k.now }
+    ensures { Stirred 192 s.old s.new k.now }
 {
     let mut i: usize = 0;
-    while i < 128 {
+    while i < 192 {
         if ripe(k, s.wait[i]) {
             s.wait[i] = Wait::No;
         }

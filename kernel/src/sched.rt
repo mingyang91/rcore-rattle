@@ -2,8 +2,8 @@
 //! process each thread belongs to, which processes have their memory, and which one's memory waits to be freed. Freeing waits until
 //! the trap that ended the process has returned, since that trap borrows the process's TrapContext page.
 //!
-//! The entry of a process's main thread is the process's own, below 64, and the process ends with that thread. Its other threads have
-//! entries from 64 up. So an entry below 64 says of the process what it says of its main thread.
+//! The entry of a process's main thread is the process's own, below 128, and the process ends with that thread. Its other threads have
+//! entries from 128 up. So an entry below 128 says of the process what it says of its main thread.
 //!
 //! The ready thread that runs next is chosen by stride scheduling (specs/Stride.antt).
 
@@ -47,11 +47,11 @@ pub enum Outcome {
 
 #[derive(Drop)]
 pub struct Sched {
-    pub status: [Status; 128],
-    /// The process of a thread that is not a main thread. Entries below 64 say nothing.
-    pub home: [usize; 128],
+    pub status: [Status; 192],
+    /// The process of a thread that is not a main thread. Entries below 128 say nothing.
+    pub home: [usize; 192],
     /// Whether the process's memory (its address space and TrapContext page) is allocated.
-    pub live: [bool; 64],
+    pub live: [bool; 128],
     /// The process that runs, and its thread that does.
     pub current: usize,
     pub thread: usize,
@@ -59,8 +59,8 @@ pub struct Sched {
     pub reaping: Option<usize>,
     /// Each thread's priority, at least 2, and its pass. That of a blocked thread is how far ahead of the floor it was, so
     /// that it does not fall behind while the floor moves on.
-    pub prio: [u64; 128],
-    pub pass: [u64; 128],
+    pub prio: [u64; 192],
+    pub pass: [u64; 192],
     /// The pass that the last task picked had then. The passes are compared from here on, as they wrap.
     pub floor: u64,
 }
@@ -73,14 +73,14 @@ const DEFAULT_PRIORITY: u64 = 16;
 
 impl Sched {
     pub const EMPTY: Sched = Sched {
-        status: [Status::Exited; 128],
-        home: [0; 128],
-        live: [false; 64],
+        status: [Status::Exited; 192],
+        home: [0; 192],
+        live: [false; 128],
         current: 0,
         thread: 0,
         reaping: None,
-        prio: [DEFAULT_PRIORITY; 128],
-        pass: [0; 128],
+        prio: [DEFAULT_PRIORITY; 192],
+        pass: [0; 192],
         floor: 0,
     };
 }
@@ -104,24 +104,24 @@ fn stride_of(prio: u64) -> u64
 
 /// The process of thread `t`, given what `Sched::home` says.
 #[total]
-pub fn home_of(home: &[usize; 128], t: usize) -> usize
-    requires { t < 128 }
-    ensures { ((p : ℕ) → Of home.now t p → result ≡ p) × (result < 64 → Of home.now t result) }
+pub fn home_of(home: &[usize; 192], t: usize) -> usize
+    requires { t < 192 }
+    ensures { ((p : ℕ) → Of home.now t p → result ≡ p) × (result < 128 → Of home.now t result) }
 {
-    if t < 64 { t } else { home[t] }
+    if t < 128 { t } else { home[t] }
 }
 
 /// The ready thread whose pass is least, if any thread is ready; of several, the first after `from`, which
 /// itself comes last.
 #[total]
 fn pick(s: &Sched, from: usize) -> Option<usize>
-    requires { from < 128 }
-    ensures { Sought 129 s.now.status s.now.pass s.now.floor from result }
+    requires { from < 192 }
+    ensures { Sought 193 s.now.status s.now.pass s.now.floor from result }
 {
     let mut best: Option<usize> = None;
     let mut step: usize = 1;
-    while step <= 128 {
-        let i = (from + step) % 128;
+    while step <= 192 {
+        let i = (from + step) % 192;
         if let Status::Ready = s.status[i] {
             let closer = match best {
                 Some(b) => lead(s.floor, s.pass[i]) < lead(s.floor, s.pass[b]),
@@ -144,7 +144,7 @@ fn lowest(s: &Sched) -> u64
 {
     let mut low: Option<u64> = None;
     let mut j: usize = 0;
-    while j < 128 {
+    while j < 192 {
         if let Status::Ready | Status::Running = s.status[j] {
             let closer = match low {
                 Some(x) => lead(s.floor, s.pass[j]) < lead(s.floor, x),
@@ -165,7 +165,7 @@ fn lowest(s: &Sched) -> u64
 /// Marks the loaded task `i` ready to run, with the default priority.
 #[total]
 pub fn admit(s: &mut Sched, i: usize)
-    requires { i < 64 }
+    requires { i < 128 }
     ensures { specs.stride.Admitted s.old s.new i }
 {
     s.pass[i] = lowest(s);
@@ -191,7 +191,7 @@ pub fn start(s: &mut Sched) -> Next
 /// thread_create: a new thread of process `p` in the entry `t`, which has none.
 #[total]
 pub fn enlist(s: &mut Sched, t: usize, p: usize)
-    requires { t < 128 }
+    requires { t < 192 }
     ensures { specs.stride.Enlisted s.old s.new t p }
 {
     s.pass[t] = lowest(s);
@@ -203,11 +203,11 @@ pub fn enlist(s: &mut Sched, t: usize, p: usize)
 /// Ends all threads of process `p`.
 #[total]
 fn finish(s: &mut Sched, p: usize)
-    requires { p < 64 }
+    requires { p < 128 }
     ensures { s.new ≡ record s.old { status = s.new.status } × Finished s.old.home s.old.status s.new.status p }
 {
     let mut t: usize = 0;
-    while t < 128 {
+    while t < 192 {
         if home_of(&s.home, t) == p {
             s.status[t] = Status::Exited;
         }
@@ -220,7 +220,7 @@ fn finish(s: &mut Sched, p: usize)
 pub fn switch(s: &mut Sched, outcome: Outcome) -> Next
     requires {
         specs.AtTrap s.old × ((p : ℕ) → outcome ≡ types.Weigh p → 2 ≤ p) × (outcome ≡ types.Quit → s.old.thread ≢ s.old.current)
-        × ((p : ℕ) → outcome ≡ types.Kill p → p < 64 × p ≢ 0 × p ≢ s.old.current × get_elem? s.old.status p ≢ Some types.Exited)
+        × ((p : ℕ) → outcome ≡ types.Kill p → p < 128 × p ≢ 0 × p ≢ s.old.current × get_elem? s.old.status p ≢ Some types.Exited)
     }
     ensures { specs.Switched s.old s.new outcome result }
 {
@@ -257,7 +257,7 @@ pub fn switch(s: &mut Sched, outcome: Outcome) -> Next
 /// Hands over to the ready thread whose pass is least, if one is ready.
 #[total]
 fn turn(s: &mut Sched) -> Next
-    requires { s.old.thread < 128 × ((i p : ℕ) → get_elem? s.old.prio i ≡ Some p → 2 ≤ p) × specs.Manned s.old }
+    requires { s.old.thread < 192 × ((i p : ℕ) → get_elem? s.old.prio i ≡ Some p → 2 ≤ p) × specs.Manned s.old }
     ensures { specs.stride.Passed s.old.status s.old s.new result }
 {
     match pick(s, s.thread) {
@@ -275,11 +275,11 @@ fn turn(s: &mut Sched) -> Next
 
 /// Makes the blocked tasks that no longer wait for anything ready, as far ahead of the floor as they were.
 #[total]
-pub fn rouse(s: &mut Sched, wait: &[Wait; 128])
-    ensures { RousedTo 128 s.old s.new wait.now }
+pub fn rouse(s: &mut Sched, wait: &[Wait; 192])
+    ensures { RousedTo 192 s.old s.new wait.now }
 {
     let mut i: usize = 0;
-    while i < 128 {
+    while i < 192 {
         if let (Status::Blocked, Wait::No) = (s.status[i], wait[i]) {
             s.status[i] = Status::Ready;
             s.pass[i] = s.floor.wrapping_add(s.pass[i]);

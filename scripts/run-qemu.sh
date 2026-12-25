@@ -16,8 +16,8 @@
 # The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
-# read; one of those boots finds it write-protected. The checker's ch6b, ch6 and ch8b, ch6_file3, tests/writes.rs, tests/links.rs and tests/reads.rs write
-# files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound.
+# read; one of those boots finds it write-protected. The checker's ch6b, ch6, ch8b and ch8, ch6_file3, tests/writes.rs, tests/links.rs, tests/processes.rs
+# and tests/reads.rs write files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound.
 # tests/stuck.rs writes over the start of a file, and nothing else may change; it boots twice more. A kernel that cannot write to its disk
 # must stop. A kernel that finds no disk, or one that fails to read, or an image that is broken (scripts/bad-images.py), must say so and
 # stop, and must not have written to the disk.
@@ -62,6 +62,18 @@ unchanged keys
 absent() { # <name> <pattern>
   if grep -q -- "$2" "$work/qemu-$1.log"; then echo "$1: found <$2>" >&2; exit 1; fi
 }
+# Every program that a usertest says it runs has ended, with exit code 0, and there is one. Three of ch6b and ch6 are meant to touch memory that they
+# do not have, and the kernel ends them with -11. Nothing panicked, also in a child whose parent does not look.
+all_well() { # <name>
+  local log=$work/qemu-$1.log started ends wrong
+  absent "$1" "[Pp]anicked"
+  started=$(grep -ac "Usertests: Running " "$log" || true)
+  # The name of a program ends with a NUL.
+  ends=$(grep -aoE "Usertests: Test .* exited with code -?[0-9]+" "$log" | tr -d '\0' || true)
+  [ -n "$ends" ] && [ "$(wc -l <<< "$ends")" -eq "$started" ] || { echo "$1: $started programs were started, and these ended: $ends" >&2; exit 1; }
+  wrong=$(grep -vE "exited with code 0$|Test (ch4b_sbrk|ch4_mmap1|ch4_mmap2) +in Process [0-9]+ exited with code -11$" <<< "$ends" || true)
+  [ -z "$wrong" ] || { echo "$1: $wrong" >&2; exit 1; }
+}
 stops() { # <name> <what the kernel says> [<argument of QEMU>...]
   timeout 60 "${machine[@]}" "${@:3}" > "$work/qemu-$1.log"
   grep "$2" "$work/qemu-$1.log"
@@ -100,12 +112,13 @@ for chapter in ch5b ch5; do
   boot ${chapter}_usertest
   (cd "$work/check" && python3 "$chapter.py" < "$work/qemu-${chapter}_usertest.log" | tail -1)
 done
-# The checker's patterns for ch6b, ch6 and ch8b, on a new disk and then on the one that this leaves.
-for chapter in ch6b ch6 ch8b; do
+# The checker's patterns for ch6b, ch6, ch8b and ch8, on a new disk and then on the one that this leaves.
+for chapter in ch6b ch6 ch8b ch8; do
   packed ${chapter}_usertest
   for time in first second; do
     ran ${chapter}_usertest
     (cd "$work/check" && python3 $chapter.py < "$work/qemu-${chapter}_usertest.log" | tail -1)
+    all_well ${chapter}_usertest
   done
 done
 # Files that are made and unlinked again and again leave no block behind. The blocks in use are the marks in the bitmap, without those of the root directory,
@@ -137,6 +150,14 @@ ran links
 grep -q "the file without a name is gone" "$work/qemu-links.log"
 # The file had 5000 bytes, so ten blocks.
 [ "$(used)" -eq $((blocks - 10)) ]
+# 128 processes at once, half of which make a file and unlink it.
+packed processes
+blocks=$(used)
+for time in first second; do
+  ran processes
+  grep -q "the process table is as it should be" "$work/qemu-processes.log"
+  [ "$(used)" -eq "$blocks" ]
+done
 packed writes
 ran writes
 grep -q "the files are written as they should be" "$work/qemu-writes.log"
@@ -162,13 +183,6 @@ boot ch5b_forktree
 boot sleep
 grep -q "sleep test passed" "$work/qemu-sleep.log"
 [ "$(grep -oE 'woke after [0-9]+' "$work/qemu-sleep.log" | tr -dc '0-9\n' | tr '\n' ' ')" = "300 600 900 " ]
-# ch8_usertest itself fails here: it may have 97 processes at once, 70 of them children of ch5b_forktest and ch5b_forktest2, and the
-# kernel has room for 64, so fork returns -1. Beyond the patterns of ch8b.py those of ch8.py are of three tests, which boot alone here.
-# scripts/ch8.py looks for all patterns in the four outputs together, says which boot gives each, and fails if one of the boots went wrong.
-for name in ch8_deadlock_mutex1 ch8_deadlock_sem1 ch8_deadlock_sem2; do
-  boot $name
-done
-python3 -I scripts/ch8.py "$work/check" "$work"/qemu-ch8b_usertest.log "$work"/qemu-ch8_deadlock_{mutex1,sem1,sem2}.log
 # Two of the tests that ch8_usertest runs, alone: one with 40 children at once, and the one of pipes.
 boot ch5b_forktest
 grep -q "forktest pass." "$work/qemu-ch5b_forktest.log"
