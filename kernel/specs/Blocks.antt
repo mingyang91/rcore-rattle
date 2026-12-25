@@ -3,13 +3,13 @@
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    [], ◌∷◌, Bool, List, None, Option, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌,
+    [], ◌∷◌, Bool, List, None, Option, Some, cond, eqb, false, length, true, ℕ, ◌%◌, ◌&&◌, ◌||◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌,
     ◌⊎◌
 from native.List use get_elem?, replicate, set
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, same_or_not
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
 from std.Logic use inl, inr
-from std.Path use refl, subst, sym, ◌∙◌
-from Rattle.kernel.types use disk-Driver, disk-Job
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.kernel.types use disk-Driver, disk-Job, disk-Line, disk-State, Bad, Coming, Empty, Full
 from Rattle.kernel.specs.Console use Io, Notice
 from Rattle.kernel.specs.Paging use store
 from Rattle.kernel.specs.Virtio use Ask, Disk, Filled, Fills, Held, Offered, Placed, Reads, Within, lend, put
@@ -18,6 +18,9 @@ from Rattle.kernel.specs.Queue use Panel, Queue
 abbrev pub ask : Bool → ℕ → ℕ → ℕ → Ask
 ask w s n b = record {
   write = w; second = 3 * s + 1; third = 3 * s + 2; header = 512 + 16 * s; place = 8192 + 512 * b; status = 4352 + 8 * s; sector = n }
+
+abbrev pub job : Bool → ℕ → ℕ → disk-Job
+job w n b = record { busy = true; write = w; sector = n; buffer = b }
 
 -- Slot s has the job j.
 abbrev pub Has : List disk-Job → ℕ → disk-Job → Type 0
@@ -52,11 +55,57 @@ Idle v = (s : ℕ) (j : disk-Job) → get_elem? v.jobs s ≡ Some j → j.busy �
 
 -- The driver before its first request.
 abbrev pub resting : disk-Driver
-resting = record { jobs = replicate 5 (record { busy = false; write = false; sector = 0; buffer = 0 }); queued = 0; popped = 0 }
+resting = record { jobs = replicate 5 (record { busy = false; write = false; sector = 0; buffer = 0 }); lines = replicate 4 (record { state = Empty; sector = 0 }); queued = 0; popped = 0 }
 
--- What the kernel keeps between two traps: the device serves the queue, and no request is on its way.
+-- Line i belongs to slot i + 1 and to buffer i + 1.
+abbrev pub on_line : disk-State → ℕ → disk-Line
+on_line st b = record { state = st; sector = b }
+
+-- Whether sector b is on its way to a line.
+abbrev pub under_way : disk-State → Bool
+under_way Coming = true
+under_way _ = false
+
+pub coming : List disk-Line → ℕ → Bool
+coming [] b = false
+coming (l ∷ ls) b = (under_way l.state && eqb l.sector b) || coming ls b
+
+abbrev pub Comes : disk-Driver → ℕ → Type 0
+Comes v b = coming v.lines b ≡ true
+
+-- The disk refused to read sector b, and a line says so.
+abbrev pub Stopped : disk-Driver → ℕ → Type 0
+Stopped v b = (i : ℕ) × (get_elem? v.lines i ≡ Some (on_line Bad b))
+
+-- No line has to do with sector b.
+abbrev pub Unlined : disk-Driver → ℕ → Type 0
+Unlined v b = (i : ℕ) (l : disk-Line) → get_elem? v.lines i ≡ Some l → l.state ≢ Empty → l.sector ≢ b
+
+-- Buffer b has what is in sector n.
+abbrev pub Copied : Disk → ℕ → ℕ → Type 0
+Copied d b n = (w : ℕ) → w < 64 → d.ram (8192 + 512 * b + 8 * w) ≡ d.sectors n w
+
+-- What slots 1 to 4 have on its way is what the lines say: reads, each into the buffer of its line. A line whose sector has come has
+-- what the disk has.
+abbrev pub Lined : disk-Driver → Disk → Type 0
+Lined v d =
+  ((i : ℕ) (j : disk-Job) → Has v.jobs (i + 1) j → get_elem? v.lines i ≡ Some (on_line Coming j.sector))
+  × ((i n : ℕ) → get_elem? v.lines i ≡ Some (on_line Coming n) → get_elem? v.jobs (i + 1) ≡ Some (job false n (i + 1)))
+  × ((i n : ℕ) → get_elem? v.lines i ≡ Some (on_line Full n) → Copied d (i + 1) n)
+
+-- Slot 0 is free as well, so only reads are on their way.
+abbrev pub Flowing : disk-Driver → Disk → Type 0
+Flowing v d = Lined v d × ((j : disk-Job) → Has v.jobs 0 j → ⊥)
+
+-- What the kernel keeps between two calls: the device serves the queue, and only reads for the lines are on their way.
 abbrev pub Driven : disk-Driver → Disk → Type 0
-Driven v d = Tied v d × Idle v × (d.live ≡ true)
+Driven v d = Tied v d × Flowing v d × (d.live ≡ true)
+
+-- Some sectors may have come, or been refused, and the lines say so; no other line changed.
+abbrev pub Lands : disk-Driver → disk-Driver → Type 0
+Lands v v' = (i : ℕ) (l : disk-Line) → get_elem? v.lines i ≡ Some l →
+  (get_elem? v'.lines i ≡ Some l)
+  ⊎ ((l.state ≡ Coming) × ((get_elem? v'.lines i ≡ Some (on_line Full l.sector)) ⊎ (get_elem? v'.lines i ≡ Some (on_line Bad l.sector))))
 
 -- What the file system's use of the disk leaves alone: memory, the lent frame, the timer, the console, the PLIC, the other devices and the size
 -- of the disk; and the values that the two borrows of `blocks::Device` end with.
@@ -139,9 +188,6 @@ not_held v d s b a j tie ls at idle free p held =
       (subst (λ q. Reads held.0 q a ⊎ Fills q a) t.5 held.3) in
   slots_apart s t.0 b t.1.buffer a ls t.2 (λ e. absurd (grind (e, at, idle, t.4.0, t.4.1))) (λ e. free t.0 t.1 t.4 (sym e)) p
     (parts t.1.write t.0 t.1.sector t.1.buffer a there)
-
-abbrev pub job : Bool → ℕ → ℕ → disk-Job
-job w n b = record { busy = true; write = w; sector = n; buffer = b }
 
 pub resting_idle : (s : ℕ) (j : disk-Job) → get_elem? (resting.jobs) s ≡ Some j → j.busy ≡ false
 unfolding replicate
@@ -258,3 +304,235 @@ answer_exists d q writes clear =
   ( s, ( λ a out. refl
   , λ n j off. elim off [ | inl r ↦ absurd (grind (r, writes)) | inr ne ↦ grind (ne) ]
   , λ _ j lt. grind ) )
+
+-- The lines, while other requests go their way.
+
+pub resting_lines : (i : ℕ) (l : disk-Line) → get_elem? (resting.lines) i ≡ Some l → l.state ≡ Empty
+unfolding replicate
+resting_lines zero l at = grind (at)
+resting_lines (suc zero) l at = grind (at)
+resting_lines (suc (suc zero)) l at = grind (at)
+resting_lines (suc (suc (suc zero))) l at = grind (at)
+resting_lines (suc (suc (suc (suc i)))) l at = absurd (grind (at))
+
+pub flowing_resting : (d : Disk) → Flowing resting d
+flowing_resting d =
+  ( ( λ i j has. absurd (grind (has.1, resting_idle (i + 1) j has.0))
+    , λ i n at. absurd (grind (resting_lines i _ at))
+    , λ i n at. absurd (grind (resting_lines i _ at)) )
+  , λ j has. absurd (grind (has.1, resting_idle 0 j has.0)) )
+
+-- A request of slot 0 comes and goes, on a sector that no line has if it writes. What it may change of the area and of the disk leaves
+-- the lines right, whether their sectors have come or not.
+pub lined_beside : (v v' : disk-Driver) (d d' : Disk) (w : Bool) (n : ℕ) → Lined v d →
+    ((i : ℕ) → get_elem? v'.jobs (i + 1) ≡ get_elem? v.jobs (i + 1)) → v'.lines ≡ v.lines →
+    (w ≡ true → Unlined v n) → ((a : ℕ) → (Mine 0 a → ⊥) → (Buffer 0 a → ⊥) → d'.ram a ≡ d.ram a) →
+    ((m i : ℕ) → (w ≡ false) ⊎ (m ≢ n) → d'.sectors m i ≡ d.sectors m i) → Lined v' d'
+lined_beside v v' d d' w n lined ej el un ram sec =
+  ( λ i j has. rw (el) (lined.0 i j (sym (ej i) ∙ has.0, has.1))
+  , λ i m at. ej i ∙ lined.1 i m (rw (el) at at)
+  , λ i m at x lt.
+      let old = lined.2 i m (rw (el) at at) x lt in
+      let there : d'.ram (8192 + 512 * (i + 1) + 8 * x) ≡ d.ram (8192 + 512 * (i + 1) + 8 * x) =
+        ram _ (λ mine. elim mine [ | inl a ↦ omega (a.1) | inr r ↦ elim r [ | inl b ↦ omega (b.1) | inr c ↦ omega (c.1) ] ]) (λ b. omega (b.1)) in
+      let kept : d'.sectors m x ≡ d.sectors m x = sec m x (elim (write_or_not w) [
+        | inl on ↦ inr (un on i _ (rw (el) at at) (λ e. absurd (grind (e))))
+        | inr off ↦ inl off ]) in
+      there ∙ (old ∙ sym kept) )
+  where
+    write_or_not : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    write_or_not true = inl refl
+    write_or_not false = inr refl
+
+-- land: the request of slot i + 1 came back, ok or not. `finish` says what is in its buffer.
+pub lined_landed : (v v' : disk-Driver) (d d' : Disk) (i n : ℕ) (ok : Bool) (x : disk-Job) → Lined v d → get_elem? v.lines i ≡ Some (on_line Coming n) →
+    x.busy ≡ false → v'.jobs ≡ set v.jobs (i + 1) x → v'.lines ≡ set v.lines i (on_line (cond ok Full Bad) n) →
+    ((a : ℕ) → (Mine (i + 1) a → ⊥) → (Buffer (i + 1) a → ⊥) → d'.ram a ≡ d.ram a) → ((m w : ℕ) → d'.sectors m w ≡ d.sectors m w) → i < 4 →
+    (ok ≡ true → Copied d' (i + 1) n) → Lined v' d'
+lined_landed v v' d d' i n ok x lined at idle ej el ram sec li got =
+  let other : (k : ℕ) (l : disk-Line) → k ≢ i → get_elem? v'.lines k ≡ Some l → get_elem? v.lines k ≡ Some l = λ k l ne e.
+    grind (el, at_set_other v.lines i k (on_line (cond ok Full Bad) n) ne, e) in
+  let here : get_elem? v'.lines i ≡ Some (on_line (cond ok Full Bad) n) = rw (el) (at_set_same v.lines i _ (at_bound v.lines i at)) in
+  ( λ k j has. elim (at_set v.jobs (i + 1) (k + 1) x (rw (ej) at has.0)) [
+      | inl m ↦ absurd (grind (m.1, idle, has.1))
+      | inr o ↦ rw (el) (at_set_other v.lines i k _ (λ e. o.0 (omega (e))) ∙ lined.0 k j (o.1, has.1)) ]
+  , λ k m e. elim (same_or_not k i) [
+      | inl q ↦ absurd (coming ok m (grind (e, here, q)))
+      | inr ne ↦ rw (ej) (at_set_other v.jobs (i + 1) (k + 1) x (λ z. ne (omega (z))) ∙ lined.1 k m (other k _ ne e)) ]
+  , λ k m e y lt. elim (same_or_not k i) [
+      | inl q ↦ let r = full ok m (grind (e, here, q)) in rw (q, r.1) (got r.0 y lt)
+      | inr ne ↦
+          let old = lined.2 k m (other k _ ne e) y lt in
+          let there = ram (8192 + 512 * (k + 1) + 8 * y)
+            (λ mine. elim mine [ | inl a ↦ omega (a.1, li) | inr r ↦ elim r [ | inl b ↦ omega (b.1, li) | inr c ↦ omega (c.1, li) ] ])
+            (λ b. ne (omega (b.0, b.1, lt))) in
+          there ∙ (old ∙ sym (sec m y)) ] )
+  where
+    coming : (b : Bool) (m : ℕ) → on_line (cond b Full Bad) n ≡ on_line Coming m → ⊥
+    coming true m e = absurd (grind (e))
+    coming false m e = absurd (grind (e))
+    full : (b : Bool) (m : ℕ) → on_line (cond b Full Bad) n ≡ on_line Full m → (b ≡ true) × (m ≡ n)
+    full true m e = (refl, grind (e))
+    full false m e = absurd (grind (e))
+
+-- A line that is not on its way may be taken off, whatever sector it names then.
+pub lined_off : (v v' : disk-Driver) (d : Disk) (i : ℕ) (l : disk-Line) (n : ℕ) → Lined v d → get_elem? v.lines i ≡ Some l → l.state ≢ Coming →
+    v'.jobs ≡ v.jobs → v'.lines ≡ set v.lines i (on_line Empty n) → Lined v' d
+lined_off v v' d i l n lined at off ej el =
+  ( λ k j has. let old = lined.0 k j (rw (ej) at has) in
+      rw (el) (at_set_other v.lines i k _ (λ e. off (grind (at, old, e))) ∙ old)
+  , λ k m e. elim (at_set v.lines i k _ (rw (el) at e)) [ | inl q ↦ absurd (grind (q.1)) | inr o ↦ rw (ej) (lined.1 k m o.1) ]
+  , λ k m e. elim (at_set v.lines i k _ (rw (el) at e)) [ | inl q ↦ absurd (grind (q.1)) | inr o ↦ lined.2 k m o.1 ] )
+
+-- fetch: a line that is not on its way gets sector n to wait for, and its slot the request.
+pub lined_asked : (v v' : disk-Driver) (d d' : Disk) (i n : ℕ) (l : disk-Line) → Lined v d → get_elem? v.lines i ≡ Some l → i + 1 < length v.jobs →
+    v'.jobs ≡ set v.jobs (i + 1) (job false n (i + 1)) → v'.lines ≡ set v.lines i (on_line Coming n) →
+    ((a : ℕ) → (Mine (i + 1) a → ⊥) → d'.ram a ≡ d.ram a) → ((m w : ℕ) → d'.sectors m w ≡ d.sectors m w) → i < 4 → Lined v' d'
+lined_asked v v' d d' i n l lined at long ej el ram sec li =
+  ( λ k j has. elim (at_set v.jobs (i + 1) (k + 1) _ (rw (ej) at has.0)) [
+      | inl m ↦ rw (el) (grind (at_set_same v.lines i (on_line Coming n) (at_bound v.lines i at), m.0, m.1))
+      | inr o ↦ rw (el) (at_set_other v.lines i k _ (λ e. o.0 (omega (e))) ∙ lined.0 k j (o.1, has.1)) ]
+  , λ k m e. elim (at_set v.lines i k _ (rw (el) at e)) [
+      | inl q ↦ rw (ej) (grind (at_set_same v.jobs (i + 1) (job false n (i + 1)) long, q.0, q.1))
+      | inr o ↦ rw (ej) (at_set_other v.jobs (i + 1) (k + 1) _ (λ z. o.0 (omega (z))) ∙ lined.1 k m o.1) ]
+  , λ k m e y lt. elim (at_set v.lines i k _ (rw (el) at e)) [
+      | inl q ↦ absurd (grind (q.1))
+      | inr o ↦
+          ram (8192 + 512 * (k + 1) + 8 * y)
+            (λ mine. elim mine [ | inl a ↦ omega (a.1, li) | inr r ↦ elim r [ | inl b ↦ omega (b.1, li) | inr c ↦ omega (c.1, li) ] ])
+          ∙ (lined.2 k m o.1 y lt ∙ sym (sec m y)) ] )
+
+-- What may have landed since: nothing starts, and what is on no line stays off.
+pub lands_same : (v v' : disk-Driver) → v'.lines ≡ v.lines → Lands v v'
+lands_same v v' e i l at = inl (rw (e) at)
+
+pub lands_trans : (a b c : disk-Driver) → Lands a b → Lands b c → Lands a c
+lands_trans a b c x y i l at = elim (x i l at) [
+  | inl same ↦ y i l same
+  | inr came ↦ elim came.1 [
+      | inl full ↦ elim (y i _ full) [ | inl z ↦ inr (came.0, inl z) | inr z ↦ absurd (grind (z.0)) ]
+      | inr bad ↦ elim (y i _ bad) [ | inl z ↦ inr (came.0, inr z) | inr z ↦ absurd (grind (z.0)) ] ] ]
+
+pub lands_line : (v v' : disk-Driver) (i n : ℕ) (ok : Bool) → get_elem? v.lines i ≡ Some (on_line Coming n) → v'.lines ≡ set v.lines i (on_line (cond ok Full Bad) n) → Lands v v'
+lands_line v v' i n ok at el k l here = elim (same_or_not k i) [
+  | inl q ↦
+      let e : l ≡ on_line Coming n = grind (at, here, q) in
+      let new : get_elem? v'.lines k ≡ Some (on_line (cond ok Full Bad) n) = rw (el, q) (at_set_same v.lines i _ (at_bound v.lines i at)) in
+      inr (rw (e) refl, which (get_elem? v'.lines k) l.sector ok (rw (e) new))
+  | inr ne ↦ inl (rw (el) (at_set_other v.lines i k _ ne ∙ here)) ]
+  where
+    which : (o : Option disk-Line) (m : ℕ) (b : Bool) → o ≡ Some (on_line (cond b Full Bad) m) → (o ≡ Some (on_line Full m)) ⊎ (o ≡ Some (on_line Bad m))
+    which o m true e = inl e
+    which o m false e = inr e
+
+-- Every line of v' was one of v, so nothing new starts, and what is on no line stays off.
+pub lands_from : (v v' : disk-Driver) (i : ℕ) (l : disk-Line) → Lands v v' → length v'.lines ≡ length v.lines → get_elem? v'.lines i ≡ Some l →
+    (o : disk-Line) × (get_elem? v.lines i ≡ Some o) × (o.sector ≡ l.sector) × ((l ≡ o) ⊎ ((o.state ≡ Coming) × (l.state ≢ Coming)))
+lands_from v v' i l lands long at =
+  let o = has_some v.lines i (omega (at_bound v'.lines i at, long)) in
+  let y : (o.0.sector ≡ l.sector) × ((l ≡ o.0) ⊎ ((o.0.state ≡ Coming) × (l.state ≢ Coming))) = elim (lands i o.0 o.1) [
+    | inl same ↦ (grind (same, at), inl (grind (same, at)))
+    | inr came ↦ elim came.1 [
+        | inl full ↦ let e : l ≡ on_line Full o.0.sector = grind (full, at) in rw (e) (refl, inr (came.0, λ z. absurd (grind (z))))
+        | inr bad ↦ let e : l ≡ on_line Bad o.0.sector = grind (bad, at) in rw (e) (refl, inr (came.0, λ z. absurd (grind (z)))) ] ] in
+  (o.0, o.1, y.0, y.1)
+
+pub lands_unlined : (v v' : disk-Driver) (n : ℕ) → Lands v v' → length v'.lines ≡ length v.lines → Unlined v n → Unlined v' n
+lands_unlined v v' n lands long un i l at ne e =
+  let o = lands_from v v' i l lands long at in
+  un i o.0 o.1 (elim o.3 [ | inl same ↦ λ z. ne (grind (same, z)) | inr came ↦ λ z. absurd (grind (z, came.0)) ]) (o.2 ∙ e)
+
+-- finish and land: the request of a line came back.
+pub lined_step : (v v1 v2 : disk-Driver) (d d' : Disk) (s : ℕ) (ok : Bool) (j : disk-Job) (l : disk-Line) → Lined v d → s ≢ 0 → length v.lines ≡ 4 → Has v.jobs s j →
+    v1.jobs ≡ set v.jobs s (record j { busy = false }) → v1.lines ≡ v.lines →
+    ((a : ℕ) → (Mine s a → ⊥) → (j.write ≡ true) ⊎ (Buffer j.buffer a → ⊥) → d'.ram a ≡ d.ram a) →
+    ((n i : ℕ) → (j.write ≡ false) ⊎ (n ≢ j.sector) → d'.sectors n i ≡ d.sectors n i) →
+    (ok ≡ true → (i : ℕ) → i < 64 → d'.ram (8192 + 512 * j.buffer + 8 * i) ≡ d'.sectors j.sector i) →
+    get_elem? v1.lines (s - 1) ≡ Some l → v2 ≡ record v1 { lines = set v1.lines (s - 1) (record l { state = cond ok Full Bad }) } →
+    Lined v2 d' × Lands v v2 × (j.write ≡ false) × (j.buffer ≡ s) × (get_elem? v2.jobs 0 ≡ get_elem? v.jobs 0)
+lined_step v v1 v2 d d' s ok j l lined off long has0 ej0 el ram0 sec got at e2 =
+  let i = s - 1 in
+  let e : s ≡ i + 1 = omega (off) in
+  let has : Has v.jobs (i + 1) j = subst (λ z. Has v.jobs z j) e has0 in
+  let ej : v1.jobs ≡ set v.jobs (i + 1) (record j { busy = false }) = subst (λ z. v1.jobs ≡ set v.jobs z (record j { busy = false })) e ej0 in
+  let ram : (a : ℕ) → (Mine (i + 1) a → ⊥) → (j.write ≡ true) ⊎ (Buffer j.buffer a → ⊥) → d'.ram a ≡ d.ram a =
+    subst (λ z. (a : ℕ) → (Mine z a → ⊥) → (j.write ≡ true) ⊎ (Buffer j.buffer a → ⊥) → d'.ram a ≡ d.ram a) e ram0 in
+  let line : get_elem? v.lines i ≡ Some (on_line Coming j.sector) = lined.0 i j has in
+  let li : i < 4 = omega (at_bound v.lines i line, long) in
+  let is : j ≡ job false j.sector (i + 1) = grind (lined.1 i j.sector line, has.0) in
+  let reads : j.write ≡ false = ap (λ z. z.write) is in
+  let into : j.buffer ≡ i + 1 = ap (λ z. z.buffer) is in
+  let was : l ≡ on_line Coming j.sector = grind (at, el, line) in
+  let jobs : v2.jobs ≡ set v.jobs (i + 1) (record j { busy = false }) = rw (e2) ej in
+  let lines : v2.lines ≡ set v.lines i (on_line (cond ok Full Bad) j.sector) = rw (e2, el, was) refl in
+  ( lined_landed v v2 d d' i j.sector ok (record j { busy = false }) lined line refl jobs lines
+      (λ a m b. ram a m (inr (rw (into) b))) (λ m w. sec m w (inl reads)) li (λ y w lt. rw (into) at (got y w lt))
+  , lands_line v v2 i j.sector ok line lines
+  , reads, into ∙ sym e
+  , rw (jobs) (at_set_other v.jobs (i + 1) 0 (record j { busy = false }) (omega)) )
+
+-- Slot b and buffer b are free for a request, unless it writes what a line waits for.
+pub flowing_unclaimed : (v : disk-Driver) (d : Disk) (w : Bool) (n b : ℕ) → Flowing v d → (w ≡ true → Unlined v n) → ((j : disk-Job) → Has v.jobs b j → ⊥) → Unclaimed v w n b
+flowing_unclaimed v d w n b flow un free zero j has = absurd (flow.1 j has)
+flowing_unclaimed v d w n b flow un free (suc i) j has0 =
+  let has : Has v.jobs (i + 1) j = subst (λ z. Has v.jobs z j) (omega) has0 in
+  let line = flow.0.0 i j has in
+  let is : j ≡ job false j.sector (i + 1) = grind (flow.0.1 i j.sector line, has.0) in
+  ( λ e. free j (subst (λ z. Has v.jobs z j) (sym (ap (λ z. z.buffer) is) ∙ e) has)
+  , λ e. (ap (λ z. z.write) is, reads w (λ on. un on i _ line (λ z. absurd (grind (z))) e)) )
+  where
+    reads : (x : Bool) → (x ≡ true → ⊥) → x ≡ false
+    reads true f = absurd (f refl)
+    reads false _ = refl
+
+-- A sector that is on its way has a line that waits for it, and every line that waits for a sector says that it is on its way.
+pub comes_at : (ls : List disk-Line) (b : ℕ) → coming ls b ≡ true → (i : ℕ) × (get_elem? ls i ≡ Some (on_line Coming b))
+unfolding coming
+comes_at [] b e = absurd (grind (e))
+comes_at (record { state = Coming; sector = n } ∷ ls) b e = elim (same_or_not n b) [
+  | inl q ↦ (0, grind (q))
+  | inr ne ↦ let r = comes_at ls b (grind (e, ne)) in (suc r.0, grind (r.1)) ]
+comes_at (record { state = Empty; sector = n } ∷ ls) b e = let r = comes_at ls b (grind (e)) in (suc r.0, grind (r.1))
+comes_at (record { state = Full; sector = n } ∷ ls) b e = let r = comes_at ls b (grind (e)) in (suc r.0, grind (r.1))
+comes_at (record { state = Bad; sector = n } ∷ ls) b e = let r = comes_at ls b (grind (e)) in (suc r.0, grind (r.1))
+
+pub coming_found : (ls : List disk-Line) (b i : ℕ) (l : disk-Line) → get_elem? ls i ≡ Some l → l.state ≡ Coming → l.sector ≡ b → coming ls b ≡ true
+unfolding coming
+coming_found [] b i l at st se = absurd (grind (at))
+coming_found (x ∷ ls) b zero l at st se = let e : x ≡ l = grind (at) in rw (e, st, se) (grind)
+coming_found (x ∷ ls) b (suc i) l at st se = rw (coming_found ls b i l (grind (at)) st se) (grind)
+
+pub coming_none : (ls : List disk-Line) (b : ℕ) → ((i : ℕ) (l : disk-Line) → get_elem? ls i ≡ Some l → l.state ≡ Coming → l.sector ≡ b → ⊥) → coming ls b ≡ false
+unfolding coming
+coming_none [] b out = refl
+coming_none (record { state = Coming; sector = n } ∷ ls) b out =
+  let ne : n ≢ b = λ e. out 0 (on_line Coming n) (grind) refl e in
+  rw (coming_none ls b (λ i l at. out (suc i) l (grind (at)))) (grind (ne))
+coming_none (record { state = Empty; sector = n } ∷ ls) b out = rw (coming_none ls b (λ i l at. out (suc i) l (grind (at)))) refl
+coming_none (record { state = Full; sector = n } ∷ ls) b out = rw (coming_none ls b (λ i l at. out (suc i) l (grind (at)))) refl
+coming_none (record { state = Bad; sector = n } ∷ ls) b out = rw (coming_none ls b (λ i l at. out (suc i) l (grind (at)))) refl
+
+-- A line that is not on its way may be taken off without a word.
+pub coming_set : (ls : List disk-Line) (i b : ℕ) (l x : disk-Line) → get_elem? ls i ≡ Some l → under_way l.state ≡ false → under_way x.state ≡ false →
+    coming (set ls i x) b ≡ coming ls b
+unfolding coming
+coming_set [] i b l x at sl sx = absurd (grind (at))
+coming_set (y ∷ ls) zero b l x at sl sx = let e : y ≡ l = grind (at) in rw (e, sl, sx) refl
+coming_set (y ∷ ls) (suc i) b l x at sl sx = ap (λ z. (under_way y.state && eqb y.sector b) || z) (coming_set ls i b l x (grind (at)) sl sx)
+
+pub not_coming : (st : disk-State) → st ≢ Coming → under_way st ≡ false
+not_coming Coming f = absurd (f refl)
+not_coming Empty _ = refl
+not_coming Full _ = refl
+not_coming Bad _ = refl
+
+-- The slot of a line that is not on its way is free, and nobody has its buffer.
+pub line_free : (v : disk-Driver) (d : Disk) (i : ℕ) (l : disk-Line) → Lined v d → get_elem? v.lines i ≡ Some l → l.state ≢ Coming → (j : disk-Job) → Has v.jobs (i + 1) j → ⊥
+line_free v d i l lined at off j has = off (grind (at, lined.0 i j has))
+
+-- What is on its way now was on its way before the others landed.
+pub lands_comes : (v v' : disk-Driver) (b : ℕ) → Lands v v' → length v'.lines ≡ length v.lines → Comes v' b → Comes v b
+lands_comes v v' b lands long on =
+  let c = comes_at v'.lines b on in
+  let o = lands_from v v' c.0 _ lands long c.1 in
+  coming_found v.lines b c.0 o.0 o.1 (elim o.3 [ | inl same ↦ ap (λ z. z.state) (sym same) | inr came ↦ came.0 ]) o.2

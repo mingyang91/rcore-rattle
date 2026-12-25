@@ -15,7 +15,8 @@ import struct
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from input import KEYS, TYPE_KEY, Machine, event, key  # noqa: E402
+from input import KEYS, TYPE_KEY, Typist, event, key  # noqa: E402
+from machine import Machine  # noqa: E402
 
 MACHINES = {
     "display": ({4: "keyboard", 5: "mouse", 6: "gpu"}, []),
@@ -55,22 +56,24 @@ class Screen:
         self.machine = machine
         self.file = file
 
-    def say(self, text: bytes, answer: bytes) -> bytes:
-        self.machine.qemu.stdin.write(text)
-        self.machine.qemu.stdin.flush()
+    def say(self, text: str, answer: bytes) -> bytes:
+        self.machine.type(text)
         return self.machine.expect(answer + b"\r\n")
 
     def do(self, word: str) -> bytes:
-        return self.say(word.encode() + b"\n", b"did it")
+        return self.say(word + "\n", b"did it")
 
     def compare(self, what: str, upper: int, lower: int) -> None:
+        self.shows(what, pixels(upper, lower))
+
+    def shows(self, what: str, expected: bytes) -> None:
         self.machine.ask("screendump", filename=str(self.file))
         shown = self.file.read_bytes()
         self.file.unlink()
         head = b"P6\n%d %d\n255\n" % (WIDTH, HEIGHT)
         if not shown.startswith(head) or len(shown) != len(head) + 3 * WIDTH * HEIGHT:
             self.machine.fail(f"{what}: the picture is no {WIDTH} by {HEIGHT} pixels: {len(shown)} bytes that start with {shown[:20]!r}")
-        shown, expected = shown[len(head) :], pixels(upper, lower)
+        shown = shown[len(head) :]
         if shown == expected:
             return
         wrong = [i for i in range(WIDTH * HEIGHT) if shown[3 * i : 3 * i + 3] != expected[3 * i : 3 * i + 3]]
@@ -81,19 +84,19 @@ class Screen:
         )
 
 
-def display(screen: Screen) -> None:
+def display(screen: Screen, machine: Typist) -> None:
     screen.do("begin")
     screen.compare("before anything is drawn", 0, 0)
     screen.do("one")
     screen.compare("the first picture", 1, 1)
     screen.do("two")
     screen.compare("a picture that the display was not told to show", 1, 1)
-    screen.machine.send(key("a", True))
+    machine.send(key("a", True))
     screen.do("flush")
     screen.compare("the same picture after framebuffer_flush", 2, 2)
     expected = f"event {event(TYPE_KEY, KEYS['a'], 1):016x}".encode()
     if (got := screen.do("event").strip()) != expected:
-        screen.machine.fail(f"a key from before framebuffer_flush: expected {expected!r}, got {got!r}")
+        machine.fail(f"a key from before framebuffer_flush: expected {expected!r}, got {got!r}")
     screen.do("child")
     screen.compare("the upper half drawn by another process", 3, 2)
     screen.do("rest")
@@ -101,41 +104,35 @@ def display(screen: Screen) -> None:
     for what in "refusals", "faults", "frames", "same":
         screen.do(what)
         screen.compare(f"after `{what}`", 3, 3)
-    screen.say(b"bytes\n", b"type")
-    screen.say(b"byte", b"typed")
+    screen.say("bytes\n", b"type")
+    screen.say("byte", b"typed")
     screen.compare("a picture that the display was not told to show, after bytes came", 3, 3)
-    screen.machine.send(key("b", True))
-    screen.machine.expect(b"did it\r\n")
+    machine.send(key("b", True))
+    machine.expect(b"did it\r\n")
     screen.compare("the same picture after framebuffer_flush, with bytes that nobody had read", 4, 4)
 
 
 def main() -> None:
     devices, options = MACHINES[sys.argv[1]]
-    work, log, arguments = pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4:]
+    work, log, arguments = pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4:]
     start = (image_end(pathlib.Path(arguments[arguments.index("-kernel") + 1]).read_bytes()) + 4095) // 4096 * 4096
     garbage = work / "screen-garbage"
     garbage.write_bytes(bytes(range(1, 252)) * (SCREEN_BYTES // 251 + 1))
     loader = ["-device", f"loader,file={garbage},addr={start:#x},force-raw=on"]
-    machine = Machine([*arguments, *options, *loader], devices)
+    slots = [f"virtio-{device}-device,bus=virtio-mmio-bus.{slot}" for slot, device in devices.items()]
+    machine = Typist([*arguments, *options, *loader, *(word for slot in slots for word in ("-device", slot))])
     try:
-        machine.expect(b"ready to draw\r\n")
-        # It is QEMU that greets first.
-        machine.answers.readline()
-        machine.ask("qmp_capabilities")
+        machine.ready(b"ready to draw\r\n")
         screen = Screen(machine, work / "screen.ppm")
         if sys.argv[1] == "display":
-            display(screen)
+            display(screen, machine)
         else:
             screen.do("nothing")
-        machine.qemu.stdin.write(b"end\n")
-        machine.qemu.stdin.flush()
+        machine.type("end\n")
         machine.expect(b"the initial process exited")
         machine.qemu.wait(60)
     finally:
-        machine.qemu.kill()
-        machine.qemu.wait()
-        machine.listener.join(1)
-        log.write_bytes(machine.seen)
+        machine.end(log)
     print(f"the screen is as it should be ({sys.argv[1]})")
 
 

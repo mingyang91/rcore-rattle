@@ -1,4 +1,4 @@
--- Threads that wait: for a mutex, a condition variable, a semaphore, a time, the console or a pipe. Each function of src/sync.rt has its
+-- Threads that wait: for a mutex, a condition variable, a semaphore, a time, the console, a pipe or the disk. Each function of src/sync.rt has its
 -- relation here, from the state before the call to the state after it, and the theorems are about any run of such steps.
 
 from Prim.Native.Nat use suc
@@ -8,7 +8,7 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym, ◌∙◌
 from Rattle.kernel.specs.Stride use Of, of_one, of_or_not
-from Rattle.kernel.types use sync-Sync, sync-Wait, sync-Event, No, Lock, Cond, Sem, Until, Key, Bytes, Room, Unlocked, Signalled, Raised, sync-Answer, Done, Waits as Later, Refused, sched-Outcome, Resume, Block, Exit, sched-Status, Exited, Ready
+from Rattle.kernel.types use sync-Sync, sync-Wait, sync-Event, No, Lock, Cond, Sem, Until, Key, Bytes, Room, Sector, Unlocked, Signalled, Raised, sync-Answer, Done, Waits as Later, Refused, sched-Outcome, Resume, Block, Exit, sched-Status, Exited, Ready
 
 -- A thread that waits for w waits for the event e.
 abbrev pub For : sync-Event → sync-Wait → Type 0
@@ -50,12 +50,14 @@ Known s (Until t) = ⊤
 Known s Key = ⊤
 Known s (Bytes q) = ⊤
 Known s (Room q n) = ⊤
+Known s (Sector b) = ⊤
 
--- The thread waits for the console or a pipe (`Ripe`, Pipe.antt). It keeps no place in a queue: when it is woken, it makes its call again.
+-- The thread waits for the console, a pipe or the disk (`Ripe`, Pipe.antt). It keeps no place in a queue: when it is woken, it makes its call again.
 abbrev pub Repeats : sync-Wait → Type 0
 Repeats Key = ⊤
 Repeats (Bytes q) = ⊤
 Repeats (Room q n) = ⊤
+Repeats (Sector b) = ⊤
 Repeats _ = ⊥
 
 -- Every other wait draws a ticket.
@@ -64,6 +66,7 @@ Queued No = ⊥
 Queued Key = ⊥
 Queued (Bytes q) = ⊥
 Queued (Room q n) = ⊥
+Queued (Sector b) = ⊥
 Queued _ = ⊤
 
 pub queued_or_known : (s : sync-Sync) (w : sync-Wait) → Queued w ⊎ Known s w
@@ -71,6 +74,7 @@ queued_or_known s No = inr tt
 queued_or_known s Key = inr tt
 queued_or_known s (Bytes q) = inr tt
 queued_or_known s (Room q n) = inr tt
+queued_or_known s (Sector b) = inr tt
 queued_or_known s (Lock m) = inl tt
 queued_or_known s (Cond c m) = inl tt
 queued_or_known s (Sem q) = inl tt
@@ -80,16 +84,18 @@ pub not_queued : (w : sync-Wait) → Repeats w → Queued w → ⊥
 not_queued Key p x = x
 not_queued (Bytes q) p x = x
 not_queued (Room q n) p x = x
+not_queued (Sector b) p x = x
 not_queued No p x = p
 not_queued (Lock m) p x = p
 not_queued (Cond c m) p x = p
 not_queued (Sem q) p x = p
 not_queued (Until t) p x = p
 
--- What w stands for comes from outside, with the time or from the console. So it may come although no thread runs, and nothing else may.
+-- What w stands for comes from outside, with the time, from the console or from the disk. So it may come although no thread runs, and nothing else may.
 abbrev pub Hopeful : sync-Wait → Type 0
 Hopeful (Until t) = ⊤
 Hopeful Key = ⊤
+Hopeful (Sector b) = ⊤
 Hopeful _ = ⊥
 
 -- The tickets have run out.
@@ -208,7 +214,7 @@ Ticked k old new now =
        ((i < k) × Due w now × (get_elem? new.wait i ≡ Some No))
        ⊎ (((k ≤ i) ⊎ (Due w now → ⊥)) × (get_elem? new.wait i ≡ Some w)))
 
--- Some threads that waited for the console or a pipe run again, and nothing else changes. Which of them do is in `Stirred` (Pipe.antt).
+-- Some threads that waited for the console, a pipe or the disk run again, and nothing else changes. Which of them do is in `Stirred` (Pipe.antt).
 abbrev pub Freed : sync-Sync → sync-Sync → Type 0
 Freed old new =
   (new ≡ record old { wait = new.wait }) × (length new.wait ≡ length old.wait)
@@ -290,11 +296,13 @@ Woken new i (Until t) = Runs new i
 Woken new i Key = Runs new i
 Woken new i (Bytes q) = Runs new i
 Woken new i (Room q n) = Runs new i
+Woken new i (Sector b) = Runs new i
 
 freed_woken : (new : sync-Sync) (i : ℕ) (w : sync-Wait) → Repeats w → Runs new i → Woken new i w
 freed_woken new i Key p r = r
 freed_woken new i (Bytes q) p r = r
 freed_woken new i (Room q n) p r = r
+freed_woken new i (Sector b) p r = r
 freed_woken new i No p r = p
 freed_woken new i (Lock m) p r = absurd p
 freed_woken new i (Cond c m) p r = absurd p
@@ -438,6 +446,7 @@ known_made old new (Until t) m k = tt
 known_made old new Key m k = tt
 known_made old new (Bytes q) m k = tt
 known_made old new (Room q n) m k = tt
+known_made old new (Sector b) m k = tt
 
 pub kept_hand : (s : sync-Sync) (me i m n : ℕ) (who : Option ℕ) → i ≢ me → Holds s me n → Holds s i m → Holds (handed s n who) i m
 kept_hand s me i m n None ne mine at = grind (at_set_other s.holder n m None (λ e. ne (grind (e, at, mine))), at)
@@ -675,7 +684,7 @@ exclusive i j m s a b =
   grind (one i a, one j b)
 
 -- What holds between two moves: nobody waits for a free mutex, or for a semaphore that has a permit; each ticket is older
--- than the next one, and no two threads wait with the same (one that waits for the console or a pipe has none); and what a thread waits for has been created.
+-- than the next one, and no two threads wait with the same (one that waits for the console, a pipe or the disk has none); and what a thread waits for has been created.
 abbrev pub Waiting : sync-Sync → ℕ → Type 0
 Waiting s i = (w : sync-Wait) × (get_elem? s.wait i ≡ Some w) × Queued w
 
@@ -902,11 +911,13 @@ Own home i (Until t) = ⊤
 Own home i Key = ⊤
 Own home i (Bytes q) = ⊤
 Own home i (Room q n) = ⊤
+Own home i (Sector b) = ⊤
 
 pub repeats_own : (home : List ℕ) (i : ℕ) (w : sync-Wait) → Repeats w → Own home i w
 repeats_own home i Key p = tt
 repeats_own home i (Bytes q) p = tt
 repeats_own home i (Room q n) p = tt
+repeats_own home i (Sector b) p = tt
 repeats_own home i No p = tt
 repeats_own home i (Until t) p = tt
 repeats_own home i (Lock m) p = absurd p
@@ -1096,6 +1107,7 @@ ended_keeps old new p home st st' ends sound local lp still =
     go l s c i Key k o n = tt
     go l s c i (Bytes q) k o n = tt
     go l s c i (Room q m) k o n = tt
+    go l s c i (Sector b) k o n = tt
     go l s c i (Lock m) k o n = rw (l) (k.0, grind (at_set_other old.locks p (m / 8) 0 (λ e. n (rw (← e) o)), k.1), k.2)
     go l s c i (Sem q) k o n = rw (s) (k.0, grind (at_set_other old.sems p (q / 8) 0 (λ e. n (rw (← e) o)), k.1), k.2)
     go l s c i (Cond d m) k o n = rw (c, l)
@@ -1346,6 +1358,7 @@ local_enlisted home st s t p l gone free lt =
     go i Key on ne o = tt
     go i (Bytes q) on ne o = tt
     go i (Room q n) on ne o = tt
+    go i (Sector b) on ne o = tt
 
 -- What a call leaves: its answer is None exactly if the caller waits then.
 pub caller : (old new : sync-Sync) (me p id a0 a1 clock : ℕ) (got : Option ℕ) → Runs old me → Called old new me p id a0 a1 clock got →

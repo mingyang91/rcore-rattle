@@ -36,6 +36,14 @@ block l v k s = cond (on_inode s) (field l v k (cell s))
   (cond (ltb s 156 || ltb 16541 s) (half v (field l v k (cell (parent s))) (cell s))
     (half v (half v (field l v k 30) ((s - 156) / 128)) ((s - 156) % 128)))
 
+-- Slot t is s, or on the way to it from the inode: the list that s is on, and the list of lists.
+abbrev pub Way : ℕ → ℕ → Type 0
+Way s t = (t ≡ s) ⊎ ((on_inode s ≡ false) × ((t ≡ parent s) ⊎ ((on_inode (parent s) ≡ false) × (t ≡ parent (parent s)))))
+
+-- Reading byte `at` of file k takes block b: that of its inode, or, if the file has that byte, one on the way to its slot. These are four at most.
+abbrev pub Needs : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+Needs l v k at b = (b ≡ l.inodes + k / 4) ⊎ ((at < field l v k 0) × ((t : ℕ) × Way (at / 512) t × (b ≡ block l v k t)))
+
 -- Which slots a file of n blocks uses.
 abbrev pub uses : ℕ → ℕ → Bool
 uses n s = cond (ltb s 16540) (ltb s n) (cond (eqb s 16540) (ltb 28 n) (cond (eqb s 16541) (ltb 156 n) (ltb (156 + 128 * (s - 16542)) n)))
@@ -132,6 +140,26 @@ uses_up n s ls on off = grind (ls, on, off)
 
 pub uses_small : (n s : ℕ) → n ≤ 16540 → uses n s ≡ true → s < 16670
 uses_small n s le on = grind (le, on)
+
+-- The way to a slot goes by the way to the list that it is on.
+pub way_up : (s t : ℕ) → Way s t → t ≢ s → (on_inode s ≡ false) × Way (parent s) t
+way_up s t way ne = elim way [
+  | inl same ↦ absurd (ne same)
+  | inr up ↦ (up.0, elim up.1 [ | inl p ↦ inl p | inr pp ↦ inr (pp.0, inl pp.1) ]) ]
+
+pub way_down : (s t : ℕ) → on_inode s ≡ false → Way (parent s) t → Way s t × (t ≢ s)
+way_down s t off way = elim way [
+  | inl p ↦ (inr (off, inl p), grind (off, p))
+  | inr up ↦ elim up.1 [
+      | inl pp ↦ (inr (off, inr (up.0, pp)), grind (off, up.0, pp))
+      | inr top ↦ absurd (grind (off, up.0, top.0)) ] ]
+
+pub way_used : (n s t : ℕ) → n ≤ 16540 → uses n s ≡ true → Way s t → uses n t ≡ true
+way_used n s t le on way = elim way [
+  | inl same ↦ rw (same) on
+  | inr up ↦
+      let p = uses_up n s (uses_small n s le on) on up.0 in
+      elim up.1 [ | inl e ↦ rw (e) p | inr pp ↦ rw (pp.1) (uses_up n (parent s) (uses_small n (parent s) le p) p pp.0) ] ]
 
 -- What `Marked` says is about the marks and the slots in use, not about how they are written down.
 pub marked_as : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (m m' : ℕ → ℕ) (u w : ℕ → ℕ → Bool) → Marked l v m u → ((i : ℕ) → i < l.blocks → m' i ≡ m i) →

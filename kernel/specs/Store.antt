@@ -8,13 +8,14 @@ from std.Logic use inl, inr
 from std.Path use refl, sym, ◌∙◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, same_elements, same_or_not
 from Rattle.fs.types use cache-Cache, device-Got, Refused, volume-Volume
-from Rattle.fs.specs use Clean, bit, bool_split, half, octet
+from Rattle.fs.specs use Clean, Inside, bit, bool_split, half, octet
 from Rattle.fs.specs.Write use BadName, Cleared, Created, Full as DiskFull, Linked, NameGone, NoEntry, NoInode, OtherFiles, Purged, Put, SameFile, SameMarks, SameNames, SameStore, same_file_refl, same_file_trans, same_names_trans, same_store
 from Rattle.fs.specs.Store use Absent, Anchored, Finds, Live as LiveFile, Reports, Sound, Super, byte as file_byte, denied, links, size
 from Rattle.kernel.types use queue-Queues
 from Rattle.kernel.types use disk-Driver, keys-Keys, process-Life, files-Object, files-Open, files-Table, store-Store, File, Reader, Stdin, Stdout, Writer, frame-Frames
-from Rattle.kernel.specs.Blocks use Driven, resting
-from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal, on, user_byte
+from Rattle.fs.specs.Volume use Needs
+from Rattle.kernel.specs.Blocks use Comes, Driven, resting
+from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal, on, only_read_trans, user_byte
 from Rattle.kernel.specs.Files use At, Closes, Dups, Free, Fresh, Least, NamedBefore, Names, Reads, Recounted, Shaped, Tabled, Vacant, Writes, reads_one, writes_one, holder_of, named_or_not, names_one, open_on, opened, opened_by, opened_less, opened_same, opener, recounted_back
 from Rattle.kernel.specs.Perform use NoPath, Path
 from Rattle.kernel.specs.Space use OnlyBytes, Space, UserByte, UserChecked, UserWrites, byte_stays, only_more, writes_more
@@ -62,6 +63,18 @@ ReadsFile l mo mn root t t' old new j e k va len got =
         × ((i : ℕ) → i < n → UserByte mn root (va + i) (file_byte l old.disk.sectors k (e.offset + i)))
         × OnlyBytes mo mn root va n × Moved t t' j e (e.offset + n) × UserChecked mo root va len 2)
      ⊎ ((got ≡ None) × (mn ≡ mo) × (t' ≡ t) × (Past va len ⊎ (Barred mo root va len 2 ⊎ Refusal old new))))
+
+-- A read, of len bytes to user address va from byte `at` on of file k, that has to wait for block b: the read needs that block first of all or on the way to its first byte, the
+-- cache does not have it, and it is on its way from the disk. The kernel may have taken other blocks from the disk into the cache, and has done nothing else.
+abbrev pub Fetching : store-Store → store-Store → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Fetching s s' mo mn root old new k at va len b =
+  (mn ≡ mo) × (s' ≡ record s { cache = s'.cache; driver = s'.driver }) × OnlyRead old new × (new.disk.refused 0 ≡ old.disk.refused 0)
+  × (1 ≤ len) × UserChecked mo root va len 2 × Needs s.volume old.disk.sectors k at b × (Inside s'.cache b → ⊥) × Comes s'.driver b
+
+-- Descriptor fd of p is the file from which such a read is.
+abbrev pub Fetches : store-Store → store-Store → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Fetches s s' mo mn root old new p fd va len b =
+  (j : ℕ) × (e : files-Open) × (k : ℕ) × Names s.table p fd j e × (e.object ≡ File k) × (e.read ≡ true) × Fetching s s' mo mn root old new k e.offset va len b
 
 -- write, of the len bytes at user address va, to file k, which entry j names; got is how many it wrote, or None if it fails: the file
 -- has them from the entry's place on, is longer if it has to be, with zeros where nobody wrote, and the place moves past them. The
@@ -189,9 +202,9 @@ Filing l mo mn root t t' old new p id a0 a1 a2 a3 r =
 
 -- The invariant while the calls do their work.
 
-pub refusal_from : {T : Type 0} (got : device-Got T) (b : ℕ) (old mid new : Io) → got ≡ Refused b → Reports got mid.disk.refused new.disk.refused →
-    mid.disk.refused ≡ old.disk.refused → Refusal old new
-refusal_from got b old mid new e reports same = (b, [], denied got b mid.disk.refused new.disk.refused e reports ∙ (rw (same) refl))
+pub refusal_from : {T : Type 0} (got : device-Got T) (b : ℕ) (old mid new : Io) → got ≡ Refused b → Reports got (mid.disk.refused 0) (new.disk.refused 0) →
+    mid.disk.refused 0 ≡ old.disk.refused 0 → Refusal old new
+refusal_from got b old mid new e reports same = (b, [], denied got b (mid.disk.refused 0) (new.disk.refused 0) e reports ∙ (rw (same) refl))
 
 -- A name leads to a file.
 pub found_live : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (s : List ℕ) (k : ℕ) → Sound l v → Finds l v s k → LiveFile l v k × (k ≢ 0)
@@ -243,6 +256,11 @@ pub filing_ends : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' :
 filing_ends l mo mn root t t' old new p id a0 a1 a2 a3 r which = filing_same l mo mn root t t' old new p id a0 a1 a2 a3 r (elim which [
   | inl x ↦ inl (x.0, λ f. absurd (grind only (reads_one t p a0 (File f.0) (Reader x.1.0) f.1 x.1.1)))
   | inr x ↦ inr (x.0, λ f. absurd (grind only (writes_one t p a0 (File f.0) (Writer x.1.0) f.1 x.1.1))) ])
+
+-- A read of a file is what it would have been if the blocks that came into the cache just before had been there already.
+pub reads_from : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' : files-Table) (old mid new : Io) (j : ℕ) (e : files-Open) (k va len : ℕ) (got : Option ℕ) →
+    OnlyRead old mid → mid.disk.refused 0 ≡ old.disk.refused 0 → ReadsFile l mo mn root t t' mid new j e k va len got → ReadsFile l mo mn root t t' old new j e k va len got
+reads_from l mo mn root t t' old mid new j e k va len got first same y = (only_read_trans old mid new first y.0, rw (first.1, same) at y.1)
 
 -- A file that a descriptor names is one of the disk's.
 pub stored_held : (s : store-Store) (life : List process-Life) (io : Io) → Stored s life io → length s.table.opens ≡ 128 → (j : ℕ) (e : files-Open) (k : ℕ) →
@@ -383,6 +401,14 @@ pub stored_on : (s : store-Store) (life : List process-Life) (old new : Io) → 
 stored_on s life old new was same = record { table = was.table; ready = rw (same) was.ready; anchored = rw (same) was.anchored }
 
 -- The bytes from the console are no part of it.
+-- After an interrupt: the kernel may have other bytes from the console, and sectors may have come, but the files and the cache are the same.
+pub served_stored : (s s' : store-Store) (life : List process-Life) (old new : Io) → Stored s life old → s' ≡ record s { keys = s'.keys; driver = s'.driver } →
+    new.disk.sectors ≡ old.disk.sectors → new.disk.capacity ≡ old.disk.capacity → Driven s'.driver new.disk → Stored s' life new
+served_stored s s' life old new was rest sectors capacity driven = record {
+  table = rw (rest) was.table;
+  ready = (driven, rw (rest, sectors, capacity) was.ready.1, rw (rest, sectors) was.ready.2, rw (rest, capacity) was.ready.3, rw (rest, sectors, capacity) was.ready.4);
+  anchored = rw (rest, sectors) was.anchored }
+
 pub stored_keys : (s : store-Store) (k : keys-Keys) (life : List process-Life) (io : Io) → Stored s life io → Stored (record s { keys = k }) life io
 stored_keys s k life io was = record { table = was.table; ready = was.ready; anchored = was.anchored }
 

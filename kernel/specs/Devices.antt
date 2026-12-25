@@ -1,23 +1,26 @@
--- The console as a device that interrupts: what the kernel keeps for it, what an interrupt does, and what the calls on standard input do.
+-- The console and the disk as devices that interrupt: what the kernel keeps for the console, what an interrupt does, and what the calls on standard
+-- input do. What the kernel keeps for the disk is in Blocks.antt.
 --
--- A thread that waits for a byte is not woken by the interrupt as such. `stir` (Pipe.antt) looks at everybody who waits, at the end of every trap
+-- A thread that waits for a byte or a sector is not woken by the interrupt as such. `stir` (Pipe.antt) looks at everybody who waits, at the end of every trap
 -- and of every interrupt, and wakes those whose condition holds.
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌||◌
 from std.List use append-nil, append_assoc, ◌++◌
 from std.Logic use inl, inr
-from std.Path use ap, refl, sym, ◌∙◌
-from Rattle.kernel.types use keys-Keys, pipe-Flow, Moved, Fails, Parks, sched-Outcome, Block, Resume, store-Store, sync-Wait, Key
-from Rattle.kernel.specs.Console use Io, Claimed, claiming, completed, noted, typed
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.kernel.types use keys-Keys, pipe-Flow, Moved, Fails, Parks, sched-Outcome, Block, Resume, store-Store, sync-Wait, Key, Sector, disk-Driver
+from Rattle.kernel.specs.Blocks use Lands, lands_same
+from Rattle.kernel.specs.Console use Io, Acked, Claimed, claiming, completed, noted, on, typed
 from Rattle.kernel.specs.Pipe use Settles, settles_as
+from Rattle.kernel.specs.Virtio use Disk
 from Rattle.kernel.specs.Space use OnlyBytes, UserAt, UserByte
 
--- What holds between two calls. The kernel hears of the console, source 10, and of nothing else. No interrupt is claimed but perhaps the console's, and
+-- What holds between two calls. The kernel hears of the disk, source 8, and the console, source 10, and of nothing else. No interrupt is claimed but perhaps the console's, and
 -- that one exactly if a read has to complete it (`paused`), which is so only while there is no room.
 abbrev pub Attends : keys-Keys → Io → Type 0
 Attends k io =
   (k.first < 128) × (k.count ≤ 128) × (k.paused ≡ true → k.count ≡ 128)
-  × ((n : ℕ) → io.claimed n ≡ cond (eqb n 10) k.paused false) × ((n : ℕ) → io.heeded n ≡ eqb n 10)
+  × ((n : ℕ) → io.claimed n ≡ cond (eqb n 10) k.paused false) × ((n : ℕ) → io.heeded n ≡ (eqb n 8 || eqb n 10))
 
 unfoldable pub gave : List ℕ → List (Option ℕ)
 gave [] = []
@@ -27,12 +30,18 @@ gave (x ∷ xs) = Some x ∷ gave xs
 -- * None is left: nothing changes.
 -- * The console: the kernel takes bytes xs until the console has none, and completes the interrupt; or until it has no more room, and
 --   leaves the interrupt claimed, so that it does not come again before a read has made room. No byte is lost, and none changes its place.
+-- * The disk: the kernel tells the disk that it has seen the interrupt, and only then takes in what the disk has finished, until there is no more. So
+--   what the disk finishes too late to be found has its own interrupt. What came is on its line, and nothing else of the disk or the driver changed.
 abbrev pub Serves : store-Store → store-Store → Io → Io → Type 0
 Serves s s' old new =
   ((s' ≡ s) × (new ≡ noted old (Claimed 0)))
-  ⊎ ((s' ≡ record s { keys = s'.keys }) × ((xs : List ℕ) × (typed s'.keys ≡ typed s.keys ++ xs)
+  ⊎ (((s' ≡ record s { keys = s'.keys }) × ((xs : List ℕ) × (typed s'.keys ≡ typed s.keys ++ xs)
        × (((s'.keys.paused ≡ false) × (new ≡ completed (record (claiming old 10) { input = old.input ++ gave xs ++ (None ∷ []) }) 10))
           ⊎ ((s'.keys.paused ≡ true) × (new ≡ record (claiming old 10) { input = old.input ++ gave xs })))))
+     ⊎ ((s' ≡ record s { driver = s'.driver }) × Lands s.driver s'.driver
+       × (old.disk.asked < new.disk.asked) × (new.disk.ready ≡ new.disk.popped)
+       × (new.disk.sectors ≡ old.disk.sectors) × (new.disk.capacity ≡ old.disk.capacity) × (new.disk.refused 0 ≡ old.disk.refused 0)
+       × (new ≡ completed (on (noted (claiming old 8) (Acked old.disk.asked)) new.disk) 8)))
 
 -- A read makes room, so if the kernel had left the console's interrupt claimed for want of room, it completes it now.
 abbrev pub Eased : keys-Keys → Io → Io → Type 0
@@ -52,11 +61,13 @@ Takes input mo mn r k k' old new va len got =
         ⊎ ((b : ℕ) × (got ≡ Moved 1) × (typed k ≡ b ∷ typed k') × (k'.paused ≡ false) × Eased k old new × UserByte mn r va b × OnlyBytes mo mn r va 1)))
 
 -- What a trap makes of a read of len bytes to va: as of a read of a pipe (`Settles`), but what a caller that waits waits for is the console. `file` is
--- that the descriptor is a file that may be read. Such a read never waits; its answer and what it did are in `ReadsFile` (Store.antt).
-abbrev pub Reading : (sched-Outcome → Type 0) → (sync-Wait → Type 0) → Type 0 → Type 0 → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → keys-Keys → keys-Keys → Io → Io → ℕ → ℕ →
+-- that the descriptor is a file that may be read. Its caller may wait for a block of the disk, and `fetches b` is then what is known of block b (`Fetches`, Store.antt). If it
+-- does not wait, its answer and what it did are in `ReadsFile` (Store.antt).
+abbrev pub Reading : (sched-Outcome → Type 0) → (sync-Wait → Type 0) → Type 0 → Type 0 → (ℕ → Type 0) → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → keys-Keys → keys-Keys → Io → Io → ℕ → ℕ →
     List ℕ → List ℕ → ℕ → ℕ → Type 0
-Reading Goes Stops input file mo mn r k k' old new va len x x' pc pc' =
-  (got : pipe-Flow) × ((file → ⊥) → Takes input mo mn r k k' old new va len got) × (file → (got ≢ Parks) × (k' ≡ k)) × Settles Goes Stops Key got x x' pc pc'
+Reading Goes Stops input file fetches mo mn r k k' old new va len x x' pc pc' =
+  (got : pipe-Flow) × (w : sync-Wait) × ((file → ⊥) → Takes input mo mn r k k' old new va len got × (w ≡ Key))
+  × (file → (k' ≡ k) × (got ≡ Parks → (b : ℕ) × (w ≡ Sector b) × fetches b)) × Settles Goes Stops w got x x' pc pc'
 
 -- key_pressed: whether the kernel has a byte from the console that no read has taken yet.
 abbrev pub Pressed : keys-Keys → ℕ → Type 0
@@ -68,19 +79,39 @@ unfolding gave
 gave_more [] b = refl
 gave_more (x ∷ xs) b = ap (λ z. Some x ∷ z) (gave_more xs b)
 
--- An interrupt changes nothing of the files and the disk.
-pub serves_rest : (s s' : store-Store) (old new : Io) → Serves s s' old new → (s' ≡ record s { keys = s'.keys }) × (new.disk ≡ old.disk)
+-- An interrupt changes nothing of the files and the sectors.
+pub serves_rest : (s s' : store-Store) (old new : Io) → Serves s s' old new →
+    (s' ≡ record s { keys = s'.keys; driver = s'.driver }) × (new.disk.sectors ≡ old.disk.sectors) × (new.disk.capacity ≡ old.disk.capacity) × Lands s.driver s'.driver
 serves_rest s s' old new done = elim done [
-  | inl none ↦ (rw (none.0) refl, rw (none.1) refl)
-  | inr some ↦ (some.0, elim some.1.2 [ | inl all ↦ rw (all.1) refl | inr full ↦ rw (full.1) refl ]) ]
+  | inl none ↦ (rw (none.0) refl, rw (none.1) refl, rw (none.1) refl, lands_same s.driver s'.driver (rw (none.0) refl))
+  | inr r ↦ elim r [
+    | inl some ↦
+        let still : new.disk ≡ old.disk = elim some.1.2 [ | inl all ↦ rw (all.1) refl | inr full ↦ rw (full.1) refl ] in
+        (rw (some.0) refl, rw (still) refl, rw (still) refl, lands_same s.driver s'.driver (rw (some.0) refl))
+    | inr disk ↦ (rw (disk.0) refl, disk.4, disk.5, disk.1) ] ]
+
+-- What it did to the disk, if it was the disk's: requests came back, each a read that was under way, and are on their lines now, or their refusals
+-- are. The sectors and the size are what they were, and of what the kernel itself waits for, nothing was refused.
+abbrev pub Collects : disk-Driver → disk-Driver → Disk → Disk → Type 0
+Collects v v' d d' = Lands v v' × (d.asked < d'.asked) × (d'.ready ≡ d'.popped) × (d'.sectors ≡ d.sectors) × (d'.capacity ≡ d.capacity) × (d'.refused 0 ≡ d.refused 0)
+
+pub serves_disk : (s s' : store-Store) (old new : Io) → Serves s s' old new →
+    ((s'.driver ≡ s.driver) × (new.disk ≡ old.disk)) ⊎ Collects s.driver s'.driver old.disk new.disk
+serves_disk s s' old new done = elim done [
+  | inl none ↦ inl (ap (λ z. z.driver) none.0, ap (λ z. z.disk) none.1)
+  | inr r ↦ elim r [
+    | inl some ↦ inl (ap (λ z. z.driver) some.0, elim some.1.2 [ | inl all ↦ ap (λ z. z.disk) all.1 | inr full ↦ ap (λ z. z.disk) full.1 ])
+    | inr disk ↦ inr (disk.1, disk.2, disk.3, disk.4, disk.5, disk.6) ] ]
 
 -- Nor anything of the keyboard, the mouse and the display.
 pub serves_queues : (s s' : store-Store) (old new : Io) → Serves s s' old new → (s'.queues ≡ s.queues) × (new.queues ≡ old.queues) × (new.panel ≡ old.panel)
 serves_queues s s' old new done = elim done [
   | inl none ↦ (ap (λ z. z.queues) none.0, ap (λ z. z.queues) none.1, ap (λ z. z.panel) none.1)
-  | inr some ↦ let q = ap (λ z. z.queues) some.0 in elim some.1.2 [
+  | inr r ↦ elim r [
+    | inl some ↦ let q = ap (λ z. z.queues) some.0 in elim some.1.2 [
       | inl all ↦ (q, ap (λ z. z.queues) all.1, ap (λ z. z.panel) all.1)
-      | inr full ↦ (q, ap (λ z. z.queues) full.1, ap (λ z. z.panel) full.1) ] ]
+      | inr full ↦ (q, ap (λ z. z.queues) full.1, ap (λ z. z.panel) full.1) ]
+    | inr disk ↦ (ap (λ z. z.queues) disk.0, ap (λ z. z.queues) disk.7, ap (λ z. z.panel) disk.7) ] ]
 
 -- The bytes among what the console answered, the oldest first.
 unfoldable pub came : List (Option ℕ) → List ℕ
@@ -110,14 +141,16 @@ pub serves_keys : (s s' : store-Store) (old new : Io) → Serves s s' old new �
 unfolding came
 serves_keys s s' old new done = elim done [
   | inl none ↦ ([], rw (none.1) (sym (append-nil (came old.input))), rw (none.0) (sym (append-nil (typed s.keys))))
-  | inr some ↦
+  | inr r ↦ elim r [
+    | inl some ↦
       let xs = some.1.0 in
       let kept : came (old.input ++ gave xs) ≡ came old.input ++ xs = came_more old.input (gave xs) ∙ ap (λ z. came old.input ++ z) (came_gave xs) in
       ( xs
       , elim some.1.2 [
         | inl all ↦ rw (all.1) (came_more (old.input ++ gave xs) (None ∷ []) ∙ (append-nil (came (old.input ++ gave xs)) ∙ kept))
         | inr full ↦ rw (full.1) kept ]
-      , some.1.1 ) ]
+      , some.1.1 )
+    | inr disk ↦ ([], ap (λ z. came z.input) disk.7 ∙ sym (append-nil (came old.input)), ap (λ z. typed z.keys) disk.0 ∙ sym (append-nil (typed s.keys))) ] ]
 
 -- What leaves the bytes and the PLIC alone keeps `Attends`.
 abbrev pub Unheard : Io → Io → Type 0
@@ -131,28 +164,31 @@ pub flagged : (b x o p : Bool) → o ≡ cond b p false → cond b x o ≡ cond 
 flagged true x o p e = refl
 flagged false x o p e = e
 
--- A trap that carries out what a read asked for: one that waits does so for the console, which had no byte.
-mod _ {input file : Type 0} {mo mn : ℕ → ℕ} {r : ℕ} {k k' : keys-Keys} {old new : Io} {va len : ℕ} {x x' : List ℕ} {pc pc' : ℕ} where
-  pub reading_as : (F G : sched-Outcome → Type 0) (S T : sync-Wait → Type 0) → ((o : sched-Outcome) → F o → G o) → (F Block → S Key → T Key) →
-      Reading F S input file mo mn r k k' old new va len x x' pc pc' → Reading G T input file mo mn r k k' old new va len x x' pc pc'
-  reading_as F G S T goes stops y = (y.0, y.1, y.2, settles_as F G S T Key y.0 x x' pc pc' goes stops y.3)
+-- A trap that carries out what a read asked for: one that waits does so for the console, which had no byte, or for a block of the disk.
+mod _ {input file : Type 0} {fetches : ℕ → Type 0} {mo mn : ℕ → ℕ} {r : ℕ} {k k' : keys-Keys} {old new : Io} {va len : ℕ} {x x' : List ℕ} {pc pc' : ℕ} where
+  pub reading_as : (F G : sched-Outcome → Type 0) (S T : sync-Wait → Type 0) → ((o : sched-Outcome) → F o → G o) → ((w : sync-Wait) → F Block → S w → T w) →
+      Reading F S input file fetches mo mn r k k' old new va len x x' pc pc' → Reading G T input file fetches mo mn r k k' old new va len x x' pc pc'
+  reading_as F G S T goes stops y = (y.0, y.1, y.2, y.3, settles_as F G S T y.1 y.0 x x' pc pc' goes (stops y.1) y.4)
 
-  pub reading_waits : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Reading F S input file mo mn r k k' old new va len x x' pc pc' →
-      F Resume ⊎ (F Block × S Key × (typed k' ≡ []))
-  reading_waits F S y = go y.0 y.1 y.2 y.3
+  pub reading_waits : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Reading F S input file fetches mo mn r k k' old new va len x x' pc pc' → file ⊎ (file → ⊥) →
+      F Resume ⊎ (F Block × ((S Key × (typed k' ≡ [])) ⊎ ((b : ℕ) × S (Sector b) × file × fetches b)))
+  reading_waits F S y which = go y.0 y.1 y.2 y.3 y.4
     where
-      go : (got : pipe-Flow) → ((file → ⊥) → Takes input mo mn r k k' old new va len got) → (file → (got ≢ Parks) × (k' ≡ k)) → Settles F S Key got x x' pc pc' →
-          F Resume ⊎ (F Block × S Key × (typed k' ≡ []))
-      go (Moved n) takes may s = inl s.0
-      go Fails takes may s = inl s.0
-      go Parks takes may s = inr (s.0, s.1, elim (takes (λ f. (may f).0 refl)) [
-        | inl fails ↦ absurd (grind (fails.0))
-        | inr t ↦ elim t.3 [ | inl p ↦ rw (p.3) p.4 | inr m ↦ absurd (grind (m.1)) ] ])
+      go : (got : pipe-Flow) (w : sync-Wait) → ((file → ⊥) → Takes input mo mn r k k' old new va len got × (w ≡ Key)) →
+          (file → (k' ≡ k) × (got ≡ Parks → (b : ℕ) × (w ≡ Sector b) × fetches b)) → Settles F S w got x x' pc pc' →
+          F Resume ⊎ (F Block × ((S Key × (typed k' ≡ [])) ⊎ ((b : ℕ) × S (Sector b) × file × fetches b)))
+      go (Moved n) w takes may s = inl s.0
+      go Fails w takes may s = inl s.0
+      go Parks w takes may s = inr (s.0, elim which [
+        | inl f ↦ let y = (may f).1 refl in inr (y.0, subst (λ z. S z) y.1 s.1, f, y.2)
+        | inr none ↦ let y = takes none in inl (subst (λ z. S z) y.1 s.1, elim y.0 [
+          | inl fails ↦ absurd (grind (fails.0))
+          | inr t ↦ elim t.3 [ | inl p ↦ rw (p.3) p.4 | inr m ↦ absurd (grind (m.1)) ] ]) ])
 
-  -- A read that leaves sepc at its ecall has done nothing: the kernel had no byte for it.
-  pub reading_halts : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Reading F S input file mo mn r k k' old new va len x x' pc pc' → (file → ⊥) → pc' ≡ pc →
+  -- A read that leaves sepc at its ecall has done nothing: the kernel had no byte for it,
+  pub reading_halts : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Reading F S input file fetches mo mn r k k' old new va len x x' pc pc' → (file → ⊥) → pc' ≡ pc →
       F Block × S Key × (x' ≡ x) × (mn ≡ mo) × (k' ≡ k) × (typed k ≡ [])
-  reading_halts F S y none stays = go y.0 (y.1 none) y.3
+  reading_halts F S y none stays = let t = y.2 none in go y.0 t.0 (subst (λ w. Settles F S w y.0 x x' pc pc') t.1 y.4)
     where
       go : (got : pipe-Flow) → Takes input mo mn r k k' old new va len got → Settles F S Key got x x' pc pc' → F Block × S Key × (x' ≡ x) × (mn ≡ mo) × (k' ≡ k) × (typed k ≡ [])
       go (Moved n) takes s = absurd (omega (s.2, stays))
@@ -160,3 +196,14 @@ mod _ {input file : Type 0} {mo mn : ℕ → ℕ} {r : ℕ} {k k' : keys-Keys} {
       go Parks takes s = elim takes [
         | inl fails ↦ absurd (grind (fails.0))
         | inr t ↦ elim t.3 [ | inl p ↦ (s.0, s.1, s.2, p.2, p.3, p.4) | inr m ↦ absurd (grind (m.1)) ] ]
+
+  -- or the disk had not brought a block of the file yet.
+  pub reading_fetches : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Reading F S input file fetches mo mn r k k' old new va len x x' pc pc' → file → pc' ≡ pc →
+      F Block × (x' ≡ x) × (k' ≡ k) × ((b : ℕ) × S (Sector b) × fetches b)
+  reading_fetches F S y f stays = go y.0 y.1 (y.3 f) y.4
+    where
+      go : (got : pipe-Flow) (w : sync-Wait) → (k' ≡ k) × (got ≡ Parks → (b : ℕ) × (w ≡ Sector b) × fetches b) → Settles F S w got x x' pc pc' →
+          F Block × (x' ≡ x) × (k' ≡ k) × ((b : ℕ) × S (Sector b) × fetches b)
+      go (Moved n) w may s = absurd (omega (s.2, stays))
+      go Fails w may s = absurd (omega (s.2, stays))
+      go Parks w may s = let y = may.1 refl in (s.0, s.2, may.0, (y.0, subst (λ z. S z) y.1 s.1, y.2))

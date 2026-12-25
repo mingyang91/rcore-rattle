@@ -1,7 +1,7 @@
 //! Looks for events of the keyboard and the mouse as often as it is told to. `scripts/input.py` starts this as the initial process, sends the events, and
 //! checks what this prints. A line `look 3` has it call event_get three times and print each answer; `sum 3` has it print how many of the answers are
 //! not 0, and their sum; `rest 3` has it sleep so many milliseconds, for which no process runs, and then say its pid and whether more bytes of the console
-//! have come; `end` has it exit.
+//! have come; `hold` has it sleep until a byte of the console has come; `end` has it exit.
 
 #![no_std]
 #![no_main]
@@ -59,6 +59,11 @@ pub fn main() -> i32 {
             ("rest", time) => {
                 sleep_blocking(time.parse().unwrap());
                 println!("process {} byte {}", getpid(), call(KEY_PRESSED));
+            }
+            ("hold", _) => {
+                while call(KEY_PRESSED) == 0 {
+                    sleep_blocking(10);
+                }
             }
             _ => return 0,
         }

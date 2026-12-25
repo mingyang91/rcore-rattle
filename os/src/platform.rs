@@ -4,6 +4,7 @@
 use core::arch::asm;
 use kernel::config::{DISK_REGISTERS, MEMORY_END, PAGE_SIZE, PLIC_CLAIM, QUEUE_REGISTERS};
 use kernel::hal::Hal;
+use kernel::keys::CONSOLE;
 use kernel::trap::TrapContext;
 
 pub struct Platform {
@@ -88,6 +89,11 @@ const CLAIM: u64 = PLIC_CLAIM + 4;
 /// The UART's interrupt enable register, and its bit for a byte that has come (16550).
 const UART_INTERRUPTS: u64 = 0x1000_0001;
 const UART_RECEIVES: u8 = 1;
+
+/// The registers InterruptStatus and InterruptACK of the disk, and the events that they name (virtio 1.2, 4.2.2): no other bit may be written.
+const INTERRUPT_STATUS: u64 = 0x60;
+const INTERRUPT_ACK: u64 = 0x64;
+const INTERRUPT_EVENTS: u32 = 3;
 
 fn read_plic(at: u64) -> u32 {
     fence();
@@ -262,9 +268,11 @@ impl Hal for Platform {
         write_plic(PRIORITIES + 4 * source as u64, 1);
         write_plic(ENABLES, read_plic(ENABLES) | 1 << source);
         write_plic(THRESHOLD, 0);
-        // SAFETY: a register of the UART, which OpenSBI has set up and does not write again (TRUST.md A35).
-        unsafe { core::ptr::with_exposed_provenance_mut::<u8>(UART_INTERRUPTS as usize).write_volatile(UART_RECEIVES) };
-        fence();
+        if source == CONSOLE {
+            // SAFETY: a register of the UART, which OpenSBI has set up and does not write again (TRUST.md A35).
+            unsafe { core::ptr::with_exposed_provenance_mut::<u8>(UART_INTERRUPTS as usize).write_volatile(UART_RECEIVES) };
+            fence();
+        }
     }
 
     fn claim(&mut self) -> u32 {
@@ -273,6 +281,15 @@ impl Hal for Platform {
 
     fn complete(&mut self, source: u32) {
         write_plic(CLAIM, source)
+    }
+
+    fn disk_ack(&mut self) {
+        let events = read_register(INTERRUPT_STATUS) & INTERRUPT_EVENTS;
+        fence();
+        // SAFETY: a register of the disk. It only takes the interrupt back; the queue stays where it is.
+        unsafe { register(INTERRUPT_ACK).write_volatile(events) };
+        // The kernel must not look for what the disk has finished before the disk knows this.
+        fence();
     }
 
     fn page_base(&self, q: u64) -> u64 {

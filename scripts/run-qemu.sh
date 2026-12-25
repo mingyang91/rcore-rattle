@@ -11,11 +11,12 @@
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
 # system call trace, which ch5 has no more. It boots with ch8b_race_adder_atomic, which ch8 leaves out, with two tests of
 # pipes of ch7, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process, whose shell is that of ch7, and
-# with the shell of ch8 and types commands into both shells (scripts/shell.py), and it types to tests/keys.rs too. For tests/input.rs scripts/input.py presses keys and moves the mouse, and for
-# tests/screen.rs scripts/screen.py compares the picture of the display with what the program drew. The serial output is left in WORKDIR/qemu-NAME.log.
+# with the shell of ch8 and types commands into both shells (scripts/shell.py), and it types to tests/keys.rs too. For tests/input.rs scripts/input.py presses keys and moves the mouse,
+# for tests/reads.rs scripts/reads.py makes the disk slow, and for tests/screen.rs scripts/screen.py compares the picture of the display with what the program drew.
+# The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
-# read; one of those boots finds it write-protected. The checker's ch6b, ch6 and ch8b, ch6_file3, tests/writes.rs and tests/links.rs write
+# read; one of those boots finds it write-protected. The checker's ch6b, ch6 and ch8b, ch6_file3, tests/writes.rs, tests/links.rs and tests/reads.rs write
 # files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound.
 # tests/stuck.rs writes over the start of a file, and nothing else may change; it boots twice more. A kernel that cannot write to its disk
 # must stop. A kernel that finds no disk, or one that fails to read, or an image that is broken (scripts/bad-images.py), must say so and
@@ -107,21 +108,27 @@ for chapter in ch6b ch6 ch8b; do
     (cd "$work/check" && python3 $chapter.py < "$work/qemu-${chapter}_usertest.log" | tail -1)
   done
 done
-# Files that are made and unlinked again and again leave no block behind. The blocks in use are the marks in the bitmap.
-used() {
+# Files that are made and unlinked again and again leave no block behind. The blocks in use are the marks in the bitmap, without those of the root directory,
+# which gets another one for every sixteenth name and keeps it. The size of the root directory comes second: a name takes the place of one that is gone.
+usage() {
   python3 -I -c 'import struct, sys
 image = open(sys.argv[1], "rb").read()
 _, _, inode_bitmap, inodes, bitmap, blocks = struct.unpack_from("<6I", image)
+(root,) = struct.unpack_from("<I", image, 512 * (1 + inode_bitmap))
 start = 512 * (1 + inode_bitmap + inodes)
-print(sum(byte.bit_count() for byte in image[start : start + 512 * bitmap]))' "$image"
+print(sum(byte.bit_count() for byte in image[start : start + 512 * bitmap]) - -(-root // 512), root)' "$image"
 }
+used() { usage | cut -d' ' -f1; }
 packed ch6_file3
 blocks=$(used)
+sizes=()
 for time in first second; do
   ran ch6_file3
   grep -q "Test mass open/unlink OK" "$work/qemu-ch6_file3.log"
   [ "$(used)" -eq "$blocks" ]
+  sizes+=("$(usage | cut -d' ' -f2)")
 done
+[ "${sizes[0]}" -eq "${sizes[1]}" ] || { echo "ch6_file3: the root directory had ${sizes[0]} bytes after the first run and has ${sizes[1]} after the second" >&2; exit 1; }
 packed links
 ran links
 grep -q "the links are as they should be" "$work/qemu-links.log"
@@ -199,6 +206,12 @@ for devices in both keyboard mouse none other; do
   python3 -I scripts/input.py $devices "$work/qemu-input-$devices.log" "${machine[@]}" "${disk[@]}"
   unchanged "input-$devices"
 done
+# Files are read from a slow disk, while others compute, read, write, and end; then from the disk that this leaves, which now cannot read two of the blocks.
+packed reads
+python3 -I scripts/reads.py slow "$image" "$work/qemu-reads-slow.log" "${machine[@]}" "${slot[@]}"
+before=$(sha256sum "$image")
+python3 -I scripts/reads.py errors "$image" "$work/qemu-reads-errors.log" "${machine[@]}" "${slot[@]}"
+unchanged reads-errors
 # framebuffer and framebuffer_flush on a machine with a display, on one without, on one with another device in its slot, and on one whose display has too little
 # memory for the picture.
 packed screen

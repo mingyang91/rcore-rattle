@@ -7,7 +7,10 @@ from Rattle.kernel.specs.Signal use Victim
 from Rattle.kernel.specs.Console use queue as at_queue
 from Rattle.kernel.specs.Input use Tracks, ears
 from Rattle.kernel.specs.Queue use Attach, Create, Flush, Scan, Transfer, Woken, holds, kind
-from Rattle.kernel.specs.Blocks use Has, Mine, Tied, job
+from Rattle.kernel.specs.Blocks use Buffer, Comes, Driven, Has, Lands, Lined, Tied, Unlined, job, on_line
+from Rattle.kernel.crate.given use store-prepare-given
+from Rattle.kernel.crate.given use disk-arrives-given, disk-collect-given, disk-forget-given, disk-room-given, disk-take-given
+from Rattle.kernel.types use Bad, Coming, Empty, Full, disk-Line, disk-State
 from Rattle.kernel.specs.Console use claiming, on, typed
 from Rattle.kernel.specs.Devices use gave
 from Rattle.kernel.types use disk-Job, sync-Wait
@@ -407,19 +410,71 @@ disk-claimed = record {
     (j.buffer ≢ now.args.buffer) × (j.sector ≡ now.args.sector → (j.write ≡ false) × (now.args.write ≡ false)));
 }
 
--- The request is on its way, through slot 0.
+-- The request is on its way, through slot 0. The slots of the lines are as before, but for what has landed.
 abbrev pub disk-transfer {𝓁} : (generics : _) → disk-transfer-given {𝓁, _} generics
 disk-transfer gen = record {
   loop-v = λ now.
     let was = (gen.H-Hal.dev now.args.h.old).disk in
     let is = (gen.H-Hal.dev now.h.old).disk in
     Tied now.v.old is
-    × (now.v.old.jobs ≡ set now.args.v.old.jobs 0 (job now.args.write now.args.sector 0))
+    × (get_elem? now.v.old.jobs 0 ≡ Some (job now.args.write now.args.sector 0)) × Lined now.v.old is × Lands now.args.v.old now.v.old
+    × (now.args.write ≡ true → Unlined now.args.v.old now.args.sector)
     × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × (gen.H-Hal.dev now.h.old ≡ on (gen.H-Hal.dev now.args.h.old) is)
-    × (is.live ≡ true) × (is.capacity ≡ was.capacity) × (is.refused ≡ was.refused)
+    × (is.live ≡ true) × (is.capacity ≡ was.capacity) × (is.refused 0 ≡ was.refused 0)
     × ((n i : ℕ) → (now.args.write ≡ false) ⊎ (n ≢ now.args.sector) → is.sectors n i ≡ was.sectors n i)
-    × ((a : ℕ) → (Mine 0 a → ⊥) → is.ram a ≡ was.ram a);
+    × (now.args.write ≡ true → (i : ℕ) → i < 64 → is.ram (8192 + 8 * i) ≡ was.ram (8192 + 8 * i));
+}
+
+-- What the reads of the lines may have done to the devices meanwhile.
+abbrev pub Landed : Io → Io → Type 0
+Landed was is = OnlyRead was is × (was.disk.asked ≤ is.disk.asked) × (is.disk.capacity ≡ was.disk.capacity) × (is.disk.refused 0 ≡ was.disk.refused 0)
+
+abbrev pub disk-collect {𝓁} : (generics : _) → disk-collect-given {𝓁, _} generics
+disk-collect gen = record {
+  loop-v = λ now.
+    Driven now.v.old (gen.H-Hal.dev now.h.old).disk × Lands now.args.v.old now.v.old
+    × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × Landed (gen.H-Hal.dev now.args.h.old) (gen.H-Hal.dev now.h.old);
+}
+
+abbrev pub disk-arrives {𝓁} : disk-arrives-given {𝓁, _}
+disk-arrives = record {
+  loop-i = λ now. (now.v ≡ now.args.v)
+    × ((k : ℕ) (l : disk-Line) → k < now.i → get_elem? now.v.now.lines k ≡ Some l → l.state ≡ Coming → l.sector ≡ now.args.sector → ⊥);
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+abbrev pub disk-room {𝓁} : disk-room-given {𝓁, _}
+disk-room = record {
+  loop-i = λ now. (now.v ≡ now.args.v) × (now.i ≤ 4) × (now.free ≤ 4)
+    × (now.free < 4 → (l : disk-Line) × (get_elem? now.v.now.lines now.free ≡ Some l) × (l.state ≢ Coming))
+    × (now.free ≡ 4 → (k : ℕ) (l : disk-Line) → k < now.i → get_elem? now.v.now.lines k ≡ Some l → l.state ≡ Coming);
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+-- take: the lines so far do not say what became of the sector; and the words copied so far.
+abbrev pub disk-take {𝓁} : (generics : _) → disk-take-given {𝓁, _} generics
+disk-take gen = record {
+  loop-i = λ now. (now.v.old ≡ now.args.v.old) × (now.h.old ≡ now.args.h.old) × (now.buffer.old ≡ now.args.buffer.old)
+    × ((k : ℕ) (st : disk-State) → k < now.i → get_elem? now.v.old.lines k ≡ Some (on_line st now.args.sector) → (st ≢ Full) × (st ≢ Bad));
+  loop-w = λ now. (now.v.old ≡ now.args.v.old)
+    × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old)
+    × ((w : ℕ) → w < now.w → get_elem? now.buffer.old w ≡ Some ((gen.H-Hal.dev now.args.h.old).disk.ram (8192 + 512 * (now.i + 1) + 8 * w)));
+}
+
+-- forget: until the sector has come if it is on its way, and then line by line.
+abbrev pub disk-forget {𝓁} : (generics : _) → disk-forget-given {𝓁, _} generics
+disk-forget gen = record {
+  loop-v = λ now.
+    Driven now.v.old (gen.H-Hal.dev now.h.old).disk × Lands now.args.v.old now.v.old
+    × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × Landed (gen.H-Hal.dev now.args.h.old) (gen.H-Hal.dev now.h.old);
+  loop-i = λ now.
+    Driven now.v.old (gen.H-Hal.dev now.h.old).disk
+    × ((b : ℕ) → Comes now.v.old b → Comes now.args.v.old b × (b ≢ now.args.sector))
+    × ((k : ℕ) (l : disk-Line) → k < now.i → get_elem? now.v.old.lines k ≡ Some l → l.state ≢ Empty → l.sector ≢ now.args.sector);
 }
 
 -- blocks::Device: the words copied so far, out of buffer 0 of the DMA area or into it.
@@ -435,12 +490,13 @@ blocks-impl-BlockDevice-for-Device-a-H-read_block gen = record {
 abbrev pub blocks-impl-BlockDevice-for-Device-a-H-write_block {𝓁} : (generics : _) → blocks-impl-BlockDevice-for-Device-a-H-write_block-given {𝓁, _} generics
 blocks-impl-BlockDevice-for-Device-a-H-write_block gen = record {
   loop-i = λ now.
-    let was = (gen.H-Hal.dev now.args.self.old.h.old) in
+    let was = (gen.H-Hal.dev now.self-initial.old.h.old) in
     let is = (gen.H-Hal.dev now.self.old.h.old) in
-    (gen.H-Hal.mem now.self.old.h.old ≡ gen.H-Hal.mem now.args.self.old.h.old) × (gen.H-Hal.lent now.self.old.h.old ≡ gen.H-Hal.lent now.args.self.old.h.old)
-    × (is ≡ on was (record was.disk { ram = is.disk.ram; fenced = is.disk.fenced })) × (now.self.old.v ≡ now.args.self.old.v)
-    × (now.self.old.h.new ≡ now.args.self.old.h.new)
-    × ((w : ℕ) → w < now.i → get_elem? now.args.buffer.now w ≡ Some (is.disk.ram (8192 + 8 * w)));
+    (gen.H-Hal.mem now.self.old.h.old ≡ gen.H-Hal.mem now.self-initial.old.h.old) × (gen.H-Hal.lent now.self.old.h.old ≡ gen.H-Hal.lent now.self-initial.old.h.old)
+    × (is ≡ on was (record was.disk { ram = is.disk.ram; fenced = is.disk.fenced })) × (now.self.old.v ≡ now.self-initial.old.v)
+    × (now.self.old.h.new ≡ now.self-initial.old.h.new)
+    × ((w : ℕ) → w < now.i → get_elem? now.args.buffer.now w ≡ Some (is.disk.ram (8192 + 8 * w)))
+    × ((a : ℕ) → (Buffer 0 a → ⊥) → is.disk.ram a ≡ was.disk.ram a);
 }
 
 abbrev pub sync-tick {𝓁} : sync-tick-given {𝓁, _}
@@ -658,7 +714,7 @@ space-check_user gen = record {
 
 -- The disk was read, and refused nothing.
 abbrev pub Served : Io → Io → Type 0
-Served old new = OnlyRead old new × (new.disk.refused ≡ old.disk.refused)
+Served old new = OnlyRead old new × (new.disk.refused 0 ≡ old.disk.refused 0)
 
 -- load: the first bytes of the program are there; in the inner loop, those of one more piece.
 abbrev pub store-load {𝓁} : (generics : _) → store-load-given {𝓁, _} generics
@@ -682,6 +738,17 @@ store-read gen = record {
     × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × Served (gen.H-Hal.dev now.args.h.old) (gen.H-Hal.dev now.h.old)
     × (now.done ≤ now.len) × (now.done ≤ file_size now.args.s.old.volume v now.k - now.start)
     × Placed now.args.s.old.volume v now.k now.start (gen.H-Hal.mem now.args.h.old) (gen.H-Hal.mem now.h.old) now.root now.va now.done;
+}
+
+-- prepare: blocks came into the cache, and nothing else happened.
+abbrev pub store-prepare {𝓁} : (generics : _) → store-prepare-given {𝓁, _} generics
+store-prepare gen = record {
+  loop-s = λ now.
+    Mounted now.s.old.driver now.s.old.cache now.args.s.old.volume (gen.H-Hal.dev now.h.old)
+    × (now.s.old ≡ record now.args.s.old { cache = now.s.old.cache; driver = now.s.old.driver })
+    × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × OnlyRead (gen.H-Hal.dev now.args.h.old) (gen.H-Hal.dev now.h.old)
+    × ((gen.H-Hal.dev now.h.old).disk.refused 0 ≡ (gen.H-Hal.dev now.args.h.old).disk.refused 0);
 }
 
 abbrev pub store-write {𝓁} : (generics : _) → store-write-given {𝓁, _} generics

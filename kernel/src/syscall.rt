@@ -36,7 +36,7 @@ ghost { from Rattle.kernel.specs.Console use OnlyRead, Prints, Shows, on };
 ghost { from Rattle.kernel.specs.Devices use Attends, Pressed, Reading, Takes, Unheard };
 ghost { from Rattle.kernel.types use files-Open as Entry };
 ghost { from Rattle.kernel.specs.Files use Dups, Reads, Standing, Tabled, Writes };
-ghost { from Rattle.kernel.specs.Store use Filing, FromFile, Opens, ReadsFile, Stored, ToFile, WritesFile, answer };
+ghost { from Rattle.kernel.specs.Store use Fetches, Fetching, Filing, FromFile, Opens, ReadsFile, Stored, ToFile, WritesFile, answer };
 ghost { from Rattle.kernel.specs.Files use Names };
 ghost { from native.List use get_elem?, set };
 ghost { from Rattle.kernel.specs.Waiting use Absent, Called, Local, Repeats, Sound, Syncing, Within };
@@ -109,7 +109,7 @@ fn status(ok: bool) -> u64
 
 /// Carries out the system call in `ctx`: resumes after the `ecall`, and puts the result in a0 for the
 /// calls that return to the caller. `exit` ends the process if its main thread calls it, and else the caller alone; `yield` returns 0. A `read` or `write` that has to
-/// wait for the console or a pipe leaves the registers and sepc as they are and blocks the thread, which makes the same call again when it is woken.
+/// wait for the console, a pipe or a block of a file leaves the registers and sepc as they are and blocks the thread, which makes the same call again when it is woken.
 /// The calls that make a space, replace the task's own or map the screen only leave a request and the registers as they
 /// are: `reap` reads the arguments there and answers once the trap has returned. A call that has to wait blocks the
 /// thread, with its answer, 0, in a0 already.
@@ -148,7 +148,9 @@ pub fn dispatch<H: Hal>(
         × ((id a0 a1 a2 a3 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1
             → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? ctx.old.x 13 ≡ Some a3 → get_elem? ctx.new.x 10 ≡ Some r →
             Filing store.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root store.old.table store.new.table
-                (H-Hal.dev h.old) (H-Hal.dev h.new) me id a0 a1 a2 a3 r)
+                (H-Hal.dev h.old) (H-Hal.dev h.new) me id a0 a1 a2 a3 r
+            ⊎ ((id ≡ 63) × ((b : ℕ) × (get_elem? sync.new.wait sched.old.thread ≡ Some (types.Sector b))
+                 × Fetches store.old store.new (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root (H-Hal.dev h.old) (H-Hal.dev h.new) me a0 a1 a2 b)))
     }
     ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures step { Step (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) frames.new task.old.root (H-Hal.lent h.old) }
@@ -217,6 +219,7 @@ pub fn dispatch<H: Hal>(
         (a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some 63 → get_elem? ctx.old.x 10 ≡ Some a0
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → (FromPipe store.old.table me a0 → ⊥) →
             Reading (λ o. result ≡ o) (λ w. get_elem? sync.new.wait sched.old.thread ≡ Some w) (Reads store.old.table me a0 types.Stdin) (FromFile store.old.table me a0)
+                (Fetches store.old store.new (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root (H-Hal.dev h.old) (H-Hal.dev h.new) me a0 a1 a2)
                 (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root store.old.keys store.new.keys (H-Hal.dev h.old) (H-Hal.dev h.new) a1 a2 ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
     }
     ensures keys {
@@ -263,8 +266,8 @@ pub fn dispatch<H: Hal>(
         return settle(sync, sched.thread, ctx, flow, wait);
     }
     if id == SYSCALL_READ {
-        let flow = read(h, store, me, task, a0, a1, a2);
-        return settle(sync, sched.thread, ctx, flow, Wait::Key);
+        let (flow, wait) = read(h, store, me, task, a0, a1, a2);
+        return settle(sync, sched.thread, ctx, flow, wait);
     }
     ctx.sepc += 4;
     let result = match id {
@@ -630,9 +633,10 @@ fn write<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, fd: u64, 
     }
 }
 
-/// Reads up to `len` bytes to user address `va` from what descriptor `fd` names, which is not a pipe: how many it moves. From standard input it is
-/// one byte, and the caller has to wait if there is none yet. `len` must be 1 then, as in the reference kernel.
-fn read<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, fd: u64, va: u64, len: u64) -> Flow
+/// Reads up to `len` bytes to user address `va` from what descriptor `fd` names, which is not a pipe: how many it moves, and what the caller would
+/// wait for. From standard input it is one byte, and the caller has to wait if there is none yet. `len` must be 1 then, as in the reference
+/// kernel. From a file, the caller has to wait if a block that the first piece needs is still to come from the disk.
+fn read<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, fd: u64, va: u64, len: u64) -> (Flow, Wait)
     requires {
         ((fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old))
         × ((life : List types.process-Life) × Stored store.old life (H-Hal.dev h.old)) × me < 64
@@ -651,24 +655,33 @@ fn read<H: Hal>(h: &mut H, store: &mut Store, me: usize, task: &Task, fd: u64, v
     ensures takes {
         (FromFile store.old.table me fd → ⊥) →
             Takes (Reads store.old.table me fd types.Stdin) (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root store.old.keys store.new.keys
-                (H-Hal.dev h.old) (H-Hal.dev h.new) va len result
+                (H-Hal.dev h.old) (H-Hal.dev h.new) va len result.0
+            × result.1 ≡ types.Key
             × store.new ≡ record store.old { keys = store.new.keys } × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk
     }
     ensures file {
         (j : ℕ) (e : Entry) (k : ℕ) → Names store.old.table me fd j e → e.object ≡ types.File k → e.read ≡ true →
-            store.new.keys ≡ store.old.keys × (got : Option ℕ) × (result ≡ elim got [ | Some n ↦ types.Moved n | None ↦ types.Fails ])
-            × ReadsFile store.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root store.old.table store.new.table
-                (H-Hal.dev h.old) (H-Hal.dev h.new) j e k va len got
+            store.new.keys ≡ store.old.keys
+            × (((got : Option ℕ) × (result.0 ≡ elim got [ | Some n ↦ types.Moved n | None ↦ types.Fails ])
+                  × ReadsFile store.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root store.old.table store.new.table
+                      (H-Hal.dev h.old) (H-Hal.dev h.new) j e k va len got)
+               ⊎ ((result.0 ≡ types.Parks) × ((b : ℕ) × result.1 ≡ types.Sector b
+                  × Fetching store.old store.new (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root (H-Hal.dev h.old) (H-Hal.dev h.new) k e.offset va len b)))
     }
     ensures queues { store.new.queues ≡ store.old.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues × (H-Hal.dev h.new).panel ≡ (H-Hal.dev h.old).panel }
 {
     match files::readable(&store.table, me, fd as usize) {
-        Some((_, Object::Stdin)) => listen(h, &mut store.keys, task, va, len),
-        Some((j, Object::File(k))) => match store::read(store, h, j, k, task.root, va, len) {
-            Some(n) => Flow::Moved(n),
-            None => Flow::Fails,
-        },
-        _ => Flow::Fails,
+        Some((_, Object::Stdin)) => (listen(h, &mut store.keys, task, va, len), Wait::Key),
+        Some((j, Object::File(k))) => {
+            if let Some(b) = store::prepare(store, h, j, k, task.root, va, len) {
+                return (Flow::Parks, Wait::Sector(b as u64));
+            }
+            match store::read(store, h, j, k, task.root, va, len) {
+                Some(n) => (Flow::Moved(n), Wait::Key),
+                None => (Flow::Fails, Wait::Key),
+            }
+        }
+        _ => (Flow::Fails, Wait::Key),
     }
 }
 
