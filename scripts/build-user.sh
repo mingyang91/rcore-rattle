@@ -51,7 +51,7 @@ find "$build/src/bin" "$work/check" -type f \( -name '*.rs' -o -name '*.py' \) \
 
 (cd "$build" && cargo "+$TOOLCHAIN" build --quiet --release --offline)
 
-for source in "$build"/src/bin/{ch[23456]*,ch7b_{initproc,user_shell,cat,pipetest,pipe_large_test,run_pipe_test},ch8b_{threads,threads_arg,race_adder_atomic,race_adder_mutex_spin,mpsc_sem,sync_sem,test_condvar,phil_din_mutex,user_shell,usertest},ch8_deadlock_{mutex1,sem1,sem2}}.rs tests/*.rs; do
+for source in "$build"/src/bin/{ch[23456]*,ch7b_{initproc,user_shell,cat,pipetest,pipe_large_test,run_pipe_test},ch8b_{threads,threads_arg,race_adder_atomic,race_adder_mutex_spin,mpsc_sem,sync_sem,test_condvar,phil_din_mutex,user_shell,usertest},ch8_{usertest,deadlock_{mutex1,sem1,sem2}}}.rs tests/*.rs; do
   name=$(basename "$source" .rs)
   cp "$build/target/$TARGET/release/$name" "$work/elf/$name.elf"
 done

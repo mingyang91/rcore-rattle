@@ -35,5 +35,6 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/input-report.md`: the keyboard and the mouse.
 - `docs/screen-report.md`: the screen.
 - `docs/adisk-report.md`: reads of files that wait for the disk's interrupt.
+- `docs/processes-report.md`: room for 128 processes.
 - `docs/rwfs-report.md`: making, writing and emptying files.
 - `docs/rofs-report.md`: the read-only file system, and programs loaded from it.

@@ -277,7 +277,7 @@ fn orphan() {
 
 /// As many processes as there may be, each of which can be killed, wherever it is in the table.
 fn crowd() {
-    let mut children = [0; 63];
+    let mut children = [0; 127];
     for child in children.iter_mut() {
         *child = fork();
         if *child == 0 {
