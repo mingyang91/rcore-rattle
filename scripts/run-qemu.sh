@@ -62,6 +62,18 @@ unchanged keys
 absent() { # <name> <pattern>
   if grep -q -- "$2" "$work/qemu-$1.log"; then echo "$1: found <$2>" >&2; exit 1; fi
 }
+# Every program that a usertest says it runs has ended, with exit code 0, and there is one. Three of ch6b and ch6 are meant to touch memory that they
+# do not have, and the kernel ends them with -11. Nothing panicked, also in a child whose parent does not look.
+all_well() { # <name>
+  local log=$work/qemu-$1.log started ends wrong
+  absent "$1" "[Pp]anicked"
+  started=$(grep -ac "Usertests: Running " "$log" || true)
+  # The name of a program ends with a NUL.
+  ends=$(grep -aoE "Usertests: Test .* exited with code -?[0-9]+" "$log" | tr -d '\0' || true)
+  [ -n "$ends" ] && [ "$(wc -l <<< "$ends")" -eq "$started" ] || { echo "$1: $started programs were started, and these ended: $ends" >&2; exit 1; }
+  wrong=$(grep -vE "exited with code 0$|Test (ch4b_sbrk|ch4_mmap1|ch4_mmap2) +in Process [0-9]+ exited with code -11$" <<< "$ends" || true)
+  [ -z "$wrong" ] || { echo "$1: $wrong" >&2; exit 1; }
+}
 stops() { # <name> <what the kernel says> [<argument of QEMU>...]
   timeout 60 "${machine[@]}" "${@:3}" > "$work/qemu-$1.log"
   grep "$2" "$work/qemu-$1.log"
@@ -106,7 +118,7 @@ for chapter in ch6b ch6 ch8b ch8; do
   for time in first second; do
     ran ${chapter}_usertest
     (cd "$work/check" && python3 $chapter.py < "$work/qemu-${chapter}_usertest.log" | tail -1)
-    absent ${chapter}_usertest "Usertests: Test .* exited with code [^0]"
+    all_well ${chapter}_usertest
   done
 done
 # Files that are made and unlinked again and again leave no block behind. The blocks in use are the marks in the bitmap, without those of the root directory,

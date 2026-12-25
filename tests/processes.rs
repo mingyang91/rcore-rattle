@@ -1,6 +1,6 @@
 //! As many processes as there may be, 128 with the initial one, and as many threads: another fork fails, and the processes in the second half of the
-//! table can do what the first ones can. Each has a thread beside its main one, a file, a pipe, a mutex and a semaphore of its own, all at once, and
-//! finds nothing of another's. When a process is gone there is room for one again. `scripts/run-qemu.sh` starts this as the
+//! table can do what the first ones can. Each has a thread beside its main one, a file, a pipe, and as many mutexes, semaphores and condition variables as
+//! there may be, all at once, and finds nothing of another's. Its other thread ends with a mutex that it does not give up. When a process is gone there is room for one again. `scripts/run-qemu.sh` starts this as the
 //! initial process. A check that fails panics.
 
 #![no_std]
@@ -11,7 +11,7 @@ extern crate user_lib;
 
 use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use user_lib::{
-    close, enable_deadlock_detect, exit, fork, getpid, gettid, kill, mutex_blocking_create, mutex_lock, mutex_unlock, open, pipe, read,
+    close, condvar_create, condvar_signal, condvar_wait, enable_deadlock_detect, exit, fork, getpid, gettid, kill, mutex_blocking_create, mutex_lock, mutex_unlock, open, pipe, read,
     semaphore_create, semaphore_down, semaphore_up, spawn, thread_create, unlink, wait, waitpid, waittid, write, yield_, OpenFlags, SIGKILL,
 };
 
@@ -19,6 +19,8 @@ use user_lib::{
 const ENTRIES: usize = 128;
 /// The processes from this entry on have a thread each, which are all threads that there may be beside the main ones.
 const LATE: usize = 64;
+/// The last of the eight mutexes, semaphores and condition variables that a process may have.
+const LAST: usize = 7;
 const ROUNDS: usize = 20;
 const DEADLOCK: isize = -0xdead;
 
@@ -55,13 +57,55 @@ static THERE: AtomicUsize = AtomicUsize::new(0);
 fn counts() {
     for round in 0..ROUNDS {
         let mutex = round % 2 == 0;
-        assert_eq!(if mutex { mutex_lock(0) } else { semaphore_down(0) }, 0);
+        assert_eq!(if mutex { mutex_lock(LAST) } else { semaphore_down(LAST) }, 0);
         let count = if mutex { &THERE } else { &HERE };
         let seen = count.load(SeqCst);
         yield_();
         count.store(seen + 1, SeqCst);
-        if mutex { mutex_unlock(0) } else { semaphore_up(0) }
+        if mutex { mutex_unlock(LAST) } else { semaphore_up(LAST) }
     }
+}
+
+/// What `mutex_unlock` of the library drops: -1 if the caller does not hold the mutex.
+fn unlock(id: usize) -> isize {
+    let answer: isize;
+    // SAFETY: the call changes no memory, and no register but a0.
+    unsafe { core::arch::asm!("ecall", inlateout("a0") id => answer, in("a7") 466) };
+    answer
+}
+
+/// How far the two threads are with the condition variable: the other thread waits, and the main one has woken it.
+static WAITS: AtomicUsize = AtomicUsize::new(0);
+static WOKEN: AtomicUsize = AtomicUsize::new(0);
+fn sleeps() {
+    assert_eq!(mutex_lock(LAST), 0);
+    WAITS.store(1, SeqCst);
+    while WOKEN.load(SeqCst) == 0 {
+        condvar_wait(LAST, LAST);
+    }
+    // It has the mutex again.
+    assert_eq!(unlock(LAST), 0);
+}
+fn wakes() {
+    loop {
+        assert_eq!(mutex_lock(LAST), 0);
+        // The other thread has given up the mutex since, so it waits.
+        if WAITS.load(SeqCst) == 1 {
+            break;
+        }
+        assert_eq!(unlock(LAST), 0);
+        yield_();
+    }
+    WOKEN.store(1, SeqCst);
+    condvar_signal(LAST);
+    assert_eq!(unlock(LAST), 0);
+}
+
+/// Comes after a thread that has ended with the last mutex. Nobody has that now: not this thread either, whichever entry it got.
+fn follows(n: usize) -> ! {
+    assert_eq!((gettid(), unlock(LAST), mutex_lock(LAST)), (1, -1, DEADLOCK));
+    assert_eq!((mutex_lock(LAST - 1), unlock(LAST - 1)), (0, 0));
+    exit(2000 + n as i32)
 }
 
 static PID: AtomicUsize = AtomicUsize::new(0);
@@ -83,6 +127,8 @@ fn helps(n: usize) -> ! {
         assert!(put > 0);
         left -= put as usize;
     }
+    sleeps();
+    assert_eq!(mutex_lock(LAST), 0);
     exit(1000 + n as i32)
 }
 
@@ -100,7 +146,11 @@ fn works(n: usize) {
     let fd = open(name, OpenFlags::CREATE | OpenFlags::RDWR) as usize;
     assert_eq!(write(fd, &bytes), 600);
 
-    assert_eq!((mutex_blocking_create(), semaphore_create(1), enable_deadlock_detect(true)), (0, 0, 0));
+    for id in 0..=LAST as isize {
+        assert_eq!((mutex_blocking_create(), semaphore_create(1), condvar_create()), (id, id, id));
+    }
+    assert_eq!((mutex_blocking_create(), semaphore_create(1), condvar_create()), (-1, -1, -1));
+    assert_eq!(enable_deadlock_detect(true), 0);
     let (from, to) = ends();
     PIPE.store(to, SeqCst);
     GO.store(1, SeqCst);
@@ -113,11 +163,14 @@ fn works(n: usize) {
         assert!(got > 0 && got <= left && buffer[..got].iter().all(|b| *b == n as u8));
         left -= got;
     }
-    assert_eq!(waittid(1), 1000 + n as isize);
+    wakes();
+    // The last mutex stays taken for good, for this thread and for the next one.
+    assert_eq!((waittid(1), unlock(LAST), mutex_lock(LAST)), (1000 + n as isize, -1, DEADLOCK));
+    assert_eq!((thread_create(follows as usize, n), waittid(1)), (1, 2000 + n as isize));
     assert_eq!((HERE.load(SeqCst), THERE.load(SeqCst)), (ROUNDS, ROUNDS));
     assert_eq!((close(from), close(to)), (0, 0));
     // It has the only permit, so nobody could wake it.
-    assert_eq!((semaphore_down(0), semaphore_down(0)), (0, DEADLOCK));
+    assert_eq!((semaphore_down(LAST), semaphore_down(LAST)), (0, DEADLOCK));
 
     assert_eq!(close(fd), 0);
     let fd = open(name, OpenFlags::RDONLY) as usize;

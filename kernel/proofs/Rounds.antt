@@ -44,8 +44,8 @@ from Rattle.kernel.types use
     queue-Queues, thread-Crew, trampoline-Code, trampoline-Instr
 from Rattle.kernel.specs use nobody_roused, status_cases, woken_procs, woken_stays, Judged, Switched, coupled_left, crewed_left, judged_handled, judged_hopes, matched_stays, none_ready, process_goes_on, sound_left, Fated, LiveUnlessExited, Manned, Picked, Settled, Sleepless, Resumable, Procs, AtTrap, Coupled, Dismissed, Dooms, Effect, Handled, Mild, Stripped, dooms_one, matched_left, process_ends, roused_handled, roused_trap, stripped_left, current_live, current_stays, roused_at, small_of
 from Rattle.kernel.specs.Store use stored_keys, Alters, Fetches, Filing, FromFile, filing_other, filing_same, queues_stored, from_file_or_not, to_file_or_not, Leaves, Removes, Spares, Stays, Stored, ToFile, Touches, filing_spares, filing_still, leaves_spares, leaves_still, spares_same, stored_on
-from Rattle.kernel.specs.Stride use Admitted, Of, Passed, Reaped, RousedTo, of_one
-from Rattle.kernel.specs.Thread use Disbanded, Files, RegsAt, Sat, Unstirred, mild, files_born, files_creates, files_disbanded, files_joins, files_quits, files_same, sat_keeps
+from Rattle.kernel.specs.Stride use Admitted, Lowest, LowestTo, Of, Passed, Reaped, RousedTo, Up, of_one
+from Rattle.kernel.specs.Thread use Creates, Disbanded, Files, Next, RegsAt, Sat, Unnamed, Unstirred, stack_of, mild, files_born, files_creates, files_disbanded, files_joins, files_quits, files_same, sat_keeps
 from Rattle.kernel.specs.Account use Breaks, NoLeak, accounted_page
 from Rattle.kernel.specs.Console use Claimed, byte_in, claiming, completed, noted, nothing_typed, row_more, row_off, Io, Logs, OnlyRead, on, typed, user_span
 from Rattle.kernel.specs.Devices use came_one, gave, Pressed, Attends, Reading, Takes, attends_on, came, Collects, reading_as, reading_fetches, reading_halts, reading_waits, serves_disk, serves_keys, serves_rest
@@ -64,14 +64,14 @@ from Rattle.kernel.specs.Signal use Fatal, Kills, Upon, Victim, at_upon, code_of
 from Rattle.kernel.specs.Space use Screen as OnScreen
 from Rattle.kernel.specs.Space use aside_refl, bool_split, confined_data, pool_back, translate_same, Owned, Space, Unseen, UserAt, UserByte, UserBytes, lent_high, local_data, user_not_lent
 from Rattle.kernel.specs.Waiting use
-    Abandoned, Carries, Ended, Freed, Holds as Has, bare_counts, carries_ended, counts_same, local_freed, sound_freed, Move, Pauses, Hopeful, Queued, Repeats, Runs, Stirs, Syncing, Ticks, Towards, clock_wakes, local_parked, sound_parked, syncing_or_not, towards, towards_abandoned, towards_ended, wait_called
+    Abandoned, Bare, Carries, Ended, Freed, Holds as Has, bare_counts, carries_ended, counts_same, local_freed, sound_freed, Move, Pauses, Hopeful, Queued, Repeats, Runs, Stirs, Syncing, Ticks, Towards, clock_wakes, local_parked, sound_parked, syncing_or_not, towards, towards_abandoned, towards_ended, wait_called
 from Rattle.kernel.specs.Trampoline use
     Current, Enters, Placed, Restored, context_at, satp_root, trampoline_at, user_accounted, user_data, user_keeps, user_low, user_runs
 from Rattle.fs.specs.Store use Finds, Live as LiveFile
 from Rattle.fs.specs.Write use SameFile, linked, same_file_refl, same_file_trans
 from Rattle.fs.types use volume-Volume
 from Rattle.kernel.specs.Stride use RousedTo
-from Rattle.kernel.specs.Syscall use Later, OnFiles
+from Rattle.kernel.specs.Syscall use Failed, Later, MmapFails, OnFiles
 from Rattle.kernel.specs.Virtio use Untried
 from Rattle.kernel.specs.Queue use Asleep
 from Rattle.kernel.specs.Input use Hears, Listening, hears_others, hears_rest, listening_kept, listening_on
@@ -194,6 +194,33 @@ filled_page m f c len =
       let word : 8 * j / 8 ≡ j = omega in
       let is : filled m f c (f * 4096 + 8 * j) ≡ get_or c.x j 0 = rw (at.0, at.1, low, word) (grind) in
       rw (is) (get_elem?-eq-get_or c.x 0 {n = j} (omega (lt, len))) )
+
+-- Three definitions name a range of a table, and would only say less if the range were too short. Each of these theorems says one of them of the whole
+-- table, by the table's length or with no upper bound, so that it fails if the range in the definition ends before the table does.
+
+-- `Stripped`: every entry of the process table with no process that is alive has no mutex, semaphore or condition variable, and deadlocks are not looked for.
+pub stripped_whole : (life : List process-Life) (s : sync-Sync) → length s.locks ≡ 128 → Stripped life s →
+    (p : ℕ) → p < length s.locks → get_elem? life p ≢ Some Alive → Bare s p
+stripped_whole life s len bare p lt dead = bare p (omega (lt, len)) dead
+
+-- `Lowest`: a new thread's pass is the least of all threads that can run, or the floor if there is no such thread in any entry.
+pub lowest_whole : (st : List sched-Status) (pass : List ℕ) (floor x : ℕ) → length st ≡ 192 → Lowest st pass floor x →
+    LowestTo (length st) st pass floor x ⊎ ((x ≡ floor) × ((j : ℕ) → Up st j → ⊥))
+lowest_whole st pass floor x len low = elim low [
+  | inl least ↦ inl (rw (len) least)
+  | inr none ↦ inr (none.0, λ j up. none.1 j (elim up [ | inl e ↦ omega (at_bound st j e, len) | inr e ↦ omega (at_bound st j e, len) ]) up) ]
+
+-- `Creates`: if thread_create fails, then no entry from 128 on is free, or the process has no number left, or the stack cannot be mapped.
+pub create_fails : (mo : ℕ → ℕ) (fo : frame-Frames) (mn : ℕ → ℕ) (r : ℕ) (old new : thread-Crew) (so sn : sched-Sched) (p entry arg n : ℕ) →
+    length old.tid ≡ 192 → Creates mo fo mn r old new so sn p entry arg n → Failed n →
+    ((t : ℕ) → 128 ≤ t → get_elem? old.tid t ≢ Some 0)
+    ⊎ (((m : ℕ) → 1 ≤ m → m ≤ 64 → Unnamed old so.home p m → ⊥)
+    ⊎ ((m : ℕ) × Next old so.home p m × MmapFails mo fo r (stack_of m) 8192 3))
+create_fails mo fo mn r old new so sn p entry arg n len made failed = elim made [
+  | inl t ↦ absurd (omega (t.4.1, failed))
+  | inr why ↦ elim why.5 [
+    | inl full ↦ inl (λ t lo e. full t lo (omega (at_bound old.tid t e, len)) e)
+    | inr rest ↦ inr rest ] ]
 
 -- H is the platform and I its ghost members; code is the instruction at each address of the kernel's text, and c the two
 -- tables that trampoline::code returns, with what it ensures of them.
