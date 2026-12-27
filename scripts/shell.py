@@ -85,7 +85,8 @@ KEYS = [
     (THOUSAND, [ASKS]),
     (bytes([0, *range(32, 231)]), [ASKS]),
     (b"y", [ASKS]),
-    (b"z", [b"the console is heard as it should be", b"the initial process exited"]),
+    (b"z", [ASKS]),
+    (b"x", [b"the console is heard as it should be", b"the initial process exited"]),
 ]
 
 

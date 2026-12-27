@@ -3,18 +3,28 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Signal ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, length, true, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, length, true, [], ◌∷◌, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, set
+from Prim.Native.Nat use suc, zero
 from std.Logic use inl, inr
-from std.Path use refl, subst, sym, ◌∙◌
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some, same_or_not
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
+from Rattle.core.specs.Lemmas.Unsafe.Holes use set_same
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.fs.specs use octet, octet_first, octet_next
 from Rattle.kernel.types use Alive, UserEcall
 from Rattle.kernel.specs.Signal use Doomed, Target, doomed_one
+from Rattle.kernel.specs.Space use bool_split, step_user
+from Rattle.kernel.specs.Syscall use barred_past
 from Rattle.kernel.crate.needs use
     process-target-loop-j-init-goal, process-target-loop-j-preserved-goal, process-target-loop-j-smaller-goal,
     process-target-returns-clause-none-goal, process-target-returns-then-pid-pid-clause-some-goal,
     signal-doom-loop-s-init-goal, signal-doom-loop-s-preserved-goal, signal-doom-loop-s-smaller-goal, signal-doom-returns-clause-none-goal,
     signal-doom-returns-then-lethal-clause-some-goal,
+    signal-due-returns-clause-none-goal,
+    signal-deliver-returns-clause-delivers-goal, signal-renew-loop-s-init-goal, signal-renew-loop-s-preserved-goal,
+    syscall-sigaction-returns-then-not-check_user-clause-acts-goal, syscall-sigaction-returns-clause-step-goal, syscall-sigaction-returns-clause-acts-goal,
+    syscall-sigaction-at-returns-clause-acts, syscall-dispatch-returns-then-is_some-clause-step-goal,
     signal-send-lethal-requires-goal, signal-send-in_bounds-g-pending-goal, kernel-exit_code-returns-goal, kernel-spawn-blank-requires-goal,
     syscall-dispatch-returns-in-Ends-clause-kills-goal, syscall-dispatch-returns-clause-signals-goal
 
@@ -78,6 +88,127 @@ signal-doom-returns-then-lethal-clause-some known s e =
   subst (λ z. Doomed g p z) at
     ((known.element-g-pending.value, known.element-g-pending.is, pending), known.lethal.ensures.value.0 known.if-lethal.is, known.loop-s.invariant)
 
+-- due: the loop looks at every signal from 1 on.
+pub signal-due-returns-clause-none {𝓁} : signal-due-returns-clause-none-goal {𝓁}
+signal-due-returns-clause-none known _ s waits =
+  let pends = waits.1 in
+  let row : length pends.0 ≡ 32 = known.ranges.g-pending-items-length known.args.p pends.0 pends.1 in
+  known.loop-s.invariant.1 s (omega (at_bound pends.0 s pends.2, row, known.loop-s-test.is)) waits
+
+-- deliver: the two writes come after the thread's registers have been kept.
+pub signal-deliver-returns-clause-delivers {𝓁} : signal-deliver-returns-clause-delivers-goal {𝓁}
+signal-deliver-returns-clause-delivers gen known =
+  let g = known.args.g.old in
+  let p = known.args.p in
+  let small = known.requires.1 in
+  let s = known.in-Some.field-0 in
+  let due = known.due-s.ensures.some s known.in-Some.is in
+  let file = known.file-x.ensures in
+  let a0 = known.write_u64.ensures.value.0 in
+  let pc = known.write_u64-2.ensures.value.0 in
+  let page = known.args.f * 4096 in
+  let apart : page + 80 ≢ page + 264 = λ e. absurd (omega (e)) in
+  inl ( s, known.enter-handler.result, known.file-x.result.1, known.file-x.result.0, known.if-t-p.is
+      , grind only (known.element-g-handling.is, known.if-handling-ne0.is), due.1, known.file-x.range-field-0-length, file.paged
+      , known.enter-handler.ensures.value, grind only (a0, pc, apart), grind only (pc)
+      , λ b n80 n264. grind only (a0, pc, file.still.0, n80, n264)
+      , rw (known.enter-handler.ensures.value.3)
+          ( at_set_same g.handling p s (omega (small, known.ranges.g-handling-length)), λ e. absurd (omega (e, due.1.0.0))
+          , at_set_same g.x p _ (omega (small, known.ranges.g-x-length)), at_set_same g.sepc p _ (omega (small, known.ranges.g-sepc-length)) ) )
+
+-- renew: what pends below s is settled.
+set_twice : (l : List (List Bool)) (i : ℕ) (x y : List Bool) → set (set l i x) i y ≡ set l i y
+set_twice [] _ _ _ = refl
+set_twice (_ ∷ _) zero _ _ = refl
+set_twice (z ∷ rest) (suc i) x y = ap (λ it. z ∷ it) (set_twice rest i x y)
+
+pub signal-renew-loop-s-init {𝓁} : signal-renew-loop-s-init-goal {𝓁}
+signal-renew-loop-s-init known =
+  let g = known.args.g.old in
+  let p = known.args.p in
+  let row = has_some g.pending p (omega (known.requires, known.ranges.g-pending-length)) in
+  let same : set g.pending p row.0 ≡ g.pending = set_same g.pending p row.1 in
+  (row.0, rw (same) refl, λ u. (λ pends. (pends, λ lt. absurd (omega (lt))), λ pends _. pends))
+
+pub signal-renew-loop-s-preserved {𝓁} : signal-renew-loop-s-preserved-goal {𝓁}
+signal-renew-loop-s-preserved known =
+  let g = known.args.g.old in
+  let p = known.args.p in
+  let s = known.loop-s.s in
+  let inv = known.loop-s.invariant in
+  let is = known.lethal.ensures.value in
+  let next = known.s.is in
+  elim known.if-lethal.branch [
+  | inr way ↦
+      let same = way.g-pending-is in
+      rw (same) (inv.0, inv.1, λ u.
+        ( λ pends. let was = (inv.2 u).0 pends in
+            (was.0, λ lt l. elim (same_or_not u s) [
+              | inl e ↦ is.1 way.if-lethal.is (rw (e) at l)
+              | inr ne ↦ was.1 (omega (lt, next, ne)) l ])
+        , λ pends why. (inv.2 u).1 pends (elim why [ | inl le ↦ inl (omega (le, next)) | inr mild ↦ inr mild ]) ))
+  | inl way ↦
+      let old = way.element-g-pending in
+      let long : p < length known.loop-s.g-pending = at_bound known.loop-s.g-pending p old.is in
+      let first : known.loop-s.g-pending ≡ set g.pending p inv.0 = grind only (inv.1) in
+      let row = set old.value s false in
+      let same : known.if-lethal.g-pending ≡ set g.pending p row = way.g-pending-is ∙ rw (first) (set_twice g.pending p inv.0 row) in
+      let here : get_elem? known.if-lethal.g-pending p ≡ Some row = rw (way.g-pending-is) (at_set_same known.loop-s.g-pending p row long) in
+      ( row, rw (same) refl, λ u.
+        ( λ pends.
+            let r : pends.0 ≡ row = grind only (pends.1, here) in
+            elim (at_set old.value s u false (rw (r) at pends.2)) [
+            | inl hit ↦ absurd (grind (hit.1))
+            | inr far ↦ let was = (inv.2 u).0 (old.value, old.is, far.1) in (was.0, λ lt l. was.1 (omega (lt, next, far.0)) l) ]
+        , λ pends why. elim (same_or_not u s) [
+            | inl e ↦ absurd (elim why [ | inl le ↦ omega (le, next, e) | inr mild ↦ mild (rw (e) (is.0 way.if-lethal.is)) ])
+            | inr ne ↦
+                let still = (inv.2 u).1 pends (elim why [ | inl le ↦ inl (omega (le, next)) | inr mild ↦ inr mild ]) in
+                let r : still.0 ≡ old.value = grind only (still.1, old.is) in
+                (row, here, at_set_other old.value s u false ne ∙ (rw (r) at still.2)) ] ) ) ]
+-- sigaction: the first word is read and the second place looked at before anything is written.
+octet_here : (n w k : ℕ) → k < n → get_elem? (little_endian n w) k ≡ Some (octet w k)
+octet_here zero w k lt = absurd (omega (lt))
+octet_here (suc n) w zero _ = ap Some (octet_first w)
+octet_here (suc n) w (suc k) lt =
+  let e : k + 1 ≡ suc k = omega in
+  octet_here n (w / 256) k (omega (lt)) ∙ ap Some (rw (e) at (octet_next w k))
+
+pub syscall-sigaction-returns-then-not-check_user-clause-acts {𝓁} : syscall-sigaction-returns-then-not-check_user-clause-acts-goal {𝓁}
+syscall-sigaction-returns-then-not-check_user-clause-acts gen known =
+  let cu = known.check_user.ensures in
+  let read = known.read_word-handler.ensures.same.0 in
+  inr ( rw (known.end-h) (cu.memory.0 ∙ read), known.end-signals
+      , inr (inr (rw (read) at (barred_past (gen.H-Hal.mem known.borrow-read_word.new) known.args.task.now.root known.args.old 8 2 omega omega (cu.reason known.if-not-check_user.is)))), refl )
+
+pub syscall-sigaction-returns-clause-step {𝓁} : syscall-sigaction-returns-clause-step-goal {𝓁}
+syscall-sigaction-returns-clause-step gen known fr sp le =
+  step_user _ _ fr _ _ _ _ sp le (rw (known.check_user.ensures.memory.0, known.read_word-handler.ensures.same.0) at known.write_user.ensures.writes)
+
+-- The place was looked at first, so the old address is written.
+old_wrote {𝓁} : (gen : _) (known : syscall-sigaction-at-returns-clause-acts {𝓁} gen) → known.write_user.result ≡ true
+old_wrote gen known =
+  let cu = known.check_user.ensures in
+  let was = cu.checked known.if-not-check_user.is in
+  elim (bool_split known.write_user.result) [
+  | inl did ↦ did
+  | inr not ↦ absurd (
+      let barred = barred_past (gen.H-Hal.mem known.borrow-check_user.new) known.args.task.now.root known.args.old (length known.to_le_bytes.result) 2 (omega (known.to_le_bytes.range-length)) (omega (known.to_le_bytes.range-length)) (known.write_user.ensures.reason not) in
+      let b = rw (cu.memory.0, known.to_le_bytes.range-length) at barred in
+      let c = was.2 b.0 b.1 b.2 in b.3 _ (c.0, c.1, c.2, c.3, c.4, refl)) ]
+
+pub syscall-sigaction-returns-clause-acts {𝓁} : syscall-sigaction-returns-clause-acts-goal {𝓁}
+syscall-sigaction-returns-clause-acts gen known =
+  let cu = known.check_user.ensures in
+  let read = known.read_word-handler.ensures in
+  let w = known.write_user.ensures in
+  let bytes = w.wrote (old_wrote gen known) in
+  let long = known.to_le_bytes.range-length in
+  inl ( known.in-Some.field-0, known.act-was.result, known.catchable.ensures.value.0 known.if-not-catchable.is
+      , read.some known.in-Some.field-0 known.in-Some.is, known.act-was.ensures.value, rw (read.same.0) at (cu.checked known.if-not-check_user.is).2
+      , λ k lt. bytes k (octet known.act-was.result k) (rw (known.to_le_bytes.ensures.value) (octet_here 8 known.act-was.result k lt))
+      , rw (long, cu.memory.0, read.same.0) at w.only, refl )
+
 -- send: whom it finds is an entry of the table.
 pub signal-send-lethal-requires {𝓁} : signal-send-lethal-requires-goal {𝓁}
 signal-send-lethal-requires known =
@@ -105,23 +236,23 @@ none_there (Some s) e = absurd (grind (e))
 pub kernel-exit_code-returns {𝓁} : kernel-exit_code-returns-goal {𝓁}
 kernel-exit_code-returns known = elim known.match-cause.branch [
   | inl way ↦
-      ( λ _ n m. elim way.match-id.branch [
+      ( λ _ n a m. elim way.match-id.branch [
         | inl w ↦ absurd (n w.in_129.is)
-        | inr r ↦ elim r [ | inl w ↦ absurd (m w.in_135.is) | inr w ↦ way.value-is ∙ w.value-is ] ]
+        | inr r ↦ elim r [ | inl w ↦ absurd (elim w.in_134.is [ | inl x ↦ a x | inr x ↦ m x ]) | inr w ↦ way.value-is ∙ w.value-is ] ]
       , λ _ e. elim way.match-id.branch [
         | inl w ↦ way.value-is ∙ w.value-is ∙ w.wrapping_neg.ensures.value
-        | inr r ↦ elim r [ | inl w ↦ absurd (omega (e, w.in_135.is)) | inr w ↦ absurd (omega (e, w.in_default.is)) ] ]
+        | inr r ↦ elim r [ | inl w ↦ absurd (elim w.in_134.is [ | inl x ↦ omega (e, x) | inr x ↦ omega (e, x) ]) | inr w ↦ absurd (omega (e, w.in_default.is)) ] ]
       , λ _ e s dooms. elim way.match-id.branch [
         | inl w ↦ absurd (omega (e, w.in_129.is))
         | inr r ↦ elim r [
-          | inr w ↦ absurd (omega (e, w.in_default.is))
+          | inr w ↦ absurd (grind (e, w.in_default.is))
           | inl w ↦ elim (some_or_none w.doom.result) [
             | inr none ↦ absurd (w.doom.ensures.none none s dooms.0 dooms.1)
             | inl some ↦
                 let same : some.0 ≡ s = doomed_one known.args.g.now known.args.p some.0 s (w.doom.ensures.some some.0 some.1) dooms in
                 let u : w.unwrap_or.result ≡ s = rw (some.1) at w.unwrap_or.ensures.chooses ∙ same in
                 let small : s < 2 ^ 32 = rw (u) at w.unwrap_or.range in
-                way.value-is ∙ w.value-is ∙ w.wrapping_neg-in_135.ensures.value ∙ rw (u) (omega (small)) ] ] ]
+                way.value-is ∙ w.value-is ∙ w.wrapping_neg-in_134.ensures.value ∙ rw (u) (omega (small)) ] ] ]
       , λ e. absurd (grind (e, way.in-UserEcall.is)), λ ne _. absurd (ne way.in-UserEcall.is) )
   | inr r ↦ elim r [
     | inl way ↦ ( λ e. absurd (grind (e, way.in-IllegalInstruction.is)), λ e. absurd (grind (e, way.in-IllegalInstruction.is)), λ e. absurd (grind (e, way.in-IllegalInstruction.is))
@@ -138,62 +269,100 @@ syscall-dispatch-returns-in-Ends-clause-kills gen known a0 a1 e17 e10 e11 =
   let y = known.send.ensures.ends known.in-Ends.field-0 known.in-Ends.is in
   inl (known.in-Ends.field-0, rw (← e0) y.0, known.if-j-me.is, rw (← e1) y.1, refl, y.2, rw (known.end-ctx) refl)
 
--- dispatch, if no process ends: only kill notes a signal, and only sigprocmask changes what is held back.
+-- What a call does that is none of the four.
+apart_from : {P A B C : Type 0} (id n : ℕ) → id ≡ n → n ≢ 134 → n ≢ 135 → n ≢ 139 → P →
+    (id ≢ 129 → id ≢ 134 → id ≢ 135 → id ≢ 139 → P) × (id ≡ 134 → A) × (id ≡ 135 → B) × (id ≡ 139 → C)
+apart_from id n is a b c kept =
+  ((λ _ _ _ _. kept), (λ e. absurd (a (sym is ∙ e))), (λ e. absurd (b (sym is ∙ e))), (λ e. absurd (c (sym is ∙ e))))
+
+-- dispatch, if no process ends: only kill notes a signal, only sigaction changes what is handled, only sigprocmask what is held back, and only
+-- sigreturn ends a handler.
 pub syscall-dispatch-returns-clause-signals {𝓁} : syscall-dispatch-returns-clause-signals-goal {𝓁}
 syscall-dispatch-returns-clause-signals gen known id a0 e17 e10 =
   let ev : id ≡ known.element-ctx-x.value = grind only (e17, known.element-ctx-x.is) in
   let e0 : a0 ≡ known.element-ctx-x-2.value = grind only (e10, known.element-ctx-x-2.is) in
   elim known.match-id.branch [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_24.is)))
+  | inl way ↦ apart_from id 24 (ev ∙ way.in_24.is) omega omega omega way.end-signals
   | inr r0 ↦ elim r0 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_56.is)))
+  | inl way ↦ apart_from id 56 (ev ∙ way.in_56.is) omega omega omega way.end-signals
   | inr r1 ↦ elim r1 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_57.is)))
+  | inl way ↦ apart_from id 57 (ev ∙ way.in_57.is) omega omega omega way.end-signals
   | inr ra ↦ elim ra [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_35.is)))
+  | inl way ↦ apart_from id 35 (ev ∙ way.in_35.is) omega omega omega way.end-signals
   | inr rb ↦ elim rb [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_37.is)))
+  | inl way ↦ apart_from id 37 (ev ∙ way.in_37.is) omega omega omega way.end-signals
   | inr rc ↦ elim rc [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_80.is)))
+  | inl way ↦ apart_from id 80 (ev ∙ way.in_80.is) omega omega omega way.end-signals
   | inr r2 ↦ elim r2 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_64.is)))
+  | inl way ↦ apart_from id 64 (ev ∙ way.in_64.is) omega omega omega way.end-signals
   | inr r4 ↦ elim r4 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_169.is)))
+  | inl way ↦ apart_from id 169 (ev ∙ way.in_169.is) omega omega omega way.end-signals
   | inr r5 ↦ elim r5 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_222.is)))
+  | inl way ↦ apart_from id 222 (ev ∙ way.in_222.is) omega omega omega way.end-signals
   | inr r6 ↦ elim r6 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_215.is)))
+  | inl way ↦ apart_from id 215 (ev ∙ way.in_215.is) omega omega omega way.end-signals
   | inr r7 ↦ elim r7 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_214.is)))
+  | inl way ↦ apart_from id 214 (ev ∙ way.in_214.is) omega omega omega way.end-signals
   | inr r8 ↦ elim r8 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_260.is)))
+  | inl way ↦ apart_from id 260 (ev ∙ way.in_260.is) omega omega omega way.end-signals
   | inr r9 ↦ elim r9 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_172.is)))
+  | inl way ↦ apart_from id 172 (ev ∙ way.in_172.is) omega omega omega way.end-signals
   | inr rk ↦ elim rk [
-  | inl way ↦ (λ n _. absurd (n (ev ∙ way.in_129.is)), λ e. absurd (omega (e, ev, way.in_129.is)))
+  | inl way ↦ (λ n _ _ _. absurd (n (ev ∙ way.in_129.is)), λ e. absurd (omega (e, ev, way.in_129.is)), λ e. absurd (omega (e, ev, way.in_129.is)), λ e. absurd (omega (e, ev, way.in_129.is)))
   | inr rm ↦ elim rm [
   | inl way ↦
-      ( λ _ n. absurd (n (ev ∙ way.in_135.is))
+      ( λ _ n _ _. absurd (n (ev ∙ way.in_134.is))
+      , λ _ a1 a2 e11 e12.
+          let e1 : a1 ≡ known.element-ctx-x-3.value = grind only (e11, known.element-ctx-x-3.is) in
+          let e2 : a2 ≡ known.element-ctx-x-4.value = grind only (e12, known.element-ctx-x-4.is) in
+          rw (e0, e1, e2, way.end-signals) (elim way.if-not-sigaction.branch [
+          | inl failed ↦ elim way.sigaction.ensures.acts [
+            | inl did ↦ absurd (grind (did.8, failed.if-not-sigaction.is))
+            | inr did ↦ inr (did.0, did.1, did.2, (rw (known.end-ctx, way.result-is, failed.result-is) refl, refl)) ]
+          | inr done ↦ elim way.sigaction.ensures.acts [
+            | inr did ↦ absurd (grind (did.3, done.if-not-sigaction.is))
+            | inl did ↦ inl (did.0, did.1, did.2, did.3, did.4, did.5, did.6, did.7
+                , inr ( done.doom.ensures.none (none_there done.doom.result (sym done.is_some.ensures.value ∙ done.if-is_some.is))
+                      , rw (known.end-ctx, way.result-is, done.result-is) refl, refl )) ] ])
+      , λ e. absurd (omega (e, ev, way.in_134.is)), λ e. absurd (omega (e, ev, way.in_134.is)) )
+  | inr rs ↦ elim rs [
+  | inl way ↦
+      ( λ _ _ n _. absurd (n (ev ∙ way.in_135.is))
+      , λ e. absurd (omega (e, ev, way.in_135.is))
       , λ _.
           ( way.hold-old.result, rw (way.end-signals, e0) way.hold-old.ensures.value
-          , inr ( λ s. rw (way.end-signals) (way.doom.ensures.none (none_there way.doom.result (sym way.is_some.ensures.value ∙ way.if-is_some.is)) s)
-                , rw (known.end-ctx, way.result-is, way.result.is) refl, refl ) ) )
+          , inr ( λ s. rw (way.end-signals) (way.doom-in_135.ensures.none (none_there way.doom-in_135.result (sym way.is_some-in_135.ensures.value ∙ way.if-is_some-in_135.is)) s)
+                , rw (known.end-ctx, way.result-is, way.result.is) refl, refl ) )
+      , λ e. absurd (omega (e, ev, way.in_135.is)) )
+  | inr rt ↦ elim rt [
+  | inl way ↦
+      ( λ _ _ _ n. absurd (n (ev ∙ way.in_139.is))
+      , λ e. absurd (omega (e, ev, way.in_139.is)), λ e. absurd (omega (e, ev, way.in_139.is))
+      , λ _. elim way.if-thread-me-in_139.branch [
+        | inl main ↦
+            let calm = main.leave.ensures.none main.in-None-leave.is in
+            (inr (calm.1, rw (known.end-ctx, way.result-is) refl, rw (known.end-ctx) refl, inr calm.0), refl)
+        | inr other ↦ (inr (other.end-signals, rw (known.end-ctx, way.result-is) refl, rw (known.end-ctx) refl, inl other.if-thread-me-in_139.is), refl) ] )
   | inr r10 ↦ elim r10 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_140.is)))
+  | inl way ↦ apart_from id 140 (ev ∙ way.in_140.is) omega omega omega way.end-signals
   | inr r11 ↦ elim r11 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_101.is)))
+  | inl way ↦ apart_from id id refl (λ e. omega (e, ev, way.in_101.is)) (λ e. omega (e, ev, way.in_101.is)) (λ e. omega (e, ev, way.in_101.is)) way.end-signals
   | inr r12 ↦ elim r12 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_178.is)))
+  | inl way ↦ apart_from id 178 (ev ∙ way.in_178.is) omega omega omega way.end-signals
   | inr r13 ↦ elim r13 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_460.is)))
+  | inl way ↦ apart_from id 460 (ev ∙ way.in_460.is) omega omega omega way.end-signals
   | inr r14 ↦ elim r14 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_462.is)))
+  | inl way ↦ apart_from id 462 (ev ∙ way.in_462.is) omega omega omega way.end-signals
   | inr r15 ↦ elim r15 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_59.is)))
+  | inl way ↦ apart_from id 59 (ev ∙ way.in_59.is) omega omega omega way.end-signals
   | inr r3000 ↦ elim r3000 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_3000.is)))
+  | inl way ↦ apart_from id 3000 (ev ∙ way.in_3000.is) omega omega omega way.end-signals
   | inr r2001 ↦ elim r2001 [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_2001.is)))
+  | inl way ↦ apart_from id 2001 (ev ∙ way.in_2001.is) omega omega omega way.end-signals
   | inr rl ↦ elim rl [
-  | inl way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_3001.is)))
-  | inr way ↦ (λ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_default.is))) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
+  | inl way ↦ apart_from id 3001 (ev ∙ way.in_3001.is) omega omega omega way.end-signals
+  | inr way ↦ (λ _ _ _ _. way.end-signals, λ e. absurd (omega (e, ev, way.in_default.is)), λ e. absurd (omega (e, ev, way.in_default.is)), λ e. absurd (omega (e, ev, way.in_default.is))) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
+
+-- sigaction, if a signal ends the process now.
+pub syscall-dispatch-returns-then-is_some-clause-step {𝓁} : syscall-dispatch-returns-then-is_some-clause-step-goal {𝓁}
+syscall-dispatch-returns-then-is_some-clause-step gen known = rw (known.end-frames) (known.sigaction.ensures.step known.args.frames.old known.requires.0 known.requires.1)

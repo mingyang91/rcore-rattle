@@ -72,6 +72,15 @@ def draws(machine: Machine, file: pathlib.Path) -> None:
     print(f"reads: they took, and the display meanwhile showed whole pictures, {said}")
 
 
+def signals(machine: Machine) -> None:
+    """A signal comes in the middle of a read that waits for the disk. In at least half of the 12 reads the process ran its handler, and each got its block."""
+    pace(machine, 1000 // APART)
+    (during,) = (int(line.split()[1]) for line in part(machine, "signals").splitlines() if line.startswith("handled "))
+    if during < 6:
+        machine.fail(f"a handler ran during only {during} of 12 reads")
+    print(f"reads: a handler ran during {during} of 12 reads, and each got its block")
+
+
 def gone(machine: Machine) -> None:
     """In at least half of the 12 processes a thread's block was still on its way when the process ended. The program counts only those of which the times
     say so. It has counted 10 to 12, and none when the disk is not slow."""
@@ -85,6 +94,7 @@ def slow(machine: Machine, file: pathlib.Path) -> None:
     part(machine, "make")
     computes(machine)
     draws(machine, file)
+    signals(machine)
     pace(machine, 50)
     for name in "cut", "shut":
         part(machine, name)
