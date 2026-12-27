@@ -9,7 +9,7 @@ use fs::device::BlockDevice;
 ghost { from native.List use get_elem? };
 ghost { from std.List use ◌++◌ };
 ghost { from Rattle.log.specs use Agree, Model, Sure, before, begins, begun, live, pending, rep, row, stable, synced, view, word, wrote };
-ghost { from Rattle.log.specs.Kept use Kept, Table, part, seen };
+ghost { from Rattle.log.specs.Kept use Kept, Table, seen, shown };
 ghost { from Rattle.log.types use Journal };
 
 /// The disk under the log. Of its `state`, `stable` is what a loss of power cannot take and `pending` the writes since the
@@ -24,12 +24,10 @@ pub trait Medium {
     ghost ready: { Self → Type 0 };
     ghost Rest: { Type 0 };
     ghost rest: { Self → Rest };
-    /// All that the disk holds now. Of the 64 words of a block `state` says what they are.
-    ghost all: { Self → ℕ → ℕ → ℕ };
 
     fn read(&mut self, block: u32, buffer: &mut [u64; 64]) -> bool
         requires { ready self.old × block < capacity self.old }
-        ensures { ready self.new × rest self.new ≡ rest self.old × capacity self.new ≡ capacity self.old × state self.new ≡ state self.old × all self.new ≡ all self.old }
+        ensures { ready self.new × rest self.new ≡ rest self.old × capacity self.new ≡ capacity self.old × state self.new ≡ state self.old }
         ensures words {
             result ≡ true → (w : ℕ) → w < 64 →
                 get_elem? buffer.new w ≡ Some (view (stable (state self.old)) (pending (state self.old)) block w)
@@ -66,6 +64,11 @@ pub struct Journal {
     pub count: usize,
     pub home: [u32; 63],
     pub data: [[u64; 64]; 63],
+}
+
+impl Journal {
+    /// Before the disk is started, so nobody knows yet where the log begins.
+    pub const EMPTY: Journal = Journal { head: 0, count: 0, home: [0; 63], data: [[0; 64]; 63] };
 }
 
 /// The entry for `block`, if the log has one.
@@ -202,6 +205,7 @@ pub fn recover<D: Medium>(d: &mut D, head: u32)
 
 /// The disk as the file system sees it: the blocks of the log over those of the disk, and nothing from where the log on the disk
 /// begins.
+#[derive(Drop)]
 pub struct Logged<'a, D: Medium> {
     pub d: D,
     pub j: &'a mut Journal,
@@ -210,12 +214,12 @@ pub struct Logged<'a, D: Medium> {
 /// A write goes to the log and nowhere else, so between two commits the disk under the log does not change. The kernel
 /// stops if the log has no room.
 impl<'a, D: Medium> BlockDevice for Logged<'a, D> {
-    ghost disk = { λ s. part (D-Medium.capacity s.d - 64) (seen (Table s.j.old) (stable (D-Medium.state s.d))) };
+    ghost disk = { λ s. shown s.j.old (D-Medium.capacity s.d) (stable (D-Medium.state s.d)) };
     ghost capacity = { λ s. D-Medium.capacity s.d - 64 };
     ghost refused = { λ s. D-Medium.refused s.d };
     ghost ready = { λ s. D-Medium.ready s.d × Kept s.j.old (D-Medium.capacity s.d) (D-Medium.state s.d) };
-    ghost Rest = { D-Medium.Rest × ℕ × Journal × Model × (ℕ → ℕ → ℕ) };
-    ghost rest = { λ s. (D-Medium.rest s.d, D-Medium.capacity s.d, s.j.new, D-Medium.state s.d, D-Medium.all s.d) };
+    ghost Rest = { D-Medium.Rest × ℕ × Journal × Model };
+    ghost rest = { λ s. (D-Medium.rest s.d, D-Medium.capacity s.d, s.j.new, D-Medium.state s.d) };
     ghost Base = { D-Medium.Rest × ℕ × Journal };
     ghost base = { λ r. (r.0, r.1, r.2) };
 

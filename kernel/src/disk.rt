@@ -1,4 +1,4 @@
-//! The virtio block driver: it starts the device, and reads or writes one sector at a time, each request through one of
+//! The virtio block driver: it starts the device, reads or writes one sector at a time, and has the device flush, each request through one of
 //! five slots and one of the sixteen buffers of the DMA area (specs/Virtio.antt has the area and the device,
 //! specs/Blocks.antt what the driver keeps). Slot 0 is for `transfer`, which waits for the disk. Slots 1 to 4 are for `fetch`, which
 //! never does: line s - 1 says what became of the sector that slot s asked for, in buffer s.
@@ -8,8 +8,8 @@
 use crate::hal::Hal;
 
 ghost { from native.List use get_elem?, set };
-ghost { from Rattle.kernel.specs.Virtio use Untried, logged };
-ghost { from Rattle.kernel.specs.Blocks use Buffer, Comes, Driven, Has, Lands, Mine, Stopped, Tied, Unclaimed, Unlined, ask, coming, on_line };
+ghost { from Rattle.kernel.specs.Virtio use Untried, logged, model };
+ghost { from Rattle.kernel.specs.Blocks use Allowed, Buffer, Comes, Driven, Has, Lands, Mine, Stopped, Tied, Unclaimed, Unlined, answered, ask, asked, coming, on_line };
 ghost { from Rattle.kernel.specs.Console use OnlyRead, on };
 ghost { from Rattle.kernel.types use disk-Job as Request, disk-Line as Row, disk-State as Is };
 ghost { from std.List use ◌++◌ };
@@ -21,15 +21,19 @@ pub const LINES: usize = 4;
 pub const BUFFERS: u64 = 16;
 
 /// The features that the driver accepts if the device offers them: the disk may be write-protected, in which case it refuses
-/// writes, and the parts of a request may be split between descriptors in any way.
+/// writes; the disk has a cache that a loss of power empties, and a request that flushes it; and the parts of a request may be split
+/// between descriptors in any way. The driver needs the second.
 const RO: u32 = 5;
+const FLUSH: u32 = 9;
 const ANY_LAYOUT: u32 = 27;
 
-/// What a slot's request does, if `busy`: it writes `buffer` to `sector`, or reads it from there.
+/// What a slot's request does, if `busy`: it writes `buffer` to `sector`, or reads it from there, or it flushes, and has a buffer
+/// that it leaves alone.
 #[derive(Clone, Copy)]
 pub struct Job {
     pub busy: bool,
     pub write: bool,
+    pub flush: bool,
     pub sector: u64,
     pub buffer: u64,
 }
@@ -60,22 +64,22 @@ pub struct Driver {
 impl Driver {
     pub const RESTING: Driver =
         Driver {
-            jobs: [Job { busy: false, write: false, sector: 0, buffer: 0 }; 5],
+            jobs: [Job { busy: false, write: false, flush: false, sector: 0, buffer: 0 }; 5],
             lines: [Line { state: State::Empty, sector: 0 }; 4],
             queued: 0,
             popped: 0,
         };
 }
 
-/// Whether some request has `buffer`, or has to do with `sector` while one of the two writes.
-fn claimed(v: &Driver, write: bool, sector: u64, buffer: u64) -> bool
-    ensures { result ≡ false → Unclaimed v.now write sector buffer }
-    ensures by { result ≡ true → Unclaimed v.now write sector buffer → ⊥ }
+/// Whether some request has `buffer`, or has to do with `sector` while one of the two writes, or one of the two writes and the other flushes.
+fn claimed(v: &Driver, write: bool, flush: bool, sector: u64, buffer: u64) -> bool
+    ensures { result ≡ false → Unclaimed v.now write flush sector buffer }
+    ensures by { result ≡ true → Unclaimed v.now write flush sector buffer → ⊥ }
 {
     let mut s: usize = 0;
     while s < SLOTS {
         let job = v.jobs[s];
-        if job.busy && (job.buffer == buffer || job.sector == sector && (job.write || write)) {
+        if job.busy && (job.buffer == buffer || job.sector == sector && (job.write || write) || flush && job.write || job.flush && write) {
             return true;
         }
         s += 1;
@@ -83,24 +87,25 @@ fn claimed(v: &Driver, write: bool, sector: u64, buffer: u64) -> bool
     false
 }
 
-/// Writes the three descriptors and the header of slot `s`.
-fn describe<H: Hal>(h: &mut H, s: u64, write: bool, sector: u64, buffer: u64)
+/// Writes the three descriptors and the header of slot `s`. The second has the buffer, and a flush skips it.
+fn describe<H: Hal>(h: &mut H, s: u64, write: bool, flush: bool, sector: u64, buffer: u64)
     requires {
-        s < 5 × buffer < 16
+        s < 5 × buffer < 16 × (flush ≡ true → write ≡ false × sector ≡ 0)
         × ((a : ℕ) → Mine s a → specs.virtio.Held (H-Hal.dev h.old).disk.out a → ⊥)
     }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures dev {
         (ram : ℕ → ℕ) × (H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (record (H-Hal.dev h.old).disk { ram = ram; fenced = false }))
         × ((a : ℕ) → (Mine s a → ⊥) → ram a ≡ (H-Hal.dev h.old).disk.ram a)
-        × specs.virtio.Placed H-Hal.dma ram (3 * s) (ask write s sector buffer)
+        × specs.virtio.Placed H-Hal.dma ram (3 * s) (ask write flush s sector buffer)
     }
 {
     let base = h.dma_base();
     let first = 48 * s;
     let (kind, flags) = if write { (1, 1) } else { (0, 3) };
+    let (kind, next) = if flush { (4, 3 * s + 2) } else { (kind, 3 * s + 1) };
     h.dma_write(first, base + 512 + 16 * s);
-    h.dma_write(first + 8, 16 + (1 << 32) + ((3 * s + 1) << 48));
+    h.dma_write(first + 8, 16 + (1 << 32) + (next << 48));
     h.dma_write(first + 16, base + 8192 + 512 * buffer);
     h.dma_write(first + 24, 512 + (flags << 32) + ((3 * s + 2) << 48));
     h.dma_write(first + 32, base + 4352 + 8 * s);
@@ -109,11 +114,12 @@ fn describe<H: Hal>(h: &mut H, s: u64, write: bool, sector: u64, buffer: u64)
     h.dma_write(512 + 16 * s + 8, sector);
 }
 
-/// Asks the disk to read `sector` into `buffer`, or to write it from there, through slot `s`. It fails, and does nothing, if
-/// the slot or the buffer is in use, or the sector while one of the two requests writes.
-pub fn submit<H: Hal>(v: &mut Driver, h: &mut H, s: usize, write: bool, sector: u64, buffer: u64) -> bool
+/// Asks the disk to read `sector` into `buffer`, or to write it from there, or to flush, through slot `s`. It fails, and does nothing, if
+/// the slot or the buffer is in use, or the sector while one of the two requests writes, or if one of the two writes and the other flushes.
+pub fn submit<H: Hal>(v: &mut Driver, h: &mut H, s: usize, write: bool, flush: bool, sector: u64, buffer: u64) -> bool
     requires {
         Tied v.old (H-Hal.dev h.old).disk × (H-Hal.dev h.old).disk.live ≡ true × sector < (H-Hal.dev h.old).disk.capacity
+        × (flush ≡ true → write ≡ false × sector ≡ 0) × Allowed (H-Hal.dev h.old).disk write sector buffer
     }
     ensures tied { Tied v.new (H-Hal.dev h.new).disk }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
@@ -125,30 +131,30 @@ pub fn submit<H: Hal>(v: &mut Driver, h: &mut H, s: usize, write: bool, sector: 
         × ((a : ℕ) → (Mine s a → ⊥) → (H-Hal.dev h.new).disk.ram a ≡ (H-Hal.dev h.old).disk.ram a)
     }
     ensures done {
-        result ≡ true → s < 5 × v.new.jobs ≡ set v.old.jobs s (record { busy = true; write = write; sector = sector; buffer = buffer })
-            × v.new.lines ≡ v.old.lines
+        result ≡ true → s < 5 × v.new.jobs ≡ set v.old.jobs s (record { busy = true; write = write; flush = flush; sector = sector; buffer = buffer })
+            × v.new.lines ≡ v.old.lines × model (H-Hal.dev h.new).disk ≡ asked (H-Hal.dev h.old).disk write sector buffer
     }
     ensures fails { result ≡ false → v.new ≡ v.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
     ensures takes {
-        s < 5 → buffer < 16 → ((j : Request) → Has v.old.jobs s j → ⊥) → Unclaimed v.old write sector buffer → result ≡ true
+        s < 5 → buffer < 16 → ((j : Request) → Has v.old.jobs s j → ⊥) → Unclaimed v.old write flush sector buffer → result ≡ true
     }
 {
-    if s >= SLOTS || buffer >= BUFFERS || v.jobs[s].busy || claimed(v, write, sector, buffer) {
+    if s >= SLOTS || buffer >= BUFFERS || v.jobs[s].busy || claimed(v, write, flush, sector, buffer) {
         return false;
     }
-    describe(h, s as u64, write, sector, buffer);
+    describe(h, s as u64, write, flush, sector, buffer);
     h.offer(v.queued, 3 * s as u64);
     h.fence();
     h.publish(v.queued + 1);
     h.fence();
     h.notify();
     v.queued += 1;
-    v.jobs[s] = Job { busy: true, write, sector, buffer };
+    v.jobs[s] = Job { busy: true, write, flush, sector, buffer };
     true
 }
 
 /// Takes back one request that the disk has finished, if there is one: its slot, and whether the disk did it. If it did, the
-/// buffer holds what the sector does.
+/// buffer holds what the sector does, or what was written before is safe from a loss of power.
 pub fn finish<H: Hal>(v: &mut Driver, h: &mut H) -> Option<(usize, bool)>
     requires { Tied v.old (H-Hal.dev h.old).disk }
     ensures tied { Tied v.new (H-Hal.dev h.new).disk }
@@ -161,15 +167,17 @@ pub fn finish<H: Hal>(v: &mut Driver, h: &mut H) -> Option<(usize, bool)>
     ensures none {
         result ≡ None → v.new ≡ v.old × (H-Hal.dev h.new).disk.ready ≡ (H-Hal.dev h.new).disk.popped × (H-Hal.dev h.new).disk.ram ≡ (H-Hal.dev h.old).disk.ram
             × (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors × (H-Hal.dev h.new).disk.refused ≡ (H-Hal.dev h.old).disk.refused
+            × model (H-Hal.dev h.new).disk ≡ model (H-Hal.dev h.old).disk
     }
     ensures some {
         (s : ℕ) (ok : Bool) → result ≡ Some (s, ok) →
             (j : Request) × Has v.old.jobs s j × (v.new.jobs ≡ set v.old.jobs s (record j { busy = false })) × (v.new.lines ≡ v.old.lines)
             × ((a : ℕ) → (Mine s a → ⊥) → (j.write ≡ true) ⊎ (Buffer j.buffer a → ⊥) → (H-Hal.dev h.new).disk.ram a ≡ (H-Hal.dev h.old).disk.ram a)
             × ((n i : ℕ) → (j.write ≡ false) ⊎ (n ≢ j.sector) → (H-Hal.dev h.new).disk.sectors n i ≡ (H-Hal.dev h.old).disk.sectors n i)
-            × (ok ≡ true → (i : ℕ) → i < 64 →
+            × (ok ≡ true → j.flush ≡ false → (i : ℕ) → i < 64 →
                  (H-Hal.dev h.new).disk.ram (8192 + 512 * j.buffer + 8 * i) ≡ (H-Hal.dev h.new).disk.sectors j.sector i)
             × ((H-Hal.dev h.new).disk.refused ≡ logged (H-Hal.dev h.old).disk.refused (3 * s) j.sector ok)
+            × (model (H-Hal.dev h.new).disk ≡ answered (model (H-Hal.dev h.old).disk) j.flush ok)
     }
 {
     if h.used() == v.popped as u16 {
@@ -183,12 +191,13 @@ pub fn finish<H: Hal>(v: &mut Driver, h: &mut H) -> Option<(usize, bool)>
     Some((s, status % 256 == 0))
 }
 
-/// Reads `sector` into buffer 0, or writes it from there, and waits for the disk. If the disk did it, the buffer and the sector are
-/// the same, and otherwise the disk has said that it could not. Reads that other slots asked for may be done meanwhile; their lines
+/// Reads `sector` into buffer 0, or writes it from there, or flushes, and waits for the disk. If the disk did it, the buffer and the sector
+/// are the same after a read or a write, and otherwise the disk has said that it could not. Reads that other slots asked for may be done meanwhile; their lines
 /// say so. A sector that is written is on no line, so no line keeps what it was.
-pub fn transfer<H: Hal>(v: &mut Driver, h: &mut H, write: bool, sector: u64) -> bool
+pub fn transfer<H: Hal>(v: &mut Driver, h: &mut H, write: bool, flush: bool, sector: u64) -> bool
     requires {
         Driven v.old (H-Hal.dev h.old).disk × sector < (H-Hal.dev h.old).disk.capacity × (write ≡ true → Unlined v.old sector)
+        × (flush ≡ true → write ≡ false × sector ≡ 0) × Allowed (H-Hal.dev h.old).disk write sector 0
     }
     ensures back { Driven v.new (H-Hal.dev h.new).disk × Lands v.old v.new }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
@@ -198,15 +207,18 @@ pub fn transfer<H: Hal>(v: &mut Driver, h: &mut H, write: bool, sector: u64) -> 
         × ((n i : ℕ) → (write ≡ false) ⊎ (n ≢ sector) → (H-Hal.dev h.new).disk.sectors n i ≡ (H-Hal.dev h.old).disk.sectors n i)
         × (write ≡ true → (i : ℕ) → i < 64 → (H-Hal.dev h.new).disk.ram (8192 + 8 * i) ≡ (H-Hal.dev h.old).disk.ram (8192 + 8 * i))
     }
+    ensures model {
+        model (H-Hal.dev h.new).disk ≡ answered (asked (H-Hal.dev h.old).disk write sector 0) flush result
+    }
     ensures done {
-        result ≡ true → (i : ℕ) → i < 64 → (H-Hal.dev h.new).disk.ram (8192 + 8 * i) ≡ (H-Hal.dev h.new).disk.sectors sector i
+        result ≡ true → flush ≡ false → (i : ℕ) → i < 64 → (H-Hal.dev h.new).disk.ram (8192 + 8 * i) ≡ (H-Hal.dev h.new).disk.sectors sector i
     }
     ensures refused {
         (H-Hal.dev h.new).disk.refused 0
             ≡ cond result ((H-Hal.dev h.old).disk.refused 0) ((H-Hal.dev h.old).disk.refused 0 ++ (sector ∷ []))
     }
 {
-    submit(v, h, 0, write, sector, 0);
+    submit(v, h, 0, write, flush, sector, 0);
     loop {
         if let Some((s, ok)) = finish(v, h) {
             if s == 0 {
@@ -363,7 +375,7 @@ pub fn fetch<H: Hal>(v: &mut Driver, h: &mut H, sector: u64, buffer: &mut [u64; 
     if i == LINES {
         return Found::Ask;
     }
-    submit(v, h, i + 1, false, sector, i as u64 + 1);
+    submit(v, h, i + 1, false, false, sector, i as u64 + 1);
     v.lines[i] = Line { state: State::Coming, sector };
     Found::Later
 }
@@ -391,12 +403,12 @@ pub fn forget<H: Hal>(v: &mut Driver, h: &mut H, sector: u64)
 }
 
 /// Starts the device, as virtio 1.2 asks in 3.1.1, 3.1.2 and 4.2.4. It fails if what is in the slot is not a block device
-/// with the legacy interface, or the device does not reset, or its queue is in use or too short.
+/// with the legacy interface, or the device does not reset, or it offers no flush, or its queue is in use or too short.
 pub fn start<H: Hal>(h: &mut H) -> bool
     requires { Untried (H-Hal.dev h.old).disk }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures dev {
-        H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+        H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk × model (H-Hal.dev h.new).disk ≡ model (H-Hal.dev h.old).disk
         × (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity
         × (H-Hal.dev h.new).disk.refused ≡ (H-Hal.dev h.old).disk.refused
     }
@@ -415,8 +427,11 @@ pub fn start<H: Hal>(h: &mut H) -> bool
     h.set_disk_register(0x70, 3);
     h.set_disk_register(0x14, 0);
     let offered = h.disk_register(0x10);
+    if (offered >> FLUSH) % 2 == 0 {
+        return false;
+    }
     h.set_disk_register(0x24, 0);
-    h.set_disk_register(0x20, (offered >> RO) % 2 * (1 << RO) + (offered >> ANY_LAYOUT) % 2 * (1 << ANY_LAYOUT));
+    h.set_disk_register(0x20, (offered >> RO) % 2 * (1 << RO) + (1 << FLUSH) + (offered >> ANY_LAYOUT) % 2 * (1 << ANY_LAYOUT));
     h.set_disk_register(0x28, 4096);
     h.set_disk_register(0x30, 0);
     if h.disk_register(0x40) != 0 || h.disk_register(0x34) < 16 {

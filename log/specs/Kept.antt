@@ -1,7 +1,8 @@
 -- What the log in memory is, and what holds of it and the disk between two calls.
-from RattleGenerated.Prelude use List, [], cond, false, leb, ℕ, ◌&&◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
-from std.Path use ap
-from Rattle.log.specs use Blocks, Model, live, pending, rep, row, stable, word
+from RattleGenerated.Prelude use List, [], cond, false, leb, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, fun_ext
+from Rattle.log.specs use Agree, Blocks, Model, live, pending, rep, row, stable, word
 from Rattle.log.types use Journal
 
 -- How many entries, where each belongs, and its block.
@@ -13,9 +14,17 @@ abbrev pub seen : ℕ × (ℕ → ℕ) × (ℕ → ℕ → ℕ) → Blocks → B
 seen t f = rep f t.1 t.2 t.0
 
 -- The file system's part of a disk: the 64 words of each block below h, and zero elsewhere. Two disks with the same part are the same
--- to every contract that speaks of the part (`Steps.same_blocks`).
+-- to every contract that speaks of the part (`same_part`).
 abbrev pub part : ℕ → Blocks → Blocks
 part h f s j = cond (leb (s + 1) h && leb (j + 1) 64) (f s j) 0
+
+-- What the file system finds: the blocks of the disk f, of c blocks; and those with the log in memory over them. They have names of their own, so
+-- that they do not open up in every proof that carries them.
+unfoldable pub files : ℕ → Blocks → Blocks
+files c f = part (c - 64) f
+
+unfoldable pub shown : Journal → ℕ → Blocks → Blocks
+shown j c f = part (c - 64) (seen (Table j) f)
 
 -- The log begins 64 blocks before the end of a disk of c blocks, which a u32 can number, its entries are for blocks of the file system and no two for the
 -- same one, nothing is pending, and the log on the disk holds no transaction: a loss of power now leaves the disk as it is.
@@ -31,3 +40,22 @@ part_at h f s j lt lj = grind (lt, lj)
 
 pub part_same : (h : ℕ) (f g : Blocks) (s j : ℕ) → f s j ≡ g s j → part h f s j ≡ part h g s j
 part_same h f g s j e = ap (λ x. cond (leb (s + 1) h && leb (j + 1) 64) x 0) e
+
+pub same_part : (h : ℕ) (f g : Blocks) → ((s j : ℕ) → s < h → j < 64 → f s j ≡ g s j) → part h f ≡ part h g
+same_part h f g same = fun_ext (λ s. fun_ext (λ j. at s j))
+  where
+    at : (s j : ℕ) → part h f s j ≡ part h g s j
+    at s j = elim (within s j) [ | inl y ↦ part_same h f g s j (same s j y.0 y.1) | inr out ↦ elim out [ | inl far ↦ grind (far) | inr far ↦ grind (far) ] ]
+      where
+        within : (s j : ℕ) → ((s < h) × (j < 64)) ⊎ ((h ≤ s) ⊎ (64 ≤ j))
+        within s j = omega
+
+-- When the log in memory is empty, the disk alone is what the file system finds.
+pub files_shown : (j : Journal) (c : ℕ) (v f : Blocks) → j.count ≡ 0 → ((s i : ℕ) → i < 64 → v s i ≡ f s i) → files c v ≡ shown j c f
+unfolding files shown
+files_shown j c v f none same = same_part (c - 64) v (seen (Table j) f) (λ s i _ li. rw (none) (same s i li))
+
+-- After a commit it finds what it found before.
+pub shown_after : (j j' : Journal) (c : ℕ) (f f' : Blocks) → j'.count ≡ 0 → Agree (c - 64) f' (seen (Table j) f) → shown j' c f' ≡ shown j c f
+unfolding shown
+shown_after j j' c f f' none same = same_part (c - 64) (seen (Table j') f') (seen (Table j) f) (λ s i ls li. rw (none) (same s i ls li))

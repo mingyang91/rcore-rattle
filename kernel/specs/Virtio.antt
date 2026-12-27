@@ -23,10 +23,11 @@
 
 from Prim.Native.Nat use suc, zero
 from native.List use drop, get_elem?, take
-from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, not, true, ◌&&◌, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, leb, not, true, ◌&&◌, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from std.List use ◌++◌
 from std.Path use refl
 from Rattle.log.specs use Blocks, Sure, recover, view
+from Rattle.log.specs.Kept use files
 
 -- The driver wrote the value x to the register at offset r of the device, or read it there.
 pub data Step : Type 0 where
@@ -136,9 +137,9 @@ put out h v x = cond (eqb x h) v (out x)
 abbrev pub Torn : Disk → Ask → (ℕ → ℕ → ℕ) → Type 0
 Torn d q s = (n j : ℕ) → (q.write ≡ false) ⊎ (n ≢ q.sector) → s n j ≡ d.sectors n j
 
--- The 64 words at offset a of the area.
+-- The 64 words at offset a of the area, as the log's specs have a block.
 abbrev pub block : (ℕ → ℕ) → ℕ → ℕ → ℕ
-block ram a j = ram (a + 8 * j)
+block ram a j = cond (leb (j + 1) 64) (ram (a + 8 * j)) 0
 
 -- A write is pending from the moment it is published: the device may have done it at any time from then on.
 abbrev pub lend : Disk → Ask → (ℕ → ℕ → ℕ) → Disk
@@ -150,16 +151,24 @@ lend d q s = record d {
 abbrev pub model : Disk → Blocks × List (ℕ × (ℕ → ℕ)) × Blocks × List Blocks
 model d = (d.stable, d.pending, d.before, d.begins)
 
+-- The log has the last 64 blocks. What is before them is the file system's, and is what the system calls speak of.
+abbrev pub room : Disk → ℕ
+room d = d.capacity - 64
+
+abbrev pub image : Disk → Blocks
+image d = files d.capacity d.sectors
+
 -- The disk after `disk_begin`: the first outcome of a loss of power is what a boot would leave now.
 abbrev pub begun : Disk → Disk
 begun d = record d { before = recover (d.capacity - 64) d.stable; begins = d.begins ++ (recover (d.capacity - 64) d.stable ∷ []) }
 
 -- What the device leaves of the request q, in the memory ram and on the disk s: it wrote only what q lets it write. If the
--- status byte is 0, the sector of a read is in the buffer, and what was in the buffer of a write is in the sector.
+-- status byte is 0, the sector of a read is in the buffer, and what was in the buffer of a write is in the sector. A flush has no
+-- buffer, so nothing is said of one.
 abbrev pub Filled : Disk → Ask → (ℕ → ℕ) → (ℕ → ℕ → ℕ) → Type 0
 Filled d q ram s =
   ((a : ℕ) → (Fills q a → ⊥) → ram a ≡ d.ram a) × Torn d q s
-  × (ram q.status % 256 ≡ 0 → (j : ℕ) → j < 64 → ram (q.place + 8 * j) ≡ s q.sector j)
+  × (q.flush ≡ false → ram q.status % 256 ≡ 0 → (j : ℕ) → j < 64 → ram (q.place + 8 * j) ≡ s q.sector j)
 
 abbrev pub logged : (ℕ → List ℕ) → ℕ → ℕ → Bool → ℕ → List ℕ
 logged r h n ok x = cond (eqb x h && not ok) (r x ++ (n ∷ [])) (r x)
@@ -211,13 +220,18 @@ Wrong r x =
 abbrev pub Unfit : ℕ → List Step → Type 0
 Unfit dma steps = (r x y : ℕ) × (before : List Step) × (steps ≡ before ++ (Got r x ∷ [])) × Next dma before (Got r y) × Wrong r x
 
+-- What a read finds is what the last write left, on the disk or on its way there. So it is while no write is on loan and the device
+-- has refused none.
+abbrev pub Faithful : Disk → Type 0
+Faithful d = (n j : ℕ) → j < 64 → d.sectors n j ≡ view d.stable d.pending n j
+
 -- What the driver finds before it starts: nothing was asked of the device, so the indices of both rings are 0. That they are, and
 -- the rest of the area with them, is the glue's part: the area is in the kernel's BSS, which it clears (TRUST.md A24). The
 -- contracts do not say what is in the area otherwise.
 abbrev pub Untried : Disk → Type 0
 Untried d =
   (d.steps ≡ []) × (d.live ≡ false) × (d.queued ≡ 0) × (d.ready ≡ 0) × (d.popped ≡ 0) × ((h : ℕ) → d.out h ≡ None)
-  × (d.pending ≡ []) × ((n j : ℕ) → j < 64 → d.sectors n j ≡ d.stable n j)
+  × (d.pending ≡ []) × Faithful d
 
 -- Lemmas.
 
