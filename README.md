@@ -9,6 +9,8 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, pipes, `kill`, external interrupts and the console's input, reads of files that wait for the disk, `key_pressed`, `event_get` for the keyboard and the mouse, `framebuffer` and `framebuffer_flush` for the screen, answers to ARP requests on the network, `exec` with arguments, `dup`, `close`, `openat`, `read`, `write`, `linkat`, `unlinkat` and `fstat`, with programs loaded from the disk, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `fs/`: the file system, a crate of its own: the block cache, the check of a whole easy-fs image when it is mounted, and
   finding, reading, making, writing, emptying, linking and deleting files.
+- `log/`: the write-ahead log, a crate of its own: every call that changes the disk is a transaction in the last 64 blocks of the disk (a `write` is one
+  for each 8 KiB), and a boot finishes or drops what a loss of power left there.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
 - `sail/`: the trampoline on Sail's RISC-V model. `sail/step` proves that a step of the kernel's CPU model is a step of
   Sail's, as far as the two tables use that model, and `sail/whole` that the two tables run on Sail's model from end
@@ -39,4 +41,5 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/adisk-report.md`: reads of files that wait for the disk's interrupt.
 - `docs/processes-report.md`: room for 128 processes.
 - `docs/rwfs-report.md`: making, writing and emptying files.
+- `docs/crash-report.md`: the write-ahead log, and what a loss of power leaves on the disk.
 - `docs/rofs-report.md`: the read-only file system, and programs loaded from it.

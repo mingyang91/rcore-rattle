@@ -87,9 +87,13 @@ stops() { # <name> <what the kernel says> [<argument of QEMU>...]
 }
 pack
 stops no-disk "no disk that the kernel can use"
-stops bad-disk "the disk refuses to read a block" -blockdev "driver=raw,node-name=disk,file.driver=blkdebug,\
-file.image.driver=file,file.image.filename=$image,file.inject-error.0.event=read_aio" "${slot[@]}"
-unchanged bad-disk
+refuses() { # <name> <the sector that the disk does not read> <what the kernel says>
+  stops "$1" "$3" -blockdev "driver=raw,node-name=disk,file.driver=blkdebug,\
+file.image.driver=file,file.image.filename=$image,file.inject-error.0.event=read_aio,file.inject-error.0.sector=$2" "${slot[@]}"
+  unchanged "$1"
+}
+refuses bad-log 14000 "the disk refuses to read the log"
+refuses bad-disk 0 "the disk refuses to read a block"
 truncate -s $((63 * 512)) "$work/small.img"
 before=$(sha256sum "$work/small.img")
 stops small-disk "the disk is too small or too large" -drive "file=$work/small.img,if=none,format=raw,id=disk" "${slot[@]}"
