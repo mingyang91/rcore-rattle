@@ -194,9 +194,9 @@ fn refusals() {
     assert_eq!(kill(child as usize, SIGKILL), -1);
     assert_eq!(wait(&mut code), child);
     assert_eq!(code, 5);
-    // The other signals end nobody, and neither does a mask of signals. The kernel reads the low half of the register: the signal is an i32.
+    // The kernel does not know these signals, and a mask of signals is none. It reads the low half of the register: the signal is an i32.
     let child = starts(|to| waits(0, to));
-    for signal in [0, 1, 3, 5, 7, 10, 12, 15, 32 + 9, 1 << 9, -9, i32::MIN] {
+    for signal in [0, 18, 19, 32, 32 + 9, 1 << 9, -9, i32::MIN] {
         assert_eq!(kill(child, signal), -1);
     }
     // The pid is the whole register.

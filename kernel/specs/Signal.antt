@@ -1,31 +1,104 @@
--- kill: a process ends another, or itself. Of the signals there are only those that end a process, and no process can catch or block one.
+-- Signals. A process sends one with kill. It ends its target in that very trap, or it pends there: since the target holds it back (sigprocmask), or
+-- since it is none that ends a process. No process can handle one yet, so what pends does so until the process ends, or until it lets go of a signal
+-- that ends it.
 
-from RattleGenerated.Prelude use List, None, Option, Some, inl, inr, refl, ℕ, ◌%◌, ◌-◌, ◌^◌, ◌≡◌, ◌≢◌, ◌⊎◌
-from native.List use set
-from Rattle.kernel.types use Alive, Kill, Resume, Exit, process-Family, sched-Outcome
-from Rattle.kernel.specs.Process use Holds, Left
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, inl, inr, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, replicate, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, same_or_not
+from std.Path use subst, ◌∙◌
+from Rattle.kernel.types use Alive, Kill, Resume, Exit, process-Family, process-Life, sched-Outcome, signal-Signals
+from Rattle.kernel.specs.Files use every_one
+from Rattle.kernel.specs.Process use Holds, Left, Tree
 
--- The signals that kill sends, by their numbers: INT, ILL, ABRT, FPE, KILL and SEGV.
+-- The signals that end a process, by their numbers: INT, ILL, ABRT, FPE, KILL and SEGV.
 abbrev pub Fatal : ℕ → Type 0
 Fatal s = (s ≡ 2) ⊎ ((s ≡ 4) ⊎ ((s ≡ 6) ⊎ ((s ≡ 8) ⊎ ((s ≡ 9) ⊎ (s ≡ 11)))))
+
+-- Those that may pend: all from 1 to 31 but KILL, which nobody can hold back, and CONT and STOP, which the kernel does not know.
+abbrev pub Catchable : ℕ → Type 0
+Catchable s = (1 ≤ s) × (s ≤ 31) × (s ≢ 9) × (s ≢ 18) × (s ≢ 19)
 
 -- What a process that the signal s ends exits with: -s, an i32 as its bits. s is an i32 in the low half of a register.
 abbrev pub code_of : ℕ → ℕ
 code_of s = (2 ^ 32 - s % 2 ^ 32) % 2 ^ 32
 
--- The process of entry j has the pid p and may be killed: it is alive, and not the initial one.
+-- The process of entry j has the pid p and is alive, so a signal may be sent to it.
+abbrev pub Target : process-Family → ℕ → ℕ → Type 0
+Target f j p = (q : ℕ) × Holds f j Alive p q
+
+-- And a signal may end it: it is not the initial one.
 abbrev pub Victim : process-Family → ℕ → ℕ → Type 0
 Victim f j p = (q : ℕ) × Holds f j Alive p q × (j ≢ 0)
 
--- kill, of the process with the pid a0 with the signal a1, by process me. Another process ends in this very trap: it is a zombie with that code, and
--- the caller gets 0. If it is the caller's own, that ends, whichever of its threads called, and nothing returns. Else the caller gets -1 and no
--- process ends, because the signal is none that ends a process, or because no process that may be killed has that pid.
+-- Signal s has been sent to process p, and did not end it.
+abbrev pub Pends : signal-Signals → ℕ → ℕ → Type 0
+Pends g p s = (row : List Bool) × (get_elem? g.pending p ≡ Some row) × (get_elem? row s ≡ Some true)
+
+-- Process p holds signal s back. It may say so of KILL too, but that changes nothing.
+abbrev pub Held : signal-Signals → ℕ → ℕ → Type 0
+Held g p s = (m : ℕ) × (get_elem? g.mask p ≡ Some m) × ((m / 2 ^ s) % 2 ≡ 1)
+
+-- Signal s ends process p as things are.
+abbrev pub Lethal : signal-Signals → ℕ → ℕ → Type 0
+Lethal g p s = Fatal s × ((s ≡ 9) ⊎ (Held g p s → ⊥))
+
+-- The invariant. What pends for a process that is alive would not end it, or it would have done so in the trap that made it so.
+abbrev pub Decided : List process-Life → signal-Signals → Type 0
+Decided life g = (p s : ℕ) → get_elem? life p ≡ Some Alive → Pends g p s → Catchable s × (Lethal g p s → ⊥)
+
+-- post: signal s now pends for process p, and nothing else changes.
+abbrev pub Posted : signal-Signals → signal-Signals → ℕ → ℕ → Type 0
+Posted g g' p s = (row : List Bool) × (get_elem? g.pending p ≡ Some row) × (g' ≡ record g { pending = set g.pending p (set row s true) })
+
+-- hold: p holds back the signals of m from now on, and did those of b.
+abbrev pub Masked : signal-Signals → signal-Signals → ℕ → ℕ → ℕ → Type 0
+Masked g g' p m b = (get_elem? g.mask p ≡ Some b) × (g' ≡ record g { mask = set g.mask p m })
+
+-- What a new process i starts with: nothing pends. A child of fork holds back what its parent p does, and one of spawn nothing.
+abbrev pub Blank : signal-Signals → signal-Signals → ℕ → Type 0
+Blank g g' i = g' ≡ record g { pending = set g.pending i (replicate 32 false); mask = set g.mask i 0 }
+
+abbrev pub Inherits : signal-Signals → signal-Signals → ℕ → ℕ → Type 0
+Inherits g g' p i = (m : ℕ) × (get_elem? g.mask p ≡ Some m) × (g' ≡ record g { pending = set g.pending i (replicate 32 false); mask = set g.mask i m })
+
+-- The signal that ends p, if a call of p itself has made one do so: the least that pends and is lethal.
+abbrev pub Doomed : signal-Signals → ℕ → ℕ → Type 0
+Doomed g p s = Pends g p s × Lethal g p s × ((u : ℕ) → u < s → Pends g p u → Lethal g p u → ⊥)
+
+-- sigprocmask (135), by process me, whose signals are those of the low half of a0 from now on. If a signal that pends ends it then, the least such one, s,
+-- does so in this very trap (`Ends s`). Else the call returns the ones that it held back (`Goes`).
+abbrev pub Withholds : signal-Signals → signal-Signals → ℕ → ℕ → List ℕ → List ℕ → (ℕ → Type 0) → Type 0 → Type 0
+Withholds g g' me a0 x x' Ends Goes = (b : ℕ) × Masked g g' me (a0 % 2 ^ 32) b
+  × (((s : ℕ) × Doomed g' me s × Ends s) ⊎ (((s : ℕ) → Pends g' me s → Lethal g' me s → ⊥) × (x' ≡ set x 10 b) × Goes))
+
+-- Why kill fails, for the pid p and the signal s: the kernel does not know the signal, no process that is alive has the pid, or the signal would end the
+-- initial process.
+abbrev pub Unsent : process-Family → signal-Signals → ℕ → ℕ → Type 0
+Unsent f g p s = ((Catchable s ⊎ (s ≡ 9)) → ⊥) ⊎ (((j : ℕ) → Target f j p → ⊥) ⊎ (Target f 0 p × Lethal g 0 s))
+
+-- kill (129), of the process with the pid a0 with the signal a1, by process me. A signal that is lethal to another process ends that in this very trap:
+-- it is a zombie with that code, and the caller gets 0. If it is so to the caller's own, that ends, whichever of its threads called, and nothing returns.
+-- One that is not lethal pends from now on, and the caller gets 0; nothing else changes, whatever the target's threads wait for. Else the caller gets -1, and
+-- nothing changes.
 -- What else goes with the process that ends is in the clauses of `trap` about files, waiting threads and numbers.
-abbrev pub Kills : process-Family → process-Family → ℕ → ℕ → ℕ → List ℕ → List ℕ → (sched-Outcome → Type 0) → Type 0
-Kills f f' me a0 a1 x x' Goes =
-  ((j : ℕ) × Victim f j a0 × (j ≢ me) × Fatal (a1 % 2 ^ 32) × Left f f' j (code_of a1) × (x' ≡ set x 10 0) × Goes (Kill j))
-  ⊎ ((Victim f me a0 × Fatal (a1 % 2 ^ 32) × Left f f' me (code_of a1) × Goes Exit)
-  ⊎ ((x' ≡ set x 10 18446744073709551615) × (f' ≡ f) × Goes Resume × ((Fatal (a1 % 2 ^ 32) → ⊥) ⊎ ((j : ℕ) → Victim f j a0 → ⊥))))
+abbrev pub Signalled : process-Family → process-Family → signal-Signals → signal-Signals → ℕ → ℕ → ℕ → List ℕ → List ℕ → (sched-Outcome → Type 0) → Type 0
+Signalled f f' g g' me a0 a1 x x' Goes =
+  ((j : ℕ) × Victim f j a0 × (j ≢ me) × Lethal g j (a1 % 2 ^ 32) × Left f f' j (code_of a1) × (g' ≡ g) × (x' ≡ set x 10 0) × Goes (Kill j))
+  ⊎ ((Victim f me a0 × Lethal g me (a1 % 2 ^ 32) × Left f f' me (code_of a1) × (g' ≡ g) × Goes Exit)
+  ⊎ (((j : ℕ) × Target f j a0 × Catchable (a1 % 2 ^ 32) × (Lethal g j (a1 % 2 ^ 32) → ⊥) × Posted g g' j (a1 % 2 ^ 32) × (f' ≡ f) × (x' ≡ set x 10 0) × Goes Resume)
+  ⊎ ((x' ≡ set x 10 18446744073709551615) × (f' ≡ f) × (g' ≡ g) × Goes Resume × Unsent f g a0 (a1 % 2 ^ 32))))
+
+-- The calls that may end a process by a signal.
+abbrev pub Signalling : ℕ → Type 0
+Signalling id = (id ≡ 129) ⊎ (id ≡ 135)
+
+pub no_signal : (id : ℕ) → id ≢ 129 → id ≢ 135 → Signalling id → ⊥
+no_signal id a b s = elim s [ | inl x ↦ a x | inr y ↦ b y ]
+
+pub signalling_or_not : (id : ℕ) → Signalling id ⊎ (Signalling id → ⊥)
+signalling_or_not id = elim (same_or_not id 129) [
+  | inl kill ↦ inl (inl kill)
+  | inr a ↦ elim (same_or_not id 135) [ | inl hold ↦ inl (inr hold) | inr b ↦ inr (no_signal id a b) ] ]
 
 -- What a trap does with the process whose memory waits to be freed then, which is the one that it ended, and what if there is none.
 abbrev pub Upon : Option ℕ → (ℕ → Type 0) → Type 0 → Type 0
@@ -38,3 +111,91 @@ upon None u = inr (refl, u)
 pub at_upon : (gone : Option ℕ) {ends : ℕ → Type 0} {still : Type 0} → ((p : ℕ) → gone ≡ Some p → ends p) → (gone ≡ None → still) → Upon gone ends still
 at_upon (Some p) ended none = ended p refl
 at_upon None ended none = none refl
+
+-- What pends once a signal has been posted is that signal or pended before.
+pub pends_posted : (g g' : signal-Signals) (p s q u : ℕ) → Posted g g' p s → Pends g' q u → ((q ≡ p) × (u ≡ s)) ⊎ Pends g q u
+pends_posted g g' p s q u posted pends =
+  let pend : g'.pending ≡ set g.pending p (set posted.0 s true) = rw (posted.2) refl in
+  elim (at_set g.pending p q (set posted.0 s true) (subst (λ z. get_elem? z q ≡ Some pends.0) pend pends.1)) [
+  | inr far ↦ inr (pends.0, far.1, pends.2)
+  | inl here ↦ elim (at_set posted.0 s u true (rw (here.1) at pends.2)) [
+    | inl same ↦ inl (here.0, same.0)
+    | inr other ↦ inr (posted.0, rw (here.0) posted.1, other.1) ] ]
+
+-- What pends after a new process has come into entry i pended before, for another one.
+pub pends_fresh : (g g' : signal-Signals) (i q u : ℕ) → g'.pending ≡ set g.pending i (replicate 32 false) → Pends g' q u → (q ≢ i) × Pends g q u
+pends_fresh g g' i q u e pends = elim (at_set g.pending i q (replicate 32 false) (subst (λ z. get_elem? z q ≡ Some pends.0) e pends.1)) [
+  | inl here ↦ absurd (grind ((every_one 32 u false true (rw (here.1) at pends.2)).1))
+  | inr far ↦ (far.0, (pends.0, far.1, pends.2)) ]
+
+pub lethal_same : (g g' : signal-Signals) (q u : ℕ) → get_elem? g'.mask q ≡ get_elem? g.mask q → Lethal g' q u → Lethal g q u
+lethal_same g g' q u e l = (l.0, elim l.1 [ | inl nine ↦ inl nine | inr free ↦ inr (λ h. free (h.0, e ∙ h.1, h.2)) ])
+
+-- What pended still does after another signal has been posted, or this one again.
+pub posted_keeps : (g g' : signal-Signals) (p s q u : ℕ) → Posted g g' p s → Pends g q u → Pends g' q u
+posted_keeps g g' p s q u posted pends =
+  let row = set posted.0 s true in
+  let e : g'.pending ≡ set g.pending p row = rw (posted.2) refl in
+  elim (same_or_not q p) [
+  | inr ne ↦ (pends.0, rw (e) (at_set_other g.pending p q row ne ∙ pends.1), pends.2)
+  | inl here ↦
+      let old : get_elem? posted.0 u ≡ Some true = subst (λ z. get_elem? z u ≡ Some true) (grind (posted.1, pends.1, here)) pends.2 in
+      ( row, rw (e, here) (at_set_same g.pending p row (at_bound g.pending p posted.1))
+      , elim (same_or_not u s) [
+        | inl us ↦ rw (us) (at_set_same posted.0 s true (at_bound posted.0 s (rw (us) at old)))
+        | inr us ↦ at_set_other posted.0 s u true us ∙ old ] ) ]
+
+-- Only one signal is the least that pends and is lethal.
+pub doomed_one : (g : signal-Signals) (p s u : ℕ) → Doomed g p s → Doomed g p u → s ≡ u
+doomed_one g p s u a b = elim (same_or_not s u) [
+  | inl e ↦ e
+  | inr ne ↦ elim (below s u ne) [ | inl lt ↦ absurd (b.2 s lt a.0 a.1) | inr lt ↦ absurd (a.2 u lt b.0 b.1) ] ]
+  where
+    below : (s u : ℕ) → s ≢ u → (s < u) ⊎ (u < s)
+    below s u ne = omega (ne)
+
+-- Each of these keeps the invariant. kill, of a signal that is not lethal:
+pub decided_posted : (life : List process-Life) (g g' : signal-Signals) (p s : ℕ) → Decided life g → Posted g g' p s → Catchable s → (Lethal g p s → ⊥) → Decided life g'
+decided_posted life g g' p s decided posted may mild q u alive pends =
+  let mask : g'.mask ≡ g.mask = rw (posted.2) refl in
+  let was : Lethal g' q u → Lethal g q u = lethal_same g g' q u (rw (mask) refl) in
+  elim (pends_posted g g' p s q u posted pends) [
+  | inl both ↦ (rw (both.1) may, λ l. mild (rw (both.0, both.1) at (was l)))
+  | inr old ↦ let d = decided q u alive old in (d.0, λ l. d.1 (was l)) ]
+
+-- sigprocmask, if no lethal signal pends afterwards, or if the process ends for it.
+pub decided_masked : (life life' : List process-Life) (g g' : signal-Signals) (p m b : ℕ) → Decided life g → Masked g g' p m b →
+    ((q : ℕ) → get_elem? life' q ≡ Some Alive → (get_elem? life q ≡ Some Alive) × ((q ≢ p) ⊎ ((s : ℕ) → Pends g' p s → Lethal g' p s → ⊥))) → Decided life' g'
+decided_masked life life' g g' p m b decided masked rest q u alive pends =
+  let r = rest q alive in
+  let d = decided q u r.0 (pends.0, subst (λ z. get_elem? z q ≡ Some pends.0) (rw (masked.1) refl) pends.1, pends.2) in
+  (d.0, elim (same_or_not q p) [
+    | inr ne ↦ λ l. d.1 (lethal_same g g' q u (rw (masked.1) (at_set_other g.mask p q m ne)) l)
+    | inl e ↦ elim r.1 [ | inl ne ↦ absurd (ne e) | inr calm ↦ λ l. calm u (rw (e) at pends) (rw (e) at l) ] ])
+
+-- The end of a process, or of a zombie's entry.
+pub decided_less : (life life' : List process-Life) (g : signal-Signals) → Decided life g → ((q : ℕ) → get_elem? life' q ≡ Some Alive → get_elem? life q ≡ Some Alive) →
+    Decided life' g
+decided_less life life' g decided less q u alive = decided q u (less q alive)
+
+-- A new process.
+pub decided_fresh : (life life' : List process-Life) (g g' : signal-Signals) (i m : ℕ) → Decided life g →
+    g' ≡ record g { pending = set g.pending i (replicate 32 false); mask = set g.mask i m } → life' ≡ set life i Alive → Decided life' g'
+decided_fresh life life' g g' i m decided e el q u alive pends =
+  let was = pends_fresh g g' i q u (rw (e) refl) pends in
+  let d = decided q u (elim (at_set life i q Alive (rw (el) at alive)) [ | inl here ↦ absurd (was.0 here.0) | inr far ↦ far.1 ]) was.1 in
+  (d.0, λ l. d.1 (lethal_same g g' q u (rw (e) (at_set_other g.mask i q m was.0)) l))
+
+-- The four cases of kill exclude one another. If one of the reasons for its failure holds, none of the other three does: a pid is that of one process only.
+pub signalled_decides : (f : process-Family) (g : signal-Signals) (p s j : ℕ) → Tree f → Unsent f g p s → Target f j p →
+    (Lethal g j s → (j ≢ 0) → ⊥) × (Catchable s → (Lethal g j s → ⊥) → ⊥)
+signalled_decides f g p s j tree why target = elim why [
+  | inl unknown ↦ (λ l _. unknown (fatal_known s l.0), λ may _. unknown (inl may))
+  | inr r ↦ elim r [
+    | inl nobody ↦ absurd (nobody j target)
+    | inr first ↦
+        let same : j ≡ 0 = tree.2 j 0 Alive Alive p target.0 first.0.0 target.1 first.0.1 in
+        (λ _ ne. ne same, λ _ mild. mild (rw (same) first.1)) ] ]
+  where
+    fatal_known : (s : ℕ) → Fatal s → Catchable s ⊎ (s ≡ 9)
+    fatal_known s f = elim (same_or_not s 9) [ | inl nine ↦ inr nine | inr n ↦ inl (omega (f, n), omega (f, n), n, omega (f), omega (f)) ]

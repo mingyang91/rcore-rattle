@@ -1,0 +1,110 @@
+//! Signals: which have been sent to each process and pend there, and which it holds back. A signal that ends its target does so in the trap of the
+//! `kill` that sends it (kernel.rt), so it never pends. One that the target holds back pends, and ends it as soon as it lets go of it.
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.kernel.specs.Signal use Blank, Catchable, Doomed, Inherits, Lethal, Masked, Pends, Posted, Target, Unsent, Victim };
+
+use crate::process::{self, Family};
+
+#[derive(Drop)]
+pub struct Signals {
+    /// The signals that pend for each process.
+    pub pending: [[bool; 32]; 128],
+    /// The signals that it holds back: bit s is for signal s.
+    pub mask: [u32; 128],
+}
+
+impl Signals {
+    pub const EMPTY: Signals = Signals { pending: [[false; 32]; 128], mask: [0; 128] };
+}
+
+/// What comes of a signal that is sent: it ends the process of this entry, it pends, or it is not sent at all.
+#[derive(Clone, Copy)]
+pub enum Sent {
+    Ends(usize),
+    Noted,
+    Refused,
+}
+
+/// Whether signal `s` ends process `p` as things are.
+#[total]
+fn lethal(g: &Signals, p: usize, s: u32) -> bool
+    requires { p < 128 }
+    ensures { (result ≡ true → Lethal g.now p s) × (result ≡ false → Lethal g.now p s → ⊥) }
+{
+    match s {
+        9 => true,
+        2 | 4 | 6 | 8 | 11 => (g.mask[p] >> s) % 2 == 0,
+        _ => false,
+    }
+}
+
+/// kill: sends `signal` to the process with this pid. It notes a signal that is to pend; the caller of this ends the process that is to end.
+#[total]
+pub fn send(g: &mut Signals, f: &Family, pid: u64, signal: u32) -> Sent
+    ensures ends { (j : ℕ) → result ≡ types.Ends j → Victim f.now j pid × Lethal g.old j signal × g.new ≡ g.old }
+    ensures noted {
+        result ≡ types.Noted → (j : ℕ) × Target f.now j pid × Catchable signal × (Lethal g.old j signal → ⊥) × Posted g.old g.new j signal
+    }
+    ensures refused { result ≡ types.Refused → g.new ≡ g.old × Unsent f.now g.old pid signal }
+{
+    let Some(j) = process::target(f, pid) else {
+        return Sent::Refused;
+    };
+    if lethal(g, j, signal) {
+        return if j == 0 { Sent::Refused } else { Sent::Ends(j) };
+    }
+    if signal == 0 || signal > 31 || signal == 9 || signal == 18 || signal == 19 {
+        return Sent::Refused;
+    }
+    g.pending[j][signal as usize] = true;
+    Sent::Noted
+}
+
+/// sigprocmask: process `p` holds back the signals of `mask` from now on. Returns those that it did.
+#[total]
+pub fn hold(g: &mut Signals, p: usize, mask: u32) -> u32
+    requires { p < 128 }
+    ensures { Masked g.old g.new p mask result }
+{
+    let old = g.mask[p];
+    g.mask[p] = mask;
+    old
+}
+
+/// The signal that ends process `p`, now that it has let go of some: the least that pends and is lethal.
+#[total]
+pub fn doom(g: &Signals, p: usize) -> Option<u32>
+    requires { p < 128 }
+    ensures some { (s : ℕ) → result ≡ Some s → Doomed g.now p s }
+    ensures none { result ≡ None → (s : ℕ) → Pends g.now p s → Lethal g.now p s → ⊥ }
+{
+    let mut s: u32 = 0;
+    while s < 32 {
+        if g.pending[p][s as usize] && lethal(g, p, s) {
+            return Some(s);
+        }
+        s += 1;
+    }
+    None
+}
+
+/// boot and spawn: process `i`, which is new, holds nothing back, and nothing pends for it.
+#[total]
+pub fn blank(g: &mut Signals, i: usize)
+    requires { i < 128 }
+    ensures { Blank g.old g.new i }
+{
+    g.pending[i] = [false; 32];
+    g.mask[i] = 0;
+}
+
+/// fork: process `i`, which is new, holds back what its parent `p` does, and nothing pends for it.
+#[total]
+pub fn inherit(g: &mut Signals, p: usize, i: usize)
+    requires { p < 128 × i < 128 }
+    ensures { Inherits g.old g.new p i }
+{
+    g.pending[i] = [false; 32];
+    g.mask[i] = g.mask[p];
+}

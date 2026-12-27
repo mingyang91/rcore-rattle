@@ -17,6 +17,7 @@ use crate::process::{self, Family};
 use crate::queue;
 use crate::sched::{self, Next, Outcome, Sched};
 use crate::screen::{self, SCREEN, SCREEN_FRAMES};
+use crate::signal::{self, Signals};
 use crate::space;
 use crate::store::{self, Store};
 use crate::sync::{self, Sync};
@@ -35,7 +36,7 @@ ghost { from Rattle.kernel.specs.Perform use Args, NoArgs, FileAt, Named, Unname
 ghost { from Rattle.kernel.specs.Elf use LoadFails };
 ghost { from Rattle.kernel.specs.Count use free };
 ghost { from Rattle.kernel.specs.Process use Planted, Left, Tree };
-ghost { from Rattle.kernel.specs.Signal use Kills, Upon, code_of };
+ghost { from Rattle.kernel.specs.Signal use Blank, Doomed, Signalled, Signalling, Upon, Withholds, code_of };
 ghost { from Rattle.kernel.specs.Paging use Aside, Same, Unread };
 ghost { from Rattle.kernel.specs.Space use Owned, Screen };
 ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched, Entry, Initial, Saved, Is, StartsWith, UserMode };
@@ -70,7 +71,7 @@ pub struct Task {
     pub brk: u64,
 }
 
-/// Entry i of `family` and `tasks`, of `sched.live` and of `crew.seat` is about the same process, and entry i of the other lists in `sched`,
+/// Entry i of `family`, `tasks` and `signals`, of `sched.live` and of `crew.seat` is about the same process, and entry i of the other lists in `sched`,
 /// `crew` and `sync` is about its main thread.
 pub struct Kernel {
     pub sched: Sched,
@@ -79,6 +80,7 @@ pub struct Kernel {
     pub request: Request,
     pub crew: Crew,
     pub sync: Sync,
+    pub signals: Signals,
     pub tasks: [Task; 128],
     pub frames: Frames,
     pub store: Store,
@@ -103,6 +105,7 @@ impl Kernel {
         request: Request::Nothing,
         crew: Crew::EMPTY,
         sync: Sync::EMPTY,
+        signals: Signals::EMPTY,
         tasks: [NO_TASK; 128],
         frames: Frames::EMPTY,
         store: Store::EMPTY,
@@ -195,7 +198,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.machine ≡ m }
     ensures entry { Initial (H-Hal.mem h.new) k.new × Entry (H-Hal.mem h.new) k.new }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing × Planted k.old.family k.new.family × Seated k.new }
-    ensures tables { k.new.sync ≡ k.old.sync × k.new.crew ≡ record k.old.crew { seat = set k.old.crew.seat 0 (Some 0) } }
+    ensures tables { k.new.sync ≡ k.old.sync × Blank k.old.signals k.new.signals 0 × k.new.crew ≡ record k.old.crew { seat = set k.old.crew.seat 0 (Some 0) } }
     ensures frames { NoLeak (H-Hal.mem h.new) k.new }
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
     ensures pace { get_elem? k.new.sched.prio 0 ≡ Some 16 × get_elem? k.new.sched.pass 0 ≡ Some k.new.sched.floor }
@@ -249,6 +252,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
         panic!("cannot load the initial process");
     }
     files::standard(&mut k.store.table, 0);
+    signal::blank(&mut k.signals, 0);
     process::plant(&mut k.family);
     queue::attach(&mut k.store.queues, h, 0);
     queue::attach(&mut k.store.queues, h, 1);
@@ -271,6 +275,7 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, length: usize, sstatus
     ensures sched {
         (result ≡ true → Admitted k.old.sched k.new.sched i) × (result ≡ false → k.new.sched ≡ k.old.sched)
         × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request × k.new.sync ≡ k.old.sync × k.new.store ≡ k.old.store
+        × k.new.signals ≡ k.old.signals
     }
     ensures crew {
         (result ≡ true → k.new.crew ≡ record k.old.crew { seat = set k.old.crew.seat i (Some i) }) × (result ≡ false → k.new.crew ≡ k.old.crew)
@@ -350,7 +355,7 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, size: usize, argv: 
         Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.sched ≡ k.old.sched
         × k.new.kernel_root ≡ k.old.kernel_root × Unread (H-Hal.mem h.old) (H-Hal.mem h.new) k.old.kernel_root
         × k.new.machine ≡ k.old.machine × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request × k.new.sync ≡ k.old.sync
-        × k.new.crew ≡ k.old.crew × k.new.store ≡ k.old.store
+        × k.new.crew ≡ k.old.crew × k.new.store ≡ k.old.store × k.new.signals ≡ k.old.signals
     }
     ensures entry { Entry (H-Hal.mem h.new) k.new }
     ensures others {
@@ -381,17 +386,23 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, size: usize, argv: 
     true
 }
 
-/// What the process that this trap ends exits with, if it ends one: exit's argument, minus the signal that kill sends, or the kernel's reason.
-/// `id` is the call, if the trap is one.
-fn exit_code(cause: Cause, id: u64, a0: u64, a1: u64) -> u32
+/// What the process that this trap ends exits with, if it ends one: exit's argument, minus the signal that kill sends or that process `p`, the
+/// caller's, has let go of, or the kernel's reason. `id` is the call, if the trap is one, and `g` is what that left.
+fn exit_code(cause: Cause, id: u64, a0: u64, a1: u64, g: &Signals, p: usize) -> u32
+    requires { p < 128 }
     ensures {
-        (cause ≡ types.UserEcall → id ≢ 129 → result ≡ a0 % 2 ^ 32) × (cause ≡ types.UserEcall → id ≡ 129 → result ≡ code_of a1)
+        (cause ≡ types.UserEcall → id ≢ 129 → id ≢ 135 → result ≡ a0 % 2 ^ 32) × (cause ≡ types.UserEcall → id ≡ 129 → result ≡ code_of a1)
+        × (cause ≡ types.UserEcall → id ≡ 135 → (s : ℕ) → Doomed g.now p s → result ≡ code_of s)
         × (cause ≡ types.IllegalInstruction → result ≡ 4294967292)
         × (cause ≢ types.UserEcall → cause ≢ types.IllegalInstruction → result ≡ 4294967285)
     }
 {
     match cause {
-        Cause::UserEcall => if id == syscall::SYSCALL_KILL { (a1 as u32).wrapping_neg() } else { a0 as u32 },
+        Cause::UserEcall => match id {
+            syscall::SYSCALL_KILL => (a1 as u32).wrapping_neg(),
+            syscall::SYSCALL_SIGPROCMASK => signal::doom(g, p).unwrap_or(0).wrapping_neg(),
+            _ => a0 as u32,
+        },
         Cause::IllegalInstruction => ILLEGAL,
         _ => FAULTED,
     }
@@ -462,7 +473,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
                 × Leaves k.old.store.volume k.new.store.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors)
              × (id ≡ 93 → k.old.sched.thread ≢ k.old.sched.current →
                   k.new.store.table ≡ k.old.store.table × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk)
-             × (id ≡ 129 → Upon k.new.sched.reaping
+             × (Signalling id → Upon k.new.sched.reaping
                   (λ p. Vacated k.old.store.table k.new.store.table p
                      × Leaves k.old.store.volume k.new.store.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors)
                   (k.new.store.table ≡ k.old.store.table × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk))
@@ -497,11 +508,19 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × ((cause ≡ types.PageFault) ⊎ (cause ≡ types.Other) → Left k.old.family k.new.family k.old.sched.current 4294967285)
         × (cause ≡ types.UserEcall → (id a0 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 →
              (id ≡ 93 → k.old.sched.thread ≡ k.old.sched.current → Left k.old.family k.new.family k.old.sched.current (a0 % 2 ^ 32))
-             × ((id ≢ 93) ⊎ (k.old.sched.thread ≢ k.old.sched.current) → id ≢ 129 → id ≢ 260 → k.new.family ≡ k.old.family))
+             × ((id ≢ 93) ⊎ (k.old.sched.thread ≢ k.old.sched.current) → id ≢ 129 → id ≢ 135 → id ≢ 260 → k.new.family ≡ k.old.family))
     }
     ensures kills {
         cause ≡ types.UserEcall → (a0 a1 : ℕ) → get_elem? ctx.old.x 17 ≡ Some 129 → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1 →
-            Kills k.old.family k.new.family k.old.sched.current a0 a1 ctx.old.x ctx.new.x (Fated k.old.sched k.new.sched k.new.sync.wait)
+            Signalled k.old.family k.new.family k.old.signals k.new.signals k.old.sched.current a0 a1 ctx.old.x ctx.new.x (Fated k.old.sched k.new.sched k.new.sync.wait)
+    }
+    ensures signals {
+        (cause ≢ types.UserEcall → k.new.signals ≡ k.old.signals)
+        × (cause ≡ types.UserEcall → (id a0 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 →
+             (id ≢ 129 → id ≢ 135 → k.new.signals ≡ k.old.signals)
+             × (id ≡ 135 → Withholds k.old.signals k.new.signals k.old.sched.current a0 ctx.old.x ctx.new.x
+                  (λ s. Left k.old.family k.new.family k.old.sched.current (code_of s) × Fated k.old.sched k.new.sched k.new.sync.wait types.Exit)
+                  (k.new.family ≡ k.old.family × Fated k.old.sched k.new.sched k.new.sync.wait types.Resume)))
     }
     ensures waits {
         cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
@@ -521,7 +540,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
              (id ≡ 93 → k.old.sched.thread ≡ k.old.sched.current → Fated k.old.sched k.new.sched k.new.sync.wait types.Exit)
              × (id ≡ 93 → k.old.sched.thread ≢ k.old.sched.current → Fated k.old.sched k.new.sched k.new.sync.wait types.Quit)
              × (id ≡ 124 → Fated k.old.sched k.new.sched k.new.sync.wait types.Yield)
-             × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 140 → id ≢ 63 → id ≢ 460 → (Syncing id → ⊥) →
+             × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 135 → id ≢ 140 → id ≢ 63 → id ≢ 460 → (Syncing id → ⊥) →
                   ((a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 → id ≡ 64 → ToPipe k.old.store.table k.old.sched.current a0 → ⊥) → Fated k.old.sched k.new.sched k.new.sync.wait types.Resume)
              × (id ≡ 140 → (a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 →
                   (2 ≤ a0 → a0 < 2 ^ 63 → Fated k.old.sched k.new.sched k.new.sync.wait (types.Weigh a0))
@@ -542,13 +561,13 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × (cause ≢ types.Timer → cause ≢ types.UserEcall →
              (mid : SyncState) × Ended 192 k.old.sync mid k.old.sched.current k.old.sched.home × Stirred 192 mid k.new.sync k.new.store)
         × (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id →
-             (id ≢ 93 → id ≢ 129 → (Syncing id → ⊥) →
+             (id ≢ 93 → (Signalling id → ⊥) → (Syncing id → ⊥) →
                 (mid : SyncState)
                 × ((mid ≡ k.old.sync) ⊎ ((id ≡ 63 ⊎ id ≡ 64) × ((w : Waiting) × Repeats w × mid ≡ record k.old.sync { wait = set k.old.sync.wait k.old.sched.thread w })))
                 × Stirred 192 mid k.new.sync k.new.store)
              × (id ≡ 93 → k.old.sched.thread ≡ k.old.sched.current →
                   (mid : SyncState) × Ended 192 k.old.sync mid k.old.sched.current k.old.sched.home × Stirred 192 mid k.new.sync k.new.store)
-             × (id ≡ 129 →
+             × (Signalling id →
                   (mid : SyncState) × Upon k.new.sched.reaping (λ p. Ended 192 k.old.sync mid p k.old.sched.home) (mid ≡ k.old.sync)
                   × Stirred 192 mid k.new.sync k.new.store)
              × (id ≡ 93 → k.old.sched.thread ≢ k.old.sched.current →
@@ -558,8 +577,8 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         (cause ≡ types.Timer → k.new.crew ≡ k.old.crew)
         × (cause ≢ types.Timer → cause ≢ types.UserEcall → Disbanded k.old.crew k.new.crew k.old.sched.home k.old.sched.current)
         × (cause ≡ types.UserEcall → (id a0 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 →
-             (id ≢ 93 → id ≢ 129 → id ≢ 460 → id ≢ 462 → k.new.crew ≡ k.old.crew)
-             × (id ≡ 129 → Upon k.new.sched.reaping (λ p. Disbanded k.old.crew k.new.crew k.old.sched.home p) (k.new.crew ≡ k.old.crew))
+             (id ≢ 93 → (Signalling id → ⊥) → id ≢ 460 → id ≢ 462 → k.new.crew ≡ k.old.crew)
+             × (Signalling id → Upon k.new.sched.reaping (λ p. Disbanded k.old.crew k.new.crew k.old.sched.home p) (k.new.crew ≡ k.old.crew))
              × (id ≡ 93 → k.old.sched.thread ≡ k.old.sched.current → Disbanded k.old.crew k.new.crew k.old.sched.home k.old.sched.current)
              × (id ≡ 93 → k.old.sched.thread ≢ k.old.sched.current →
                   Quits k.old.crew k.new.crew k.old.sched.current k.old.sched.thread (a0 % 2 ^ 32)))
@@ -643,7 +662,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? k.old.family.pid k.old.sched.current ≡ Some pid →
             (id ≡ 124 → ctx.new.x ≡ set ctx.old.x 10 0)
             × (Later id → ctx.new.x ≡ ctx.old.x)
-            × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 63 → id ≢ 59 → (id ≡ 64 → ToPipe k.old.store.table k.old.sched.current a0 → ⊥) → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
+            × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 135 → id ≢ 63 → id ≢ 59 → (id ≡ 64 → ToPipe k.old.store.table k.old.sched.current a0 → ⊥) → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
                  (r : ℕ) × (ctx.new.x ≡ set ctx.old.x 10 r)
                  × Answer (Writes k.old.store.table k.old.sched.current a0 types.Stdout) (ToFile k.old.store.table k.old.sched.current a0) (H-Hal.mem h.old) k.old.frames (H-Hal.mem h.new)
                      (H-Hal.clock h.old) pid t t' id a0 a1 a2 r)
@@ -662,10 +681,10 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
 {
     let current = k.sched.current;
     let thread = k.sched.thread;
-    let code = exit_code(cause, ctx.x[17], ctx.x[10], ctx.x[11]);
+    let (id, a0, a1) = (ctx.x[17], ctx.x[10], ctx.x[11]);
     let outcome = match cause {
         Cause::UserEcall => {
-            syscall::dispatch(h, &mut k.frames, &mut k.tasks[current], &mut k.family, &mut k.crew, &mut k.store, &mut k.sync, &mut k.sched, current, &mut k.request, ctx)
+            syscall::dispatch(h, &mut k.frames, &mut k.tasks[current], &mut k.family, &mut k.crew, &mut k.store, &mut k.sync, &mut k.sched, &mut k.signals, current, &mut k.request, ctx)
         }
         Cause::Timer => {
             let now = arm_timer(h);
@@ -691,6 +710,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
             Outcome::Exit
         }
     };
+    let code = exit_code(cause, id, a0, a1, &k.signals, current);
     // Whom the trap ends is alive, and its descriptors are in order.
     prove! {
         Stored k.old.store k.old.family.life (H-Hal.dev h.old) × Tree k.old.family
@@ -742,7 +762,7 @@ pub fn poll<H: Hal>(k: &mut Kernel, h: &mut H) -> Next
     ensures disk { (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
     ensures still {
         k.new.tasks ≡ k.old.tasks × k.new.frames ≡ k.old.frames × k.new.family ≡ k.old.family × k.new.sched.live ≡ k.old.sched.live
-        × k.new.sched.home ≡ k.old.sched.home
+        × k.new.signals ≡ k.old.signals × k.new.sched.home ≡ k.old.sched.home
         × ((t : ℕ) → get_elem? k.new.sched.status t ≡ Some types.Exited → get_elem? k.old.sched.status t ≡ Some types.Exited)
     }
     ensures others {
@@ -873,6 +893,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures memory {
         k.old.request ≡ types.Nothing →
             (Seated k.old → H-Hal.mem h.new ≡ H-Hal.mem h.old) × k.new.family ≡ k.old.family × Reaped k.old.sched k.new.sched
+            × k.new.signals ≡ k.old.signals
     }
     ensures seat {
         (k.old.request ≡ types.Nothing → (n : ℕ) → next ≡ types.Run n → (t : TaskState) × get_elem? k.old.tasks n ≡ Some t ×
@@ -963,7 +984,7 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures rest {
         Reaped k.old.sched k.new.sched × k.new.family ≡ k.old.family × k.new.request ≡ k.old.request
         × k.new.kernel_root ≡ k.old.kernel_root × k.new.machine ≡ k.old.machine × k.new.sync ≡ k.old.sync
-        × k.new.crew ≡ k.old.crew × k.new.store ≡ k.old.store
+        × k.new.crew ≡ k.old.crew × k.new.store ≡ k.old.store × k.new.signals ≡ k.old.signals
     }
     ensures disk { (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
     ensures dev {
@@ -1072,6 +1093,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     k.crew.seat[i] = Some(i);
     sched::admit(&mut k.sched, i);
     files::copy(&mut k.store.table, me, i);
+    signal::inherit(&mut k.signals, me, i);
     process::add(&mut k.family, me, i)
 }
 
@@ -1125,6 +1147,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
         return FAIL;
     }
     files::standard(&mut k.store.table, i);
+    signal::blank(&mut k.signals, i);
     process::add(&mut k.family, me, i)
 }
 
