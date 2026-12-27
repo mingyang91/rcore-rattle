@@ -36,7 +36,7 @@ from Rattle.kernel.contracts {𝓁} use
     kernel-interrupt-requires-as-written, kernel-interrupt-ensures-as-written, trampoline-code-ensures-as-written
 from Rattle.kernel.crate.contracts {𝓁} use
     keys-impl-Keys-EMPTY-ensures-as-written,
-    disk-impl-Driver-RESTING-ensures-as-written, files-impl-Table-EMPTY-ensures-as-written, process-impl-Family-EMPTY-ensures-as-written,
+    disk-impl-Driver-RESTING-ensures-as-written, net-impl-Net-EMPTY-ensures-as-written, files-impl-Table-EMPTY-ensures-as-written, process-impl-Family-EMPTY-ensures-as-written,
     sched-impl-Sched-EMPTY-ensures-as-written, store-NO_BLOCKS-ensures-as-written, queue-impl-Queues-EMPTY-ensures-as-written, store-NO_BYTES-ensures-as-written, sync-impl-Sync-EMPTY-ensures-as-written, thread-impl-Crew-EMPTY-ensures-as-written
 from Rattle.kernel.types use
     keys-Keys, sched-Status, Running, frame-Frames, kernel-Kernel, kernel-Task, hal-Machine, trap-TrapContext, trap-Cause, UserEcall, PageFault, IllegalInstruction, Timer, Other,
@@ -48,7 +48,7 @@ from Rattle.kernel.specs.Stride use Admitted, Lowest, LowestTo, Of, Passed, Reap
 from Rattle.kernel.specs.Thread use Creates, Disbanded, Files, Next, RegsAt, Sat, Unnamed, Unstirred, stack_of, mild, files_born, files_creates, files_disbanded, files_joins, files_quits, files_same, sat_keeps
 from Rattle.kernel.specs.Account use Breaks, NoLeak, accounted_page
 from Rattle.kernel.specs.Console use Claimed, byte_in, claiming, completed, noted, nothing_typed, row_more, row_off, Io, Logs, OnlyRead, on, typed, user_span
-from Rattle.kernel.specs.Devices use came_one, gave, Pressed, Attends, Reading, Takes, attends_on, came, Collects, reading_as, reading_fetches, reading_halts, reading_waits, serves_disk, serves_keys, serves_rest
+from Rattle.kernel.specs.Devices use came_one, gave, Pressed, Attends, Reading, Takes, attends_on, came, Collects, reading_as, reading_fetches, reading_halts, reading_waits, serves_disk, serves_keys, serves_net, serves_rest
 from Rattle.kernel.specs.Cpu use Cpu, Ran, WritesFor, run, trap
 from Rattle.kernel.specs.Files use Reads, Standing, Vacated, Writes, every_one, Shaped, holder_of, reads_one, stdout_or_not, tabled_empty, writes_one
 from Rattle.kernel.specs.Pipe use Awake, OnDisk, none_ripe, sector_sized, FromPipe, Parked, Plumbed, ToPipe, from_or_not, Piping, Stirred, Ripe, Settles, parked_put, piping_as, Sizes, piping_halts, piping_waits, reader_one, ring_length, stirred_freed, stirred_none, stirred_quiet, to_or_not, writer_one
@@ -75,7 +75,9 @@ from Rattle.kernel.specs.Syscall use Failed, Later, MmapFails, OnFiles
 from Rattle.kernel.specs.Virtio use Untried
 from Rattle.kernel.specs.Queue use Asleep
 from Rattle.kernel.specs.Input use Hears, Listening, hears_others, hears_rest, listening_kept, listening_on
+from Rattle.kernel.specs.Card use Answered, Plugged, answered_fresh
 from Rattle.kernel.specs.Screen use Flushes, Painted, painted_on, screen_at
+from Rattle.kernel.specs.Wire use Unwired
 from RattleDescriptions.Calls use ThisCall
 from RattleOwnership.Formula.Binders {0, 𝓁} use Raised
 from RattleOwnership.Formula.Forms {𝓁} use Trivial
@@ -320,13 +322,14 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
 
   -- What boot and reap leave, before the next turn or the shutdown. `Settled` (Lib.antt) has the invariants: the spaces of
   -- the live tasks are apart, their TrapContext pages lead back to the kernel, and every frame has an owner. `Stored` (Store.antt) is about the files,
-  -- `Attends` (Devices.antt) about the console and the PLIC, and `Listening` (Input.antt) about the keyboard and the mouse.
+  -- `Attends` (Devices.antt) about the console and the PLIC, `Listening` (Input.antt) about the keyboard and the mouse, and `Plugged` (Card.antt) about the
+  -- network device.
   abbrev pub Rests : H → kernel-Kernel → sched-Next → Type 0
   Rests h k next = Resumable k.sched next × Laid k
     × ((i : ℕ) → next ≡ Run i → Settled (I.mem h) k × (k.request ≡ Nothing) × Stored k.store k.family.life (I.dev h) × Attends k.store.keys (I.dev h)
         × Listening k.store.queues (I.dev h))
     × ((next ≡ Wait) ⊎ (next ≡ Stuck) → Quieted h k)
-    × Painted k.store.queues (screen_at k.frames.base) (I.dev h) × 1000 ≤ k.frames.base
+    × Painted k.store.queues (screen_at k.frames.base) (I.dev h) × 1000 ≤ k.frames.base × Plugged k.store.net (I.dev h).net
 
   -- The glue knows where the trampoline lies in terms of the machine mc that it gives to boot.
   pub boots : (k : MutValue kernel-Kernel) (h : MutValue H) (mc : hal-Machine) (next : sched-Next) → BootNeeds k h mc →
@@ -336,7 +339,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     ( e.value.0, laid k.new e.isolated.2
     , λ i q. let r : Resumable k.new.sched (Run i) = subst (λ z. Resumable k.new.sched z) q e.value.0 in
         ((r.0, e.isolated.0, e.entry.1, e.procs.0, e.frames, e.breaks, e.procs.3), e.procs.1, e.store, e.served.0, e.listening)
-    , λ idle. absurd (elim idle [ | inl w ↦ grind (w, e.value.1) | inr z ↦ grind (z, e.value.1) ]), e.painted, omega (e.screen.0) )
+    , λ idle. absurd (elim idle [ | inl w ↦ grind (w, e.value.1) | inr z ↦ grind (z, e.value.1) ]), e.painted, omega (e.screen.0), e.card.0 )
 
   -- User mode leaves the memory of every task but the one whose turn it is.
   pub user_others : (n : ℕ) (m mn : ℕ → ℕ) (k : kernel-Kernel) (i j : ℕ) (t u : kernel-Task) → Current m k i t → WritesFor n m t.root mn →
@@ -480,7 +483,8 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
           files (λ z. absurd (elim rest [ | inl w ↦ grind only (w, z) | inr s ↦ grind only (s, z) ])), done.served.0, done.listening.0
           , let none = idle_asks k y.k1 y.h1 y.h2 y.ctx y.ctx' y.cause y.stval next gives (λ n e. absurd (elim rest [ | inl w ↦ grind (w, e) | inr s ↦ grind (s, e) ])) in
             rw (done.served.1 none, done.procs.2) gives.awake)
-      , done.painted, rw (done.pool.0, gives.pool.0) rests.5 ) )
+      , done.painted, rw (done.pool.0, gives.pool.0) rests.5
+      , rw (done.net.0, done.net.1, y.quiet.1, gives.net.0, gives.net.1, y.quiet.0) rests.6 ) )
 
   -- Whose memory waits to be freed after a trap, by its outcome, and that it is so.
   pub doomed : sched-Outcome → ℕ → Option ℕ
@@ -758,7 +762,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let q = rests.2 i refl in
     let st = q.0 in
     let hart = turned k k.sched.current y.t (I.mem h) (I.mem y.h1) rests.1 (st.1, st.2, current_live k.sched st.0, y.at) st.4 y.turn in
-    let needs : ServeNeeds (both k k') (both y.h1 h') = (inl st.0, st.3, rw (y.quiet) q.2, rw (y.quiet) q.3) in
+    let needs : ServeNeeds (both k k') (both y.h1 h') = (inl st.0, st.3, rw (y.quiet) q.2, rw (y.quiet) q.3, rw (y.quiet) rests.6) in
     let gives = y.serves needs in
     let c = kept k k' y.h1 h' gives rests.1 hart.keeps.0 hart.keeps.1 hart.owned st.5 in
     ( needs
@@ -768,7 +772,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       , λ e. absurd (elim e [ | inl a ↦ grind (a) | inr a ↦ grind (a) ])
       , rw (c.frames) (painted_on k.store.queues k'.store.queues (screen_at k.frames.base) (I.dev h) (I.dev h') rests.4 (ap (λ z. z.linked) c.queues.0) (ap (λ z. z.turn) c.queues.0)
           (c.queues.2 ∙ ap (λ z. z.panel) y.quiet) (ap (λ z. z 2) c.queues.1 ∙ ap (λ z. z.queues 2) y.quiet))
-      , rw (c.frames) rests.5 )
+      , rw (c.frames) rests.5, gives.plugged )
     , c )
 
   -- An external interrupt goes unnoticed. When the thread that it stopped goes on, which it does at once, its registers are those that it had, its pc
@@ -795,7 +799,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   poll_rests k k' h h' next rests y =
     let q = rests.3 (inl refl) in
     let same : I.mem y.h1 ≡ I.mem h = y.waits.0 in
-    let first : ServeNeeds (both k y.k1) (both y.h1 y.h2) = (inr rests.0, q.2, rw (y.quiet) q.6, rw (y.quiet) q.7) in
+    let first : ServeNeeds (both k y.k1) (both y.h1 y.h2) = (inr rests.0, q.2, rw (y.quiet) q.6, rw (y.quiet) q.7, rw (y.quiet) rests.6) in
     let woke = y.serves first in
     let c = kept k y.k1 y.h1 y.h2 woke rests.1 (rw (same) q.0) (rw (same) q.1) (rw (same) q.3) q.4 in
     let needs : PollNeeds (both y.k1 k') (both y.h2 h') =
@@ -813,7 +817,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     , λ _. (gives.isolated.0, gives.entry, gives.procs.0, gives.frames, gives.breaks, gives.procs.1, store, keys, hears, gives.procs.2 woke.procs.1)
     , rw (gives.store, gives.still.1, c.frames) (painted_on k.store.queues y.k1.store.queues (screen_at k.frames.base) (I.dev h) (I.dev h') rests.4 (ap (λ z. z.linked) c.queues.0) (ap (λ z. z.turn) c.queues.0)
         (ap (λ z. z.panel) gives.dev ∙ (c.queues.2 ∙ ap (λ z. z.panel) y.quiet)) (ap (λ z. z.queues 2) gives.dev ∙ (ap (λ z. z 2) c.queues.1 ∙ ap (λ z. z.queues 2) y.quiet)))
-    , rw (gives.still.1, c.frames) rests.5), c )
+    , rw (gives.still.1, c.frames) rests.5, rw (gives.store, gives.dev) woke.plugged), c )
 
   -- n steps, one after the other: turns that end in a trap, turns that an external interrupt ends, and idle ones, in any order. The first begins in
   -- k0 and h0, where the glue does next0.
@@ -1530,6 +1534,26 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     ( so.0 ++ c.0, so.1, more (came (I.dev h0).input) so.0 c.0 so.2 (input ∙ (c.1 ∙ ap (λ z. came z.input ++ c.0) y.quiet)), Rest n k k' h h' next run y so.1 so.3
     , behind (typed k0.store.keys) so.0 so.1 (typed k.store.keys) c.0 so.4 (keys ∙ c.2) )
 
+  -- Every frame that went out answers one that came, and every request for the kernel's address that it took has its answer (`asked_answered`, Card.antt), after
+  -- any number of steps. `boots_answered` is about the start.
+  pub after_answered : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) →
+      Rests h0 k0 next0 → After k0 h0 next0 n k h next → Answered k0.store.net (I.dev h0).net → Answered k.store.net (I.dev h).net
+  after_answered k0 h0 next0 _ _ _ _ rests Here was = was
+  after_answered k0 h0 next0 _ _ _ _ rests (Then n i k k' h h' next run y) was =
+    let r = step_rests k k' h h' i next (after_rests k0 h0 next0 n k h (Run i) rests run).0 y in
+    let gives = y.traps r.0 in let done = y.reaps r.1 in
+    rw (done.net.0, done.net.1, y.quiet.1, gives.net.0, gives.net.1, y.quiet.0) (after_answered k0 h0 next0 n k h (Run i) rests run was)
+  after_answered k0 h0 next0 _ _ _ _ rests (Also n i k k' h h' run y) was =
+    let needs = (pause_rests k k' h h' i (after_rests k0 h0 next0 n k h (Run i) rests run).0 y).0 in
+    serves_net k.store k'.store (I.dev y.h1) (I.dev h') (y.serves needs).serves (rw (y.quiet) (after_answered k0 h0 next0 n k h (Run i) rests run was))
+  after_answered k0 h0 next0 _ _ _ _ rests (Else n k k' h h' next run y) was =
+    let ready = poll_rests k k' h h' next (after_rests k0 h0 next0 n k h Wait rests run).0 y in
+    let polled = y.polls ready.1 in
+    rw (polled.store, polled.dev) (serves_net k.store y.k1.store (I.dev y.h1) (I.dev y.h2) (y.serves ready.0).serves (rw (y.quiet) (after_answered k0 h0 next0 n k h Wait rests run was)))
+
+  pub boots_answered : (k : MutValue kernel-Kernel) (h : MutValue H) (mc : hal-Machine) (next : sched-Next) → BootGives k h mc next → Answered k.new.store.net (I.dev h.new).net
+  boots_answered k h mc next gives = answered_fresh k.new.store.net (I.dev h.new).net gives.card.1 gives.card.2
+
   -- A process that has exited never runs again. p is a pid that k0 had given out, and no process that is alive in k0 has
   -- it, whether its parent has waited for it or not. Then the process that is about to run after n steps is not p, whoever
   -- has p's entry by then.
@@ -2148,7 +2172,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   poll_dead k k' h h' next stuck dead y = go next refl gives.sync.4
     where
       rests : Rests h k Wait
-      rests = (stuck.0, stuck.1, λ i e. absurd (grind (e)), λ _. stuck.3 (inr refl), stuck.4, stuck.5)
+      rests = (stuck.0, stuck.1, λ i e. absurd (grind (e)), λ _. stuck.3 (inr refl), stuck.4, stuck.5, stuck.6)
       ready : ServeNeeds (both k y.k1) (both y.h1 y.h2) × PollNeeds (both y.k1 k') (both y.h2 h') × Rests h' k' next × Kept k y.k1 y.h1 y.h2
       ready = poll_rests k k' h h' next rests y
       woke : ServeGives (both k y.k1) (both y.h1 y.h2)
@@ -2840,7 +2864,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let ran = turn_exists k k.sched.current at.0 (I.mem h) rests.1 (st.1, st.2, current_live k.sched st.0, at.1) in
     let h1 = platform ran.0 None (I.dev h) in
     let turn : Turn k at.0 (I.mem h) (I.mem h1.0) = subst (λ z. Turn k at.0 (I.mem h) z) (sym h1.1) ran.1 in
-    ( h1.0, (λ k' h'. (inl st.0, st.3, rw (h1.3) q.2, rw (h1.3) q.3))
+    ( h1.0, (λ k' h'. (inl st.0, st.3, rw (h1.3) q.2, rw (h1.3) q.3, rw (h1.3) rests.6))
     , λ k' h' done. record { t = at.0; at = at.1; h1 = h1.0; turn = turn; lends = h1.2; serves = λ _. done; quiet = h1.3 } )
 
   -- Two outcomes that the whole contract of `interrupt` allows, so its clauses do not exclude each other, from every state in which it may be called and
@@ -2863,7 +2887,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     let first : ServeGives (both k k) (both h idle.0) = record {
       still = (idle.1, idle.2, refl); stays = (λ a. a, λ a. a, λ _ e. e); serves = inl (refl, idle.3);
       stored = (stored_on k.store k.family.life dev (I.dev idle.0) needs.2 (rw (idle.3) refl), rw (idle.3) needs.3);
-      queues = (refl, rw (idle.3) refl, rw (idle.3) refl); wakes = (stirred_quiet 192 k.sync k.store p.8 awake, nobody_roused k.sched k.sync.wait (λ i lt. (p.2 i lt).0)); procs = (p, awake) } in
+      queues = (refl, rw (idle.3) refl, rw (idle.3) refl); plugged = rw (idle.3) needs.4; wakes = (stirred_quiet 192 k.sync k.store p.8 awake, nobody_roused k.sched k.sync.wait (λ i lt. (p.2 i lt).0)); procs = (p, awake) } in
     ( (idle.0, idle.3, first)
     , λ j b waits only.
         let lt : j < 192 = omega (at_bound k.sync.wait j waits, lw) in
@@ -2907,7 +2931,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
           serves = inr (inl (refl, (b ∷ [], now, inl (free, h'.3))));
           stored = ( stored_keys k.store keys' k.family.life (I.dev h'.0) (stored_on k.store k.family.life dev (I.dev h'.0) needs.2 (rw (h'.3) refl))
                    , rw (h'.3) (needs.3.0, omega (none), λ e. absurd (grind (e, free)), λ n. quiet n ∙ needs.3.3 n, needs.3.4) );
-          queues = (refl, rw (h'.3) refl, rw (h'.3) refl); wakes = (stirs, roused); procs = (woken_procs k store' sync' sched' refl stirs roused ls lp lw small p
+          queues = (refl, rw (h'.3) refl, rw (h'.3) refl); plugged = rw (h'.3) needs.4; wakes = (stirs, roused); procs = (woken_procs k store' sync' sched' refl stirs roused ls lp lw small p
             , λ i d at. elim (at_set k.sync.wait j i No at) [ | inl here ↦ absurd (grind (here.1)) | inr far ↦ awake i d far.1 ]) } in
         ( k', h'.0, gives, rw (h'.3) (came_one dev.input b), was, now ∙ rw (was) refl, free', blocked, ready, λ n. ap (λ d. d.claimed n) h'.3 ∙ quiet n ) )
     where
@@ -2945,14 +2969,14 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       get_elem? k.tasks k.sched.current ≡ Some t → I.mem h' ≡ I.mem h → I.lent h' ≡ I.lent h → I.dev h' ≡ on (I.dev h) (I.dev h').disk →
       TrapNeeds (both k k) (both h h) (both ctx ctx) UserEcall stval →
       Filing k.store.volume (I.mem h) (I.mem h) t.root k.store.table s'.table (I.dev h) (I.dev h') k.sched.current id a0 a1 a2 a3 r →
-      Stored s' k.family.life (I.dev h') → s'.volume ≡ k.store.volume → s'.keys ≡ k.store.keys → s'.queues ≡ k.store.queues →
+      Stored s' k.family.life (I.dev h') → s'.volume ≡ k.store.volume → s'.keys ≡ k.store.keys → s'.queues ≡ k.store.queues → s'.net ≡ k.store.net →
       Piping (λ o. o ≡ Resume) (λ _. ⊥) (I.mem h) (I.mem h) t.root k.store.table s'.table k.store.pipes s'.pipes (I.dev h) (I.dev h') k.sched.current id a0 a1 a2
         ctx.x (set ctx.x 10 r) ctx.sepc (ctx.sepc + 4) →
       Plumbed s'.pipes s'.table → Parked s' k.sync.wait → Awake s' k.sync.wait →
       let k1 : kernel-Kernel = record k { store = s' } in
       let ctx' : trap-TrapContext = record ctx { x = set ctx.x 10 r; sepc = ctx.sepc + 4 } in
       TrapGives (both k k1) (both h h') (both ctx ctx') UserEcall stval (Run k.sched.current)
-  filing_open k h h' ctx stval id a0 a1 a2 a3 r t s' on e17 e10 e11 e12 e13 at mem lent dev needs filing stored volume keys queues piping plumbed parked awake =
+  filing_open k h h' ctx stval id a0 a1 a2 a3 r t s' on e17 e10 e11 e12 e13 at mem lent dev needs filing stored volume keys queues net piping plumbed parked awake =
     let s = needs.0 in
     let listening = listening_on k.store.queues s'.queues (I.dev h) (I.dev h') needs.11 queues (ap (λ z. z.queues) dev) in
     let c = k.sched.current in
@@ -2987,6 +3011,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       hopes = (λ x. absurd (elim x [ | inl a ↦ grind (a) | inr a ↦ grind (a) ]), λ x. absurd (grind (x)), λ x. absurd (grind (x)));
       value = ((λ _ _ e. e), refl, s.1, rw (s.2) tt, (refl, s.0, s.4), s.3, (λ _ _ _ a. a), s.5, s.6, λ _ _ _ of alive _. (of, alive));
       store = (stored, volume);
+      net = (net, ap (λ z. z.net) dev);
       served = attends_on k.store.keys s'.keys (I.dev h) (I.dev h') keys (rw (dev) (refl, refl)) needs.10;
       keys = (λ _. keys, λ _ _ _ _ _ _. keys);
       pressed = λ _ ei. absurd (not 3001 omega 3001 ei refl);
@@ -3091,7 +3116,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   -- kernel object is as it was but for q'. `Awake` holds when the trap begins (see `filing_open`).
   queues_open : (k : kernel-Kernel) (h h' : H) (ctx : trap-TrapContext) (stval id r : ℕ) (q' : queue-Queues) →
       get_elem? ctx.x 17 ≡ Some id → (id ≡ 3000) ⊎ (id ≡ 2001) → I.mem h' ≡ I.mem h → I.lent h' ≡ I.lent h →
-      ((I.dev h').disk ≡ (I.dev h).disk) × ((I.dev h').claimed ≡ (I.dev h).claimed) × ((I.dev h').heeded ≡ (I.dev h).heeded) →
+      ((I.dev h').disk ≡ (I.dev h).disk) × ((I.dev h').claimed ≡ (I.dev h).claimed) × ((I.dev h').heeded ≡ (I.dev h).heeded) × ((I.dev h').net ≡ (I.dev h).net) →
       (id ≡ 3000 → Hears (I.dev h) (I.dev h') r)
         × (id ≡ 2001 → Flushes (screen_at k.frames.base) (I.mem h) (I.dev h) (I.dev h') r × (q' ≡ record k.store.queues { turn = q'.turn })) →
       Listening q' (I.dev h') → Painted q' (screen_at k.frames.base) (I.dev h') →
@@ -3111,7 +3136,8 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     record {
       hopes = (λ x. absurd (elim x [ | inl a ↦ grind (a) | inr a ↦ grind (a) ]), λ x. absurd (grind (x)), λ x. absurd (grind (x)));
       value = ((λ _ _ e. e), refl, s.1, rw (s.2) tt, (refl, s.0, s.4), s.3, (λ _ _ _ a. a), s.5, s.6, λ _ _ _ of alive _. (of, alive));
-      store = (queues_stored k.store q' k.family.life (I.dev h) (I.dev h') needs.9 kept.0, refl);
+      store = (queues_stored k.store q' k.store.net k.family.life (I.dev h) (I.dev h') needs.9 kept.0, refl);
+      net = (refl, kept.3);
       served = attends_on k.store.keys k.store.keys (I.dev h) (I.dev h') refl (kept.1, kept.2) needs.10;
       keys = (λ _. refl, λ _ _ _ _ _ _. refl);
       pressed = λ _ ei. absurd (not 3001 omega 3001 ei refl);
@@ -3202,7 +3228,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       TrapGives (both k k1) (both h h') (both ctx ctx') UserEcall stval (Run k.sched.current)
   hearing_open k h h' ctx stval r q' e17 mem lent hears listening beside needs awake =
     let rest = hears_rest (I.dev h) (I.dev h') r hears in
-    queues_open k h h' ctx stval 3000 r q' e17 (inl refl) mem lent (ap (λ z. z.disk) rest, ap (λ z. z.claimed) rest, ap (λ z. z.heeded) rest) (λ _. hears, λ e. absurd (omega (e))) listening
+    queues_open k h h' ctx stval 3000 r q' e17 (inl refl) mem lent (ap (λ z. z.disk) rest, ap (λ z. z.claimed) rest, ap (λ z. z.heeded) rest, ap (λ z. z.net) rest) (λ _. hears, λ e. absurd (omega (e))) listening
       (painted_on k.store.queues q' (screen_at k.frames.base) (I.dev h) (I.dev h') needs.12 beside.0 beside.1 (ap (λ z. z.panel) rest) (hears_others (I.dev h) (I.dev h') r hears)) needs awake
 
   pub flushing_open : (k : kernel-Kernel) (h h' : H) (ctx : trap-TrapContext) (stval r : ℕ) (q' : queue-Queues) →
@@ -3213,7 +3239,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       let ctx' : trap-TrapContext = record ctx { x = set ctx.x 10 r; sepc = ctx.sepc + 4 } in
       TrapGives (both k k1) (both h h') (both ctx ctx') UserEcall stval (Run k.sched.current)
   flushing_open k h h' ctx stval r q' e17 mem lent flushes same painted needs awake =
-    queues_open k h h' ctx stval 2001 r q' e17 (inr refl) mem lent (ap (λ z. z.disk) flushes.0.0, ap (λ z. z.claimed) flushes.0.0, ap (λ z. z.heeded) flushes.0.0) (λ e. absurd (omega (e)), λ _. (flushes, same))
+    queues_open k h h' ctx stval 2001 r q' e17 (inr refl) mem lent (ap (λ z. z.disk) flushes.0.0, ap (λ z. z.claimed) flushes.0.0, ap (λ z. z.heeded) flushes.0.0, ap (λ z. z.net) flushes.0.0) (λ e. absurd (omega (e)), λ _. (flushes, same))
       (listening_kept k.store.queues q' (I.dev h) (I.dev h') needs.11 same (λ q lt. flushes.0.1 q (omega (lt)))) painted needs awake
 
   -- And so it is for a read of standard input or of a file and a read or a write of a pipe that have to wait. From every state in which trap may be called for one, in
@@ -3316,6 +3342,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       value = judged_handled k.sched s2 wait next result judged sw.1;
       hopes = judged_hopes k1 next result judged (none_ready k.sched s2 Block next s sw.0 sw.1.4);
       store = (stored, ap (λ z. z.volume) same.0);
+      net = (ap (λ z. z.net) same.0, ap (λ z. z.net) io);
       served = attends_on k.store.keys s'.keys (I.dev h) (I.dev h') keys (rw (io) (refl, refl)) needs.10;
       awake = woken;
       keys = (λ _. keys, λ _ _ _ _ _ _. keys);
@@ -3446,7 +3473,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       length k.family.life ≡ length k.sync.locks → length k.sync.locks ≡ 128 → length k.sync.sems ≡ 128 → length k.sync.conds ≡ 128 → length k.sync.watch ≡ 128 →
       I.mem h' ≡ I.mem h → I.lent h' ≡ I.lent h → I.dev h' ≡ on (I.dev h) (I.dev h').disk →
       TrapNeeds (both k k) (both h h) (both ctx ctx) UserEcall stval → Killing k ctx p s f c y1 s' (I.dev h) (I.dev h') o x →
-      Stored s' f.life (I.dev h') → (s'.volume ≡ k.store.volume) × (s'.pipes ≡ k.store.pipes) × (s'.keys ≡ k.store.keys) × (s'.queues ≡ k.store.queues) → Stirred 192 y1 y2 s' →
+      Stored s' f.life (I.dev h') → (s'.volume ≡ k.store.volume) × (s'.pipes ≡ k.store.pipes) × (s'.keys ≡ k.store.keys) × (s'.queues ≡ k.store.queues) × (s'.net ≡ k.store.net) → Stirred 192 y1 y2 s' →
       Plumbed s'.pipes s'.table → Parked s' y2.wait → Awake s' y2.wait → RousedTo 192 k.sched s1 y2.wait → Switched s1 s2 o next → Judged y2.wait next result →
       let k1 : kernel-Kernel = record k { sched = s2; family = f; crew = c; sync = y2; store = s' } in
       let ctx' : trap-TrapContext = record ctx { x = x; sepc = ctx.sepc + 4 } in
@@ -3515,6 +3542,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       value = judged_handled k.sched s2 y2.wait next result judged all;
       hopes = judged_hopes k1 next result judged (none_ready s1 s2 o next at1 sw.0 sw.1.4);
       store = (stored, same.0);
+      net = (same.4, ap (λ z. z.net) dev);
       served = attends_on k.store.keys s'.keys (I.dev h) (I.dev h') same.2 (rw (dev) (refl, refl)) needs.10;
       keys = (λ _. same.2, λ _ _ _ _ _ _. same.2);
       pressed = λ _ ei. absurd (not 3001 omega 3001 ei refl);
@@ -3609,9 +3637,10 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       UserMode mc.user_sstatus → disk-impl-Driver-RESTING-ensures-as-written g o k.store.driver → store-NO_BLOCKS-ensures-as-written g o k.store.cache → Untried (I.dev h).disk →
       ((q : ℕ) (r : pipe-Ring) → get_elem? k.store.pipes q ≡ Some r → store-NO_BYTES-ensures-as-written g o r) →
       keys-impl-Keys-EMPTY-ensures-as-written g o k.store.keys → ((n : ℕ) → ((I.dev h).claimed n ≡ false) × ((I.dev h).heeded n ≡ false)) →
-      queue-impl-Queues-EMPTY-ensures-as-written g o k.store.queues → ((q : ℕ) → q < 3 → Asleep ((I.dev h).queues q)) → ((I.dev h).panel.linked ≡ false) × ((I.dev h).panel.told ≡ []) → BootNeeds (both k k') (both h h') mc
+      queue-impl-Queues-EMPTY-ensures-as-written g o k.store.queues → ((q : ℕ) → q < 3 → Asleep ((I.dev h).queues q)) → ((I.dev h).panel.linked ≡ false) × ((I.dev h).panel.told ≡ []) →
+      net-impl-Net-EMPTY-ensures-as-written g o k.store.net → Unwired (I.dev h).net → BootNeeds (both k k') (both h h') mc
   unfolding replicate
-  boot_ready k k' h h' mc sched family table quiet sync crew free user driver cache untried pipes keys plic queues asleep dark =
+  boot_ready k k' h h' mc sched family table quiet sync crew free user driver cache untried pipes keys plic queues asleep dark net unwired =
     let status : k.sched.status ≡ replicate 192 Exited = rw (sched) refl in
     let live : k.sched.live ≡ replicate 128 false = rw (sched) refl in
     let prio : k.sched.prio ≡ replicate 192 16 = rw (sched) refl in
@@ -3661,7 +3690,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
     , asleep
     , λ q lt. let a = asleep q (omega (lt)) in
         (rw (queues, a.1) (at_replicate 2 q false lt), rw (queues, a.2) (at_replicate 2 q 0 lt), rw (queues, a.3) (at_replicate 2 q 0 lt))
-    , (dark.0, dark.1, rw (queues) refl, rw (queues) refl) )
+    , (dark.0, dark.1, rw (queues) refl, rw (queues) refl), (rw (net) refl, rw (net) refl, rw (net) refl), unwired )
     where
       first : (j : ℕ) → (j ≡ 0) ⊎ ((j ≡ 1) ⊎ (2 ≤ j))
       first j = omega

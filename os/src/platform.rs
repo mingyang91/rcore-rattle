@@ -1,8 +1,8 @@
 //! The kernel's HAL on QEMU virt: physical memory through raw pointers, the console and timer
-//! through SBI, the `time` CSR, the registers of the disk, the keyboard, the mouse and the display, the memory shared with them, the PLIC, and the UART's interrupt.
+//! through SBI, the `time` CSR, the registers of the disk, the keyboard, the mouse, the display and the network device, the memory shared with them, the PLIC, and the UART's interrupt.
 
 use core::arch::asm;
-use kernel::config::{DISK_REGISTERS, MEMORY_END, PAGE_SIZE, PLIC_CLAIM, QUEUE_REGISTERS};
+use kernel::config::{DISK_REGISTERS, MEMORY_END, NET_REGISTERS, PAGE_SIZE, PLIC_CLAIM, QUEUE_REGISTERS};
 use kernel::hal::Hal;
 use kernel::keys::CONSOLE;
 use kernel::trap::TrapContext;
@@ -74,6 +74,41 @@ fn queue_register(q: u64, at: u64) -> *mut u32 {
     core::ptr::with_exposed_provenance_mut((QUEUE_REGISTERS + PAGE_SIZE * q + at) as usize)
 }
 
+/// The memory that the network device shares with the kernel (kernel/specs/Wire.antt), in the BSS like the DMA area, and used like it.
+#[repr(C, align(4096))]
+struct Wire([u64; WIRE_SIZE as usize / 8]);
+const WIRE_SIZE: u64 = 40960;
+static mut WIRE: Wire = Wire([0; WIRE_SIZE as usize / 8]);
+/// The two rings of a lane, from where its descriptors begin, and the buffers behind both lanes.
+const LANE: u64 = 4096;
+const LANE_AVAILABLE: u64 = 256;
+const LANE_USED: u64 = 512;
+const WIRE_BUFFERS: u64 = 6144;
+
+/// The address of byte `at` of it.
+fn wire<T>(at: u64) -> *mut T {
+    assert!(at < WIRE_SIZE && at % size_of::<T>() as u64 == 0);
+    (&raw mut WIRE).cast::<u8>().wrapping_add(at as usize).cast()
+}
+
+/// The address of the word at offset `at` of it, which lies in no ring.
+fn wire_word(at: u64) -> *mut u64 {
+    assert!(at % LANE < LANE_AVAILABLE || at >= WIRE_BUFFERS);
+    wire(at)
+}
+
+/// The address of byte `at` of lane `l`.
+fn lane<T>(l: u64, at: u64) -> *mut T {
+    assert!(l < 2 && at < LANE);
+    wire(LANE * l + at)
+}
+
+/// The address of the network device's register, or of what its configuration has, at offset `at`: its slot, too, is a page that is mapped to itself.
+fn net_register<T>(at: u64) -> *mut T {
+    assert!(at < PAGE_SIZE && at % size_of::<T>() as u64 == 0);
+    core::ptr::with_exposed_provenance_mut((NET_REGISTERS + at) as usize)
+}
+
 /// Orders every access to memory or a device before it before every one after it.
 fn fence() {
     // SAFETY: it only orders accesses.
@@ -90,7 +125,7 @@ const CLAIM: u64 = PLIC_CLAIM + 4;
 const UART_INTERRUPTS: u64 = 0x1000_0001;
 const UART_RECEIVES: u8 = 1;
 
-/// The registers InterruptStatus and InterruptACK of the disk, and the events that they name (virtio 1.2, 4.2.2): no other bit may be written.
+/// The registers InterruptStatus and InterruptACK of the disk and of the network device, and the events that they name (virtio 1.2, 4.2.2): no other bit may be written.
 const INTERRUPT_STATUS: u64 = 0x60;
 const INTERRUPT_ACK: u64 = 0x64;
 const INTERRUPT_EVENTS: u32 = 3;
@@ -348,5 +383,84 @@ impl Hal for Platform {
         let id = unsafe { page::<u32>(q, QUEUE_USED + 4 + 8 * (turn % 64)).read_volatile() };
         assert!(id < 64, "a device returned a descriptor that its queue does not have");
         Some(id)
+    }
+
+    fn wire_base(&self) -> u64 {
+        // As for the DMA area.
+        wire::<u8>(0).expose_provenance() as u64
+    }
+
+    fn net_register(&mut self, at: u64) -> u32 {
+        fence();
+        // SAFETY: a register of the network device.
+        let value = unsafe { net_register::<u32>(at).read_volatile() };
+        fence();
+        value
+    }
+
+    fn set_net_register(&mut self, at: u64, value: u32) {
+        fence();
+        // SAFETY: a register of the network device. This method's contract allows only the steps of specs.wire.wiring, in their order, so both queues lie
+        // nowhere but in the memory that is shared with it.
+        unsafe { net_register::<u32>(at).write_volatile(value) };
+        fence();
+    }
+
+    fn net_mac(&mut self) -> u64 {
+        // The six bytes at the start of the configuration, one by one, as their field is an array of bytes. The device does not change them.
+        let mut mac = 0;
+        for i in 0..6 {
+            fence();
+            // SAFETY: a byte of the network device's configuration.
+            mac = mac << 8 | unsafe { net_register::<u8>(0x100 + i).read_volatile() } as u64;
+        }
+        fence();
+        mac
+    }
+
+    fn wire_read(&mut self, at: u64) -> u64 {
+        // SAFETY: a word of the shared memory.
+        unsafe { wire_word(at).read_volatile() }
+    }
+
+    fn wire_write(&mut self, at: u64, value: u64) {
+        // SAFETY: a word of the shared memory.
+        unsafe { wire_word(at).write_volatile(value) }
+    }
+
+    fn net_post(&mut self, l: u64, turn: u64, head: u64) {
+        // SAFETY: an entry of the lane's available ring, after its flags and its index.
+        unsafe { lane::<u16>(l, LANE_AVAILABLE + 4 + 2 * (turn % 16)).write_volatile(head as u16) };
+        // As in `post`.
+        fence();
+        // SAFETY: the index of the available ring.
+        unsafe { lane::<u16>(l, LANE_AVAILABLE + 2).write_volatile((turn + 1) as u16) };
+        fence();
+        // SAFETY: the register QueueNotify, which takes the number of the queue.
+        unsafe { net_register::<u32>(0x50).write_volatile(l as u32) }
+    }
+
+    fn net_done(&mut self, l: u64, turn: u64) -> Option<(u32, u32)> {
+        // SAFETY: the index of the lane's used ring.
+        let index = unsafe { lane::<u16>(l, LANE_USED + 2).read_volatile() };
+        // The device is at most 16 requests ahead of `turn`, so the 16 bits tell whether it is ahead at all.
+        if index == turn as u16 {
+            return None;
+        }
+        // As in `done`.
+        fence();
+        let entry = LANE_USED + 4 + 8 * (turn % 16);
+        // SAFETY: the id and the length in an entry of the used ring, after its flags and its index.
+        let (id, length) = unsafe { (lane::<u32>(l, entry).read_volatile(), lane::<u32>(l, entry + 4).read_volatile()) };
+        assert!(id < 16, "the network device returned a descriptor that its queue does not have");
+        Some((id, length))
+    }
+
+    fn net_ack(&mut self) {
+        let events = self.net_register(INTERRUPT_STATUS) & INTERRUPT_EVENTS;
+        // SAFETY: a register of the network device. As in `disk_ack`, it only takes the interrupt back, and the kernel must not look for frames before
+        // the device knows this.
+        unsafe { net_register::<u32>(INTERRUPT_ACK).write_volatile(events) };
+        fence();
     }
 }

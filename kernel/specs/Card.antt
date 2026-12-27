@@ -1,0 +1,115 @@
+-- What the driver of the network device (src/net.rt) keeps, and what it does when the device interrupts. Wire.antt has the device, and Net.antt the frames.
+
+from RattleGenerated.Prelude use List, None, Option, Some, [], ◌∷◌, cond, false, length, ltb, min, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from Prim.Native.Nat use suc, zero
+from std.List use append-nil, map, map-append, ◌++◌
+from std.Path use ap, refl, sym
+from std.Logic use inl, inr
+from Rattle.kernel.types use net-Net, packet-Query, Asks
+from Rattle.kernel.specs.Console use span
+from Rattle.kernel.specs.Net use Host, all_replies, arp_frame, arp_round, be16, be32, be48, replied, replies_append, replies_none, sort
+from Rattle.kernel.specs.Queue use Chain
+from Rattle.kernel.specs.Wire use Nic
+
+-- Our IPv4 address, 10.0.2.15, the one that QEMU's user network gives its guest.
+abbrev pub us : net-Net → Host
+us n = record { mac = n.mac; ip = 167772687 }
+
+-- Buffer h has room for the device's header and a frame, and its request is one descriptor, number h.
+abbrev pub slot : ℕ → Chain
+slot h = record { second = None; from = 0; sent = 0; to = 8192 + 2048 * h; room = 2048 }
+
+-- The first n buffers are with the device, and nothing else is.
+abbrev pub slots : ℕ → ℕ → Option Chain
+slots n h = cond (ltb h n) (Some (slot h)) None
+
+-- The device has nothing to send.
+abbrev pub Quiet : net-Net → Nic → Type 0
+Quiet n d = (n.sent ≡ d.tx.queued) × (d.tx.popped ≡ d.tx.queued) × ((x : ℕ) → d.tx.out x ≡ None)
+
+-- What the kernel keeps between two calls. A device that is there has all 16 buffers.
+abbrev pub Plugged : net-Net → Nic → Type 0
+Plugged n d = (n.live ≡ d.live)
+  × (d.live ≡ true → (n.mac ≡ d.mac) × (n.mac < 2 ^ 48) × (n.popped ≡ d.rx.popped) × (d.rx.queued ≡ d.rx.popped + 16) × ((x : ℕ) → d.rx.out x ≡ slots 16 x) × Quiet n d)
+
+-- The frame of a request that came back, and of one that went out: what is behind the 10 bytes of the header. The device may give a length that is more than the buffer
+-- has, or less than its header.
+abbrev pub came : ℕ × (ℕ → ℕ) → List ℕ
+came x = span x.1 10 (min x.0 2048 - 10)
+
+abbrev pub gone : ℕ × ℕ × (ℕ → ℕ) → List ℕ
+gone x = span x.2 (x.0 + 10) (x.1 - 10)
+
+-- An interrupt of the network device, from what the driver keeps and the device before it to those after it, if the device is there. The kernel took these frames, 16
+-- at most: it stopped because it looked and found none, or because all 16 buffers had come back. It sent what they ask for (`replies`), in their order, and
+-- nothing else. Since all buffers are with the device before and after it (`Plugged`), those that came back were lent again.
+abbrev pub Answers : net-Net → net-Net → Nic → Nic → Type 0
+Answers n n' d d' =
+  (n' ≡ record n { popped = n'.popped; sent = n'.sent })
+  × (d' ≡ record d { ram = d'.ram; rx = d'.rx; tx = d'.tx; looks = d'.looks; went = d'.went })
+  × ((fs : List (ℕ × (ℕ → ℕ))) × (ws : List (ℕ × ℕ × (ℕ → ℕ)))
+     × (length fs ≤ 16) × ((d'.looks ≡ d.looks ++ map Some fs ++ (None ∷ [])) ⊎ ((length fs ≡ 16) × (d'.looks ≡ d.looks ++ map Some fs)))
+     × (d'.went ≡ d.went ++ ws) × (map gone ws ≡ all_replies (us n) (map came fs)))
+
+-- Of what the kernel found when it looked, the frames.
+unfoldable pub taken : List (Option (ℕ × (ℕ → ℕ))) → List (ℕ × (ℕ → ℕ))
+taken [] = []
+taken (None ∷ l) = taken l
+taken (Some x ∷ l) = x ∷ taken l
+
+-- Everything that the kernel has sent since the machine started answers what came since then: all frames, in their order, and nothing else.
+abbrev pub Answered : net-Net → Nic → Type 0
+Answered n d = map gone d.went ≡ all_replies (us n) (map came (taken d.looks))
+
+taken_append : (xs ys : List (Option (ℕ × (ℕ → ℕ)))) → taken (xs ++ ys) ≡ taken xs ++ taken ys
+unfolding taken
+taken_append [] ys = refl
+taken_append (None ∷ xs) ys = taken_append xs ys
+taken_append (Some x ∷ xs) ys = ap (λ z. x ∷ z) (taken_append xs ys)
+
+taken_all : (fs : List (ℕ × (ℕ → ℕ))) → taken (map Some fs) ≡ fs
+unfolding taken
+taken_all [] = refl
+taken_all (x ∷ fs) = ap (λ z. x ∷ z) (taken_all fs)
+
+pub answered_fresh : (n : net-Net) (d : Nic) → d.looks ≡ [] → d.went ≡ [] → Answered n d
+unfolding taken
+answered_fresh n d looks went = rw (looks, went) (sym (replies_none (us n)))
+
+pub answered_more : (n n' : net-Net) (d d' : Nic) → Answers n n' d d' → Answered n d → Answered n' d'
+unfolding taken
+answered_more n n' d d' did was =
+  let fs = did.2.0 in
+  let new : taken d'.looks ≡ taken d.looks ++ fs = elim did.2.3 [
+    | inl none ↦ rw (none, taken_append (d.looks ++ map Some fs) (None ∷ []), taken_append d.looks (map Some fs), taken_all fs) (append-nil (taken d.looks ++ fs))
+    | inr full ↦ rw (full.1, taken_append d.looks (map Some fs), taken_all fs) refl ] in
+  rw (did.0, did.2.4, new, map-append gone d.went did.2.1, map-append came (taken d.looks) fs, replies_append (us n) (map came (taken d.looks)) (map came fs), was, did.2.5) refl
+
+-- So a station that asked for the address of the kernel has its answer: a frame that went out is to it, and says it (`arp_round`, Net.antt).
+at_map : {A B : Type 0} (f : A → B) (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x → get_elem? (map f l) i ≡ Some (f x)
+at_map f [] i x at = absurd (grind (at))
+at_map f (y ∷ l) zero x at = let e : y ≡ x = grind (at) in rw (e) refl
+at_map f (y ∷ l) (suc i) x at = at_map f l i x at
+
+from_map : {A B : Type 0} (f : A → B) (l : List A) (i : ℕ) (y : B) → get_elem? (map f l) i ≡ Some y → (x : A) × (get_elem? l i ≡ Some x) × (f x ≡ y)
+from_map f [] i y at = absurd (grind (at))
+from_map f (x ∷ l) zero y at = (x, refl, grind (at))
+from_map f (x ∷ l) (suc i) y at = from_map f l i y at
+
+pub asked_answered : (n : net-Net) (d : Nic) (i : ℕ) (x : ℕ × (ℕ → ℕ)) (q : packet-Query) → Answered n d → n.mac < 2 ^ 48 → q.mac < 2 ^ 48 → q.ip < 2 ^ 32 →
+    get_elem? (taken d.looks) i ≡ Some x → sort (us n) (came x) ≡ Asks q →
+    (j : ℕ) × (w : ℕ × ℕ × (ℕ → ℕ)) × (get_elem? d.went j ≡ Some w)
+    × (let f = gone w in (length f ≡ 42) × (be48 f 0 ≡ q.mac) × (be16 f 12 ≡ 2054) × (be16 f 20 ≡ 2) × (be48 f 22 ≡ n.mac) × (be32 f 28 ≡ 167772687) × (be48 f 32 ≡ q.mac) × (be32 f 38 ≡ q.ip))
+asked_answered n d i x q all mac qm qi at asks =
+  let r = replied (us n) (map came (taken d.looks)) i (came x) q (at_map came (taken d.looks) i x at) asks in
+  let w = from_map gone d.went r.0 (arp_frame (us n) q) (rw (all) r.1) in
+  let f = arp_round (us n) q mac omega qm qi in
+  (r.0, w.0, w.1, rw (w.2) (f.0, f.1, f.3, f.8, f.9, f.10, f.11, f.12))
+
+-- While it serves the interrupt: the buffers that `back` names from place k to place n - 1, each once, are not with the device, and all others are.
+abbrev pub Back : List ℕ → ℕ → ℕ → (ℕ → Option Chain) → Type 0
+Back back k n out =
+  ((x : ℕ) → (out x ≡ slots 16 x) ⊎ ((j : ℕ) × (k ≤ j) × (j < n) × (get_elem? back j ≡ Some x)))
+  × ((j x : ℕ) → k ≤ j → j < n → get_elem? back j ≡ Some x → (x < 16) × (out x ≡ None))
+  × ((i j x : ℕ) → k ≤ i → i < j → j < n → get_elem? back i ≡ Some x → get_elem? back j ≡ Some x → ⊥)

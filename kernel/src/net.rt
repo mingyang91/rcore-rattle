@@ -1,0 +1,249 @@
+//! The network device (specs/Wire.antt), and what the kernel does with the frames that come (specs/Card.antt, specs/Net.antt).
+//!
+//! In an interrupt the kernel first tells the device that it has seen it, and then takes back the frames that are done, 16 at most, and answers each. Only after the
+//! last does it lend the buffers again. So the work of an interrupt is bounded, whatever is sent to us: the device has no buffer for a frame that comes meanwhile
+//! once all 16 are used, and keeps it back, or drops it, itself. And no frame waits without an interrupt. One that is done after the kernel's last look is done
+//! after the acknowledgment, so it raises the interrupt again; and if the kernel stopped at 16, the device had no buffer left, so what is done next is done after the
+//! buffers were lent, which is later still.
+
+#![dialect(Rust)]
+
+use crate::hal::Hal;
+use crate::packet::{self, Sorted};
+
+ghost { from std.List use map, ◌++◌ };
+ghost { from Rattle.fs.specs use octet };
+ghost { from Rattle.kernel.specs.Card use Answers, Plugged, Quiet, came, gone, slot, slots, us };
+ghost { from Rattle.kernel.specs.Console use byte_in, wired };
+ghost { from Rattle.kernel.specs.Net use replies };
+ghost { from Rattle.kernel.specs.Queue use holds };
+ghost { from Rattle.kernel.specs.Wire use Absent, Unwired, Wired };
+
+/// The network device's source at the PLIC, on QEMU's virt machine.
+pub const SOURCE: u32 = 4;
+/// Our IPv4 address, 10.0.2.15.
+const ADDRESS: u32 = 0x0a00_020f;
+
+/// How many buffers there are for frames that come, where they start in the area, and how long each is.
+const BUFFERS: u64 = 16;
+const FIRST: u64 = 8192;
+const LENGTH: u64 = 2048;
+/// The device's header before every frame, and the room for the frame.
+const HEADER: usize = 10;
+const ROOM: usize = 2038;
+/// Where the descriptors of the queue that sends start, and the frame that it sends.
+const LANE: u64 = 4096;
+const FRAME: u64 = 6144;
+/// The flag of a descriptor that says that the device writes the buffer.
+const WRITE: u64 = 2;
+
+/// The features that the driver needs: MAC and ANY_LAYOUT.
+const FEATURES: u32 = (1 << 5) + (1 << 27);
+
+/// What the kernel keeps of the device: whether it is there, its MAC address, how many frames the kernel took back, and how many it sent.
+#[derive(Drop)]
+pub struct Net {
+    pub live: bool,
+    pub mac: u64,
+    pub popped: u64,
+    pub sent: u64,
+}
+
+impl Net {
+    /// Before the device is started.
+    pub const EMPTY: Net = Net { live: false, mac: 0, popped: 0, sent: 0 };
+}
+
+/// Starts the device, in the order that virtio 1.2 asks for (see `disk::start`). It fails if there is no such device in the slot, or it cannot be used.
+fn wake<H: Hal>(h: &mut H) -> bool
+    requires { Unwired (H-Hal.dev h.old).net }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures dev {
+        H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (record (H-Hal.dev h.old).net { steps = (H-Hal.dev h.new).net.steps; live = result })
+    }
+    ensures not { result ≡ false → Absent H-Hal.wire (H-Hal.dev h.new).net.steps }
+    ensures woken { result ≡ true → Wired H-Hal.wire (H-Hal.dev h.new).net.steps }
+{
+    if h.net_register(0) != 0x7472_6976 || h.net_register(4) != 1 || h.net_register(8) != 1 {
+        return false;
+    }
+    let base = h.wire_base();
+    h.set_net_register(0x70, 0);
+    if h.net_register(0x70) != 0 {
+        return false;
+    }
+    h.set_net_register(0x70, 1);
+    h.set_net_register(0x70, 3);
+    h.set_net_register(0x14, 0);
+    let offered = h.net_register(0x10);
+    if (offered >> 5) % 2 == 0 || (offered >> 27) % 2 == 0 {
+        return false;
+    }
+    h.set_net_register(0x24, 0);
+    h.set_net_register(0x20, FEATURES);
+    h.set_net_register(0x28, 4096);
+    h.set_net_register(0x30, 0);
+    if h.net_register(0x40) != 0 || h.net_register(0x34) < 16 {
+        return false;
+    }
+    h.set_net_register(0x38, 16);
+    h.set_net_register(0x3c, 512);
+    h.set_net_register(0x40, (base / 4096) as u32);
+    h.set_net_register(0x30, 1);
+    if h.net_register(0x40) != 0 || h.net_register(0x34) < 16 {
+        return false;
+    }
+    h.set_net_register(0x38, 16);
+    h.set_net_register(0x3c, 512);
+    h.set_net_register(0x40, (base / 4096 + 1) as u32);
+    h.set_net_register(0x70, 7);
+    true
+}
+
+/// Lends buffer `b` to the device for a frame, as request number `turn`.
+fn lend<H: Hal>(h: &mut H, turn: u64, b: u64)
+    requires {
+        b < 16 × (H-Hal.dev h.old).net.live ≡ true × turn ≡ (H-Hal.dev h.old).net.rx.queued × turn < (H-Hal.dev h.old).net.rx.popped + 16
+        × ((x : ℕ) → (H-Hal.dev h.old).net.rx.out x ≡ None ⊎ (x ≢ b × (H-Hal.dev h.old).net.rx.out x ≡ slots 16 x))
+        × ((x : ℕ) → (H-Hal.dev h.old).net.tx.out x ≡ None)
+    }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures dev {
+        H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (record (H-Hal.dev h.old).net {
+            ram = (H-Hal.dev h.new).net.ram;
+            rx = record (H-Hal.dev h.old).net.rx { queued = turn + 1; out = holds (H-Hal.dev h.old).net.rx.out b (Some (slot b)) } })
+    }
+{
+    let base = h.wire_base();
+    h.wire_write(16 * b, base + FIRST + LENGTH * b);
+    h.wire_write(16 * b + 8, LENGTH + (WRITE << 32));
+    h.net_post(0, turn, b);
+}
+
+/// Starts the device and lends it all buffers, or finds that it is not there.
+pub fn start<H: Hal>(n: &mut Net, h: &mut H)
+    requires { n.old.live ≡ false × n.old.popped ≡ 0 × n.old.sent ≡ 0 × Unwired (H-Hal.dev h.old).net }
+    ensures plugged { Plugged n.new (H-Hal.dev h.new).net }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
+        × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (H-Hal.dev h.new).net
+    }
+    ensures fresh { (H-Hal.dev h.new).net.looks ≡ [] × (H-Hal.dev h.new).net.went ≡ [] }
+    ensures not { (H-Hal.dev h.new).net.live ≡ false → Absent H-Hal.wire (H-Hal.dev h.new).net.steps }
+    ensures woken { (H-Hal.dev h.new).net.live ≡ true → Wired H-Hal.wire (H-Hal.dev h.new).net.steps }
+{
+    if !wake(h) {
+        return;
+    }
+    n.live = true;
+    n.mac = h.net_mac();
+    let mut b = 0;
+    while b < BUFFERS {
+        lend(h, b, b);
+        b += 1;
+    }
+}
+
+/// The eight bytes from byte `i` on, the first one lowest.
+fn word(bytes: &[u8], i: usize) -> u64
+    requires { i + 8 ≤ length bytes.now }
+    ensures { (j : ℕ) → j < 8 → octet result j ≡ byte_in bytes.now (i + j) }
+{
+    let mut value: u64 = 0;
+    let mut j = 8;
+    while j > 0 {
+        j -= 1;
+        value = value * 256 + bytes[i + j] as u64;
+    }
+    value
+}
+
+/// Sends the first `len` bytes of `bytes`, which are the device's header and a frame, and waits until the device is done with them. So if it never is, this never
+/// returns.
+fn send<H: Hal>(n: &mut Net, h: &mut H, bytes: &[u8], len: u64)
+    requires {
+        24 ≤ len × len ≤ 1524 × len ≤ length bytes.now × length bytes.now ≤ 2048 × length bytes.now % 8 ≡ 0 × ((i : ℕ) → i < 10 → byte_in bytes.now i ≡ 0)
+        × (H-Hal.dev h.old).net.live ≡ true × Quiet n.old (H-Hal.dev h.old).net
+        × ((x : ℕ) → (H-Hal.dev h.old).net.rx.out x ≡ None ⊎ (H-Hal.dev h.old).net.rx.out x ≡ slots 16 x)
+    }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures quiet { Quiet n.new (H-Hal.dev h.new).net × n.new ≡ record n.old { sent = n.new.sent } }
+    ensures dev {
+        (ram : ℕ → ℕ) × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (record (H-Hal.dev h.old).net {
+            ram = (H-Hal.dev h.new).net.ram; tx = (H-Hal.dev h.new).net.tx; went = (H-Hal.dev h.old).net.went ++ ((6144, len, ram) ∷ []) })
+        × ((i : ℕ) → i < len → specs.paging.byte ram (6144 + i) ≡ byte_in bytes.now i)
+    }
+{
+    let base = h.wire_base();
+    let mut i = 0;
+    while i < bytes.len() {
+        h.wire_write(FRAME + i as u64, word(bytes, i));
+        i += 8;
+    }
+    h.wire_write(LANE, base + FRAME);
+    h.wire_write(LANE + 8, len);
+    let turn = n.sent;
+    h.net_post(1, turn, 0);
+    n.sent = turn + 1;
+    while h.net_done(1, turn).is_none() {}
+}
+
+/// Reads the frame in buffer `b`, which came back with the length `len`, and answers it. Whatever the device says, the kernel reads no more than the buffer has.
+fn answer<H: Hal>(n: &mut Net, h: &mut H, b: u64, len: usize)
+    requires {
+        b < 16 × (H-Hal.dev h.old).net.live ≡ true × Quiet n.old (H-Hal.dev h.old).net × (H-Hal.dev h.old).net.rx.out b ≡ None
+        × ((x : ℕ) → (H-Hal.dev h.old).net.rx.out x ≡ None ⊎ (H-Hal.dev h.old).net.rx.out x ≡ slots 16 x)
+    }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures quiet { Quiet n.new (H-Hal.dev h.new).net × n.new ≡ record n.old { sent = n.new.sent } }
+    ensures dev {
+        (ws : List (ℕ × ℕ × (ℕ → ℕ))) × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (record (H-Hal.dev h.old).net {
+            ram = (H-Hal.dev h.new).net.ram; tx = (H-Hal.dev h.new).net.tx; went = (H-Hal.dev h.old).net.went ++ ws })
+        × map gone ws ≡ replies (us n.old) (came (len, λ a. (H-Hal.dev h.old).net.ram (8192 + 2048 * b + a)))
+    }
+{
+    let mut bytes = [0; ROOM];
+    let size = len.min(LENGTH as usize).saturating_sub(HEADER);
+    let mut i = 0;
+    while i < size {
+        let at = HEADER + i;
+        bytes[i] = (h.wire_read(FIRST + LENGTH * b + (at - at % 8) as u64) >> (8 * (at % 8))) as u8;
+        i += 1;
+    }
+    if let Sorted::Asks(query) = packet::sort(n.mac, ADDRESS, &bytes[..size]) {
+        send(n, h, &packet::arp(n.mac, ADDRESS, query), packet::ARP);
+    }
+}
+
+/// Takes back the frames that are done, 16 at most, answers each, and then lends their buffers again.
+pub fn collect<H: Hal>(n: &mut Net, h: &mut H)
+    requires { Plugged n.old (H-Hal.dev h.old).net }
+    ensures plugged { Plugged n.new (H-Hal.dev h.new).net }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
+        × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (H-Hal.dev h.new).net
+    }
+    ensures answers { (H-Hal.dev h.old).net.live ≡ true → Answers n.old n.new (H-Hal.dev h.old).net (H-Hal.dev h.new).net }
+    ensures none { (H-Hal.dev h.old).net.live ≡ false → n.new ≡ n.old × (H-Hal.dev h.new).net ≡ (H-Hal.dev h.old).net }
+{
+    if !n.live {
+        return;
+    }
+    let first = n.popped;
+    let mut back = [0; 16];
+    let mut count = 0;
+    while count < 16 {
+        let Some((b, len)) = h.net_done(0, first + count as u64) else {
+            break;
+        };
+        back[count] = b as u64;
+        count += 1;
+        answer(n, h, b as u64, len as usize);
+    }
+    n.popped = first + count as u64;
+    let mut i = 0;
+    while i < count {
+        lend(h, first + 16 + i as u64, back[i]);
+        i += 1;
+    }
+}
