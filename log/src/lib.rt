@@ -1,5 +1,6 @@
-//! A draft for the design of crash consistency: the disk that may lose power (`Medium`), the log (`Journal`), and the
-//! device that the file system sees, which keeps what it writes in the log until `commit` (`Logged`).
+//! The write-ahead log, which makes a loss of power all or nothing: the disk that may lose power (`Medium`), what the file system
+//! wrote since the last commit (`Journal`), and the device that the file system sees, which keeps what it writes there (`Logged`).
+//! `commit` brings the journal to the disk in one transaction, and a boot finishes one that the power cut short (`recover`).
 
 #![targets("x86_64-linux")]
 
@@ -23,10 +24,12 @@ pub trait Medium {
     ghost ready: { Self → Type 0 };
     ghost Rest: { Type 0 };
     ghost rest: { Self → Rest };
+    /// All that the disk holds now. Of the 64 words of a block `state` says what they are.
+    ghost all: { Self → ℕ → ℕ → ℕ };
 
     fn read(&mut self, block: u32, buffer: &mut [u64; 64]) -> bool
         requires { ready self.old × block < capacity self.old }
-        ensures { ready self.new × rest self.new ≡ rest self.old × capacity self.new ≡ capacity self.old × state self.new ≡ state self.old }
+        ensures { ready self.new × rest self.new ≡ rest self.old × capacity self.new ≡ capacity self.old × state self.new ≡ state self.old × all self.new ≡ all self.old }
         ensures words {
             result ≡ true → (w : ℕ) → w < 64 →
                 get_elem? buffer.new w ≡ Some (view (stable (state self.old)) (pending (state self.old)) block w)
@@ -211,8 +214,10 @@ impl<'a, D: Medium> BlockDevice for Logged<'a, D> {
     ghost capacity = { λ s. D-Medium.capacity s.d - 64 };
     ghost refused = { λ s. D-Medium.refused s.d };
     ghost ready = { λ s. D-Medium.ready s.d × Kept s.j.old (D-Medium.capacity s.d) (D-Medium.state s.d) };
-    ghost Rest = { D-Medium.Rest × Model × ℕ × Journal };
-    ghost rest = { λ s. (D-Medium.rest s.d, D-Medium.state s.d, D-Medium.capacity s.d, s.j.new) };
+    ghost Rest = { D-Medium.Rest × ℕ × Journal × Model × (ℕ → ℕ → ℕ) };
+    ghost rest = { λ s. (D-Medium.rest s.d, D-Medium.capacity s.d, s.j.new, D-Medium.state s.d, D-Medium.all s.d) };
+    ghost Base = { D-Medium.Rest × ℕ × Journal };
+    ghost base = { λ r. (r.0, r.1, r.2) };
 
     fn read_block(&mut self, block: u32, buffer: &mut [u64; 64]) -> bool {
         match find(self.j, block) {
@@ -236,5 +241,8 @@ impl<'a, D: Medium> BlockDevice for Logged<'a, D> {
         };
         self.j.data[i] = *buffer;
         true
+    }
+    fn settle(&mut self) {
+        commit(&mut self.d, self.j);
     }
 }
