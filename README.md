@@ -6,7 +6,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, pipes, `kill`, external interrupts and the console's input, reads of files that wait for the disk, `key_pressed`, `event_get` for the keyboard and the mouse, `framebuffer` and `framebuffer_flush` for the screen, `exec` with arguments, `dup`, `close`, `openat`, `read`, `write`, `linkat`, `unlinkat` and `fstat`, with programs loaded from the disk, as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, pipes, `kill`, external interrupts and the console's input, reads of files that wait for the disk, `key_pressed`, `event_get` for the keyboard and the mouse, `framebuffer` and `framebuffer_flush` for the screen, answers to ARP requests on the network, `exec` with arguments, `dup`, `close`, `openat`, `read`, `write`, `linkat`, `unlinkat` and `fstat`, with programs loaded from the disk, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `fs/`: the file system, a crate of its own: the block cache, the check of a whole easy-fs image when it is mounted, and
   finding, reading, making, writing, emptying, linking and deleting files.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
@@ -20,6 +20,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
   boots it on QEMU, compares its trampoline with the proved tables, proves the trampoline on Sail's model and counts the budget; on main it also runs every mutant.
 - `tools/trampoline-asm`, `scripts/check-trampoline.py`: print the trampoline's assembly from the proved tables, and
   compare the kernel image with them.
+- `tools/frames`: runs the driver of the network device on the host, against a device that breaks the rules.
 - `docs/trampoline-report.md`: the proof of the trampoline on a CPU model.
 - `docs/sail-report.md`: the same on Sail's RISC-V model.
 - `docs/m0-report.md` to `docs/m4-report.md`: milestone reports; M4's ends with a summary of ch4 and the known gaps.
@@ -34,6 +35,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/irq-report.md`: external interrupts, and the bytes that come from the console.
 - `docs/input-report.md`: the keyboard and the mouse.
 - `docs/screen-report.md`: the screen.
+- `docs/net-report.md`: the network device, the frames that the kernel takes, and its answers to ARP requests.
 - `docs/adisk-report.md`: reads of files that wait for the disk's interrupt.
 - `docs/processes-report.md`: room for 128 processes.
 - `docs/rwfs-report.md`: making, writing and emptying files.

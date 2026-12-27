@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Send frames to a machine that runs tests/arp.rs, and check every byte of what it sends.
+
+Usage: python3 -I scripts/net.py CARD LOG QEMU [ARGUMENT]...
+
+CARD is `card`, `none` or `other`: whether the machine has a network device, or in its slot a device that is none. QEMU with its arguments boots a kernel whose
+initial process is the program. The other end of the device's cable is a socket of this script, and each datagram on it is a frame. The kernel answers frames in
+their order, and only requests for its address. So a request that is sent after a frame that must have no answer also shows that the kernel took that frame and
+still works: its answer has to be the next frame that comes. The serial output goes to LOG.
+"""
+
+import pathlib
+import socket
+import struct
+import sys
+import tempfile
+
+# With -I Python does not look here by itself.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from machine import Machine  # noqa: E402
+
+GUEST, HOST, ALL = bytes.fromhex("525400c0ffee"), bytes.fromhex("0200a1b2c3d4"), b"\xff" * 6
+GROUP = bytes.fromhex("01005e000001")
+GUEST_IP, HOST_IP = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 2])
+ARP, IPV4 = 0x0806, 0x0800
+
+
+def ethernet(kind: int, body: bytes, to: bytes = GUEST, source: bytes = HOST) -> bytes:
+    return to + source + struct.pack(">H", kind) + body
+
+
+def arp(operation: int = 1, form: bytes = bytes([0, 1, 8, 0, 6, 4]), asked: bytes = GUEST_IP, mac: bytes = HOST, ip: bytes = HOST_IP) -> bytes:
+    return form + struct.pack(">H", operation) + mac + ip + bytes(6) + asked
+
+
+def answer(mac: bytes, ip: bytes) -> bytes:
+    """What the kernel sends to the station that asked for its address."""
+    return mac + GUEST + bytes([8, 6, 0, 1, 8, 0, 6, 4, 0, 2]) + GUEST + GUEST_IP + mac + ip
+
+
+def checksum(data: bytes) -> int:
+    total = sum(struct.unpack(f">{len(data) // 2 + len(data) % 2}H", data + bytes(len(data) % 2)))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return total ^ 0xFFFF
+
+
+def ip(protocol: int, body: bytes, total: int | None = None, first: int = 0x45, piece: int = 0, to: bytes = GUEST_IP, flip: int = 0, source: bytes = HOST_IP) -> bytes:
+    """A packet. The checksum of its header is right, but for the bits in flip."""
+    header = struct.pack(">BBHHHBBH", first, 0, 20 + len(body) if total is None else total, 7, piece, 64, protocol, 0) + source + to
+    return header[:10] + struct.pack(">H", checksum(header) ^ flip) + header[12:] + body
+
+
+def segment(protocol: int, body: bytes, at: int, flip: int = 0, source: bytes = HOST_IP) -> bytes:
+    """The body with the checksum of UDP or TCP put in its place."""
+    pseudo = source + GUEST_IP + struct.pack(">HH", protocol, len(body))
+    return body[:at] + struct.pack(">H", checksum(pseudo + body) ^ flip) + body[at + 2 :]
+
+
+def udp(data: bytes = b"hello", length: int | None = None, flip: int = 0, source: bytes = HOST_IP) -> bytes:
+    return segment(17, struct.pack(">HHHH", 4000, 7, 8 + len(data) if length is None else length, 0) + data, 6, flip, source)
+
+
+def tcp(data: bytes = b"hello", offset: int = 5, flip: int = 0) -> bytes:
+    return segment(6, struct.pack(">HHIIBBHHH", 4000, 80, 1, 0, offset << 4, 2, 65535, 0, 0) + data, 16, flip)
+
+
+def sent_from(source: bytes) -> bytes:
+    return ethernet(IPV4, ip(17, udp(source=source), source=source))
+
+
+# Frames that the kernel must take without an answer, and without harm.
+SILENT = {
+    "1 byte": b"\xff",
+    "13 bytes": ethernet(ARP, b"")[:13],
+    "14 bytes": ethernet(ARP, b""),
+    "14 bytes of IPv4": ethernet(IPV4, b""),
+    "33 bytes": ethernet(IPV4, ip(17, b""))[:33],
+    "41 bytes": ethernet(ARP, arp())[:41],
+    "a request to another station": ethernet(ARP, arp(), HOST),
+    "a request for another address": ethernet(ARP, arp(asked=HOST_IP), ALL),
+    "an answer to a request": ethernet(ARP, arp(2)),
+    "a request whose frame is from a group": ethernet(ARP, arp(), source=GROUP),
+    "a request whose frame is from all stations": ethernet(ARP, arp(), source=ALL),
+    "a request of a group": ethernet(ARP, arp(mac=GROUP)),
+    "a request of all stations": ethernet(ARP, arp(mac=ALL)),
+    "ARP for another kind of network": ethernet(ARP, arp(form=bytes([0, 6, 8, 0, 6, 4]))),
+    "ARP for another protocol": ethernet(ARP, arp(form=bytes([0, 1, 0x86, 0xDD, 6, 4]))),
+    "ARP with longer station addresses": ethernet(ARP, arp(form=bytes([0, 1, 8, 0, 8, 4]))),
+    "ARP with longer protocol addresses": ethernet(ARP, arp(form=bytes([0, 1, 8, 0, 6, 16]))),
+    "another kind of frame": ethernet(0x86DD, arp()),
+    "a header with options": ethernet(IPV4, ip(17, udp(), first=0x46)),
+    "version 6": ethernet(IPV4, ip(17, udp(), first=0x65)),
+    "a total length past the frame": ethernet(IPV4, ip(17, udp(), total=34)),
+    "the longest total length": ethernet(IPV4, ip(17, udp(), total=65535)),
+    "a total length of 19": ethernet(IPV4, ip(17, udp(), total=19)),
+    "a total length of 0": ethernet(IPV4, ip(17, udp(), total=0)),
+    "a header checksum that is off by one bit": ethernet(IPV4, ip(17, udp(), flip=1)),
+    "the first fragment": ethernet(IPV4, ip(17, udp(), piece=0x2000)),
+    "a later fragment": ethernet(IPV4, ip(17, udp(), piece=1)),
+    "another address": ethernet(IPV4, ip(17, udp(), to=HOST_IP)),
+    "UDP to all stations": ethernet(IPV4, ip(17, udp()), ALL),
+    "a packet from address 0": sent_from(bytes(4)),
+    "a packet from the address of all": sent_from(b"\xff" * 4),
+    "a packet from the first address of a group": sent_from(bytes([224, 0, 0, 0])),
+    "a packet from the last address of a group": sent_from(b"\xef\xff\xff\xff"),
+    "a packet from our own address": sent_from(GUEST_IP),
+    "ICMP": ethernet(IPV4, ip(1, bytes([8, 0, 0xF7, 0xFF, 0, 0, 0, 0]))),
+    "UDP without a header": ethernet(IPV4, ip(17, b"")),
+    "UDP of 7 bytes": ethernet(IPV4, ip(17, udp(length=7))),
+    "UDP that is longer than its packet": ethernet(IPV4, ip(17, udp(length=14))),
+    "the longest UDP length": ethernet(IPV4, ip(17, udp(length=65535))),
+    "UDP with a checksum that is wrong": ethernet(IPV4, ip(17, udp(flip=1))),
+    "UDP that is sound": ethernet(IPV4, ip(17, udp())),
+    "UDP that is sound, with padding": ethernet(IPV4, ip(17, udp()) + bytes(9)),
+    "as much UDP as a frame has": ethernet(IPV4, ip(17, udp(bytes(range(256)) * 5 + bytes(192)))),
+    "TCP without a header": ethernet(IPV4, ip(6, b"")),
+    "TCP with a header of 16 bytes": ethernet(IPV4, ip(6, tcp(offset=4))),
+    "TCP with a header past its end": ethernet(IPV4, ip(6, tcp(offset=15))),
+    "TCP with a checksum that is wrong": ethernet(IPV4, ip(6, tcp(flip=0x100))),
+    "TCP that is sound": ethernet(IPV4, ip(6, tcp())),
+    "1514 bytes of 255": b"\xff" * 1514,
+    "2038 bytes of 255": b"\xff" * 2038,
+    # The buffer has no room for these, and QEMU drops them.
+    "2039 bytes": ethernet(ARP, arp(), ALL) + bytes(1997),
+    "9000 bytes": ethernet(ARP, arp(), ALL) + bytes(8958),
+}
+
+
+class Wire(Machine):
+    def __init__(self, arguments: list[str], socket_of_script: socket.socket, socket_of_card: str) -> None:
+        self.cable, self.card, self.asked = socket_of_script, socket_of_card, 0
+        super().__init__(arguments)
+
+    def send(self, frame: bytes) -> None:
+        self.cable.sendto(frame, self.card)
+
+    def comes(self, what: str, expected: bytes) -> None:
+        try:
+            got = self.cable.recv(65536)
+        except TimeoutError:
+            self.fail(f"{what}: no frame came")
+        if got != expected:
+            self.fail(f"{what}: expected {expected.hex()}, got {got.hex()}")
+
+    def request(self, what: str, *padding: int) -> None:
+        """Asks for the address of the kernel, once for each length of the padding, each time as another station, and only then looks for the answers."""
+        stations = []
+        for zeros in padding:
+            self.asked += 1
+            stations.append((b"\x02" + self.asked.to_bytes(5), b"\x0a" + (self.asked * 0x9E3779 % 2**24).to_bytes(3)))
+            mac, address = stations[-1]
+            self.send(ethernet(ARP, arp(mac=mac, ip=address), ALL if self.asked % 2 else GUEST) + bytes(zeros))
+        for mac, address in stations:
+            self.comes(what, answer(mac, address))
+
+    def passes(self) -> None:
+        """All frames of the test, whatever the program does meanwhile."""
+        self.request("requests of many lengths", 0, 18, 1, 1472, 1996)
+        # A probe, by a station that has no address yet and wants to know whether ours is taken (RFC 5227).
+        self.send(ethernet(ARP, arp(ip=bytes(4)), ALL))
+        self.comes("a probe", answer(HOST, bytes(4)))
+        for what, frame in SILENT.items():
+            self.send(frame)
+            self.request(what, 0)
+        # More than the device has buffers: those that find none wait in the socket.
+        for frame in SILENT.values():
+            self.send(frame)
+        self.request("requests after many frames that have no answer", *[0] * 60)
+
+
+def plugged(machine: Wire) -> None:
+    machine.passes()
+    for order, says in ("compute\n", b"computing"), ("sleep\n", b"sleeping"):
+        machine.type(order)
+        machine.expect(says)
+        machine.passes()
+    # The 16 bits of the rings' indices start again from 0 while the program computes.
+    machine.type("compute\n")
+    machine.expect(b"computing")
+    for i in range(65536 // 64):
+        machine.request(f"round {i} of many requests", *[0] * 64)
+    machine.cable.settimeout(0.5)
+    try:
+        machine.fail(f"a frame came that nobody asked for: {machine.cable.recv(65536).hex()}")
+    except TimeoutError:
+        pass
+
+
+def main() -> None:
+    card, log, command = sys.argv[1], sys.argv[2], sys.argv[3:]
+    with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as cable:
+        ours, theirs = f"{directory}/script", f"{directory}/card"
+        cable.bind(ours)
+        cable.settimeout(20)
+        slot = "bus=virtio-mmio-bus.3"
+        devices = {
+            "card": ["-netdev", f"dgram,id=net,local.type=unix,local.path={theirs},remote.type=unix,remote.path={ours}",
+                     "-device", f"virtio-net-device,netdev=net,mac={GUEST.hex(':')},{slot}"],
+            "none": [],
+            "other": ["-device", f"virtio-rng-device,{slot}"],
+        }  # fmt: skip
+        machine = Wire(command + devices[card], cable, theirs)
+        try:
+            machine.expect(b"ready for frames")
+            if card == "card":
+                plugged(machine)
+            else:
+                machine.type("compute\n")
+                machine.expect(b"computing")
+                machine.type("sleep\n")
+                machine.expect(b"sleeping")
+            machine.type("end\n")
+            machine.expect(b"the initial process exited")
+            machine.qemu.wait(60)
+        finally:
+            machine.end(log)
+        if b"anicked" in machine.seen:
+            machine.fail("something panicked")
+    print("the kernel answered what it should" if card == "card" else f"the kernel ran as it should without a network device ({card})")
+
+
+if __name__ == "__main__":
+    main()

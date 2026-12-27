@@ -11,6 +11,7 @@ use crate::hal::{Hal, Machine};
 use crate::keys;
 use crate::loader::{self, Image};
 use crate::log::Message;
+use crate::net;
 use crate::page_table;
 use crate::process::{self, Family};
 use crate::queue;
@@ -41,6 +42,8 @@ ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set, take };
 ghost { from Rattle.kernel.specs.Console use Logs, LogsBeside, OnlyRead, Shows, on };
+ghost { from Rattle.kernel.specs.Card use Plugged };
+ghost { from Rattle.kernel.specs.Wire use Absent, Unwired, Wired };
 ghost { from Rattle.kernel.specs.Devices use Attends, Pressed, Reading, Serves };
 ghost { from Rattle.kernel.specs.Virtio use Untried };
 ghost { from Rattle.kernel.specs.Queue use Asleep, Missing, Woken, kind };
@@ -179,7 +182,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
         × ((n : ℕ) → (H-Hal.dev h.old).claimed n ≡ false × (H-Hal.dev h.old).heeded n ≡ false)
         × (k.old.store.keys.first ≡ 0 × k.old.store.keys.count ≡ 0 × k.old.store.keys.paused ≡ false)
         × ((q : ℕ) → q < 3 → Asleep ((H-Hal.dev h.old).queues q)) × Tracks k.old.store.queues (H-Hal.dev h.old)
-        × Dark k.old.store.queues (H-Hal.dev h.old)
+        × Dark k.old.store.queues (H-Hal.dev h.old) × (k.old.store.net.live ≡ false × k.old.store.net.popped ≡ 0 × k.old.store.net.sent ≡ 0) × Unwired (H-Hal.dev h.old).net
     }
     ensures { Resumable k.new.sched result × result ≡ types.Run 0 }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) }
@@ -197,14 +200,19 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
     ensures pace { get_elem? k.new.sched.prio 0 ≡ Some 16 × get_elem? k.new.sched.pass 0 ≡ Some k.new.sched.floor }
     ensures dev {
-        (glue : H) × (io : specs.console.Io) × LogsBeside (specs.console.heeding (specs.console.heeding (H-Hal.dev h.old) 10) 8) io
-        × H-Hal.dev h.new ≡ specs.console.due (record io { queues = (H-Hal.dev h.new).queues; panel = (H-Hal.dev h.new).panel }) (H-Hal.clock glue + 100000)
+        (glue : H) × (io : specs.console.Io) × LogsBeside (specs.console.heeding (specs.console.heeding (specs.console.heeding (H-Hal.dev h.old) 10) 8) 4) io
+        × H-Hal.dev h.new ≡ specs.console.due (record io { queues = (H-Hal.dev h.new).queues; panel = (H-Hal.dev h.new).panel; net = (H-Hal.dev h.new).net }) (H-Hal.clock glue + 100000)
     }
     ensures listening { Listening k.new.store.queues (H-Hal.dev h.new) }
     ensures inputs {
         (q : ℕ) → q < 2 → ((H-Hal.dev h.new).queues q).looks ≡ []
             × (((H-Hal.dev h.new).queues q).live ≡ false → Missing (kind q) (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps)
             × (((H-Hal.dev h.new).queues q).live ≡ true → Woken (kind q) (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps)
+    }
+    ensures card {
+        Plugged k.new.store.net (H-Hal.dev h.new).net × (H-Hal.dev h.new).net.looks ≡ [] × (H-Hal.dev h.new).net.went ≡ []
+        × ((H-Hal.dev h.new).net.live ≡ false → Absent H-Hal.wire (H-Hal.dev h.new).net.steps)
+        × ((H-Hal.dev h.new).net.live ≡ true → Wired H-Hal.wire (H-Hal.dev h.new).net.steps)
     }
     ensures pool {
         2 ^ 31 ≤ m.ekernel → m.ekernel + 4096 + 4096000 ≤ 557056 * 4096 →
@@ -223,6 +231,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
 {
     h.heed(keys::CONSOLE);
     h.heed(disk::SOURCE);
+    h.heed(net::SOURCE);
     let sectors = store::start(&mut k.store, h);
     Message::new().text(b"[kernel] Hello, world! Sectors of the disk: ").hex(sectors).send(h);
     k.machine = m;
@@ -244,6 +253,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     queue::attach(&mut k.store.queues, h, 0);
     queue::attach(&mut k.store.queues, h, 1);
     queue::link(&mut k.store.queues, h, screen * PAGE_SIZE);
+    net::start(&mut k.store.net, h);
     arm_timer(h);
     sched::start(&mut k.sched)
 }
@@ -404,7 +414,7 @@ fn end_process<H: Hal>(h: &mut H, store: &mut Store, family: &mut Family, crew: 
     }
     ensures left { Left family.old family.new p code × Tree family.new }
     ensures threads { Disbanded crew.old crew.new home.now p × Ended 192 sync.old sync.new p home.now }
-    ensures queues { store.new.queues ≡ store.old.queues }
+    ensures queues { store.new.queues ≡ store.old.queues × store.new.net ≡ store.old.net }
 {
     store::vacate(store, h, p);
     process::leave(family, p, code);
@@ -437,6 +447,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     ensures served { Attends k.new.store.keys (H-Hal.dev h.new) }
     ensures awake { Awake k.new.store k.new.sync.wait }
     ensures listening { Listening k.new.store.queues (H-Hal.dev h.new) }
+    ensures net { k.new.store.net ≡ k.old.store.net × (H-Hal.dev h.new).net ≡ (H-Hal.dev h.old).net }
     ensures painted { Painted k.new.store.queues (screen_at k.new.frames.base) (H-Hal.dev h.new) }
     ensures files {
         (cause ≡ types.Timer → k.new.store ≡ k.old.store)
@@ -774,7 +785,7 @@ pub fn poll<H: Hal>(k: &mut Kernel, h: &mut H) -> Next
 pub fn interrupt<H: Hal>(k: &mut Kernel, h: &mut H)
     requires {
         (AtTrap k.old.sched ⊎ AtRest k.old.sched) × Procs k.old × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
-        × Attends k.old.store.keys (H-Hal.dev h.old)
+        × Attends k.old.store.keys (H-Hal.dev h.old) × Plugged k.old.store.net (H-Hal.dev h.old).net
     }
     ensures still {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
@@ -787,6 +798,7 @@ pub fn interrupt<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures serves { Serves k.old.store k.new.store (H-Hal.dev h.old) (H-Hal.dev h.new) }
     ensures stored { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × Attends k.new.store.keys (H-Hal.dev h.new) }
     ensures queues { k.new.store.queues ≡ k.old.store.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues × (H-Hal.dev h.new).panel ≡ (H-Hal.dev h.old).panel }
+    ensures plugged { Plugged k.new.store.net (H-Hal.dev h.new).net }
     ensures wakes { Stirred 192 k.old.sync k.new.sync k.new.store × RousedTo 192 k.old.sched k.new.sched k.new.sync.wait }
     ensures procs { Procs k.new × Awake k.new.store k.new.sync.wait }
 {
@@ -797,11 +809,11 @@ pub fn interrupt<H: Hal>(k: &mut Kernel, h: &mut H)
 
 /// Claims one source, and serves it. The console gives all that it has, or as much as there is room for; then its interrupt stays claimed, and the
 /// read that makes room completes it. The disk is told that its interrupt is seen before the kernel looks at what it has finished, so that
-/// nothing is finished without an interrupt after the last look.
+/// nothing is finished without an interrupt after the last look. The network device likewise (src/net.rt).
 fn serve<H: Hal>(s: &mut Store, h: &mut H)
-    requires { Attends s.old.keys (H-Hal.dev h.old) × Driven s.old.driver (H-Hal.dev h.old).disk }
+    requires { Attends s.old.keys (H-Hal.dev h.old) × Driven s.old.driver (H-Hal.dev h.old).disk × Plugged s.old.net (H-Hal.dev h.old).net }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
-    ensures attends { Attends s.new.keys (H-Hal.dev h.new) × Driven s.new.driver (H-Hal.dev h.new).disk }
+    ensures attends { Attends s.new.keys (H-Hal.dev h.new) × Driven s.new.driver (H-Hal.dev h.new).disk × Plugged s.new.net (H-Hal.dev h.new).net }
     ensures serves { Serves s.old s.new (H-Hal.dev h.old) (H-Hal.dev h.new) }
 {
     let source = h.claim();
@@ -811,6 +823,12 @@ fn serve<H: Hal>(s: &mut Store, h: &mut H)
     if source == disk::SOURCE {
         h.disk_ack();
         disk::collect(&mut s.driver, h);
+        h.complete(source);
+        return;
+    }
+    if source == net::SOURCE {
+        h.net_ack();
+        net::collect(&mut s.net, h);
         h.complete(source);
         return;
     }
@@ -843,6 +861,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     }
     ensures { Resumable k.new.sched next }
     ensures listening { Listening k.new.store.queues (H-Hal.dev h.new) × k.new.store.queues ≡ k.old.store.queues }
+    ensures net { k.new.store.net ≡ k.old.store.net × (H-Hal.dev h.new).net ≡ (H-Hal.dev h.old).net }
     ensures painted { Painted k.new.store.queues (screen_at k.new.frames.base) (H-Hal.dev h.new) }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × k.new.store.volume ≡ k.old.store.volume × k.new.store.pipes ≡ k.old.store.pipes }
@@ -984,7 +1003,7 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
         OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) × (request ≡ types.Fork → H-Hal.dev h.new ≡ H-Hal.dev h.old)
         × (request ≡ types.Screen → H-Hal.dev h.new ≡ H-Hal.dev h.old)
     }
-    ensures queues { k.new.store.queues ≡ k.old.store.queues }
+    ensures queues { k.new.store.queues ≡ k.old.store.queues × k.new.store.net ≡ k.old.store.net }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
 {
     match request {
@@ -1010,7 +1029,7 @@ fn named<H: Hal>(store: &mut Store, h: &mut H, task: &Task) -> Option<usize>
           | Some n ↦ Named store.old.volume (H-Hal.dev h.old).disk.sectors (H-Hal.mem h.old) task.now (take n store.new.program)
           | None ↦ Unnamed store.old.volume (H-Hal.dev h.old) (H-Hal.dev h.new) (H-Hal.mem h.old) task.now ]
     }
-    ensures queues { store.new.queues ≡ store.old.queues }
+    ensures queues { store.new.queues ≡ store.old.queues × store.new.net ≡ store.old.net }
 {
     let va = h.read_u64(task.trap_frame * PAGE_SIZE + 80);
     let mut name = [0u8; 64];
@@ -1034,7 +1053,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
         × k.new.sync ≡ k.old.sync
     }
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
-    ensures queues { k.new.store.queues ≡ k.old.store.queues }
+    ensures queues { k.new.store.queues ≡ k.old.store.queues × k.new.store.net ≡ k.old.store.net }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
 {
     let me = k.sched.current;
@@ -1090,7 +1109,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
         × k.new.sync ≡ k.old.sync
     }
     ensures dev { OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
-    ensures queues { k.new.store.queues ≡ k.old.store.queues }
+    ensures queues { k.new.store.queues ≡ k.old.store.queues × k.new.store.net ≡ k.old.store.net }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
 {
     let me = k.sched.current;
@@ -1145,7 +1164,7 @@ fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
         × k.new.sync ≡ k.old.sync
     }
     ensures dev { OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
-    ensures queues { k.new.store.queues ≡ k.old.store.queues }
+    ensures queues { k.new.store.queues ≡ k.old.store.queues × k.new.store.net ≡ k.old.store.net }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
 {
     if !thread::alone(&k.crew, &k.sched.home, k.sched.current) {

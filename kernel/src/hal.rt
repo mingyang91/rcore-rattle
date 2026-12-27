@@ -9,6 +9,9 @@ ghost { from Rattle.kernel.specs.Console use on };
 ghost { from Rattle.kernel.specs.Virtio use Ask, Busy, Filled, Filling, Held, Offered, Put, Got, Next, Started, Torn, Word, lend, given_back };
 ghost { from Rattle.kernel.specs.Queue use Cell, Chain, Command, Did, Kept, Onward, Panel, Postable, Says, Woken, Written, back, kind, lent as posted, looked };
 ghost { from Rattle.kernel.specs.Console use queue };
+ghost { from Rattle.kernel.specs.Console use wired };
+ghost { from Rattle.kernel.specs.Wire use Filling as Arriving, Lent as Away, Left, Onto, Spot, Wired, lane, returned, sent as went, sought };
+ghost { from Rattle.kernel.specs.Wire use Ready as Goes };
 
 /// The addresses the linker gives and the values the glue reads at boot.
 #[derive(Clone, Copy)]
@@ -204,7 +207,7 @@ pub trait Hal {
     /// has the UART interrupt while it has a byte (16550: IER bit 0). `boot` calls it before paging is on, since the kernel's space maps none of these
     /// registers.
     fn heed(&mut self, source: u32)
-        requires { source ≡ 8 ⊎ source ≡ 10 }
+        requires { source ≡ 4 ⊎ (source ≡ 8 ⊎ source ≡ 10) }
         ensures {
             mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ specs.console.heeding (dev self.old) source
         };
@@ -295,5 +298,71 @@ pub trait Hal {
                 × (q ≢ 2 → panel ≡ (dev self.old).panel)
                 × (q ≡ 2 → (cmd : Command) → Says ((dev self.old).queues q).ram c cmd →
                      Did (writes self.old ≡ ((dev self.old).queues q).since) cmd (ram c.to % 2 ^ 32) (mem self.old) (dev self.old).panel panel)
+        };
+
+    /// The physical address of the 40 KiB that the network device shares with the kernel (specs/Wire.antt), in the kernel image like the DMA area. `mem`
+    /// does not cover it. Its ghost state is `dev`'s `net`, and only the methods from here on change that.
+    ghost wire: { ℕ };
+    fn wire_base(&self) -> u64
+        ensures { result ≡ wire × wire % 4096 ≡ 0 × wire + 40960 ≤ 2 ^ 44 };
+    /// As `queue_register` and `set_queue_register`, for the virtio-mmio slot of the network device.
+    fn net_register(&mut self, at: u64) -> u32
+        requires { at % 4 ≡ 0 × at < 256 }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ wired (dev self.old) (record (dev self.old).net { steps = (dev self.old).net.steps ++ (Got at result ∷ []) })
+        };
+    fn set_net_register(&mut self, at: u64, value: u32)
+        requires {
+            at % 4 ≡ 0 × at < 256 × (dev self.old).net.live ≡ false × Onto wire (dev self.old).net.steps (Put at value)
+            × (at ≡ 112 → value ≡ 7 → Wired wire ((dev self.old).net.steps ++ (Put at value ∷ [])))
+        }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ wired (dev self.old) (record (dev self.old).net {
+                steps = (dev self.old).net.steps ++ (Put at value ∷ []); live = eqb at 112 && eqb value 7 })
+        };
+    /// The MAC address of the device, its first byte in the highest place: the six bytes of its configuration (virtio 1.2, 5.1.4), which is at 0x100 with
+    /// the legacy interface (4.2.4). They are valid once the driver has accepted MAC.
+    fn net_mac(&mut self) -> u64
+        requires { (dev self.old).net.live ≡ true }
+        ensures { result ≡ (dev self.old).net.mac × result < 2 ^ 48 × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };
+    /// Reads the word at offset `at` of the area, which the device is not writing.
+    fn wire_read(&mut self, at: u64) -> u64
+        requires { Spot at × (Arriving (dev self.old).net at → ⊥) }
+        ensures { result ≡ (dev self.old).net.ram at × mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };
+    /// Writes it. No part of it is on loan.
+    fn wire_write(&mut self, at: u64, value: u64)
+        requires { Spot at × (Away (dev self.old).net at → ⊥) }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ wired (dev self.old) (record (dev self.old).net { ram = store (dev self.old).net.ram at value })
+        };
+    /// Publishes request number `turn` of lane `l`, whose descriptor is `head`, as `post` does. A frame that is sent is on record from here on (`went`).
+    fn net_post(&mut self, l: u64, turn: u64, head: u64)
+        requires {
+            l < 2 × turn ≡ (lane (dev self.old).net l).queued × turn < (lane (dev self.old).net l).popped + 16 × (dev self.old).net.live ≡ true
+            × ((c : Chain) × Goes wire (dev self.old).net l head c)
+        }
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × ((c : Chain) × Goes wire (dev self.old).net l head c × (dev self.new ≡ wired (dev self.old) (went (dev self.old).net l head c)))
+        };
+    /// Looks once whether the device has done request number `turn` of lane `l`, and returns its descriptor and the length that the device gives (virtio 1.2,
+    /// 2.7.8), with a fence before anything else is read. The loan ends. The length is whatever the device says.
+    fn net_done(&mut self, l: u64, turn: u64) -> Option<(u32, u32)>
+        requires { l < 2 × turn ≡ (lane (dev self.old).net l).popped × turn < (lane (dev self.old).net l).queued }
+        ensures same { mem self.new ≡ mem self.old × lent self.new ≡ lent self.old }
+        ensures none { result ≡ None → dev self.new ≡ wired (dev self.old) (sought (dev self.old).net l) }
+        ensures some {
+            (h n : ℕ) → result ≡ Some (h, n) →
+                (c : Chain) × (ram : ℕ → ℕ) × ((lane (dev self.old).net l).out h ≡ Some c) × Left (dev self.old).net l c ram
+                × (dev self.new ≡ wired (dev self.old) (returned (dev self.old).net l h c n ram))
+        };
+    /// Tells the network device that its interrupt is seen, as `disk_ack` does for the disk. The notice says how often the kernel had looked for frames by then.
+    fn net_ack(&mut self)
+        ensures {
+            mem self.new ≡ mem self.old × lent self.new ≡ lent self.old
+            × dev self.new ≡ specs.console.noted (dev self.old) (specs.console.Seen (length (dev self.old).net.looks))
         };
 }

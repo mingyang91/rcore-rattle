@@ -1,0 +1,153 @@
+-- Frames: Ethernet II with ARP, or IPv4 with UDP or TCP. Which the kernel takes, and why it drops the others (`sort`), and what it answers. A frame is the list
+-- of its bytes, without the header of the network device (Wire.antt). Numbers on the wire are big-endian.
+--
+-- src/packet.rt computes `sort` and `arp_frame`. So a frame that is dropped has one of the reasons of `Reason`, and one that has none of them is not dropped.
+
+from Prim.Native.Nat use suc, zero
+from native.List use drop, get_elem?, take
+from RattleGenerated.Prelude use List, Some, [], ◌∷◌, cond, eqb, ltb, not, length, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌&&◌, ◌||◌
+from std.List use append-nil, append_assoc, ◌++◌
+from std.Path use ap, refl, sym, ◌∙◌
+from Rattle.kernel.specs.Console use byte_in
+from Rattle.kernel.types use packet-Query, packet-Reason, packet-Sorted, Asks, Brings, Carries, Drops, Elsewhere, Header, Idle, Kind, Piece, Protocol, Runt, Sender, Size, Stranger, Sum
+
+-- The numbers of two, four and six bytes from byte i on. A byte past the end counts as 0.
+abbrev pub be16 : List ℕ → ℕ → ℕ
+be16 f i = byte_in f i * 256 + byte_in f (i + 1)
+
+abbrev pub be32 : List ℕ → ℕ → ℕ
+be32 f i = be16 f i * 65536 + be16 f (i + 2)
+
+abbrev pub be48 : List ℕ → ℕ → ℕ
+be48 f i = be16 f i * 4294967296 + be32 f (i + 2)
+
+-- The sum of the 16-bit words of some bytes, as a number: the Internet checksum (RFC 1071) is this sum in one's complement, which is the sum
+-- modulo 65535, but that it writes 65535 for 0 if any word is not 0. A last byte without a partner counts as the high one.
+unfoldable pub sum16 : List ℕ → ℕ
+sum16 [] = 0
+sum16 (a ∷ []) = a * 256
+sum16 (a ∷ b ∷ l) = a * 256 + b + sum16 l
+
+-- The words that TCP and UDP add to their sum: both addresses, the protocol, and the length of the segment (RFC 9293, 3.1; RFC 768).
+abbrev pub pseudo : ℕ → ℕ → ℕ → ℕ → ℕ
+pseudo src dst proto len = src / 65536 + src % 65536 + dst / 65536 + dst % 65536 + proto + len
+
+-- Who the kernel is: its MAC address, which the device says, and its IPv4 address.
+pub record Host : Type 0 where
+  pub mac : ℕ
+  pub ip : ℕ
+
+-- An ARP request (RFC 826): Ethernet, 1, for IPv4, 2048, with addresses of 6 and 4 bytes, operation 1, and the address that is asked for is ours.
+-- Who asks must be one station, since the answer goes there: a MAC address whose first byte is odd is one of a group (RFC 9542, 2.1.1). Its IPv4 address may be 0, as in a probe (RFC 5227).
+abbrev pub sort_arp : Host → List ℕ → packet-Sorted
+sort_arp me f =
+  cond (ltb (length f) 42) (Drops Runt)
+  (cond (eqb (be16 f 14) 1 && eqb (be16 f 16) 2048 && eqb (byte_in f 18) 6 && eqb (byte_in f 19) 4 && eqb (be16 f 20) 1 && eqb (be32 f 38) me.ip)
+    (cond (eqb (byte_in f 22 % 2) 1) (Drops Sender) (Asks (record { mac = be48 f 22; ip = be32 f 28 }))) (Drops Idle))
+
+-- UDP (RFC 768) in an IPv4 packet of `total` bytes: its own length is at least its header and at most what the packet has. What comes after it is not data.
+abbrev pub sort_udp : List ℕ → ℕ → packet-Sorted
+sort_udp f total =
+  cond (ltb total 28) (Drops Runt)
+  (cond (ltb (be16 f 38) 8 || ltb (total - 20) (be16 f 38)) (Drops Size)
+  (cond (not (eqb (be16 f 40) 0) && not (eqb ((pseudo (be32 f 26) (be32 f 30) 17 (be16 f 38) + sum16 (take (be16 f 38) (drop 34 f))) % 65535) 0)) (Drops Sum)
+    (Carries (record { mac = be48 f 6; from = be32 f 26; sport = be16 f 34; dport = be16 f 36; at = 42; len = be16 f 38 - 8 }))))
+
+-- TCP (RFC 9293): the header is 4 * (data offset) bytes, with the options, which the kernel skips.
+abbrev pub sort_tcp : List ℕ → ℕ → packet-Sorted
+sort_tcp f total =
+  cond (ltb total 40) (Drops Runt)
+  (cond (ltb (byte_in f 46 / 16) 5 || ltb total (20 + 4 * (byte_in f 46 / 16))) (Drops Header)
+  (cond (not (eqb ((pseudo (be32 f 26) (be32 f 30) 6 (total - 20) + sum16 (take (total - 20) (drop 34 f))) % 65535) 0)) (Drops Sum)
+    (Brings (record { mac = be48 f 6; from = be32 f 26; sport = be16 f 34; dport = be16 f 36; seq = be32 f 38; ack = be32 f 42; flags = byte_in f 47 % 64; window = be16 f 48;
+       at = 34 + 4 * (byte_in f 46 / 16); len = total - 20 - 4 * (byte_in f 46 / 16) }))))
+
+-- IPv4 (RFC 791) without options: version 4 and a header of 5 words, so the first byte is 69. Bytes after the total length are padding.
+-- The sender must be one other host: not 0.0.0.0, not 255.255.255.255, not a group, 224.0.0.0/4 (RFC 1122, 3.2.1.3), and not the kernel itself.
+abbrev pub sort_ip : Host → List ℕ → packet-Sorted
+sort_ip me f =
+  cond (ltb (length f) 34) (Drops Runt)
+  (cond (not (eqb (byte_in f 14) 69)) (Drops Header)
+  (cond (ltb (be16 f 16) 20 || ltb (length f) (14 + be16 f 16)) (Drops Size)
+  (cond (not (eqb (sum16 (take 20 (drop 14 f)) % 65535) 0)) (Drops Sum)
+  (cond (not (eqb (be16 f 20 % 16384) 0)) (Drops Piece)
+  (cond (not (eqb (be32 f 30) me.ip)) (Drops Elsewhere)
+  (cond (eqb (be32 f 26) 0 || eqb (be32 f 26) 4294967295 || eqb (be32 f 26 / 268435456) 14 || eqb (be32 f 26) me.ip) (Drops Sender)
+  (cond (eqb (byte_in f 23) 17) (sort_udp f (be16 f 16))
+  (cond (eqb (byte_in f 23) 6) (sort_tcp f (be16 f 16)) (Drops Protocol)))))))))
+
+-- All stations.
+abbrev pub everyone : ℕ
+everyone = 281474976710655
+
+-- What the kernel makes of a frame. The first of these that holds is why it is dropped:
+--   Runt        it has less than the 14 bytes of an Ethernet header
+--   Stranger    it is not to our MAC address, and also not to all stations, or it is and has IPv4, which a host drops then (RFC 1122, 3.3.6)
+--   Sender      it is from a group of stations
+--   Kind        it is neither ARP nor IPv4
+-- Then, for ARP: Runt, Idle, Sender (`sort_arp`). For IPv4: Runt, Header, Size, Sum, Piece, Elsewhere, Sender, Protocol (`sort_ip`); then for UDP Runt, Size, Sum, and
+-- for TCP Runt, Header, Sum.
+abbrev pub sort : Host → List ℕ → packet-Sorted
+sort me f =
+  cond (ltb (length f) 14) (Drops Runt)
+  (cond (not (eqb (be48 f 0) me.mac) && (not (eqb (be48 f 0) everyone) || eqb (be16 f 12) 2048)) (Drops Stranger)
+  (cond (eqb (byte_in f 6 % 2) 1) (Drops Sender)
+  (cond (eqb (be16 f 12) 2054) (sort_arp me f)
+  (cond (eqb (be16 f 12) 2048) (sort_ip me f) (Drops Kind)))))
+
+-- The bytes of a number.
+abbrev pub b32 : ℕ → List ℕ
+b32 x = (x / 16777216 % 256) ∷ (x / 65536 % 256) ∷ (x / 256 % 256) ∷ (x % 256) ∷ []
+
+abbrev pub b48 : ℕ → List ℕ
+b48 x = (x / 1099511627776 % 256) ∷ (x / 4294967296 % 256) ∷ b32 x
+
+-- The answer to an ARP request: operation 2, to the one who asked.
+abbrev pub arp_frame : Host → packet-Query → List ℕ
+arp_frame me q =
+  b48 q.mac ++ b48 me.mac ++ (8 ∷ 6 ∷ 0 ∷ 1 ∷ 8 ∷ 0 ∷ 6 ∷ 4 ∷ 0 ∷ 2 ∷ []) ++ b48 me.mac ++ b32 me.ip ++ b48 q.mac ++ b32 q.ip
+
+-- What the kernel sends for a frame that came, and for some of them, the first first. Nobody listens on a port yet, so only a request for its address has an answer.
+abbrev pub replies : Host → List ℕ → List (List ℕ)
+replies me f = elim (sort me f) [ | Asks q ↦ arp_frame me q ∷ [] | _ ↦ [] ]
+
+unfoldable pub all_replies : Host → List (List ℕ) → List (List ℕ)
+all_replies me [] = []
+all_replies me (f ∷ fs) = replies me f ++ all_replies me fs
+
+-- Lemmas.
+
+pub replies_append : (me : Host) (fs gs : List (List ℕ)) → all_replies me (fs ++ gs) ≡ all_replies me fs ++ all_replies me gs
+unfolding all_replies
+replies_append me [] gs = refl
+replies_append me (f ∷ fs) gs = rw (replies_append me fs gs) (sym (append_assoc (replies me f) (all_replies me fs) (all_replies me gs)))
+
+pub replies_more : (me : Host) (fs : List (List ℕ)) (f : List ℕ) → all_replies me (fs ++ (f ∷ [])) ≡ all_replies me fs ++ replies me f
+unfolding all_replies
+replies_more me fs f = replies_append me fs (f ∷ []) ∙ ap (λ z. all_replies me fs ++ z) (append-nil (replies me f))
+
+pub replies_none : (me : Host) → all_replies me [] ≡ []
+unfolding all_replies
+replies_none me = refl
+
+-- Every request for its address that came has its answer.
+behind : {A : Type 0} (xs ys : List A) (j : ℕ) → get_elem? (xs ++ ys) (length xs + j) ≡ get_elem? ys j
+behind [] ys j = let e : 0 + j ≡ j = omega in rw (e) refl
+behind (x ∷ xs) ys j = let e : length (x ∷ xs) + j ≡ suc (length xs + j) = omega in rw (e) (behind xs ys j)
+
+pub replied : (me : Host) (fs : List (List ℕ)) (i : ℕ) (f : List ℕ) (q : packet-Query) → get_elem? fs i ≡ Some f → sort me f ≡ Asks q →
+    (j : ℕ) × (get_elem? (all_replies me fs) j ≡ Some (arp_frame me q))
+unfolding all_replies
+replied me [] i f q at asks = absurd (grind (at))
+replied me (g ∷ fs) zero f q at asks =
+  let same : g ≡ f = grind (at) in
+  (0, rw (same, ap (λ z. elim z [ | Asks q ↦ arp_frame me q ∷ [] | _ ↦ [] ]) asks) refl)
+replied me (g ∷ fs) (suc i) f q at asks = let r = replied me fs i f q at asks in (length (replies me g) + r.0, behind (replies me g) (all_replies me fs) r.0 ∙ r.1)
+
+-- What the kernel answers has the length of an ARP frame, and says to the one who asked, as the fields of such a frame (RFC 826): this answers a request (2) for
+-- IPv4 over Ethernet, my MAC and IP address are these, and yours are those.
+pub arp_round : (me : Host) (q : packet-Query) → me.mac < 281474976710656 → me.ip < 4294967296 → q.mac < 281474976710656 → q.ip < 4294967296 →
+    let f = arp_frame me q in
+    (length f ≡ 42) × (be48 f 0 ≡ q.mac) × (be48 f 6 ≡ me.mac) × (be16 f 12 ≡ 2054) × (be16 f 14 ≡ 1) × (be16 f 16 ≡ 2048) × (byte_in f 18 ≡ 6) × (byte_in f 19 ≡ 4)
+    × (be16 f 20 ≡ 2) × (be48 f 22 ≡ me.mac) × (be32 f 28 ≡ me.ip) × (be48 f 32 ≡ q.mac) × (be32 f 38 ≡ q.ip)
+arp_round me q m i qm qi = (refl, omega (qm), omega (m), refl, refl, refl, refl, refl, refl, omega (m), omega (i), omega (qm), omega (qi))

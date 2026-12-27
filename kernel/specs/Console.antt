@@ -1,9 +1,9 @@
 -- The devices as the contracts see them: the timer's deadline, the bytes that the console wrote and read, the disk, the queues of the
--- keyboard, the mouse and the display, what the display holds and shows (`panel`), and what the kernel did at the PLIC.
+-- keyboard, the mouse and the display, what the display holds and shows (`panel`), the network device, and what the kernel did at the PLIC.
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, length, true, ℕ, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.List use get_elem?, set
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, set, take, take-suc
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other
 from native.Nat use add-suc, add-zero
 from std.List use append-nil, append_assoc, ◌++◌
@@ -13,6 +13,7 @@ from Rattle.kernel.specs.Paging use byte, translate
 from Rattle.kernel.specs.Space use UserAt, UserChecked
 from Rattle.kernel.specs.Virtio use Disk
 from Rattle.kernel.specs.Queue use Panel, Queue
+from Rattle.kernel.specs.Wire use Nic
 from Rattle.kernel.types use keys-Keys
 
 -- What the kernel did about interrupts: it claimed one at the PLIC, and got this source, or 0 if none was left; it completed one; and it told the disk
@@ -21,6 +22,8 @@ pub data Notice : Type 0 where
   Claimed : ℕ → Notice
   Finished : ℕ → Notice
   Acked : ℕ → Notice
+  -- It told the network device that it has seen its interrupt, after it had looked for frames this many times.
+  Seen : ℕ → Notice
 
 pub record Io : Type 0 where
   -- The deadline that `set_timer` was last given.
@@ -35,6 +38,8 @@ pub record Io : Type 0 where
   -- The queues of the keyboard, 0, the mouse, 1, and the display, 2 (Queue.antt).
   pub queues : ℕ → Queue
   pub panel : Panel
+  -- The network device and the memory that it shares with the kernel (Wire.antt).
+  pub net : Nic
   -- The PLIC: the sources that the kernel asked to hear of, those that it claimed and has not completed, and all that it did about interrupts, the first first.
   pub heeded : ℕ → Bool
   pub claimed : ℕ → Bool
@@ -51,6 +56,9 @@ due io deadline = record io { timer = deadline }
 
 abbrev pub on : Io → Disk → Io
 on io d = record io { disk = d }
+
+abbrev pub wired : Io → Nic → Io
+wired io d = record io { net = d }
 
 abbrev pub noted : Io → Notice → Io
 noted io n = record io { notices = io.notices ++ (n ∷ []) }
@@ -92,10 +100,22 @@ Logs old new = (line : List ℕ) × (length line ≤ 128) × (new ≡ say old li
 abbrev pub LogsBeside : Io → Io → Type 0
 LogsBeside old new = (io : Io) × Logs old io × (new ≡ on io new.disk)
 
+abbrev pub byte_in : List ℕ → ℕ → ℕ
+byte_in bytes i = elim (get_elem? bytes i) [ | Some b ↦ b | None ↦ 0 ]
+
 -- The n bytes of memory from physical address pa on.
 pub span : (ℕ → ℕ) → ℕ → ℕ → List ℕ
 span m pa zero = []
 span m pa (suc n) = span m pa n ++ (byte m (pa + n) ∷ [])
+
+-- They are the first n of a list, if each is.
+pub span_is : (m : ℕ → ℕ) (pa n : ℕ) (l : List ℕ) → n ≤ length l → ((k : ℕ) → k < n → byte m (pa + k) ≡ byte_in l k) → span m pa n ≡ take n l
+unfolding span
+span_is m pa zero l le at = refl
+span_is m pa (suc n) l le at =
+  let lt : n < length l = omega (le) in
+  let last : get_or l n 0 ≡ byte m (pa + n) = grind (at n omega, get_elem?-eq-get_or l 0 {n = n} lt) in
+  rw (take-suc l n 0 lt, last, span_is m pa n l (omega (le)) (λ k small. at k (omega (small)))) refl
 
 -- The n bytes from user address va on, in the space with root r. A byte whose page is not mapped counts as 0.
 abbrev pub user_byte : (ℕ → ℕ) → ℕ → ℕ → ℕ
@@ -116,7 +136,7 @@ pub span_more : (m : ℕ → ℕ) (r va n : ℕ) → user_span m r va (n + 1) �
 unfolding user_span
 span_more m r va n = let next : n + 1 ≡ suc n = omega in rw (next) refl
 
-pub length_more : (xs ys : List ℕ) → length (xs ++ ys) ≡ length xs + length ys
+pub length_more : {A : Type 0} (xs ys : List A) → length (xs ++ ys) ≡ length xs + length ys
 length_more [] ys = omega
 length_more (x ∷ xs) ys = let h = length_more xs ys in omega (h)
 
@@ -135,9 +155,6 @@ Prints m r va len old new ok =
   × (ok ≡ false → ((va < 2 ^ 38) × (len < 2 ^ 38) × (n < len) × ((pa : ℕ) → UserAt m r (va + n) 1 pa → ⊥)) ⊎ ((n ≡ 0) × ((2 ^ 38 ≤ va) ⊎ (2 ^ 38 ≤ len))))
 
 -- The bytes that came from the console and that no read has taken yet (src/keys.rt), the oldest first.
-abbrev pub byte_in : List ℕ → ℕ → ℕ
-byte_in bytes i = elim (get_elem? bytes i) [ | Some b ↦ b | None ↦ 0 ]
-
 unfoldable pub row : List ℕ → ℕ → ℕ → List ℕ
 row bytes first zero = []
 row bytes first (suc n) = byte_in bytes (first % 128) ∷ row bytes (first + 1) n

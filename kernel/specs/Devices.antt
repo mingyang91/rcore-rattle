@@ -4,23 +4,24 @@
 -- A thread that waits for a byte or a sector is not woken by the interrupt as such. `stir` (Pipe.antt) looks at everybody who waits, at the end of every trap
 -- and of every interrupt, and wakes those whose condition holds.
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌||◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, length, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌||◌
 from std.List use append-nil, append_assoc, ◌++◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
 from Rattle.kernel.types use keys-Keys, pipe-Flow, Moved, Fails, Parks, sched-Outcome, Block, Resume, store-Store, sync-Wait, Key, Sector, disk-Driver
 from Rattle.kernel.specs.Blocks use Lands, lands_same
-from Rattle.kernel.specs.Console use Io, Acked, Claimed, claiming, completed, noted, on, typed
+from Rattle.kernel.specs.Card use Answered, Answers, answered_more
+from Rattle.kernel.specs.Console use Io, Acked, Claimed, Seen, claiming, completed, noted, on, typed, wired
 from Rattle.kernel.specs.Pipe use Settles, settles_as
 from Rattle.kernel.specs.Virtio use Disk
-from Rattle.kernel.specs.Space use OnlyBytes, UserAt, UserByte
+from Rattle.kernel.specs.Space use OnlyBytes, UserAt, UserByte, bool_split
 
--- What holds between two calls. The kernel hears of the disk, source 8, and the console, source 10, and of nothing else. No interrupt is claimed but perhaps the console's, and
+-- What holds between two calls. The kernel hears of the network device, source 4, the disk, source 8, and the console, source 10, and of nothing else. No interrupt is claimed but perhaps the console's, and
 -- that one exactly if a read has to complete it (`paused`), which is so only while there is no room.
 abbrev pub Attends : keys-Keys → Io → Type 0
 Attends k io =
   (k.first < 128) × (k.count ≤ 128) × (k.paused ≡ true → k.count ≡ 128)
-  × ((n : ℕ) → io.claimed n ≡ cond (eqb n 10) k.paused false) × ((n : ℕ) → io.heeded n ≡ (eqb n 8 || eqb n 10))
+  × ((n : ℕ) → io.claimed n ≡ cond (eqb n 10) k.paused false) × ((n : ℕ) → io.heeded n ≡ (eqb n 4 || eqb n 8 || eqb n 10))
 
 unfoldable pub gave : List ℕ → List (Option ℕ)
 gave [] = []
@@ -32,16 +33,19 @@ gave (x ∷ xs) = Some x ∷ gave xs
 --   leaves the interrupt claimed, so that it does not come again before a read has made room. No byte is lost, and none changes its place.
 -- * The disk: the kernel tells the disk that it has seen the interrupt, and only then takes in what the disk has finished, until there is no more. So
 --   what the disk finishes too late to be found has its own interrupt. What came is on its line, and nothing else of the disk or the driver changed.
+-- * The network device: likewise, and the kernel takes and answers the frames that are done (`Answers`, Card.antt). If the device is not there, it does nothing but that.
 abbrev pub Serves : store-Store → store-Store → Io → Io → Type 0
 Serves s s' old new =
   ((s' ≡ s) × (new ≡ noted old (Claimed 0)))
   ⊎ (((s' ≡ record s { keys = s'.keys }) × ((xs : List ℕ) × (typed s'.keys ≡ typed s.keys ++ xs)
        × (((s'.keys.paused ≡ false) × (new ≡ completed (record (claiming old 10) { input = old.input ++ gave xs ++ (None ∷ []) }) 10))
           ⊎ ((s'.keys.paused ≡ true) × (new ≡ record (claiming old 10) { input = old.input ++ gave xs })))))
-     ⊎ ((s' ≡ record s { driver = s'.driver }) × Lands s.driver s'.driver
+     ⊎ (((s' ≡ record s { driver = s'.driver }) × Lands s.driver s'.driver
        × (old.disk.asked < new.disk.asked) × (new.disk.ready ≡ new.disk.popped)
        × (new.disk.sectors ≡ old.disk.sectors) × (new.disk.capacity ≡ old.disk.capacity) × (new.disk.refused 0 ≡ old.disk.refused 0)
-       × (new ≡ completed (on (noted (claiming old 8) (Acked old.disk.asked)) new.disk) 8)))
+       × (new ≡ completed (on (noted (claiming old 8) (Acked old.disk.asked)) new.disk) 8))
+        ⊎ ((s' ≡ record s { net = s'.net }) × (new ≡ completed (wired (noted (claiming old 4) (Seen (length old.net.looks))) new.net) 4)
+           × (old.net.live ≡ true → Answers s.net s'.net old.net new.net) × (old.net.live ≡ false → (s' ≡ s) × (new.net ≡ old.net)))))
 
 -- A read makes room, so if the kernel had left the console's interrupt claimed for want of room, it completes it now.
 abbrev pub Eased : keys-Keys → Io → Io → Type 0
@@ -81,14 +85,16 @@ gave_more (x ∷ xs) b = ap (λ z. Some x ∷ z) (gave_more xs b)
 
 -- An interrupt changes nothing of the files and the sectors.
 pub serves_rest : (s s' : store-Store) (old new : Io) → Serves s s' old new →
-    (s' ≡ record s { keys = s'.keys; driver = s'.driver }) × (new.disk.sectors ≡ old.disk.sectors) × (new.disk.capacity ≡ old.disk.capacity) × Lands s.driver s'.driver
+    (s' ≡ record s { keys = s'.keys; driver = s'.driver; net = s'.net }) × (new.disk.sectors ≡ old.disk.sectors) × (new.disk.capacity ≡ old.disk.capacity) × Lands s.driver s'.driver
 serves_rest s s' old new done = elim done [
   | inl none ↦ (rw (none.0) refl, rw (none.1) refl, rw (none.1) refl, lands_same s.driver s'.driver (rw (none.0) refl))
   | inr r ↦ elim r [
     | inl some ↦
         let still : new.disk ≡ old.disk = elim some.1.2 [ | inl all ↦ rw (all.1) refl | inr full ↦ rw (full.1) refl ] in
         (rw (some.0) refl, rw (still) refl, rw (still) refl, lands_same s.driver s'.driver (rw (some.0) refl))
-    | inr disk ↦ (rw (disk.0) refl, disk.4, disk.5, disk.1) ] ]
+    | inr l ↦ elim l [
+      | inl disk ↦ (rw (disk.0) refl, disk.4, disk.5, disk.1)
+      | inr card ↦ (rw (card.0) refl, rw (card.1) refl, rw (card.1) refl, lands_same s.driver s'.driver (rw (card.0) refl)) ] ] ]
 
 -- What it did to the disk, if it was the disk's: requests came back, each a read that was under way, and are on their lines now, or their refusals
 -- are. The sectors and the size are what they were, and of what the kernel itself waits for, nothing was refused.
@@ -101,7 +107,9 @@ serves_disk s s' old new done = elim done [
   | inl none ↦ inl (ap (λ z. z.driver) none.0, ap (λ z. z.disk) none.1)
   | inr r ↦ elim r [
     | inl some ↦ inl (ap (λ z. z.driver) some.0, elim some.1.2 [ | inl all ↦ ap (λ z. z.disk) all.1 | inr full ↦ ap (λ z. z.disk) full.1 ])
-    | inr disk ↦ inr (disk.1, disk.2, disk.3, disk.4, disk.5, disk.6) ] ]
+    | inr l ↦ elim l [
+      | inl disk ↦ inr (disk.1, disk.2, disk.3, disk.4, disk.5, disk.6)
+      | inr card ↦ inl (ap (λ z. z.driver) card.0, ap (λ z. z.disk) card.1) ] ] ]
 
 -- Nor anything of the keyboard, the mouse and the display.
 pub serves_queues : (s s' : store-Store) (old new : Io) → Serves s s' old new → (s'.queues ≡ s.queues) × (new.queues ≡ old.queues) × (new.panel ≡ old.panel)
@@ -111,7 +119,21 @@ serves_queues s s' old new done = elim done [
     | inl some ↦ let q = ap (λ z. z.queues) some.0 in elim some.1.2 [
       | inl all ↦ (q, ap (λ z. z.queues) all.1, ap (λ z. z.panel) all.1)
       | inr full ↦ (q, ap (λ z. z.queues) full.1, ap (λ z. z.panel) full.1) ]
-    | inr disk ↦ (ap (λ z. z.queues) disk.0, ap (λ z. z.queues) disk.7, ap (λ z. z.panel) disk.7) ] ]
+    | inr l ↦ elim l [
+      | inl disk ↦ (ap (λ z. z.queues) disk.0, ap (λ z. z.queues) disk.7, ap (λ z. z.panel) disk.7)
+      | inr card ↦ (ap (λ z. z.queues) card.0, ap (λ z. z.queues) card.1, ap (λ z. z.panel) card.1) ] ] ]
+
+-- Nor does it send what nobody asked for, or leave an asker without an answer.
+pub serves_net : (s s' : store-Store) (old new : Io) → Serves s s' old new → Answered s.net old.net → Answered s'.net new.net
+serves_net s s' old new done was = elim done [
+  | inl none ↦ rw (none.0, none.1) was
+  | inr r ↦ elim r [
+    | inl some ↦ elim some.1.2 [ | inl all ↦ rw (some.0, all.1) was | inr full ↦ rw (some.0, full.1) was ]
+    | inr l ↦ elim l [
+      | inl disk ↦ rw (disk.0, disk.7) was
+      | inr card ↦ elim (bool_split old.net.live) [
+        | inl on ↦ answered_more s.net s'.net old.net new.net (card.2 on) was
+        | inr off ↦ let e = card.3 off in rw (e.0, e.1) was ] ] ] ]
 
 -- The bytes among what the console answered, the oldest first.
 unfoldable pub came : List (Option ℕ) → List ℕ
@@ -150,7 +172,10 @@ serves_keys s s' old new done = elim done [
         | inl all ↦ rw (all.1) (came_more (old.input ++ gave xs) (None ∷ []) ∙ (append-nil (came (old.input ++ gave xs)) ∙ kept))
         | inr full ↦ rw (full.1) kept ]
       , some.1.1 )
-    | inr disk ↦ ([], ap (λ z. came z.input) disk.7 ∙ sym (append-nil (came old.input)), ap (λ z. typed z.keys) disk.0 ∙ sym (append-nil (typed s.keys))) ] ]
+    | inr l ↦
+      let quiet : (new.input ≡ old.input) × (s'.keys ≡ s.keys) = elim l [
+        | inl disk ↦ (ap (λ z. z.input) disk.7, ap (λ z. z.keys) disk.0) | inr card ↦ (ap (λ z. z.input) card.1, ap (λ z. z.keys) card.0) ] in
+      ([], ap came quiet.0 ∙ sym (append-nil (came old.input)), ap typed quiet.1 ∙ sym (append-nil (typed s.keys))) ] ]
 
 -- What leaves the bytes and the PLIC alone keeps `Attends`.
 abbrev pub Unheard : Io → Io → Type 0

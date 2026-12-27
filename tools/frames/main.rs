@@ -1,0 +1,139 @@
+//! Runs the erased kernel/src/net.rt and packet.rt on the host, against a network device that does what QEMU's never does: it says that a frame is shorter than
+//! the device's own header or longer than its buffer, and it always has another frame for a buffer. scripts/rt2rs-check.sh compiles and runs it.
+
+#![allow(dead_code)]
+
+#[path = "../../target/gen/kernel/net.rs"]
+mod net;
+#[path = "../../target/gen/kernel/packet.rs"]
+mod packet;
+
+/// The part of kernel/src/hal.rt that they use.
+mod hal {
+    pub trait Hal {
+        fn wire_base(&self) -> u64;
+        fn net_register(&mut self, at: u64) -> u32;
+        fn set_net_register(&mut self, at: u64, value: u32);
+        fn net_mac(&mut self) -> u64;
+        fn wire_read(&mut self, at: u64) -> u64;
+        fn wire_write(&mut self, at: u64, value: u64);
+        fn net_post(&mut self, l: u64, turn: u64, head: u64);
+        fn net_done(&mut self, l: u64, turn: u64) -> Option<(u32, u32)>;
+    }
+}
+
+const BUFFERS: usize = 8192;
+const LENGTH: usize = 2048;
+/// The device's header, and how long a request is with it.
+const HEADER: usize = 10;
+const REQUEST: usize = HEADER + 42;
+
+struct Card {
+    area: Vec<u8>,
+    /// The buffers that the device has, the first one lent in front.
+    lent: Vec<u64>,
+    /// The length that the device gives with every frame, and how many it still has.
+    length: u32,
+    frames: usize,
+    /// How many it gave, and what the kernel sent.
+    given: usize,
+    sent: Vec<Vec<u8>>,
+}
+
+/// Who has 10.0.2.15? 10.0.2.2, at 52:55:0a:00:02:02, wants to know.
+fn request() -> Vec<u8> {
+    let asker = [0x52, 0x55, 10, 0, 2, 2, 10, 0, 2, 2];
+    [&[0; HEADER][..], &[0xff; 6], &asker[..6], &[8, 6, 0, 1, 8, 0, 6, 4, 0, 1], &asker, &[0; 6], &[10, 0, 2, 15]].concat()
+}
+
+impl Card {
+    /// The word at offset `at`, which must not be in a buffer that the device has.
+    fn word(&mut self, at: u64) -> &mut [u8] {
+        let at = at as usize;
+        assert!(at < BUFFERS || !self.lent.contains(&((at - BUFFERS) as u64 / LENGTH as u64)), "the kernel touches a buffer that is on loan");
+        &mut self.area[at..at + 8]
+    }
+}
+
+impl hal::Hal for Card {
+    fn wire_base(&self) -> u64 {
+        0x8030_0000
+    }
+
+    fn net_register(&mut self, at: u64) -> u32 {
+        match at {
+            0 => 0x7472_6976,
+            4 | 8 => 1,
+            0x10 => u32::MAX,
+            0x34 => 1024,
+            _ => 0,
+        }
+    }
+
+    fn set_net_register(&mut self, _: u64, _: u32) {}
+
+    fn net_mac(&mut self) -> u64 {
+        0x5254_0012_3456
+    }
+
+    fn wire_read(&mut self, at: u64) -> u64 {
+        u64::from_le_bytes(self.word(at).try_into().unwrap())
+    }
+
+    fn wire_write(&mut self, at: u64, value: u64) {
+        self.word(at).copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn net_post(&mut self, l: u64, _: u64, head: u64) {
+        if l == 0 {
+            self.lent.push(head);
+        } else {
+            let length = self.wire_read(4096 + 8) as usize;
+            self.sent.push(self.area[6144..6144 + length].to_vec());
+        }
+    }
+
+    fn net_done(&mut self, l: u64, _: u64) -> Option<(u32, u32)> {
+        if l == 1 {
+            return Some((0, 0));
+        }
+        if self.frames == 0 || self.lent.is_empty() {
+            return None;
+        }
+        self.frames -= 1;
+        self.given += 1;
+        let b = self.lent.remove(0);
+        // The whole buffer is written, whatever the length says: behind the request there are other bytes.
+        let from = BUFFERS + LENGTH * b as usize;
+        self.area[from..from + LENGTH].fill(0xa5);
+        self.area[from..from + REQUEST].copy_from_slice(&request());
+        Some((b as u32, self.length))
+    }
+}
+
+fn main() {
+    let mut card = Card { area: vec![0; 40960], lent: vec![], length: 0, frames: 0, given: 0, sent: vec![] };
+    let mut net = net::Net::EMPTY;
+    net::start(&mut net, &mut card);
+    assert_eq!(card.lent.len(), 16);
+    // A frame has an answer if it is a whole request, and the kernel reads no more than the buffer has.
+    for length in [0, 1, 9, 10, 11, 23, 24, 43, 51, 52, 53, 70, 1524, 2047, 2048, 2049, 4096, 65536, u32::MAX] {
+        // One frame, as many as there are buffers, and more than that, which take one interrupt for each 16.
+        for (frames, rounds) in [(1, vec![1]), (16, vec![16]), (40, vec![16, 16, 8])] {
+            (card.length, card.frames) = (length, frames);
+            for round in rounds {
+                (card.given, card.sent) = (0, vec![]);
+                net::collect(&mut net, &mut card);
+                assert_eq!(card.given, round, "frames that an interrupt takes, of length {length}");
+                assert_eq!(card.lent.len(), 16, "buffers that the device has after it");
+                assert_eq!(card.sent.len(), if length as usize >= REQUEST { round } else { 0 }, "answers to frames of length {length}");
+                for answer in &card.sent {
+                    assert_eq!(answer.len(), REQUEST);
+                    assert_eq!(answer[..HEADER], [0; HEADER]);
+                    assert_eq!(answer[HEADER..HEADER + 6], request()[HEADER + 6..HEADER + 12]);
+                }
+            }
+        }
+    }
+    println!("frames: lengths that QEMU does not give, and more frames than buffers");
+}

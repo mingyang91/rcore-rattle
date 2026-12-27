@@ -1,0 +1,510 @@
+-- Frames: that src/packet.rt computes what Net.antt says.
+from RattleGenerated.Prelude use ThisTarget
+mod Net ⦃this_target : ThisTarget⦄ where
+
+from Rattle.fs.specs use octet, octet_push, octet_shift
+from Rattle.kernel.crate.needs use
+    net-wake-set_net_register-requires-goal, net-wake-set_net_register-2-requires-goal, net-wake-set_net_register-3-requires-goal,
+    net-wake-set_net_register-4-requires-goal, net-wake-set_net_register-5-requires-goal, net-wake-set_net_register-6-requires-goal,
+    net-wake-set_net_register-7-requires-goal, net-wake-set_net_register-8-requires-goal, net-wake-set_net_register-9-requires-goal,
+    net-wake-set_net_register-10-requires-goal, net-wake-set_net_register-11-requires-goal, net-wake-set_net_register-12-requires-goal,
+    net-wake-set_net_register-13-requires-goal, net-wake-set_net_register-14-requires-goal, net-wake-set_net_register-15-requires-goal,
+    net-wake-set_net_register-16-requires-goal, net-wake-returns-then-net_register-ne1-clause-not-goal, net-wake-returns-then-net_register-ne0-clause-not-goal,
+    net-wake-returns-then-rem-eq0-clause-not-goal, net-wake-returns-then-net_register-lt16-clause-not-goal, net-wake-returns-then-net_register-lt16-2-clause-not-goal,
+    net-lend-net_post-requires-goal, net-start-loop-b-init-goal, net-start-lend-requires-goal,
+    net-word-loop-j-preserved-goal, net-word-returns-goal,
+    net-send-word-requires-goal, net-send-wire_write-requires-goal, net-send-wire_write-2-requires-goal, net-send-wire_write-3-requires-goal, net-send-net_post-requires-goal,
+    net-answer-loop-i-preserved-goal, net-answer-send-requires-goal, net-answer-returns-clause-dev-goal,
+    net-collect-loop-count-init-goal, net-collect-net_done-b-requires-goal, net-collect-answer-requires-goal, net-collect-loop-count-preserved-goal,
+    net-collect-loop-i-init-goal, net-collect-lend-requires-goal, net-collect-loop-i-preserved-goal, net-collect-returns-clause-plugged-goal,
+    net-collect-returns-clause-same-goal, net-collect-returns-clause-answers-goal
+from Rattle.kernel.crate.needs use packet-arp-returns-goal, packet-sort-returns-goal, packet-sum-loop-i-preserved-goal, packet-sum-returns-goal
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, same_or_not
+from Rattle.core.specs.Traits.Cmp use least, nat_cmp
+from Rattle.kernel.types use Asks, packet-Sorted
+from Rattle.kernel.specs.Console use Io, byte_in, length_more, span_is, wired
+from Rattle.kernel.specs.Card use Back, came, gone, slot, slots, us
+from Rattle.kernel.specs.Net use Host, all_replies, arp_frame, be16, replies, replies_more, replies_none, sort, sum16
+from Rattle.kernel.specs.Paging use byte
+from Rattle.kernel.specs.Queue use Chain, Sends, holds
+from Rattle.kernel.specs.Virtio use Got, Put, Step, Within, rebuild
+from Rattle.kernel.specs.Wire use Absent, Lent, Nic, Offers, Onto, Unfit, returned, wiring
+from RattleGenerated.Prelude use List, None, Option, Some, [], ◌∷◌, true, length, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.List use append-nil, append_assoc, map, map-append, ◌++◌
+from Prim.Native.Nat use suc, zero
+from native.List use drop, drop-drop, get_elem?, length-drop, replicate, set, take
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- The words of the first n bytes: the first one, and those of the rest.
+sum_two : (n : ℕ) (l : List ℕ) → 2 ≤ n → n ≤ length l → sum16 (take n l) ≡ byte_in l 0 * 256 + byte_in l 1 + sum16 (take (n - 2) (drop 2 l))
+unfolding sum16
+sum_two (suc (suc n)) (a ∷ b ∷ l) two le = let e : suc (suc n) - 2 ≡ n = omega in rw (e) refl
+sum_two n [] two le = absurd (omega (two, le))
+sum_two n (a ∷ []) two le = absurd (omega (two, le))
+sum_two zero l two le = absurd (omega (two))
+sum_two (suc zero) l two le = absurd (omega (two))
+
+sum_end : (n : ℕ) (l : List ℕ) → n < 2 → n ≤ length l → sum16 (take n l) ≡ n * (byte_in l 0 * 256)
+unfolding sum16
+sum_end zero l lt le = omega
+sum_end (suc zero) (a ∷ l) lt le = omega
+sum_end (suc zero) [] lt le = absurd (omega (le))
+sum_end (suc (suc n)) l lt le = absurd (omega (lt))
+
+byte_drop : (k : ℕ) (l : List ℕ) (i : ℕ) → byte_in (drop k l) i ≡ byte_in l (k + i)
+byte_drop zero l i = let e : 0 + i ≡ i = omega in rw (e) refl
+byte_drop (suc k) [] i = refl
+byte_drop (suc k) (a ∷ l) i = let e : suc k + i ≡ suc (k + i) = omega in rw (e) (byte_drop k l i)
+
+pub packet-sum-loop-i-preserved {𝓁} : packet-sum-loop-i-preserved-goal {𝓁}
+packet-sum-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let f = known.args.f.now in
+  let at = known.args.at + known.loop-i.i in
+  let left = known.args.n - known.loop-i.i in
+  let was : known.loop-i.total + sum16 (take left (drop at f)) ≡ sum16 (take known.args.n (drop known.args.at f)) = inv.4 in
+  let zero : at + 0 ≡ at = omega in
+  let two = sum_two left (drop at f) (omega (known.loop-i-test.is)) (rw (length-drop at f) (omega (inv.2, known.loop-i-test.is))) in
+  let two' : sum16 (take left (drop at f)) ≡ byte_in f at * 256 + byte_in f (at + 1) + sum16 (take (left - 2) (drop (at + 2) f)) = rw (byte_drop at f 0, zero, byte_drop at f 1, drop-drop 2 at f) at two in
+  let pos : known.args.at + (known.loop-i.i + 2) ≡ at + 2 = omega in
+  let rest : known.args.n - (known.loop-i.i + 2) ≡ left - 2 = omega in
+  ( omega (known.loop-i-test.is, known.i.is), inv.1, inv.2, omega (inv.3, known.total.is, known.be16.range, known.i.is)
+  , rw (known.i.is, known.total.is, known.be16.ensures.value, pos, rest) (omega (was, two', known.be16.ensures.value)) )
+
+pub packet-sum-returns {𝓁} : packet-sum-returns-goal {𝓁}
+packet-sum-returns known =
+  let inv = known.loop-i.invariant in
+  let f = known.args.f.now in
+  let at = known.args.at + known.loop-i.i in
+  let was : known.loop-i.total + sum16 (take (known.args.n - known.loop-i.i) (drop at f)) ≡ sum16 (take known.args.n (drop known.args.at f)) = inv.4 in
+  let end = sum_end (known.args.n - known.loop-i.i) (drop at f) (omega (known.loop-i-test.is)) (rw (length-drop at f) (omega (inv.2))) in
+  let zero : at + 0 ≡ at = omega in
+  let end' : sum16 (take (known.args.n - known.loop-i.i) (drop at f)) ≡ (known.args.n - known.loop-i.i) * (byte_in f at * 256) = rw (byte_drop at f 0, zero) at end in
+  elim known.if-i-n.branch [
+    | inl way ↦
+        let one : known.args.n - known.loop-i.i ≡ 1 = omega (known.loop-i-test.is, way.if-i-n.is) in
+        let b : byte_in f at ≡ way.element-f.value = grind (way.element-f.is) in
+        ( grind (was, end', one, b, way.total-is, way.total.is), omega (inv.0, inv.1, inv.3, way.total-is, way.total.is, way.ranges-f.value, way.if-i-n.is) )
+    | inr way ↦
+        let none : known.args.n - known.loop-i.i ≡ 0 = omega (way.if-i-n.is) in
+        ( grind (was, end', none, way.total-is), omega (inv.0, inv.1, inv.3, way.total-is) ) ]
+
+pub packet-sort-returns {𝓁} : packet-sort-returns-goal {𝓁}
+packet-sort-returns known =
+  let long : 14 ≤ length known.args.f.now = rw (← known.len.ensures.value) known.if-len-lt14.is in
+  let to = known.be48-to.ensures.value in
+  let kind = known.be16-2.ensures.value in
+  let one : byte_in known.args.f.now 6 % 2 ≡ 0 = grind (known.element-f.is, known.if-f-eq1.is) in
+  elim known.not-then-to-mac.branch [
+    | inl us ↦ elim known.match-be16.branch [
+      | inl w ↦ let r = w.sort_arp.ensures.value known.args.mac in grind only (long, to, kind, one, us.if-to-mac.is, w.in_2054.is, r, w.value-is)
+      | inr (inl w) ↦ let r = w.sort_ip.ensures.value known.args.mac in grind only (long, to, kind, one, us.if-to-mac.is, w.in_2048.is, r, w.value-is)
+      | inr (inr w) ↦ grind only (long, to, kind, one, us.if-to-mac.is, w.in_default.is, w.value-is) ]
+    | inr all ↦ let other : be16 known.args.f.now 12 ≢ 2048 = rw (← all.be16.ensures.value) all.if-be16-eq2048.is in elim known.match-be16.branch [
+      | inl w ↦ let r = w.sort_arp.ensures.value known.args.mac in grind only (long, to, kind, one, all.if-to-ne281474976710655.is, other, w.in_2054.is, r, w.value-is)
+      | inr (inl w) ↦ absurd (grind only (kind, other, w.in_2048.is))
+      | inr (inr w) ↦ grind only (long, to, kind, one, all.if-to-ne281474976710655.is, other, w.in_default.is, w.value-is) ] ]
+
+pub packet-arp-returns {𝓁} : packet-arp-returns-goal {𝓁}
+unfolding native.List.replicate
+packet-arp-returns known = refl
+
+under : (x n : ℕ) → (x < n) ⊎ (n ≤ x)
+under x n = omega
+
+-- The driver: starting the device, in the order of `wiring`. Step number k comes after the first k, whatever the device has answered so far.
+onto_at : (wire f n m k : ℕ) (steps : List Step) (s : Step) → Offers f → 16 ≤ n → 16 ≤ m → steps ≡ take k (wiring wire f n m) → get_elem? (wiring wire f n m) k ≡ Some s →
+    Onto wire steps s
+onto_at wire f n m k steps s o en em e at = (f, n, m, o, en, em, drop (suc k) (wiring wire f n m), rw (e) (rebuild (wiring wire f n m) k s at))
+
+-- It read x where the first k steps lead to a read of the register r, and stops for it.
+absent_at : (wire f n m k r x y : ℕ) (steps : List Step) → Offers f → 16 ≤ n → 16 ≤ m → steps ≡ take k (wiring wire f n m) ++ (Got r x ∷ []) →
+    get_elem? (wiring wire f n m) k ≡ Some (Got r y) → Unfit r x → Absent wire steps
+absent_at wire f n m k r x y steps o en em e at wrong = (r, x, y, take k (wiring wire f n m), e, onto_at wire f n m k _ _ o en em refl at, wrong)
+
+offered : (f : ℕ) → (f / 2 ^ 5 % 2 ≡ 0 → ⊥) → (f / 2 ^ 27 % 2 ≡ 0 → ⊥) → Offers f
+offered f a b = (omega (a), omega (b))
+
+pub net-wake-set_net_register-requires {𝓁} : net-wake-set_net_register-requires-goal {𝓁}
+net-wake-set_net_register-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire 134217760 16 16 3 _ _ (refl, refl) omega omega (grind) refl, grind)
+
+pub net-wake-set_net_register-2-requires {𝓁} : net-wake-set_net_register-2-requires-goal {𝓁}
+net-wake-set_net_register-2-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire 134217760 16 16 5 _ _ (refl, refl) omega omega (grind) refl, grind)
+
+pub net-wake-set_net_register-3-requires {𝓁} : net-wake-set_net_register-3-requires-goal {𝓁}
+net-wake-set_net_register-3-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire 134217760 16 16 6 _ _ (refl, refl) omega omega (grind) refl, grind)
+
+pub net-wake-set_net_register-4-requires {𝓁} : net-wake-set_net_register-4-requires-goal {𝓁}
+net-wake-set_net_register-4-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire 134217760 16 16 7 _ _ (refl, refl) omega omega (grind) refl, grind)
+
+pub net-wake-set_net_register-5-requires {𝓁} : net-wake-set_net_register-5-requires-goal {𝓁}
+net-wake-set_net_register-5-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result 16 16 9 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) omega omega (grind) refl, grind)
+
+pub net-wake-set_net_register-6-requires {𝓁} : net-wake-set_net_register-6-requires-goal {𝓁}
+net-wake-set_net_register-6-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result 16 16 10 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) omega omega (grind) refl, grind)
+
+pub net-wake-set_net_register-7-requires {𝓁} : net-wake-set_net_register-7-requires-goal {𝓁}
+net-wake-set_net_register-7-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result 16 16 11 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) omega omega (grind) refl, grind)
+
+pub net-wake-set_net_register-8-requires {𝓁} : net-wake-set_net_register-8-requires-goal {𝓁}
+net-wake-set_net_register-8-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result 16 16 12 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) omega omega (grind) refl, grind)
+
+pub net-wake-set_net_register-9-requires {𝓁} : net-wake-set_net_register-9-requires-goal {𝓁}
+net-wake-set_net_register-9-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result known.net_register-else-net_register-ne0.result 16 15 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) known.if-net_register-lt16.is omega (grind) refl, grind)
+
+pub net-wake-set_net_register-10-requires {𝓁} : net-wake-set_net_register-10-requires-goal {𝓁}
+net-wake-set_net_register-10-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result known.net_register-else-net_register-ne0.result 16 16 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) known.if-net_register-lt16.is omega (grind) refl, grind)
+
+pub net-wake-set_net_register-11-requires {𝓁} : net-wake-set_net_register-11-requires-goal {𝓁}
+net-wake-set_net_register-11-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result known.net_register-else-net_register-ne0.result 16 17 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) known.if-net_register-lt16.is omega (grind) (ap (λ z. Some (Put 64 z)) (omega (known.wire_base-base.ensures.value.0, known.wire_base-base.ensures.value.2))), grind)
+
+pub net-wake-set_net_register-12-requires {𝓁} : net-wake-set_net_register-12-requires-goal {𝓁}
+net-wake-set_net_register-12-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result known.net_register-else-net_register-ne0.result 16 18 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) known.if-net_register-lt16.is omega (grind) refl, grind)
+
+pub net-wake-set_net_register-13-requires {𝓁} : net-wake-set_net_register-13-requires-goal {𝓁}
+net-wake-set_net_register-13-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result known.net_register-else-net_register-ne0.result known.net_register-else-net_register-ne0-2.result 21 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) known.if-net_register-lt16.is known.if-net_register-lt16-else-net_register-ne0.is (grind) refl, grind)
+
+pub net-wake-set_net_register-14-requires {𝓁} : net-wake-set_net_register-14-requires-goal {𝓁}
+net-wake-set_net_register-14-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result known.net_register-else-net_register-ne0.result known.net_register-else-net_register-ne0-2.result 22 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) known.if-net_register-lt16.is known.if-net_register-lt16-else-net_register-ne0.is (grind) refl, grind)
+
+pub net-wake-set_net_register-15-requires {𝓁} : net-wake-set_net_register-15-requires-goal {𝓁}
+net-wake-set_net_register-15-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result known.net_register-else-net_register-ne0.result known.net_register-else-net_register-ne0-2.result 23 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) known.if-net_register-lt16.is known.if-net_register-lt16-else-net_register-ne0.is (grind) (ap (λ z. Some (Put 64 z)) (omega (known.wire_base-base.ensures.value.0, known.wire_base-base.ensures.value.2))), grind)
+
+pub net-wake-set_net_register-16-requires {𝓁} : net-wake-set_net_register-16-requires-goal {𝓁}
+net-wake-set_net_register-16-requires gen known = (refl, omega, grind, onto_at gen.H-Hal.wire known.net_register-offered.result known.net_register-else-net_register-ne0.result known.net_register-else-net_register-ne0-2.result 24 _ _ (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) known.if-net_register-lt16.is known.if-net_register-lt16-else-net_register-ne0.is (grind) refl, λ _ _. (known.net_register-offered.result, known.net_register-else-net_register-ne0.result, known.net_register-else-net_register-ne0-2.result, (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is), known.if-net_register-lt16.is, known.if-net_register-lt16-else-net_register-ne0.is, grind))
+
+pub net-wake-returns-then-net_register-ne1-clause-not {𝓁} : net-wake-returns-then-net_register-ne1-clause-not-goal {𝓁}
+net-wake-returns-then-net_register-ne1-clause-not gen known _ = elim known.after-if-net_register-ne1953655158-2.branch [
+  | inl way ↦ elim way.after-if-net_register-ne1953655158-3.branch [
+    | inl a ↦ absent_at gen.H-Hal.wire 134217760 16 16 0 0 known.net_register.result 1953655158 _ (refl, refl) omega omega (grind) refl (inl (refl, a.if-net_register-ne1953655158.is))
+    | inr a ↦ absent_at gen.H-Hal.wire 134217760 16 16 1 4 a.net_register-else-net_register-ne1953655158.result 1 _ (refl, refl) omega omega (grind) refl (inr (inl (refl, a.if-net_register-ne1.is))) ]
+  | inr a ↦ absent_at gen.H-Hal.wire 134217760 16 16 2 8 a.net_register-else-net_register-ne1.result 1 _ (refl, refl) omega omega (grind) refl (inr (inr (inl (refl, a.if-net_register-ne1-else-net_register-ne1.is)))) ]
+
+pub net-wake-returns-then-net_register-ne0-clause-not {𝓁} : net-wake-returns-then-net_register-ne0-clause-not-goal {𝓁}
+net-wake-returns-then-net_register-ne0-clause-not gen known _ =
+  absent_at gen.H-Hal.wire 134217760 16 16 4 112 known.net_register-2.result 0 _ (refl, refl) omega omega (grind) refl (inr (inr (inr (inl (refl, known.if-net_register-ne0.is)))))
+
+pub net-wake-returns-then-rem-eq0-clause-not {𝓁} : net-wake-returns-then-rem-eq0-clause-not-goal {𝓁}
+net-wake-returns-then-rem-eq0-clause-not gen known _ =
+  let not : Offers known.net_register-offered.result → ⊥ = λ o. elim known.after-if-rem-eq0-2.branch [ | inl a ↦ absurd (omega (o, a.if-rem-eq0.is)) | inr a ↦ absurd (omega (o, a.if-rem-eq0-else-rem-eq0.is)) ] in
+  absent_at gen.H-Hal.wire 134217760 16 16 8 16 known.net_register-offered.result 134217760 _ (refl, refl) omega omega (grind) refl (inr (inr (inr (inr (inr (inr (refl, not)))))))
+
+pub net-wake-returns-then-net_register-lt16-clause-not {𝓁} : net-wake-returns-then-net_register-lt16-clause-not-goal {𝓁}
+net-wake-returns-then-net_register-lt16-clause-not gen known _ =
+  let o = (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) in elim known.after-if-net_register-ne0-2.branch [
+  | inl a ↦ absent_at gen.H-Hal.wire known.net_register-offered.result 16 16 13 64 known.net_register-3.result 0 _ o omega omega (grind) refl (inr (inr (inr (inr (inl (refl, a.if-net_register-ne0-2.is))))))
+  | inr a ↦ absent_at gen.H-Hal.wire known.net_register-offered.result 16 16 14 52 a.net_register-else-net_register-ne0.result 16 _ o omega omega (grind) refl (inr (inr (inr (inr (inr (inl (refl, a.if-net_register-lt16.is))))))) ]
+
+pub net-wake-returns-then-net_register-lt16-2-clause-not {𝓁} : net-wake-returns-then-net_register-lt16-2-clause-not-goal {𝓁}
+net-wake-returns-then-net_register-lt16-2-clause-not gen known _ =
+  let o = (offered _ known.if-rem-eq0.is known.if-rem-eq0-else-rem-eq0.is) in elim known.after-if-net_register-ne0-4.branch [
+  | inl a ↦ absent_at gen.H-Hal.wire known.net_register-offered.result known.net_register-else-net_register-ne0.result 16 19 64 known.net_register-4.result 0 _ o known.if-net_register-lt16.is omega (grind) refl (inr (inr (inr (inr (inl (refl, a.if-net_register-ne0-3.is))))))
+  | inr a ↦ absent_at gen.H-Hal.wire known.net_register-offered.result known.net_register-else-net_register-ne0.result 16 20 52 a.net_register-else-net_register-ne0-2.result 16 _ o known.if-net_register-lt16.is omega (grind) refl (inr (inr (inr (inr (inr (inl (refl, a.if-net_register-lt16-else-net_register-ne0.is))))))) ]
+
+pub net-lend-net_post-requires {𝓁} : net-lend-net_post-requires-goal {𝓁}
+net-lend-net_post-requires gen known =
+  let w = known.requires in let b = known.args.b in
+  let old = (gen.H-Hal.dev known.args.h.old).net in
+  let d = (gen.H-Hal.dev known.borrow-wire_write-2.new).net in
+  let is : d ≡ record old { ram = d.ram } = grind (known.wire_write.ensures.value.2, known.wire_write-2.ensures.value.2) in
+  let at : d.ram (16 * b) ≡ gen.H-Hal.wire + (8192 + 2048 * b) = grind (known.wire_write.ensures.value.2, known.wire_write-2.ensures.value.2, known.wire_base-base.ensures.value.0) in
+  let len : d.ram (16 * b + 8) ≡ 2048 + 2 * 2 ^ 32 = grind (known.wire_write-2.ensures.value.2) in
+  let free : old.rx.out b ≡ None = elim (w.4 b) [ | inl none ↦ none | inr one ↦ absurd (one.0 refl) ] in
+  (omega, grind only (w.2, is), grind only (w.3, is), grind only (w.1, is)
+  , (slot b, ((w.0, refl, inl (refl, refl, refl, refl, refl, at, len)), grind only (free, is), λ one. absurd (omega (one)))))
+
+pub net-start-loop-b-init {𝓁} : net-start-loop-b-init-goal {𝓁}
+net-start-loop-b-init gen known = grind
+
+pub net-start-lend-requires {𝓁} : net-start-lend-requires-goal {𝓁}
+net-start-lend-requires gen known =
+  let inv = known.loop-b.invariant in let b = known.loop-b.b in let lt = known.loop-b-test.is in
+  (lt, inv.4, sym inv.7, omega (inv.8, lt), λ x. elim (under x b) [ | inl below ↦ inr (omega (below), inv.9 x ∙ grind (below, lt)) | inr above ↦ inl (inv.9 x ∙ grind (above)) ], inv.12)
+
+pub net-word-loop-j-preserved {𝓁} : net-word-loop-j-preserved-goal {𝓁}
+net-word-loop-j-preserved known =
+  let inv = known.loop-j.invariant in let j = known.loop-j.j in let bytes = known.args.bytes.now in
+  let less : known.j.result + 1 ≡ j = omega (known.j.is, known.loop-j-test.is) in
+  let b : byte_in bytes (known.args.i + known.j.result) ≡ known.element-bytes.value = grind (known.element-bytes.is) in
+  let more = octet_push known.loop-j.value known.element-bytes.value known.ranges-bytes.value in
+  let next : (k : ℕ) → known.j.result + k < 8 → octet (known.loop-j.value * 256 + known.element-bytes.value) k ≡ byte_in bytes (known.args.i + (known.j.result + k)) = λ k. elim k as (λ k. known.j.result + k < 8 → octet (known.loop-j.value * 256 + known.element-bytes.value) k ≡ byte_in bytes (known.args.i + (known.j.result + k))) [
+    | zero ↦ λ _. let e : known.args.i + (known.j.result + 0) ≡ known.args.i + known.j.result = omega in rw (e, b) more.0
+    | suc k ↦ λ lt. let e : known.args.i + (known.j.result + suc k) ≡ known.args.i + (j + k) = omega (less) in rw (e) (more.1 k ∙ inv.1 k (omega (lt, less))) ] in
+  (omega (inv.0, less), next)
+
+pub net-word-returns {𝓁} : net-word-returns-goal {𝓁}
+net-word-returns known j lt =
+  let zero : known.loop-j.j ≡ 0 = omega (known.loop-j-test.is) in let is : known.args.i + (known.loop-j.j + j) ≡ known.args.i + j = omega (zero) in
+  rw (← is) (known.loop-j.invariant.1 j (omega (lt, zero)))
+
+-- The memory of the request of buffer x: its descriptor and the buffer.
+kept_at : (x a : ℕ) → Sends x (slot x) a ⊎ Within (8192 + 2048 * x) 2048 a → Within (16 * x) 16 a ⊎ Within (8192 + 2048 * x) 2048 a
+kept_at x a part = elim part [
+  | inr w ↦ inr w
+  | inl s ↦ elim s [ | inl w ↦ inl w | inr r ↦ elim r [ | inl y ↦ absurd (grind (y.1)) | inr w ↦ absurd (omega (w)) ] ] ]
+
+-- No descriptor or buffer of lane 0 is where the frame that goes out is, nor its descriptor.
+away : (d : Nic) (a : ℕ) → ((x : ℕ) → (d.rx.out x ≡ None) ⊎ (d.rx.out x ≡ slots 16 x)) → ((x : ℕ) → d.tx.out x ≡ None) → 256 ≤ a → a < 8192 → Lent d a → ⊥
+away d a rx tx low high lent = elim lent [
+  | inr sent ↦ absurd (grind only (sent.2, tx sent.0))
+  | inl kept ↦
+      let is : slots 16 kept.0 ≡ Some kept.1 = elim (rx kept.0) [ | inl none ↦ absurd (grind only (none, kept.2)) | inr one ↦ sym one ∙ kept.2 ] in
+      let lt : kept.0 < 16 = elim (under kept.0 16) [ | inl y ↦ y | inr n ↦ absurd (grind (is, n)) ] in
+      let same : kept.1 ≡ slot kept.0 = grind (is, lt) in
+      absurd (omega (kept_at kept.0 a (rw (same) at kept.3), lt, low, high)) ]
+
+pub net-send-word-requires {𝓁} : net-send-word-requires-goal {𝓁}
+net-send-word-requires gen known = let inv = known.loop-i.invariant in omega (inv.0, inv.1, known.loop-i-test.is, known.len.ensures.value, known.requires.4)
+
+pub net-send-wire_write-requires {𝓁} : net-send-wire_write-requires-goal {𝓁}
+net-send-wire_write-requires gen known =
+  let inv = known.loop-i.invariant in let w = known.requires in let i = known.loop-i.i in
+  let old = (gen.H-Hal.dev known.args.h.old).net in let d = (gen.H-Hal.dev known.loop-i.h).net in
+  let at : i < 2048 = omega (known.loop-i-test.is, known.len.ensures.value, w.3) in
+  ( (omega (inv.1), omega (at), inr (inr omega)), away d (6144 + i) (λ x. grind only (w.8 x, inv.4)) (λ x. grind only (w.7.2 x, inv.4)) omega (omega (at)) )
+
+pub net-send-wire_write-2-requires {𝓁} : net-send-wire_write-2-requires-goal {𝓁}
+net-send-wire_write-2-requires gen known =
+  let inv = known.loop-i.invariant in let w = known.requires in
+  ((refl, omega, inr (inl (omega, omega))), away (gen.H-Hal.dev known.loop-i.h).net 4096 (λ x. grind only (w.8 x, inv.4)) (λ x. grind only (w.7.2 x, inv.4)) omega omega)
+
+pub net-send-wire_write-3-requires {𝓁} : net-send-wire_write-3-requires-goal {𝓁}
+net-send-wire_write-3-requires gen known =
+  let inv = known.loop-i.invariant in let w = known.requires in let e = known.wire_write-2.ensures.value.2 in
+  ((refl, omega, inr (inl (omega, omega))), away (gen.H-Hal.dev known.borrow-wire_write-2.new).net 4104 (λ x. grind only (w.8 x, inv.4, e)) (λ x. grind only (w.7.2 x, inv.4, e)) omega omega)
+
+-- A word whose bytes are 0; and one whose first two are.
+blank : (w : ℕ) → w < 2 ^ 64 → ((j : ℕ) → j < 8 → octet w j ≡ 0) → w ≡ 0
+blank w lt all =
+  let at : (j : ℕ) → j < 8 → w / 2 ^ (8 * j) % 2 ^ 8 ≡ 0 = λ j small. octet_shift j w ∙ all j small in
+  omega (lt, at 0 omega, at 1 omega, at 2 omega, at 3 omega, at 4 omega, at 5 omega, at 6 omega, at 7 omega)
+
+blank_two : (w : ℕ) → octet w 0 ≡ 0 → octet w 1 ≡ 0 → w % 65536 ≡ 0
+blank_two w a b = omega (octet_shift 0 w ∙ a, octet_shift 1 w ∙ b)
+
+eight : (m : ℕ → ℕ) (j : ℕ) → j < 8 → octet (m 6144) j ≡ byte m (6144 + j)
+eight m j lt = let r : (6144 + j) % 8 ≡ j = omega (lt) in let a : 6144 + j - j ≡ 6144 = omega in rw (r, a) refl
+
+-- The device's header is all zeros, because the bytes of the frame's buffer are.
+pub net-send-net_post-requires {𝓁} : net-send-net_post-requires-goal {𝓁}
+net-send-net_post-requires gen known =
+  let inv = known.loop-i.invariant in let w = known.requires in
+  let old = (gen.H-Hal.dev known.args.h.old).net in let m = (gen.H-Hal.dev known.loop-i.h).net.ram in
+  let d = (gen.H-Hal.dev known.borrow-wire_write-3.new).net in
+  let is : d ≡ record old { ram = d.ram } = grind (inv.4, known.wire_write-2.ensures.value.2, known.wire_write-3.ensures.value.2) in
+  let at : d.ram 4096 ≡ gen.H-Hal.wire + 6144 = grind (known.wire_write-2.ensures.value.2, known.wire_write-3.ensures.value.2, known.wire_base-base.ensures.value.0) in
+  let len : d.ram 4104 ≡ known.args.len = grind (known.wire_write-3.ensures.value.2) in
+  let rest : (a : ℕ) → 6144 ≤ a → d.ram a ≡ m a = λ a le. grind (known.wire_write-2.ensures.value.2, known.wire_write-3.ensures.value.2, le) in
+  let zero : (k : ℕ) → k < 10 → byte m (6144 + k) ≡ 0 = λ k lt. inv.5 k (omega (lt, w.0, w.2, known.loop-i-test.is, known.len.ensures.value)) ∙ w.5 k lt in
+  let first : d.ram 6144 ≡ 0 = rest 6144 omega ∙ blank (m 6144) (inv.6 (omega (w.0, w.2, known.loop-i-test.is, known.len.ensures.value))) (λ j lt. eight m j lt ∙ zero j (omega (lt))) in
+  let second : d.ram 6152 % 65536 ≡ 0 = rw (rest 6152 omega) (blank_two (m 6152) (zero 8 omega) (zero 9 omega)) in
+  (omega, grind only (w.7.0, is), rw (is, w.7.0, w.7.1) omega, grind only (w.6, is)
+  , (record { second = None; from = 6144; sent = known.args.len; to = 0; room = 0 }
+    , ((omega, refl, inr (refl, refl, w.0, w.1, refl, refl, at, len, first, second)), grind only (w.7.2 0, is), λ _ x. grind only (w.7.2 x, is))))
+
+-- A list starts with the zeros that it was put behind.
+lead : (n : ℕ) (l : List ℕ) (i : ℕ) → i < n → byte_in (replicate n 0 ++ l) i ≡ 0
+unfolding native.List.replicate
+lead zero l i lt = absurd (omega (lt))
+lead (suc n) l zero lt = refl
+lead (suc n) l (suc i) lt = lead n l i (omega (lt))
+
+-- The code's `min`.
+sized : (len room : ℕ) → least nat_cmp len room ≡ min len room
+sized len room = grind
+
+pub net-answer-loop-i-preserved {𝓁} : net-answer-loop-i-preserved-goal {𝓁}
+net-answer-loop-i-preserved gen known =
+  let inv = known.loop-i.invariant in let i = known.loop-i.i in let bytes = known.loop-i.bytes in
+  let e = known.wire_read.ensures.value in
+  let word = (gen.H-Hal.dev known.args.h.old).net.ram (8192 + 2048 * known.args.b + (10 + i - (10 + i) % 8)) in
+  let is : known.wire_read.result ≡ word = grind (e.0, inv.3, known.at.is) in
+  let v = known.wire_read.result / 2 ^ (8 * (known.at.result % 8)) % 256 in
+  let new : v ≡ octet word ((10 + i) % 8) = rw (is, known.at.is) (octet_shift ((10 + i) % 8) word) in
+  let room : i < length bytes = omega (known.loop-i-test.is, sized known.args.len 2048, known.min.ensures.value, known.wide_words.address_space, known.saturating_sub-size.ensures.value, known.ranges-loop-i.bytes-length) in
+  (omega (known.i.is, known.loop-i-test.is), e.1 ∙ inv.1, e.2 ∙ inv.2, e.3 ∙ inv.3
+  , λ k lt. elim (same_or_not k i) [
+      | inl same ↦ rw (same) (grind (at_set_same bytes i v room) ∙ new)
+      | inr ne ↦ let old = inv.4 k (omega (lt, ne, known.i.is)) in rw (at_set_other bytes i k v ne) old ])
+
+pub net-answer-send-requires {𝓁} : net-answer-send-requires-goal {𝓁}
+unfolding native.List.replicate
+net-answer-send-requires gen known =
+  let inv = known.loop-i.invariant in let w = known.requires in let a = known.arp.ensures.value in
+  (omega, omega, rw (a) omega, rw (a) omega, rw (a) refl, rw (a) (lead 10 (arp_frame (us known.args.n.old) known.in-Asks.field-0 ++ replicate 4 0)), rw (inv.3) w.1, rw (inv.3) w.2, rw (inv.3) w.4)
+
+replies_to : (me : Host) (f : List ℕ) (s : packet-Sorted) → sort me f ≡ s → replies me f ≡ elim s [ | Asks q ↦ arp_frame me q ∷ [] | _ ↦ [] ]
+replies_to me f s e = ap (λ z. elim z [ | Asks q ↦ arp_frame me q ∷ [] | _ ↦ [] ]) e
+
+-- What the kernel read is what came, and what it sent is what that asks for.
+pub net-answer-returns-clause-dev {𝓁} : net-answer-returns-clause-dev-goal {𝓁}
+unfolding native.List.replicate
+net-answer-returns-clause-dev gen known =
+  let inv = known.loop-i.invariant in let old = (gen.H-Hal.dev known.args.h.old).net in
+  let me = us known.args.n.old in let bytes = known.loop-i.bytes in
+  let x : ℕ × (ℕ → ℕ) = (known.args.len, λ a. old.ram (8192 + 2048 * known.args.b + a)) in
+  let size : known.saturating_sub-size.result ≡ min known.args.len 2048 - 10 = grind (sized known.args.len 2048, known.min.ensures.value, known.wide_words.address_space, known.saturating_sub-size.ensures.value) in
+  let all : known.loop-i.i ≡ known.saturating_sub-size.result = omega (inv.0, known.loop-i-test.is) in
+  let picked : known.checked_subslice.result.now ≡ take known.saturating_sub-size.result bytes = known.checked_subslice.ensures.picks in
+  let read : came x ≡ known.checked_subslice.result.now =
+    span_is x.1 10 (min known.args.len 2048 - 10) bytes (omega (known.ranges-loop-i.bytes-length)) (λ k lt. sym (inv.4 k (omega (lt, all, size)))) ∙ (rw (← size) (sym picked)) in
+  let what : sort me (came x) ≡ known.sort.result = rw (read) (sym known.sort.ensures.value) in
+  elim known.after-match-sort.branch [
+  | inl way ↦
+      let e = way.send.ensures.dev in let a = way.arp.ensures.value in
+      let frame : gone (6144, 52, e.0) ≡ arp_frame me way.in-Asks.field-0 =
+        span_is e.0 6154 42 (drop 10 way.arp.result) (rw (a) omega) (λ k lt. let at : 6154 + k ≡ 6144 + (10 + k) = omega in rw (at, byte_drop 10 way.arp.result k) (e.2 (10 + k) (omega (lt)))) ∙ (rw (a) refl) in
+      ( (6144, 52, e.0) ∷ [], rw (← inv.3) e.1
+      , rw (replies_to me (came x) _ (what ∙ way.in-Asks.is)) (ap (λ z. z ∷ []) frame) )
+  | inr way ↦
+      ( [], rw (append-nil old.went, way.end-h, inv.3) refl
+      , sym (elim way.in_default.is [
+          | inl u ↦ replies_to me (came x) _ (what ∙ u.is) | inr r ↦ elim r [ | inl t ↦ replies_to me (came x) _ (what ∙ t.is) | inr d ↦ replies_to me (came x) _ (what ∙ d.is) ] ]) ) ]
+
+-- Buffer b came back: it was with the device, so it is one of the 16, and `back` did not name it yet.
+back_taken : (back : List ℕ) (n b : ℕ) (c : Chain) (out : ℕ → Option Chain) → n < length back → Back back 0 n out → out b ≡ Some c →
+    (b < 16) × (c ≡ slot b) × Back (set back n b) 0 (n + 1) (holds out b None)
+back_taken back n b c out room was at =
+  let with : out b ≡ slots 16 b = elim (was.0 b) [ | inl y ↦ y | inr j ↦ absurd (grind only (at, was.1 j.0 b j.1 j.2 j.3)) ] in
+  let lt : b < 16 = elim (under b 16) [ | inl y ↦ y | inr le ↦ absurd (grind (with, at, le)) ] in
+  let new : get_elem? (set back n b) n ≡ Some b = at_set_same back n b room in
+  let old : (j x : ℕ) → j < n → get_elem? (set back n b) j ≡ Some x → get_elem? back j ≡ Some x = λ j x small e. sym (at_set_other back n j b (omega (small))) ∙ e in
+  let is : (x : ℕ) → get_elem? (set back n b) n ≡ Some x → x ≡ b = λ x e. grind only (e, new) in
+  ( lt, grind (with, at, lt)
+  , ( λ x. elim (same_or_not x b) [
+        | inl e ↦ inr (n, omega, omega, rw (e) new)
+        | inr ne ↦ elim (was.0 x) [ | inl y ↦ inl (grind (ne, y)) | inr j ↦ inr (j.0, omega, omega (j.2), at_set_other back n j.0 b (omega (j.2)) ∙ j.3) ] ]
+    , λ j x _ small e. elim (same_or_not j n) [
+        | inl last ↦ let xb = is x (rw (last) at e) in (rw (xb) lt, grind (xb))
+        | inr ne ↦ let y = was.1 j x omega (omega (small, ne)) (old j x (omega (small, ne)) e) in (y.0, grind (y.1)) ]
+    , λ i j x _ less small ei ej. let ei' = old i x (omega (less, small)) ei in elim (same_or_not j n) [
+        | inl last ↦ absurd (grind only (was.1 i x omega (omega (less, small)) ei', is x (rw (last) at ej), at))
+        | inr ne ↦ was.2 i j x omega less (omega (small, ne)) ei' (old j x (omega (small, ne)) ej) ] ) )
+
+-- The buffer at place k is lent again.
+back_lent : (back : List ℕ) (k n b : ℕ) (out : ℕ → Option Chain) → k < n → get_elem? back k ≡ Some b → Back back k n out → Back back (k + 1) n (holds out b (Some (slot b)))
+back_lent back k n b out lt at was =
+  let mine = was.1 k b omega lt at in
+  ( λ x. elim (same_or_not x b) [
+      | inl e ↦ inl (grind (e, mine.0))
+      | inr ne ↦ elim (was.0 x) [
+        | inl y ↦ inl (grind (ne, y))
+        | inr j ↦ elim (same_or_not j.0 k) [ | inl e ↦ absurd (grind only (e, j.3, at, ne)) | inr other ↦ inr (j.0, omega (j.1, other), j.2, j.3) ] ] ]
+  , λ j x le small e. let y = was.1 j x (omega (le)) small e in
+      (y.0, let ne : x ≢ b = λ xb. was.2 k j x omega (omega (le)) small (rw (xb) at) e in grind (ne, y.1))
+  , λ i j x le less small ei ej. was.2 i j x (omega (le)) less small ei ej )
+
+-- What changes nothing but the network device, twice, changes nothing but that.
+wired_on : (x y z : Io) (n : Nic) → y ≡ wired x y.net → z ≡ wired y n → z ≡ wired x z.net
+wired_on x y z n one two = two ∙ (ap (λ u. wired u n) one ∙ ap (wired x) (sym (ap (λ u. u.net) two)))
+
+nic_on : (x y : Nic) → y.steps ≡ x.steps → y.live ≡ x.live → y.mac ≡ x.mac → y ≡ record y { steps = x.steps; live = x.live; mac = x.mac }
+nic_on x y s l m = rw (← s, ← l, ← m) refl
+
+pub net-collect-loop-count-init {𝓁} : net-collect-loop-count-init-goal {𝓁}
+net-collect-loop-count-init gen known =
+  let p = known.requires.1 (sym known.requires.0 ∙ known.if-not-live.is) in let old = (gen.H-Hal.dev known.args.h.old).net in
+  ( omega, refl, refl, refl, refl, refl, p.5, rw (← p.2) omega, rw (← p.2) at p.3
+  , (λ x. inl (p.4 x), λ j x _ lt _. absurd (omega (lt)), λ i j x _ _ lt _ _. absurd (omega (lt)))
+  , ([], [], refl, sym (append-nil old.looks), sym (append-nil old.went), sym (replies_none (us known.args.n.old))) )
+
+pub net-collect-net_done-b-requires {𝓁} : net-collect-net_done-b-requires-goal {𝓁}
+net-collect-net_done-b-requires gen known = let inv = known.loop-count.invariant in (omega, sym inv.7, rw (inv.8) (omega (known.loop-count-test.is)))
+
+pub net-collect-answer-requires {𝓁} : net-collect-answer-requires-goal {𝓁}
+net-collect-answer-requires gen known =
+  let inv = known.loop-count.invariant in let d = (gen.H-Hal.dev known.loop-count.h).net in
+  let e = known.net_done-b.ensures.some known.in-Some.field-0.0 known.in-Some.field-0.1 known.in-Some.is in
+  let is : (gen.H-Hal.dev known.borrow-net_done.new).net ≡ returned d 0 known.in-Some.field-0.0 e.0 known.in-Some.field-0.1 e.1 = ap (λ z. z.net) e.4 in
+  let t = back_taken known.loop-count.back known.loop-count.count known.in-Some.field-0.0 e.0 d.rx.out (omega (known.loop-count-test.is, known.ranges-loop-count.back-length)) inv.9 e.2 in
+  let live : d.live ≡ true = ap (λ z. z.live) inv.4 ∙ (sym known.requires.0 ∙ known.if-not-live.is) in
+  rw (is) (t.0, live, inv.6, grind, λ x. elim (t.2.0 x) [ | inl y ↦ inr y | inr j ↦ inl (t.2.1 j.0 x j.1 j.2 j.3).1 ])
+
+pub net-collect-loop-count-preserved {𝓁} : net-collect-loop-count-preserved-goal {𝓁}
+net-collect-loop-count-preserved gen known =
+  let inv = known.loop-count.invariant in let d = (gen.H-Hal.dev known.loop-count.h).net in let old = (gen.H-Hal.dev known.args.h.old).net in
+  let b = known.in-Some.field-0.0 in let len = known.in-Some.field-0.1 in let me = us known.args.n.old in
+  let e = known.net_done-b.ensures.some b len known.in-Some.is in let same = known.net_done-b.ensures.same in
+  let is : (gen.H-Hal.dev known.borrow-net_done.new).net ≡ returned d 0 b e.0 len e.1 = ap (λ z. z.net) e.4 in
+  let t = back_taken known.loop-count.back known.loop-count.count b e.0 d.rx.out (omega (known.loop-count-test.is, known.ranges-loop-count.back-length)) inv.9 e.2 in
+  let a = known.answer.ensures in let new = (gen.H-Hal.dev known.borrow-answer-2.new).net in
+  let x : ℕ × (ℕ → ℕ) = (len, λ i. e.1 (8192 + 2048 * b + i)) in
+  let on : new ≡ record (gen.H-Hal.dev known.borrow-net_done.new).net { ram = new.ram; tx = new.tx; went = (gen.H-Hal.dev known.borrow-net_done.new).net.went ++ a.dev.0 } = ap (λ z. z.net) a.dev.1 in
+  let now : new ≡ record (returned d 0 b (slot b) len e.1) { ram = new.ram; tx = new.tx; went = d.went ++ a.dev.0 } =
+    on ∙ (ap (λ z. record z { ram = new.ram; tx = new.tx; went = z.went ++ a.dev.0 }) is ∙ ap (λ c. record (returned d 0 b c len e.1) { ram = new.ram; tx = new.tx; went = d.went ++ a.dev.0 }) t.1) in
+  let fs = inv.10.0 in let ws = inv.10.1 in
+  let looks : new.looks ≡ old.looks ++ map Some (fs ++ (x ∷ [])) =
+    ap (λ z. z.looks) now ∙ (rw (inv.10.3, map-append Some fs (x ∷ [])) (append_assoc old.looks (map Some fs) (Some x ∷ []))) in
+  let went : new.went ≡ old.went ++ (ws ++ a.dev.0) = ap (λ z. z.went) now ∙ (rw (inv.10.4) (append_assoc old.went ws a.dev.0)) in
+  let said : map gone a.dev.0 ≡ replies me (came x) =
+    a.dev.2 ∙ (ap (λ z. replies (us z) (came (len, λ i. (gen.H-Hal.dev known.borrow-net_done.new).net.ram (8192 + 2048 * b + i)))) inv.5
+      ∙ ap (λ m. replies me (came (len, λ i. m (8192 + 2048 * b + i)))) (ap (λ z. z.ram) is)) in
+  let sent : map gone (ws ++ a.dev.0) ≡ all_replies me (map came (fs ++ (x ∷ []))) =
+    rw (map-append gone ws a.dev.0, map-append came fs (x ∷ []), replies_more me (map came fs) (came x), said, inv.10.5) refl in
+  ( omega (known.count.is, known.loop-count-test.is), a.same.0 ∙ (same.0 ∙ inv.1), a.same.1 ∙ (same.1 ∙ inv.2)
+  , wired_on (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.borrow-net_done.new) (gen.H-Hal.dev known.borrow-answer-2.new) _
+      (wired_on (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.loop-count.h) (gen.H-Hal.dev known.borrow-net_done.new) _ inv.3 e.4) a.dev.1
+  , nic_on old new (ap (λ z. z.steps) now ∙ ap (λ z. z.steps) inv.4) (ap (λ z. z.live) now ∙ ap (λ z. z.live) inv.4) (ap (λ z. z.mac) now ∙ ap (λ z. z.mac) inv.4)
+  , a.quiet.1 ∙ ap (λ z. record z { sent = known.borrow-answer.new.sent }) inv.5, a.quiet.0
+  , omega (ap (λ z. z.rx.popped) now, inv.7, known.count.is), ap (λ z. z.rx.queued) now ∙ inv.8
+  , rw (ap (λ z. z.rx.out) now, known.count.is) t.2
+  , (fs ++ (x ∷ []), ws ++ a.dev.0, rw (length_more fs (x ∷ []), inv.10.2, known.count.is) refl, looks, went, sent) )
+
+pub net-collect-loop-i-init {𝓁} : net-collect-loop-i-init-goal {𝓁}
+net-collect-loop-i-init gen known =
+  let inv = known.loop-count.invariant in let old = (gen.H-Hal.dev known.args.h.old).net in let d = (gen.H-Hal.dev known.loop-count.h).net in
+  let h' = known.after-loop-count.h in let new = (gen.H-Hal.dev h').net in let looks = map Some inv.10.0 in
+  let got : (gen.H-Hal.mem h' ≡ gen.H-Hal.mem known.args.h.old) × (gen.H-Hal.lent h' ≡ gen.H-Hal.lent known.args.h.old)
+          × (gen.H-Hal.dev h' ≡ wired (gen.H-Hal.dev known.loop-count.h) (record d { looks = new.looks }))
+          × ((new.looks ≡ d.looks ++ (None ∷ [])) ⊎ ((known.loop-count.count ≡ 16) × (new.looks ≡ d.looks))) =
+    elim known.after-loop-count.branch [
+    | inl way ↦ let e = way.net_done-b.ensures in let n = e.none way.in-None.is in
+        rw (way.h-is) (e.same.0 ∙ inv.1, e.same.1 ∙ inv.2, n ∙ ap (λ z. wired (gen.H-Hal.dev known.loop-count.h) (record d { looks = z })) (sym (ap (λ z. z.net.looks) n)), inl (ap (λ z. z.net.looks) n))
+    | inr way ↦ rw (way.h-is) (inv.1, inv.2, refl, inr (omega (inv.0, way.loop-count-test.is), refl)) ] in
+  let now : new ≡ record d { looks = new.looks } = ap (λ z. z.net) got.2 in
+  let found : (new.looks ≡ old.looks ++ looks ++ (None ∷ [])) ⊎ ((length inv.10.0 ≡ 16) × (new.looks ≡ old.looks ++ looks)) =
+    elim got.3 [ | inl e ↦ inl (e ∙ ap (λ z. z ++ (None ∷ [])) inv.10.3) | inr e ↦ inr (inv.10.2 ∙ e.0, e.1 ∙ inv.10.3) ] in
+  let n' : record known.loop-count.n { popped = known.args.n.old.popped + known.loop-count.count }
+         ≡ record known.args.n.old { popped = known.args.n.old.popped + known.loop-count.count; sent = known.loop-count.n.sent } = ap (λ z. record z { popped = known.args.n.old.popped + known.loop-count.count }) inv.5 in
+  ( omega, got.0, got.1, wired_on (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.loop-count.h) (gen.H-Hal.dev h') _ inv.3 got.2
+  , ( n', nic_on old new (ap (λ z. z.steps) now ∙ ap (λ z. z.steps) inv.4) (ap (λ z. z.live) now ∙ ap (λ z. z.live) inv.4) (ap (λ z. z.mac) now ∙ ap (λ z. z.mac) inv.4)
+    , (inv.10.0, inv.10.1, omega (inv.10.2, inv.0), found, ap (λ z. z.went) now ∙ inv.10.4, inv.10.5) )
+  , rw (ap (λ z. z.tx) now) inv.6, ap (λ z. z.rx.popped) now ∙ inv.7, omega (ap (λ z. z.rx.queued) now, inv.8), rw (ap (λ z. z.rx.out) now) inv.9 )
+
+pub net-collect-lend-requires {𝓁} : net-collect-lend-requires-goal {𝓁}
+net-collect-lend-requires gen known =
+  let inv = known.loop-i.invariant in let mine = inv.8.1 known.loop-i.i known.element-back.value omega known.loop-i-test.is known.element-back.is in
+  let live : (gen.H-Hal.dev known.loop-i.h).net.live ≡ true = ap (λ z. z.live) inv.4.1 ∙ (sym known.requires.0 ∙ known.if-not-live.is) in
+  ( mine.0, live, sym inv.7, rw (inv.6) (omega (known.loop-i-test.is))
+  , λ x. elim (inv.8.0 x) [
+      | inl y ↦ elim (same_or_not x known.element-back.value) [ | inl e ↦ inl (rw (e) mine.1) | inr ne ↦ inr (ne, y) ]
+      | inr j ↦ inl (inv.8.1 j.0 x j.1 j.2 j.3).1 ]
+  , inv.5.2 )
+
+pub net-collect-loop-i-preserved {𝓁} : net-collect-loop-i-preserved-goal {𝓁}
+net-collect-loop-i-preserved gen known =
+  let inv = known.loop-i.invariant in let e = known.lend.ensures in let old = (gen.H-Hal.dev known.args.h.old).net in
+  let d = (gen.H-Hal.dev known.loop-i.h).net in let new = (gen.H-Hal.dev known.borrow-lend.new).net in let was = inv.4 in
+  let now : new ≡ record d { ram = new.ram; rx = record d.rx { queued = known.args.n.old.popped + 16 + known.loop-i.i + 1; out = holds d.rx.out known.element-back.value (Some (slot known.element-back.value)) } } =
+    ap (λ z. z.net) e.dev in
+  ( omega (known.i.is, known.loop-i-test.is), e.same.0 ∙ inv.1, e.same.1 ∙ inv.2, wired_on (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.loop-i.h) (gen.H-Hal.dev known.borrow-lend.new) _ inv.3 e.dev
+  , ( was.0, nic_on old new (ap (λ z. z.steps) now ∙ ap (λ z. z.steps) was.1) (ap (λ z. z.live) now ∙ ap (λ z. z.live) was.1) (ap (λ z. z.mac) now ∙ ap (λ z. z.mac) was.1)
+    , (was.2.0, was.2.1, was.2.2, rw (ap (λ z. z.looks) now) was.2.3, ap (λ z. z.went) now ∙ was.2.4, was.2.5) )
+  , rw (ap (λ z. z.tx) now) inv.5, ap (λ z. z.rx.popped) now ∙ inv.6, omega (ap (λ z. z.rx.queued) now, known.i.is)
+  , rw (ap (λ z. z.rx.out) now, known.i.is) (back_lent known.loop-count.back known.loop-i.i known.loop-count.count known.element-back.value d.rx.out known.loop-i-test.is known.element-back.is inv.8) )
+
+pub net-collect-returns-clause-plugged {𝓁} : net-collect-returns-clause-plugged-goal {𝓁}
+net-collect-returns-clause-plugged gen known =
+  let inv = known.loop-i.invariant in let w = known.requires in let p = w.1 (sym w.0 ∙ known.if-not-live.is) in let d = (gen.H-Hal.dev known.loop-i.h).net in
+  let all : known.loop-i.i ≡ known.loop-count.count = omega (inv.0, known.loop-i-test.is) in
+  rw (known.end-n, known.end-h)
+    ( ap (λ z. z.live) inv.4.0 ∙ (w.0 ∙ sym (ap (λ z. z.live) inv.4.1))
+    , λ _. (ap (λ z. z.mac) inv.4.0 ∙ (p.0 ∙ sym (ap (λ z. z.mac) inv.4.1)), rw (ap (λ z. z.mac) inv.4.0) p.1, sym inv.6, omega (inv.6, inv.7, all)
+           , λ x. elim (inv.8.0 x) [ | inl y ↦ y | inr j ↦ absurd (omega (j.1, j.2, all)) ], inv.5) )
+
+pub net-collect-returns-clause-same {𝓁} : net-collect-returns-clause-same-goal {𝓁}
+net-collect-returns-clause-same gen known = let inv = known.loop-i.invariant in rw (known.end-h) (inv.1, inv.2, inv.3)
+
+pub net-collect-returns-clause-answers {𝓁} : net-collect-returns-clause-answers-goal {𝓁}
+net-collect-returns-clause-answers gen known _ = rw (known.end-n, known.end-h) known.loop-i.invariant.4

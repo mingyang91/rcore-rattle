@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Erase the crates fs and kernel into target/gen, check that each generated file has exactly its .rt
 # file's tokens without the annotations, and compile the crates as libraries for the kernel's
-# target into target/riscv.
+# target into target/riscv. Then run the driver of the network device on the host (tools/frames).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -29,3 +29,6 @@ for crate in fs kernel; do
     "${uses[@]}" --out-dir target/riscv "target/gen/$crate/lib.rs"
   echo "erased, checked and compiled: $crate"
 done
+
+rustc --edition 2024 -C overflow-checks=on -D warnings -o target/frames tools/frames/main.rs
+target/frames

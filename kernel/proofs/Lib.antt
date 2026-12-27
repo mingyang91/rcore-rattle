@@ -10,6 +10,7 @@ pub mod Store
 pub mod Links
 -- The keyboard and the mouse.
 pub mod Queue
+pub mod Net
 -- The screen.
 pub mod Screen
 -- Pipes, their ends, and whom a change of one wakes.
@@ -78,7 +79,7 @@ from Rattle.kernel.crate.needs use
     page_table-map_top-returns-clause-mapped-goal, page_table-map_top-put_leaf-requires-goal,
     space-move_break-returns-clause-local-goal, page_table-map_top-returns-else-alloc-2-clause-mapped-goal,
     page_table-map_mid-returns-clause-mapped-goal, page_table-map_leaf-returns-clause-mapped-goal,
-    page_table-unmap_leaf-returns-clause-unmapped-goal, page_table-prune-returns-clause-pruned-goal,
+    page_table-unmap_leaf-returns-clause-unmapped-goal, page_table-prune-returns-clause-pruned-goal, page_table-prune-returns-then-not-is_empty-2-clause-pruned-goal,
     page_table-destroy-loop-k-preserved-goal, page_table-destroy-loop-j-preserved-goal, space-print_user-loop-at-preserved-goal,
     space-write_user-write_u8-requires-goal, space-write_user-loop-i-preserved-goal,
     space-unmap_fresh-loop-vpn-preserved-goal, space-map_fresh-returns-else-alloc-clause-post-goal,
@@ -137,7 +138,7 @@ from Rattle.kernel.crate.needs use
     kernel-load_task-returns-clause-start-goal, syscall-dispatch-returns-clause-step-goal, syscall-dispatch-returns-clause-answer-goal,
     kernel-trap-returns-clause-awake-goal, kernel-trap-returns-clause-procs-goal, kernel-trap-returns-clause-request-goal, kernel-trap-prove-goal, kernel-trap-end_process-requires-goal, kernel-trap-end_process-in-Kill-requires-goal, kernel-end_process-leave-requires-goal,
     kernel-end_process-returns-clause-store-goal, kernel-trap-returns-clause-kills-goal, process-victim-returns-clause-none-goal, process-victim-returns-then-pid-pid-clause-some-goal, syscall-dispatch-returns-clause-kills-goal, sched-switch-returns-in-Kill-goal,
-    kernel-boot-start-requires-goal, kernel-boot-returns-clause-procs-goal, kernel-bury-returns-clause-isolated-goal, kernel-bury-returns-clause-entry-goal, kernel-perform-returns-clause-settled-goal,
+    kernel-boot-start-2-requires-goal, kernel-boot-returns-clause-procs-goal, kernel-bury-returns-clause-isolated-goal, kernel-bury-returns-clause-entry-goal, kernel-perform-returns-clause-settled-goal,
     kernel-perform-returns-clause-kept-goal, kernel-reap-returns-clause-isolated-goal, kernel-fork-returns-else-fork-clause-settled-goal, kernel-fork-returns-else-fork-clause-kept-goal,
     kernel-fork-at-returns-clause-settled, kernel-fork-returns-clause-settled-goal, kernel-fork-returns-clause-kept-goal,
     kernel-spawn-load_task-requires-goal, kernel-spawn-returns-clause-settled-goal, kernel-spawn-returns-else-named-clause-settled-goal, kernel-exec-returns-else-named-clause-settled-goal, kernel-exec-returns-clause-settled-goal,
@@ -532,6 +533,24 @@ page_table-prune-returns-clause-pruned gen known prem =
     (known.is_empty-2.ensures.empty known.if-not-is_empty-2.is)
     (rw (known.is_empty-2.ensures.memory) at known.unlink_top.ensures.step)
     known.free-2.ensures.value
+
+-- prune, when the table above has other entries: only the lower one is freed.
+pub page_table-prune-returns-then-not-is_empty-2-clause-pruned {𝓁} : page_table-prune-returns-then-not-is_empty-2-clause-pruned-goal {𝓁}
+page_table-prune-returns-then-not-is_empty-2-clause-pruned gen known prem =
+  let g = known.args.g in let freed = known.free.ensures.value in
+  let u = (rw (known.is_empty.ensures.memory) at known.unlink_mid.ensures.step) (prem.0, prem.1, prem.2, prem.3, known.is_empty.ensures.empty known.if-not-is_empty.is) in
+  let full = known.is_empty-2.ensures.full known.if-not-is_empty-2.is in
+  let bits : (f : ℕ) → (f ≡ g) ⊎ ((f ≢ g) × (taken known.borrow-free.new f ≡ taken known.args.frames.old f)) = λ f. elim (same_or_not f g) [ | inl e ↦ inl e | inr n ↦ inr (n, freed.2 f n) ] in
+  rw (known.end-h, known.end-frames, known.is_empty-2.ensures.memory)
+    ( ( u.0
+      , ( λ a f la t. elim (u.1.0 a f la t) [ | inl e ↦ inr (rw (e) full) | inr some ↦ inr some ]
+        , λ a c f la lc t. elim (u.1.1 a c f la lc t) [ | inl e ↦ inr (rw (e) full) | inr some ↦ inr some ] )
+      , λ h t. let o = (u.3.1 h).0 t in grind (prem.4 h o.0, freed.2 h o.1) )
+    , ( λ f a b. elim (bits f) [ | inl e ↦ absurd (grind (e, b, freed.1)) | inr o ↦ absurd (grind (a, b, o.1)) ]
+      , λ f a b. elim (bits f) [ | inl e ↦ (rw (e) u.3.0, λ t. ((u.3.1 f).0 t).1 e) | inr o ↦ absurd (grind (a, b, o.1)) ]
+      , λ f t. inl ((u.3.1 f).0 t).0
+      , λ f t. elim (bits f) [ | inl e ↦ inr (rw (e) freed.1) | inr o ↦ inl ((u.3.1 f).1 (t, o.0)) ] )
+    , u.2 )
 
 -- destroy: a leaf frame given back was a data frame of the space.
 pub page_table-destroy-loop-k-preserved {𝓁} : page_table-destroy-loop-k-preserved-goal {𝓁}
@@ -3822,7 +3841,7 @@ pub kernel-boot-returns-clause-pace {𝓁} : kernel-boot-returns-clause-pace-goa
 kernel-boot-returns-clause-pace gen known =
   let old = known.args.k.old.sched in
   let ad = known.load_task.ensures.sched.0 known.if-not-load_task.is in
-  let st = known.start.ensures.pace in
+  let st = known.start-2.ensures.pace in
   let first : ad.6 ≡ old.floor = elim ad.7 [
     | inl l ↦ let gone = all_exited old known.requires.0.5 known.requires.5 l.1.0 l.1.1 in absurd (elim l.1.2 [ | inl a ↦ grind (a, gone) | inr a ↦ grind (a, gone) ])
     | inr none ↦ none.0 ] in
@@ -3833,18 +3852,18 @@ kernel-boot-returns-clause-pace gen known =
 -- boot: the disk starts first. Then the greeting goes to the console, the keyboard, the mouse and the display start, and the timer is set last.
 pub kernel-boot-returns-clause-dev {𝓁} : kernel-boot-returns-clause-dev-goal {𝓁}
 kernel-boot-returns-clause-dev gen known =
-  let old = heeding (heeding (gen.H-Hal.dev known.args.h.old) 10) 8 in
+  let old = heeding (heeding (heeding (gen.H-Hal.dev known.args.h.old) 10) 8) 4 in
   let line = known.send.ensures.dev in
-  ( known.borrow-link-2.new, on_disk (gen.H-Hal.dev known.borrow-send.new) (gen.H-Hal.dev known.borrow-load-2.new).disk
-  , (say old line.0, (line.0, line.1, refl), grind only (line.2, known.start-sectors.ensures.dev, known.heed.ensures.value.2, known.heed-2.ensures.value.2))
+  ( known.borrow-start-4.new, on_disk (gen.H-Hal.dev known.borrow-send.new) (gen.H-Hal.dev known.borrow-load-2.new).disk
+  , (say old line.0, (line.0, line.1, refl), grind only (line.2, known.start-sectors.ensures.dev, known.heed.ensures.value.2, known.heed-2.ensures.value.2, known.heed-3.ensures.value.2))
   , rw (known.arm_timer.ensures.dev)
-      (grind only (known.link.ensures.same.2.0, known.attach-2.ensures.same.2, known.attach.ensures.same.2, known.load_task.ensures.dev, known.load-length.ensures.same.2.0, known.kernel_space.ensures.dev, known.clear.ensures.same.1)) )
+      (grind only (known.start.ensures.same.2, known.link.ensures.same.2.0, known.attach-2.ensures.same.2, known.attach.ensures.same.2, known.load_task.ensures.dev, known.load-length.ensures.same.2.0, known.kernel_space.ensures.dev, known.clear.ensures.same.1)) )
 
 -- boot: the initial process alone has memory, and its page holds what load_task wrote.
 -- boot: the only task is the one that load_task made.
 pub kernel-boot-returns-clause-breaks {𝓁} : kernel-boot-returns-clause-breaks-goal {𝓁}
 kernel-boot-returns-clause-breaks gen known =
-  rw (known.end-k, known.start.ensures.value.1) (known.load_task.ensures.breaks (λ i t live _. absurd (known.requires.1 i live)))
+  rw (known.end-k, known.start-2.ensures.value.1) (known.load_task.ensures.breaks (λ i t live _. absurd (known.requires.1 i live)))
 
 pub kernel-boot-returns-clause-entry {𝓁} : kernel-boot-returns-clause-entry-goal {𝓁}
 kernel-boot-returns-clause-entry gen known =
@@ -3852,7 +3871,7 @@ kernel-boot-returns-clause-entry gen known =
   let ok = known.if-not-load_task.is in
   let ad = lo.sched.0 ok in
   let live = known.args.k.old.sched.live in
-  rw (known.end-k, known.start.ensures.value.1, known.arm_timer.ensures.value.0, known.link.ensures.same.0, known.attach-2.ensures.same.0, known.attach.ensures.same.0)
+  rw (known.end-k, known.start-2.ensures.value.1, known.arm_timer.ensures.value.0, known.start.ensures.same.0, known.link.ensures.same.0, known.attach-2.ensures.same.0, known.attach.ensures.same.0)
     ( λ i t li ti.
         let first : i ≡ 0 = elim (same_or_not i 0) [
           | inl e ↦ e
@@ -3862,8 +3881,8 @@ kernel-boot-returns-clause-entry gen known =
     , lo.entry )
 
 -- boot: one task, the initial process.
-pub kernel-boot-start-requires {𝓁} : kernel-boot-start-requires-goal {𝓁}
-kernel-boot-start-requires gen known =
+pub kernel-boot-start-2-requires {𝓁} : kernel-boot-start-2-requires-goal {𝓁}
+kernel-boot-start-2-requires gen known =
   let s = known.args.k.old.sched in
   idle_admitted s known.borrow-load_task.new.sched 0 (known.load_task.ensures.sched.0 known.if-not-load_task.is) omega
     (grind (known.ranges.k-sched-status-length)) (grind (known.ranges.k-sched-live-length)) known.requires.0
@@ -3877,8 +3896,8 @@ kernel-boot-returns-clause-procs gen known =
   let crew = known.load_task.ensures.crew.0 ok in
   let pl = known.plant.ensures.value in
   let s1 = known.borrow-load_task.new.sched in
-  let s2 = known.borrow-start-3.new in
-  let st = known.start.ensures.status in
+  let s2 = known.borrow-start-5.new in
+  let st = known.start-2.ensures.status in
   let gone = all_exited k.sched known.requires.0.5 known.requires.5 in
   let bs : 0 < length k.sched.status = grind (known.ranges.k-sched-status-length) in
   let none : Matched k.family.life k.sched.status = λ i lt.
@@ -3892,8 +3911,8 @@ kernel-boot-returns-clause-procs gen known =
   let held : (i : ℕ) → (get_elem? s1.status i ≡ Some Exited → get_elem? s2.status i ≡ Some Exited) × (get_elem? s2.status i ≡ Some Exited → get_elem? s1.status i ≡ Some Exited) =
     λ i. ( λ x. grind (st.0, at_set_other s1.status 0 i Running (λ q. absurd (grind (q, x, first))), x)
          , λ x. elim (at_set s1.status 0 i Running (grind (st.0, x))) [ | inl a ↦ absurd (grind (a.1)) | inr a ↦ a.1 ] ) in
-  let home : s2.home ≡ k.sched.home = known.start.ensures.pace.3 ∙ ad.10 in
-  let se = known.start.ensures.value.2 in
+  let home : s2.home ≡ k.sched.home = known.start-2.ensures.pace.3 ∙ ad.10 in
+  let se = known.start-2.ensures.value.2 in
   let start = known.start-sectors.ensures.mounted in
   let ready = known.load-length.ensures.mounted in
   let pipes : known.borrow-load.new.pipes ≡ k.store.pipes = ready.3 ∙ start.2 in
@@ -3986,8 +4005,8 @@ kernel-boot-returns-clause-program gen known t e =
   let lo = known.load-length.ensures in
   let kept = known.load_task.ensures.sched.5 in
   let disk : (gen.H-Hal.dev known.args.h.new).disk.sectors ≡ (gen.H-Hal.dev known.borrow-kernel_space-2.new).disk.sectors =
-    rw (known.arm_timer.ensures.dev, known.link.ensures.same.2.0, known.attach-2.ensures.same.2, known.attach.ensures.same.2, known.load_task.ensures.dev) lo.same.2.1 in
-  rw (known.arm_timer.ensures.value.0, known.link.ensures.same.0, known.attach-2.ensures.same.0, known.attach.ensures.same.0)
+    rw (known.arm_timer.ensures.dev, known.start.ensures.same.2, known.link.ensures.same.2.0, known.attach-2.ensures.same.2, known.attach.ensures.same.2, known.load_task.ensures.dev) lo.same.2.1 in
+  rw (known.arm_timer.ensures.value.0, known.start.ensures.same.0, known.link.ensures.same.0, known.attach-2.ensures.same.0, known.attach.ensures.same.0)
     ( take known.in-Some-load.field-0 known.borrow-load.new.program
     , rw (disk, known.end-k, kept, lo.mounted.2) (lo.some known.in-Some-load.field-0 known.in-Some-load.is).1
     , (known.load_task.ensures.start known.if-not-load_task.is t e').1 )
@@ -3996,7 +4015,7 @@ kernel-boot-returns-clause-program gen known t e =
 pub kernel-boot-returns-clause-frames {𝓁} : kernel-boot-returns-clause-frames-goal {𝓁}
 kernel-boot-returns-clause-frames gen known =
   let all = known.kernel_space.ensures.tables known.init.ensures.value known.in-Some.field-0 (grind (known.in-Some.is)) in
-  rw (known.end-k, known.start.ensures.value.1, known.arm_timer.ensures.value.0, known.link.ensures.same.0, known.attach-2.ensures.same.0, known.attach.ensures.same.0) (known.load_task.ensures.frames (λ f held. inl (rw (known.load-length.ensures.same.0) (all f held))))
+  rw (known.end-k, known.start-2.ensures.value.1, known.arm_timer.ensures.value.0, known.start.ensures.same.0, known.link.ensures.same.0, known.attach-2.ensures.same.0, known.attach.ensures.same.0) (known.load_task.ensures.frames (λ f held. inl (rw (known.load-length.ensures.same.0) (all f held))))
 
 -- bury: the exited task's space is destroyed.
 pub kernel-bury-returns-clause-isolated {𝓁} : kernel-bury-returns-clause-isolated-goal {𝓁}

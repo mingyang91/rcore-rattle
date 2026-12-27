@@ -1,0 +1,139 @@
+-- The network device (virtio-net, virtio 1.2, 5.1), a virtio-mmio device with the legacy interface, as the driver may rely on it. Like Virtio.antt and
+-- Queue.antt, this file and the contracts of the methods in hal.rt that work on it are the transcription of the specification (TRUST.md T5); that the
+-- device and the glue behave so is TRUST.md T4.
+--
+-- The device shares 40 KiB of the kernel image with the kernel, and touches no other memory. It has two queues of 16 descriptors, lane 0 to receive
+-- (receiveq1) and lane 1 to transmit (transmitq1) (5.1.2). Offsets are in bytes, and memory is the u64 at each multiple of 8:
+--       0 ..   256   the descriptors of lane 0                 the device reads
+--     256 ..   294   its available ring                        the device reads
+--     512 ..   646   its used ring                             the device writes, at any time
+--    4096 ..  4352   the descriptors of lane 1                 the device reads
+--    4352 ..  4390   its available ring                        the device reads
+--    4608 ..  4742   its used ring                             the device writes, at any time
+--    6144 ..  8192   the frame that the kernel sends           the device reads
+--    8192 .. 40960   sixteen buffers of 2048 bytes             the device writes
+--
+-- Ownership is as for the disk and the queues of Queue.antt, whose `Chain` this file uses. A request of lane 0 is one descriptor that the device
+-- writes: the 10 bytes of its header (5.1.6.1, without num_buffers), and then a frame. A request of lane 1 is one descriptor that the
+-- device reads: that header, all zeros, and a frame. One descriptor for both needs ANY_LAYOUT (5.1.6.6).
+--
+-- What the device is trusted with is the protocol of the queues: it writes only the buffers that it was lent, and it gives back requests that it
+-- has. Nothing is said of what it writes there, nor of the length that it gives, which may be more than the buffer has: the kernel reads both
+-- as what an outsider sent.
+
+from native.List use drop, get_elem?, take
+from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Path use refl
+from Rattle.kernel.specs.Virtio use Got, Put, Step, Within
+from Rattle.kernel.specs.Queue use Chain, Kept, Sends, Written, holds
+
+-- A queue: how many requests the kernel published and took back, and those on loan, by their descriptor.
+pub record Lane : Type 0 where
+  pub queued : ℕ
+  pub popped : ℕ
+  pub out : ℕ → Option Chain
+
+pub record Nic : Type 0 where
+  -- The area, but for the four rings.
+  pub ram : ℕ → ℕ
+  pub rx : Lane
+  pub tx : Lane
+  -- What the kernel did to the device's registers since the machine started, and whether the device serves the queues since then (`Wired`).
+  pub steps : List Step
+  pub live : Bool
+  -- The MAC address in the device's configuration (5.1.4), which is valid since the driver accepted MAC.
+  pub mac : ℕ
+  -- What the kernel found each time that it looked for a request of lane 0 that is done, the oldest look first: that there was none, or the length that the
+  -- device gave and the buffer then, whose words are at the multiples of 8 from 0 on.
+  pub looks : List (Option (ℕ × (ℕ → ℕ)))
+  -- For each request of lane 1 that went out, the oldest first: where it starts in the area, how long it is, and the words of the area then.
+  pub went : List (ℕ × ℕ × (ℕ → ℕ))
+
+abbrev pub lane : Nic → ℕ → Lane
+lane d l = cond (eqb l 0) d.rx d.tx
+
+abbrev pub with_lane : Nic → ℕ → Lane → Nic
+with_lane d l x = cond (eqb l 0) (record d { rx = x }) (record d { tx = x })
+
+-- Offset a is a word of the area outside the four rings.
+abbrev pub Spot : ℕ → Type 0
+Spot a = (a % 8 ≡ 0) × (a < 40960) × ((a < 256) ⊎ (((4096 ≤ a) × (a < 4352)) ⊎ (6144 ≤ a)))
+
+-- Some part of a is on loan in either lane; and some part that the device may be writing.
+abbrev pub Lent : Nic → ℕ → Type 0
+Lent d a = Kept d.rx.out a ⊎ ((h : ℕ) × (c : Chain) × (d.tx.out h ≡ Some c) × (Within (4096 + 16 * h) 16 a ⊎ Within c.from c.sent a))
+
+abbrev pub Filling : Nic → ℕ → Type 0
+Filling d a = Written d.rx.out a
+
+-- Descriptor h of lane l describes the request c, and the device would touch nothing but c's parts. `wire` is the area's physical address. In lane 0 it
+-- is buffer h, all of it, for the device to write (flag 2). In lane 1 it is the frame at 6144, for the device to read: the header and at least the
+-- 14 bytes of an Ethernet header, and at most 1514 (5.1.6.2: without the offloads a frame is no longer than that).
+abbrev pub Tied : ℕ → (ℕ → ℕ) → ℕ → ℕ → Chain → Type 0
+Tied wire ram l h c =
+  (h < 16) × (c.second ≡ None)
+  × (((l ≡ 0) × (c.from ≡ 0) × (c.sent ≡ 0) × (c.to ≡ 8192 + 2048 * h) × (c.room ≡ 2048)
+      × (ram (16 * h) ≡ wire + c.to) × (ram (16 * h + 8) ≡ 2048 + 2 * 2 ^ 32))
+     ⊎ ((l ≡ 1) × (c.from ≡ 6144) × (24 ≤ c.sent) × (c.sent ≤ 1524) × (c.to ≡ 0) × (c.room ≡ 0)
+        × (ram (4096 + 16 * h) ≡ wire + 6144) × (ram (4096 + 16 * h + 8) ≡ c.sent)
+        × (ram 6144 ≡ 0) × (ram 6152 % 65536 ≡ 0)))
+
+-- The request may go: none of its memory is on loan.
+abbrev pub Ready : ℕ → Nic → ℕ → ℕ → Chain → Type 0
+Ready wire d l h c = Tied wire d.ram l h c × ((lane d l).out h ≡ None)
+  × (l ≡ 1 → (x : ℕ) → d.tx.out x ≡ None)
+
+abbrev pub sent : Nic → ℕ → ℕ → Chain → Nic
+sent d l h c = record (with_lane d l (record (lane d l) { queued = (lane d l).queued + 1; out = holds (lane d l).out h (Some c) })) {
+  went = cond (eqb l 1) (d.went ++ ((c.from, c.sent, d.ram) ∷ [])) d.went }
+
+-- A request of lane l came back: the device gave the length n, and left the area as ram. It wrote nothing but the buffer of a request of lane 0.
+abbrev pub Left : Nic → ℕ → Chain → (ℕ → ℕ) → Type 0
+Left d l c ram = (a : ℕ) → ((l ≡ 0) × Within c.to c.room a → ⊥) → ram a ≡ d.ram a
+
+abbrev pub returned : Nic → ℕ → ℕ → Chain → ℕ → (ℕ → ℕ) → Nic
+returned d l h c n ram = record (with_lane d l (record (lane d l) { popped = (lane d l).popped + 1; out = holds (lane d l).out h None })) {
+  ram = ram; looks = cond (eqb l 0) (d.looks ++ (Some (n, λ a. ram (c.to + a)) ∷ [])) d.looks }
+
+abbrev pub sought : Nic → ℕ → Nic
+sought d l = record d { looks = cond (eqb l 0) (d.looks ++ (None ∷ [])) d.looks }
+
+-- The features that the driver needs and accepts, and no other: MAC, bit 5, and ANY_LAYOUT, bit 27. So there is no checksum left to the
+-- other side (CSUM, GUEST_CSUM), no merged buffers, no control queue: every frame comes whole in one buffer with all its checksums, and the
+-- header's flags are 0 (5.1.6.4.1).
+abbrev pub wanted : ℕ
+wanted = 2 ^ 5 + 2 ^ 27
+
+abbrev pub Offers : ℕ → Type 0
+Offers f = (f / 2 ^ 5 % 2 ≡ 1) × (f / 2 ^ 27 % 2 ≡ 1)
+
+-- As `waking` (Queue.antt), for DeviceID 1 (5.1.1) and both queues, each with 16 descriptors, a used ring aligned to 512, and its own page.
+abbrev pub wiring : ℕ → ℕ → ℕ → ℕ → List Step
+wiring wire f n m =
+  Got 0 1953655158 ∷ Got 4 1 ∷ Got 8 1
+  ∷ Put 112 0 ∷ Got 112 0 ∷ Put 112 1 ∷ Put 112 3 ∷ Put 20 0 ∷ Got 16 f ∷ Put 36 0 ∷ Put 32 wanted
+  ∷ Put 40 4096
+  ∷ Put 48 0 ∷ Got 64 0 ∷ Got 52 n ∷ Put 56 16 ∷ Put 60 512 ∷ Put 64 (wire / 4096)
+  ∷ Put 48 1 ∷ Got 64 0 ∷ Got 52 m ∷ Put 56 16 ∷ Put 60 512 ∷ Put 64 (wire / 4096 + 1)
+  ∷ Put 112 7 ∷ []
+
+abbrev pub Wired : ℕ → List Step → Type 0
+Wired wire steps = (f n m : ℕ) × Offers f × (16 ≤ n) × (16 ≤ m) × (steps ≡ wiring wire f n m)
+
+abbrev pub Onto : ℕ → List Step → Step → Type 0
+Onto wire steps s = (f n m : ℕ) × Offers f × (16 ≤ n) × (16 ≤ m) × (rest : List Step) × (wiring wire f n m ≡ steps ++ (s ∷ rest))
+
+-- The answer x to a read of the register r says that there is no network device that the driver can use: as `Amiss` (Queue.antt), or one that
+-- does not offer both features.
+abbrev pub Unfit : ℕ → ℕ → Type 0
+Unfit r x =
+  ((r ≡ 0) × (x ≢ 1953655158)) ⊎ (((r ≡ 4) × (x ≢ 1)) ⊎ (((r ≡ 8) × (x ≢ 1)) ⊎ (((r ≡ 112) × (x ≢ 0)) ⊎ (((r ≡ 64) × (x ≢ 0)) ⊎ (((r ≡ 52) × (x < 16))
+  ⊎ ((r ≡ 16) × (Offers x → ⊥)))))))
+
+abbrev pub Absent : ℕ → List Step → Type 0
+Absent wire steps = (r x y : ℕ) × (before : List Step) × (steps ≡ before ++ (Got r x ∷ [])) × Onto wire before (Got r y) × Unfit r x
+
+abbrev pub Unwired : Nic → Type 0
+Unwired d = (d.steps ≡ []) × (d.live ≡ false) × (d.rx.queued ≡ 0) × (d.rx.popped ≡ 0) × (d.tx.queued ≡ 0) × (d.tx.popped ≡ 0)
+  × ((h : ℕ) → d.rx.out h ≡ None) × ((h : ℕ) → d.tx.out h ≡ None) × (d.looks ≡ []) × (d.went ≡ [])

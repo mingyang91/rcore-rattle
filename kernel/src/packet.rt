@@ -1,0 +1,279 @@
+//! Frames, as bytes (specs/Net.antt). Every byte of a frame, and its length, is what an outsider sent, so all of this is plain Rattle: no frame can make it
+//! panic or read past the end.
+
+ghost { from native.List use drop, replicate, take };
+ghost { from std.List use ◌++◌ };
+ghost { from Rattle.kernel.specs.Net use arp_frame, be16 as word, be32 as long, be48 as station, sort as sorted, sort_arp as arp_is, sort_ip as ip_is, sort_tcp as tcp_is, sort_udp as udp_is, sum16 };
+
+/// Why the kernel drops a frame.
+#[derive(Clone, Copy)]
+pub enum Reason {
+    /// It ends before the header that it should have.
+    Runt,
+    /// It is for another station: neither to our MAC address nor, if it is not IPv4, to all stations.
+    Stranger,
+    /// It gives a sender that no answer may go to: a MAC address of a group of stations, or an IPv4 address of none, of many, or our own.
+    Sender,
+    /// Neither ARP nor IPv4.
+    Kind,
+    /// ARP, but no request over Ethernet for our IPv4 address.
+    Idle,
+    /// IPv4 with options or another version; or a TCP header shorter than 20 bytes or longer than the segment.
+    Header,
+    /// A length that says more than the frame has, or less than its headers.
+    Size,
+    /// A checksum that is wrong: the IPv4 header's, UDP's unless it is 0, or TCP's.
+    Sum,
+    /// A fragment.
+    Piece,
+    /// For another IPv4 address.
+    Elsewhere,
+    /// Neither UDP nor TCP.
+    Protocol,
+}
+
+/// A request for the MAC address of our IP address, from the station with this MAC and IP address.
+#[derive(Clone, Copy)]
+pub struct Query {
+    pub mac: u64,
+    pub ip: u32,
+}
+
+/// A UDP datagram: the sender's MAC and IP address, its port and ours, and where in the frame its data are.
+#[derive(Clone, Copy)]
+pub struct Datagram {
+    pub mac: u64,
+    pub from: u32,
+    pub sport: u16,
+    pub dport: u16,
+    pub at: usize,
+    pub len: usize,
+}
+
+/// A TCP segment, likewise, with the sequence and the acknowledgment number, the six flags (FIN 1, SYN 2, RST 4, PSH 8, ACK 16, URG 32), and the window.
+#[derive(Clone, Copy)]
+pub struct Segment {
+    pub mac: u64,
+    pub from: u32,
+    pub sport: u16,
+    pub dport: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub window: u16,
+    pub at: usize,
+    pub len: usize,
+}
+
+/// What a frame is.
+#[derive(Clone, Copy)]
+pub enum Sorted {
+    Asks(Query),
+    Carries(Datagram),
+    Brings(Segment),
+    Drops(Reason),
+}
+
+const EVERYONE: u64 = 0xffff_ffff_ffff;
+
+/// The numbers of two, four and six bytes from byte `i` on.
+#[total]
+fn be16(f: &[u8], i: usize) -> u16
+    requires { i + 2 ≤ length f.now }
+    ensures { result ≡ word f.now i }
+{
+    f[i] as u16 * 256 + f[i + 1] as u16
+}
+
+#[total]
+fn be32(f: &[u8], i: usize) -> u32
+    requires { i + 4 ≤ length f.now }
+    ensures { result ≡ long f.now i }
+{
+    be16(f, i) as u32 * 65536 + be16(f, i + 2) as u32
+}
+
+#[total]
+fn be48(f: &[u8], i: usize) -> u64
+    requires { i + 6 ≤ length f.now }
+    ensures { result ≡ station f.now i }
+{
+    be16(f, i) as u64 * (1 << 32) + be32(f, i + 2) as u64
+}
+
+/// The sum of the 16-bit words of the `n` bytes from byte `at` on.
+#[total]
+fn sum(f: &[u8], at: usize, n: usize) -> u32
+    requires { at + n ≤ length f.now × n ≤ 2048 }
+    ensures { result ≡ sum16 (take n (drop at f.now)) × result < 2 ^ 27 }
+{
+    let mut total: u32 = 0;
+    let mut i = 0;
+    while i + 1 < n {
+        total += be16(f, at + i) as u32;
+        i += 2;
+    }
+    if i < n {
+        total += f[at + i] as u32 * 256;
+    }
+    total
+}
+
+/// What the kernel, whose addresses are `mac` and `ip`, makes of the frame `f`.
+#[total]
+pub fn sort(mac: u64, ip: u32, f: &[u8]) -> Sorted
+    requires { length f.now ≤ 2048 }
+    ensures { result ≡ sorted (record { mac = mac; ip = ip }) f.now }
+{
+    if f.len() < 14 {
+        return Sorted::Drops(Reason::Runt);
+    }
+    let to = be48(f, 0);
+    if to != mac && (to != EVERYONE || be16(f, 12) == 0x0800) {
+        return Sorted::Drops(Reason::Stranger);
+    }
+    // The lowest bit of a MAC address's first byte marks a group.
+    if f[6] % 2 == 1 {
+        return Sorted::Drops(Reason::Sender);
+    }
+    match be16(f, 12) {
+        0x0806 => sort_arp(ip, f),
+        0x0800 => sort_ip(ip, f),
+        _ => Sorted::Drops(Reason::Kind),
+    }
+}
+
+#[total]
+fn sort_arp(ip: u32, f: &[u8]) -> Sorted
+    ensures { (mac : ℕ) → result ≡ arp_is (record { mac = mac; ip = ip }) f.now }
+{
+    if f.len() < 42 {
+        return Sorted::Drops(Reason::Runt);
+    }
+    if be16(f, 14) == 1 && be16(f, 16) == 0x0800 && f[18] == 6 && f[19] == 4 && be16(f, 20) == 1 && be32(f, 38) == ip {
+        if f[22] % 2 == 1 {
+            return Sorted::Drops(Reason::Sender);
+        }
+        Sorted::Asks(Query { mac: be48(f, 22), ip: be32(f, 28) })
+    } else {
+        Sorted::Drops(Reason::Idle)
+    }
+}
+
+#[total]
+fn sort_ip(ip: u32, f: &[u8]) -> Sorted
+    requires { length f.now ≤ 2048 }
+    ensures { (mac : ℕ) → result ≡ ip_is (record { mac = mac; ip = ip }) f.now }
+{
+    if f.len() < 34 {
+        return Sorted::Drops(Reason::Runt);
+    }
+    if f[14] != 0x45 {
+        return Sorted::Drops(Reason::Header);
+    }
+    let total = be16(f, 16) as usize;
+    if total < 20 || f.len() < 14 + total {
+        return Sorted::Drops(Reason::Size);
+    }
+    if sum(f, 14, 20) % 65535 != 0 {
+        return Sorted::Drops(Reason::Sum);
+    }
+    // More fragments follow, or this one does not start at 0.
+    if be16(f, 20) % 0x4000 != 0 {
+        return Sorted::Drops(Reason::Piece);
+    }
+    if be32(f, 30) != ip {
+        return Sorted::Drops(Reason::Elsewhere);
+    }
+    let from = be32(f, 26);
+    if from == 0 || from == 0xffff_ffff || from / 0x1000_0000 == 14 || from == ip {
+        return Sorted::Drops(Reason::Sender);
+    }
+    match f[23] {
+        17 => sort_udp(f, total),
+        6 => sort_tcp(f, total),
+        _ => Sorted::Drops(Reason::Protocol),
+    }
+}
+
+/// The checksum of the `len` bytes that the IPv4 packet carries, with the words of the two addresses, the protocol and the length, modulo 65535. It is 0 if it is right.
+#[total]
+fn check(f: &[u8], protocol: u32, len: usize) -> u32
+    requires { 34 + len ≤ length f.now × len ≤ 2048 × protocol < 256 }
+    ensures { result ≡ (specs.net.pseudo (long f.now 26) (long f.now 30) protocol len + sum16 (take len (drop 34 f.now))) % 65535 }
+{
+    let (from, to) = (be32(f, 26), be32(f, 30));
+    (from / 65536 + from % 65536 + to / 65536 + to % 65536 + protocol + len as u32 + sum(f, 34, len)) % 65535
+}
+
+#[total]
+fn sort_udp(f: &[u8], total: usize) -> Sorted
+    requires { 14 + total ≤ length f.now × length f.now ≤ 2048 }
+    ensures { result ≡ udp_is f.now total }
+{
+    if total < 28 {
+        return Sorted::Drops(Reason::Runt);
+    }
+    let len = be16(f, 38) as usize;
+    if len < 8 || total - 20 < len {
+        return Sorted::Drops(Reason::Size);
+    }
+    if be16(f, 40) != 0 && check(f, 17, len) != 0 {
+        return Sorted::Drops(Reason::Sum);
+    }
+    Sorted::Carries(Datagram { mac: be48(f, 6), from: be32(f, 26), sport: be16(f, 34), dport: be16(f, 36), at: 42, len: len - 8 })
+}
+
+#[total]
+fn sort_tcp(f: &[u8], total: usize) -> Sorted
+    requires { 14 + total ≤ length f.now × length f.now ≤ 2048 }
+    ensures { result ≡ tcp_is f.now total }
+{
+    if total < 40 {
+        return Sorted::Drops(Reason::Runt);
+    }
+    let words = (f[46] / 16) as usize;
+    if words < 5 || total < 20 + 4 * words {
+        return Sorted::Drops(Reason::Header);
+    }
+    if check(f, 6, total - 20) != 0 {
+        return Sorted::Drops(Reason::Sum);
+    }
+    Sorted::Brings(Segment {
+        mac: be48(f, 6),
+        from: be32(f, 26),
+        sport: be16(f, 34),
+        dport: be16(f, 36),
+        seq: be32(f, 38),
+        ack: be32(f, 42),
+        flags: f[47] % 64,
+        window: be16(f, 48),
+        at: 34 + 4 * words,
+        len: total - 20 - 4 * words,
+    })
+}
+
+/// How long an ARP frame is, with the 10 bytes of the device's header before it.
+pub const ARP: u64 = 52;
+
+/// The answer to the request `q`, after the 10 bytes of the device's header, all 0, and with 4 bytes behind it that are not sent.
+#[total]
+pub fn arp(mac: u64, ip: u32, q: Query) -> [u8; 56]
+    ensures { result ≡ replicate 10 0 ++ arp_frame (record { mac = mac; ip = ip }) q ++ replicate 4 0 }
+{
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        // To the one who asked, from us: ARP.
+        (q.mac / 0x10000000000 % 256) as u8, (q.mac / 0x100000000 % 256) as u8, (q.mac / 0x1000000 % 256) as u8, (q.mac / 0x10000 % 256) as u8, (q.mac / 0x100 % 256) as u8, (q.mac % 256) as u8,
+        (mac / 0x10000000000 % 256) as u8, (mac / 0x100000000 % 256) as u8, (mac / 0x1000000 % 256) as u8, (mac / 0x10000 % 256) as u8, (mac / 0x100 % 256) as u8, (mac % 256) as u8,
+        8, 6,
+        // Ethernet and IPv4, addresses of 6 and 4 bytes, an answer.
+        0, 1, 8, 0, 6, 4, 0, 2,
+        // Our addresses, and theirs.
+        (mac / 0x10000000000 % 256) as u8, (mac / 0x100000000 % 256) as u8, (mac / 0x1000000 % 256) as u8, (mac / 0x10000 % 256) as u8, (mac / 0x100 % 256) as u8, (mac % 256) as u8,
+        (ip / 0x1000000 % 256) as u8, (ip / 0x10000 % 256) as u8, (ip / 0x100 % 256) as u8, (ip % 256) as u8,
+        (q.mac / 0x10000000000 % 256) as u8, (q.mac / 0x100000000 % 256) as u8, (q.mac / 0x1000000 % 256) as u8, (q.mac / 0x10000 % 256) as u8, (q.mac / 0x100 % 256) as u8, (q.mac % 256) as u8,
+        (q.ip / 0x1000000 % 256) as u8, (q.ip / 0x10000 % 256) as u8, (q.ip / 0x100 % 256) as u8, (q.ip % 256) as u8,
+        0, 0, 0, 0,
+    ]
+}

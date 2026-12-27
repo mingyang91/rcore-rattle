@@ -12,7 +12,8 @@
 # system call trace, which ch5 has no more. It boots with ch8b_race_adder_atomic, which ch8 leaves out, with two tests of
 # pipes of ch7, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process, whose shell is that of ch7, and
 # with the shell of ch8 and types commands into both shells (scripts/shell.py), and it types to tests/keys.rs too. For tests/input.rs scripts/input.py presses keys and moves the mouse,
-# for tests/reads.rs scripts/reads.py makes the disk slow, and for tests/screen.rs scripts/screen.py compares the picture of the display with what the program drew.
+# for tests/reads.rs scripts/reads.py makes the disk slow, for tests/screen.rs scripts/screen.py compares the picture of the display with what the program drew,
+# and for tests/arp.rs scripts/net.py sends frames and compares what the machine sends.
 # The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
@@ -232,6 +233,12 @@ packed screen
 for devices in display none other small; do
   python3 -I scripts/screen.py $devices "$work" "$work/qemu-screen-$devices.log" "${machine[@]}" "${disk[@]}"
   unchanged "screen-$devices"
+done
+# Frames for a machine with a network device, which answers requests for its address and nothing else; and machines without one, and with another device in its slot.
+packed arp
+for card in card none other; do
+  python3 -I scripts/net.py $card "$work/qemu-net-$card.log" "${machine[@]}" "${disk[@]}"
+  unchanged "net-$card"
 done
 # Two processes read each other's empty pipes. A third one sleeps, and until it ends the kernel must not give up.
 packed crossed
