@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Send frames to a machine that runs tests/arp.rs, and check every byte of what it sends.
+"""Send frames to a machine that runs tests/arp.rs or tests/datagrams.rs, and check every byte of what it sends; or answer the reference program udp.
 
-Usage: python3 -I scripts/net.py CARD LOG QEMU [ARGUMENT]...
+Usage: python3 -I scripts/net.py TEST LOG QEMU [ARGUMENT]...
 
-CARD is `card`, `none` or `other`: whether the machine has a network device, or in its slot a device that is none. QEMU with its arguments boots a kernel whose
-initial process is the program. The other end of the device's cable is a socket of this script, and each datagram on it is a frame. The kernel answers frames in
-their order, and only requests for its address. So a request that is sent after a frame that must have no answer also shows that the kernel took that frame and
-still works: its answer has to be the next frame that comes. The serial output goes to LOG.
+TEST is `card`, `none` or `other` for tests/arp.rs: whether the machine has a network device, or in its slot a device that is none; `datagrams` for that program;
+or `echo` for udp. QEMU with its arguments boots a kernel whose initial process is the program. The other end of the device's cable is a socket of this script, and
+each datagram on it is a frame. The kernel answers frames in their order, and only requests for its address. So a request that is sent after a frame that must
+have no answer also shows that the kernel took that frame and still works: its answer has to be the next frame that comes. For `echo` the device is on QEMU's
+own network instead, and this script sends each datagram that comes to its port 26099 back. The serial output goes to LOG.
 """
 
 import pathlib
+import random
 import socket
 import struct
 import sys
 import tempfile
+import time
 
 # With -I Python does not look here by itself.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -59,6 +62,20 @@ def segment(protocol: int, body: bytes, at: int, flip: int = 0, source: bytes = 
 
 def udp(data: bytes = b"hello", length: int | None = None, flip: int = 0, source: bytes = HOST_IP) -> bytes:
     return segment(17, struct.pack(">HHHH", 4000, 7, 8 + len(data) if length is None else length, 0) + data, 6, flip, source)
+
+
+def datagram(data: bytes, mac: bytes = HOST, source: bytes = HOST_IP, sport: int = 4000, dport: int = 2001) -> bytes:
+    """A frame for a socket of tests/datagrams.rs."""
+    body = segment(17, struct.pack(">HHHH", sport, dport, 8 + len(data), 0) + data, 6, source=source)
+    return ethernet(IPV4, ip(17, body, source=source), source=mac)
+
+
+def sent(data: bytes, mac: bytes = HOST, to: bytes = HOST_IP, sport: int = 2001, dport: int = 4000) -> bytes:
+    """What the kernel sends for a write to such a socket. A checksum that comes out as 0 is sent as 65535: in UDP 0 says that there is none (RFC 768)."""
+    head = struct.pack(">BBHHHBBH", 0x45, 0, 28 + len(data), 0, 0, 64, 17, 0) + GUEST_IP + to
+    body = struct.pack(">HHHH", sport, dport, 8 + len(data), 0) + data
+    check = checksum(GUEST_IP + to + struct.pack(">HH", 17, len(body)) + body) or 0xFFFF
+    return mac + GUEST + b"\x08\0" + head[:10] + struct.pack(">H", checksum(head) or 0xFFFF) + head[12:] + body[:6] + struct.pack(">H", check) + data
 
 
 def tcp(data: bytes = b"hello", offset: int = 5, flip: int = 0) -> bytes:
@@ -187,37 +204,135 @@ def plugged(machine: Wire) -> None:
         pass
 
 
+def datagrams(machine: Wire) -> None:
+    """The steps of tests/datagrams.rs."""
+
+    def step(name: str, *frames: bytes) -> None:
+        """The program waits for a line. The kernel has taken the frames before it comes."""
+        machine.expect(f"step {name}".encode())
+        for frame in frames:
+            machine.send(frame)
+        machine.request(name, 0)
+        machine.type("\n")
+
+    far_host, second = bytes([10, 0, 2, 3]), bytes.fromhex("0200a1b2c3d5")
+    machine.comes("a write before anything came", sent(b"to all", ALL))
+    step(
+        "matching",
+        datagram(b"first"),
+        datagram(b"no such port", dport=2003),
+        datagram(b"other host", source=far_host),
+        datagram(b"no such host", source=bytes([10, 0, 3, 2])),
+        datagram(b"other far port", sport=4001),
+        datagram(b"no such far port", sport=4002),
+        datagram(b"second"),
+        datagram(b"the ports the other way", sport=2001, dport=4000),
+        datagram(b"other port", dport=2002),
+        datagram(b"no such pair", sport=4001, dport=2002),
+        datagram(b"third", second),
+    )
+    machine.comes("a write to the last station", sent(b"to the last station", second))
+    machine.comes("a write to the other host", sent(b"to the other host", to=far_host))
+
+    pattern = bytes(i * 7 % 251 for i in range(1472))
+    step("lengths", datagram(b"long enough"), datagram(b""), datagram(b"none of this"), datagram(b"kept"), datagram(pattern))
+    machine.comes("a write of no bytes", sent(b""))
+    machine.comes("the longest write", sent(pattern))
+    machine.expect(b"echo")
+    source = random.Random(9)
+    # Two bytes for which the checksum comes out as 0.
+    zero = next(data for data in (n.to_bytes(2) for n in range(65536)) if sent(data)[40:42] == b"\xff\xff")
+    for data in [zero, b"\0", b"\xff" * 1471, bytes(1472), *(source.randbytes(n) for n in [1, 2, 3, 7, 8, 511, 512, 513, 1470, 1471, 1472])]:
+        machine.send(datagram(data))
+        machine.comes(f"{len(data)} bytes back", sent(data))
+    machine.send(datagram(b""))
+
+    step("eight", *(datagram(b"%d" % i) for i in range(10)))
+    step("after eight", datagram(b"room again"))
+    step("bytes", *(datagram(bytes([first]) * n) for first, n in zip(b"abcde", [1400, 1400, 1297, 1296, 1])))
+    step("after bytes", datagram(b"end"))
+    step("left", datagram(b"nobody reads this"), datagram(b"nor this"))
+    step("closed", datagram(b"for a socket that is closed"))
+    step("again", datagram(b"new"))
+
+    machine.expect(b"computing")
+    time.sleep(0.2)
+    machine.send(datagram(b"four"))
+    machine.expect(b"all wait")
+    # Long enough for the kernel to look for a thread that can run, again and again.
+    time.sleep(0.5)
+    machine.send(datagram(b"at last"))
+
+    machine.expect(b"two processes")
+    machine.request("while two processes wait", 0)
+    machine.send(datagram(b"for the child", dport=2002))
+    machine.send(datagram(b"for whoever reads first"))
+    machine.comes("a write by the child", sent(b"from the child"))
+    machine.expect(b"one process")
+    machine.send(datagram(b"for the parent"))
+    machine.send(datagram(b"the same numbers", dport=2002))
+    machine.comes("a write by the parent", sent(b"from the parent"))
+    machine.expect(b"the sockets are as they should be")
+
+
+def echo(log: str, command: list[str]) -> None:
+    """udp sends a line to port 26099 of 10.0.2.2, which is this host, and prints what comes back."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as port:
+        port.bind(("127.0.0.1", 26099))
+        port.settimeout(60)
+        machine = Machine([*command, "-netdev", "user,id=net", "-device", "virtio-net-device,netdev=net,bus=virtio-mmio-bus.3"])
+        try:
+            machine.expect(b"waiting for reply")
+            try:
+                data, sender = port.recvfrom(65536)
+            except TimeoutError:
+                machine.fail("no datagram came")
+            if data != b"Hello rCoreOS user program!":
+                machine.fail(f"udp sent {data!r}")
+            port.sendto(b"the reply to " + data, sender)
+            machine.expect(b"receive reply <the reply to Hello rCoreOS user program!>")
+            machine.expect(b"the initial process exited")
+            machine.qemu.wait(60)
+        finally:
+            machine.end(log)
+    print("the reference program got its reply")
+
+
 def main() -> None:
     card, log, command = sys.argv[1], sys.argv[2], sys.argv[3:]
+    if card == "echo":
+        echo(log, command)
+        return
     with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as cable:
         ours, theirs = f"{directory}/script", f"{directory}/card"
         cable.bind(ours)
         cable.settimeout(20)
         slot = "bus=virtio-mmio-bus.3"
-        devices = {
-            "card": ["-netdev", f"dgram,id=net,local.type=unix,local.path={theirs},remote.type=unix,remote.path={ours}",
-                     "-device", f"virtio-net-device,netdev=net,mac={GUEST.hex(':')},{slot}"],
-            "none": [],
-            "other": ["-device", f"virtio-rng-device,{slot}"],
-        }  # fmt: skip
+        plug = ["-netdev", f"dgram,id=net,local.type=unix,local.path={theirs},remote.type=unix,remote.path={ours}",
+                "-device", f"virtio-net-device,netdev=net,mac={GUEST.hex(':')},{slot}"]  # fmt: skip
+        devices = {"card": plug, "datagrams": plug, "none": [], "other": ["-device", f"virtio-rng-device,{slot}"]}
         machine = Wire(command + devices[card], cable, theirs)
         try:
-            machine.expect(b"ready for frames")
-            if card == "card":
-                plugged(machine)
+            if card == "datagrams":
+                datagrams(machine)
             else:
-                machine.type("compute\n")
-                machine.expect(b"computing")
-                machine.type("sleep\n")
-                machine.expect(b"sleeping")
-            machine.type("end\n")
+                machine.expect(b"ready for frames")
+                if card == "card":
+                    plugged(machine)
+                else:
+                    machine.type("compute\n")
+                    machine.expect(b"computing")
+                    machine.type("sleep\n")
+                    machine.expect(b"sleeping")
+                machine.type("end\n")
             machine.expect(b"the initial process exited")
             machine.qemu.wait(60)
         finally:
             machine.end(log)
         if b"anicked" in machine.seen:
             machine.fail("something panicked")
-    print("the kernel answered what it should" if card == "card" else f"the kernel ran as it should without a network device ({card})")
+    says = {"card": "the kernel answered what it should", "datagrams": "the datagrams went where they should"}
+    print(says.get(card, f"the kernel ran as it should without a network device ({card})"))
 
 
 if __name__ == "__main__":

@@ -5,14 +5,17 @@
 -- and of every interrupt, and wakes those whose condition holds.
 
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, length, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌||◌
-from std.List use append-nil, append_assoc, ◌++◌
+from std.List use map, append-nil, append_assoc, ◌++◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
-from Rattle.kernel.types use keys-Keys, pipe-Flow, Moved, Fails, Parks, sched-Outcome, Block, Resume, store-Store, sync-Wait, Key, Sector, disk-Driver
+from Rattle.kernel.types use files-Table, keys-Keys, pipe-Flow, Moved, Fails, Parks, sched-Outcome, Block, Resume, store-Store, sync-Wait, Key, Sector, disk-Driver
 from Rattle.kernel.specs.Blocks use Lands, lands_same
-from Rattle.kernel.specs.Card use Answered, Answers, answered_more
+from Rattle.kernel.specs.Card use Answers, Frames, answers_come, came as framed, gone, taken, us
 from Rattle.kernel.specs.Console use Io, Acked, Claimed, Seen, claiming, completed, noted, on, typed, wired
+from Rattle.kernel.specs.Datagrams use Socketed, socketed_admitted
 from Rattle.kernel.specs.Pipe use Settles, settles_as
+from Rattle.kernel.specs.Net use all_replies
+from Rattle.kernel.specs.Sockets use Whole, admit_all, view
 from Rattle.kernel.specs.Virtio use Disk
 from Rattle.kernel.specs.Space use OnlyBytes, UserAt, UserByte, bool_split
 
@@ -111,6 +114,21 @@ serves_disk s s' old new done = elim done [
       | inl disk ↦ inr (disk.1, disk.2, disk.3, disk.4, disk.5, disk.6)
       | inr card ↦ inl (ap (λ z. z.driver) card.0, ap (λ z. z.disk) card.1) ] ] ]
 
+-- And the sockets agree with the descriptors, as before.
+pub served_socketed : (s s' : store-Store) (t : files-Table) (old new : Io) → Serves s s' old new → Whole s'.net.socks → Socketed s.net.live s.net.socks t →
+    Socketed s'.net.live s'.net.socks t
+served_socketed s s' t old new done whole was = elim done [
+  | inl none ↦ rw (none.0) was
+  | inr r ↦ elim r [
+    | inl some ↦ rw (some.0) was
+    | inr l ↦ elim l [
+      | inl disk ↦ rw (disk.0) was
+      | inr card ↦ elim (bool_split old.net.live) [
+        | inl live ↦
+            let a = card.2 live in
+            rw (a.0) (socketed_admitted s.net.live s.net.socks s'.net.socks t (us s.net) (map framed a.2.0) a.2.6 whole was)
+        | inr dead ↦ rw ((card.3 dead).0) was ] ] ] ]
+
 -- Nor anything of the keyboard, the mouse and the display.
 pub serves_queues : (s s' : store-Store) (old new : Io) → Serves s s' old new → (s'.queues ≡ s.queues) × (new.queues ≡ old.queues) × (new.panel ≡ old.panel)
 serves_queues s s' old new done = elim done [
@@ -123,17 +141,24 @@ serves_queues s s' old new done = elim done [
       | inl disk ↦ (ap (λ z. z.queues) disk.0, ap (λ z. z.queues) disk.7, ap (λ z. z.panel) disk.7)
       | inr card ↦ (ap (λ z. z.queues) card.0, ap (λ z. z.queues) card.1, ap (λ z. z.panel) card.1) ] ] ]
 
--- Nor does it send what nobody asked for, or leave an asker without an answer.
-pub serves_net : (s s' : store-Store) (old new : Io) → Serves s s' old new → Answered s.net old.net → Answered s'.net new.net
-serves_net s s' old new done was = elim done [
-  | inl none ↦ rw (none.0, none.1) was
+-- It took some frames, none if it was not the network's; it sent their answers and nothing else, and the sockets are what the frames made of them.
+pub serves_net : (s s' : store-Store) (old new : Io) → Serves s s' old new →
+    (fs : List (List ℕ)) × Frames old.net new.net fs × (us s'.net ≡ us s.net) × (map gone new.net.went ≡ map gone old.net.went ++ all_replies (us s.net) fs)
+      × (map view s'.net.socks ≡ admit_all (us s.net) (map view s.net.socks) fs)
+unfolding all_replies admit_all
+serves_net s s' old new done = elim done [
+  | inl none ↦ still (ap (λ z. z.net) none.0) (ap (λ z. z.net) none.1)
   | inr r ↦ elim r [
-    | inl some ↦ elim some.1.2 [ | inl all ↦ rw (some.0, all.1) was | inr full ↦ rw (some.0, full.1) was ]
+    | inl some ↦ still (ap (λ z. z.net) some.0) (elim some.1.2 [ | inl all ↦ ap (λ z. z.net) all.1 | inr full ↦ ap (λ z. z.net) full.1 ])
     | inr l ↦ elim l [
-      | inl disk ↦ rw (disk.0, disk.7) was
+      | inl disk ↦ still (ap (λ z. z.net) disk.0) (ap (λ z. z.net) disk.7)
       | inr card ↦ elim (bool_split old.net.live) [
-        | inl on ↦ answered_more s.net s'.net old.net new.net (card.2 on) was
-        | inr off ↦ let e = card.3 off in rw (e.0, e.1) was ] ] ] ]
+        | inl on ↦ answers_come s.net s'.net old.net new.net (card.2 on)
+        | inr off ↦ let e = card.3 off in still (ap (λ z. z.net) e.0) e.1 ] ] ] ]
+  where
+    still : s'.net ≡ s.net → new.net ≡ old.net → (fs : List (List ℕ)) × Frames old.net new.net fs × (us s'.net ≡ us s.net) × (map gone new.net.went ≡ map gone old.net.went ++ all_replies (us s.net) fs)
+      × (map view s'.net.socks ≡ admit_all (us s.net) (map view s.net.socks) fs)
+    still n d = ([], rw (d) (sym (append-nil (map framed (taken old.net.looks)))), rw (n) refl, rw (d) (sym (append-nil (map gone old.net.went))), rw (n) refl)
 
 -- The bytes among what the console answered, the oldest first.
 unfoldable pub came : List (Option ℕ) → List ℕ

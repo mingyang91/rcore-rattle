@@ -2,7 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.kernel.crate.given use blocks-impl-BlockDevice-for-Device-a-H-read_block-given, blocks-impl-BlockDevice-for-Device-a-H-write_block-given, disk-claimed-given, disk-transfer-given
-from Rattle.kernel.crate.given use net-answer-given, net-collect-given, net-send-given, net-start-given, net-word-given, packet-sum-given
+from Rattle.kernel.crate.given use net-answer-given, net-collect-given, net-send-given, net-start-given, net-word-given, packet-join-given, packet-sum-given
+from Rattle.kernel.crate.given use socket-deliver-given, socket-keep-given, socket-take-given, socket-vacant-given
+from Rattle.kernel.specs.Sockets use Same, Whole, admit_all, hears as sock_hears, view as sock_view
+from Rattle.kernel.types use socket-Socket
 from Rattle.kernel.specs.Card use Answers, Back, Quiet, came as frame_in, gone, slots, us
 from Rattle.kernel.specs.Net use all_replies
 from std.List use map
@@ -48,6 +51,7 @@ from Rattle.kernel.specs.Elf use le as specs-le, SegmentAt, Loaded, Highest, InS
 from Rattle.kernel.types use elf-Segment
 from native.List use length
 from Rattle.kernel.types use Alive, Free, No, Until, process-Life
+from Rattle.kernel.specs.Datagrams use Hangs, Socketed
 from Rattle.kernel.specs.Files use Became, Tabled, Vacant, Free as Unused, open_on
 from Rattle.kernel.specs.Pipe use Fits, Idle, Stirred, held as pipe-held
 from std.List use ◌++◌
@@ -129,6 +133,16 @@ packet-sum = record {
   loop-i = λ now. (now.i ≤ now.n) × (now.n ≤ 2048) × (now.at + now.n ≤ length now.f.now) × (now.total ≤ now.i * 65535)
     × (now.total + sum16 (take (now.n - now.i) (drop (now.at + now.i) now.f.now)) ≡ sum16 (take now.n (drop now.at now.f.now)));
   loop-i-measure = λ now. now.n - now.i;
+}
+
+-- join: the first i bytes are those of the head; then the first j of the body are behind it.
+abbrev pub packet-join {𝓁} : packet-join-given {𝓁, _}
+packet-join = record {
+  loop-i = λ now. (now.i ≤ length now.head.now) × (length now.all ≡ 1528) × (take now.i now.all ≡ take now.i now.head.now);
+  loop-i-measure = λ now. length now.head - now.i;
+  loop-j = λ now. (now.i ≡ length now.head.now) × (now.j ≤ length now.body.now) × (length now.all ≡ 1528)
+    × (take (now.i + now.j) now.all ≡ now.head.now ++ take now.j now.body.now);
+  loop-j-measure = λ now. length now.body - now.j;
 }
 
 -- The first loop has found frames hint to i - 1 taken, the second frames 0 to j - 1; neither
@@ -396,6 +410,7 @@ abbrev pub space-read_user {𝓁} : (generics : _) → space-read_user-given {�
 space-read_user gen = record {
   loop-i = λ now.
     (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.args.h.old)
+    × (length now.bytes.old ≡ length now.args.bytes.old)
     × ((j : ℕ) → j < now.i → get_elem? now.bytes.old j ≡ Some (user_byte (gen.H-Hal.mem now.args.h.old) now.root (now.va + j)));
 }
 
@@ -681,6 +696,52 @@ pipe-write gen = record {
     × (now.i ≤ now.n) × (pipe-held now.p.old ≡ pipe-held now.args.p.old ++ user_span (gen.H-Hal.mem now.args.h.old) now.root now.va now.i);
 }
 
+-- keep: the first i bytes of the datagram are in the ring, behind what was there.
+abbrev pub socket-keep {𝓁} : socket-keep-given {𝓁, _}
+socket-keep = record {
+  loop-i = λ now.
+    let old = now.args.s.old in
+    (now.i ≤ now.d.len) × (now.s.old ≡ record old { bytes = now.s.old.bytes }) × Fits now.s.old.bytes
+    × (pipe-held now.s.old.bytes ≡ pipe-held old.bytes ++ take now.i (drop now.d.at now.f.now));
+  loop-i-measure = λ now. now.d.len - now.i;
+}
+
+-- deliver: the sockets before q do not hear the datagram, and nothing has changed.
+abbrev pub socket-deliver {𝓁} : socket-deliver-given {𝓁, _}
+socket-deliver = record {
+  loop-q = λ now.
+    (now.q ≤ 16) × (now.socks.old ≡ now.args.socks.old)
+    × ((i : ℕ) (s : socket-Socket) → i < now.q → get_elem? now.args.socks.old i ≡ Some s → sock_hears (sock_view s) now.d ≡ false);
+  loop-q-measure = λ now. 16 - now.q;
+}
+
+-- vacant: `free` is one of the sockets before q that are nobody's, if there is one, and none of them is for these datagrams.
+abbrev pub socket-vacant {𝓁} : socket-vacant-given {𝓁, _}
+socket-vacant = record {
+  loop-q = λ now.
+    (now.q ≤ 16)
+    × ((q : ℕ) → now.free ≡ Some q → (s : socket-Socket) × (get_elem? now.socks.now q ≡ Some s) × (s.open ≡ false))
+    × (now.free ≡ None → (i : ℕ) (s : socket-Socket) → i < now.q → get_elem? now.socks.now i ≡ Some s → s.open ≡ true)
+    × ((i : ℕ) (s : socket-Socket) → i < now.q → get_elem? now.socks.now i ≡ Some s → Same (sock_view s) now.peer now.port now.far → ⊥);
+  loop-q-measure = λ now. 16 - now.q;
+}
+
+-- take: the first i bytes of the datagram are out of the ring; and then the first j lengths are one place further on.
+abbrev pub socket-take {𝓁} : socket-take-given {𝓁, _}
+socket-take = record {
+  loop-i = λ now.
+    let old = now.args.s.old in
+    (now.i ≤ now.size) × (now.s.old ≡ record old { bytes = now.s.old.bytes }) × Fits now.s.old.bytes
+    × (now.s.old.bytes.len + now.i ≡ old.bytes.len) × (pipe-held old.bytes ≡ take now.i now.bytes.old ++ pipe-held now.s.old.bytes);
+  loop-i-measure = λ now. now.size - now.i;
+  loop-j = λ now.
+    let old = now.args.s.old in
+    (now.j + 1 ≤ old.count) × (now.s.old ≡ record old { bytes = now.s.old.bytes; count = old.count - 1; sizes = now.s.old.sizes }) × (length now.s.old.sizes ≡ 8)
+    × ((i : ℕ) → i < now.j → get_elem? now.s.old.sizes i ≡ get_elem? old.sizes (i + 1))
+    × ((i : ℕ) → now.j ≤ i → get_elem? now.s.old.sizes i ≡ get_elem? old.sizes i);
+  loop-j-measure = λ now. now.s.count - now.j;
+}
+
 -- copy: q has p's descriptors before fd, and none from fd on.
 abbrev pub files-copy {𝓁} : files-copy-given {𝓁, _}
 files-copy = record {
@@ -708,7 +769,8 @@ store-vacate gen = record {
     × ((row : List (Option ℕ)) × Became now.args.s.old.table now.s.old.table now.p row × ((i : ℕ) → i < now.fd → get_elem? row i ≡ Some None))
     × Leaves now.args.s.old.volume now.s.old.table old.disk.sectors io.disk.sectors × (now.s.old.pipes ≡ now.args.s.old.pipes)
     × (now.s.old.keys ≡ now.args.s.old.keys)
-    × (now.s.old.queues ≡ now.args.s.old.queues) × (now.s.old.net ≡ now.args.s.old.net);
+    × (now.s.old.queues ≡ now.args.s.old.queues) × Hangs now.s.old.table now.args.s.old.net now.s.old.net
+    × Socketed now.s.old.net.live now.s.old.net.socks now.s.old.table;
 }
 
 -- stat_bytes: the first i bytes of the inode's number and of the number of names are there.
@@ -903,7 +965,7 @@ net-start gen = record {
     (now.b ≤ 16) × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × (gen.H-Hal.dev now.h.old ≡ wired old d) × (d.live ≡ true) × (now.n.old.mac ≡ d.mac) × (d.mac < 2 ^ 48)
     × (d.rx.queued ≡ now.b) × (d.rx.popped ≡ 0) × ((x : ℕ) → d.rx.out x ≡ slots now.b x)
-    × (d.tx.queued ≡ 0) × (d.tx.popped ≡ 0) × ((x : ℕ) → d.tx.out x ≡ None) × (d.looks ≡ []) × (d.went ≡ []) × Wired gen.H-Hal.wire d.steps;
+    × (d.tx.queued ≡ 0) × (d.tx.popped ≡ 0) × ((x : ℕ) → d.tx.out x ≡ None) × (d.looks ≡ []) × (d.went ≡ []) × Wired gen.H-Hal.wire d.steps × (now.n.old.socks ≡ now.args.n.old.socks);
 }
 
 -- send: the first i bytes are where the device reads them; then the request is out, and nothing else is.
@@ -939,13 +1001,15 @@ net-collect gen = record {
     let old = gen.H-Hal.dev now.args.h.old in let d = (gen.H-Hal.dev now.h.old).net in
     (now.count ≤ 16) × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × (gen.H-Hal.dev now.h.old ≡ wired old d) × (d ≡ record old.net { ram = d.ram; rx = d.rx; tx = d.tx; looks = d.looks; went = d.went })
-    × (now.n.old ≡ record now.args.n.old { sent = now.n.old.sent }) × Quiet now.n.old d
+    × (now.n.old ≡ record now.args.n.old { sent = now.n.old.sent; socks = now.n.old.socks }) × Quiet now.n.old d
     × (d.rx.popped ≡ now.first + now.count) × (d.rx.queued ≡ now.first + 16) × Back now.back 0 now.count d.rx.out
     × ((fs : List (ℕ × (ℕ → ℕ))) × (ws : List (ℕ × ℕ × (ℕ → ℕ))) × (length fs ≡ now.count) × (d.looks ≡ old.net.looks ++ map Some fs)
-       × (d.went ≡ old.net.went ++ ws) × (map gone ws ≡ all_replies (us now.args.n.old) (map frame_in fs)));
+       × (d.went ≡ old.net.went ++ ws) × (map gone ws ≡ all_replies (us now.args.n.old) (map frame_in fs))
+       × (map sock_view now.n.old.socks ≡ admit_all (us now.args.n.old) (map sock_view now.args.n.old.socks) (map frame_in fs)))
+    × Whole now.n.old.socks;
   loop-i = λ now.
     let old = gen.H-Hal.dev now.args.h.old in let d = (gen.H-Hal.dev now.h.old).net in
     (now.i ≤ now.count) × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × (gen.H-Hal.dev now.h.old ≡ wired old d) × Answers now.args.n.old now.n.old old.net d × Quiet now.n.old d
-    × (d.rx.popped ≡ now.first + now.count) × (d.rx.queued ≡ now.first + 16 + now.i) × Back now.back now.i now.count d.rx.out;
+    × (d.rx.popped ≡ now.first + now.count) × (d.rx.queued ≡ now.first + 16 + now.i) × Back now.back now.i now.count d.rx.out × Whole now.n.old.socks;
 }

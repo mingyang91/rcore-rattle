@@ -43,6 +43,8 @@ ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set, take };
 ghost { from Rattle.kernel.specs.Console use Logs, LogsBeside, OnlyRead, Shows, on };
 ghost { from Rattle.kernel.specs.Card use Plugged };
+ghost { from Rattle.kernel.specs.Datagrams use FromSocket, Hangs, Networking, Socketed, ToSocket };
+ghost { from Rattle.kernel.specs.Sockets use Whole };
 ghost { from Rattle.kernel.specs.Wire use Absent, Unwired, Wired };
 ghost { from Rattle.kernel.specs.Devices use Attends, Pressed, Reading, Serves };
 ghost { from Rattle.kernel.specs.Virtio use Untried };
@@ -183,6 +185,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
         × (k.old.store.keys.first ≡ 0 × k.old.store.keys.count ≡ 0 × k.old.store.keys.paused ≡ false)
         × ((q : ℕ) → q < 3 → Asleep ((H-Hal.dev h.old).queues q)) × Tracks k.old.store.queues (H-Hal.dev h.old)
         × Dark k.old.store.queues (H-Hal.dev h.old) × (k.old.store.net.live ≡ false × k.old.store.net.popped ≡ 0 × k.old.store.net.sent ≡ 0) × Unwired (H-Hal.dev h.old).net
+        × Socketed k.old.store.net.live k.old.store.net.socks k.old.store.table
     }
     ensures { Resumable k.new.sched result × result ≡ types.Run 0 }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) }
@@ -400,7 +403,10 @@ fn exit_code(cause: Cause, id: u64, a0: u64, a1: u64) -> u32
 /// Ends process `p` with `code`: it closes its descriptors, is a zombie, and its threads have no numbers and wait for nothing. What the scheduler
 /// knows of them, and the memory, are left to the caller.
 fn end_process<H: Hal>(h: &mut H, store: &mut Store, family: &mut Family, crew: &mut Crew, sync: &mut Sync, home: &[usize; 192], p: usize, code: u32)
-    requires { Stored store.old family.old.life (H-Hal.dev h.old) × p < 128 × Tree family.old × get_elem? family.old.life p ≡ Some types.Alive }
+    requires {
+        Stored store.old family.old.life (H-Hal.dev h.old) × p < 128 × Tree family.old × get_elem? family.old.life p ≡ Some types.Alive
+        × Socketed store.old.net.live store.old.net.socks store.old.table
+    }
     ensures store {
         Stored store.new family.new.life (H-Hal.dev h.new) × store.new.volume ≡ store.old.volume × store.new.pipes ≡ store.old.pipes
         × store.new.keys ≡ store.old.keys
@@ -414,7 +420,7 @@ fn end_process<H: Hal>(h: &mut H, store: &mut Store, family: &mut Family, crew: 
     }
     ensures left { Left family.old family.new p code × Tree family.new }
     ensures threads { Disbanded crew.old crew.new home.now p × Ended 192 sync.old sync.new p home.now }
-    ensures queues { store.new.queues ≡ store.old.queues × store.new.net ≡ store.old.net }
+    ensures queues { store.new.queues ≡ store.old.queues × Hangs store.new.table store.old.net store.new.net }
 {
     store::vacate(store, h, p);
     process::leave(family, p, code);
@@ -440,6 +446,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × Attends k.old.store.keys (H-Hal.dev h.old)
         × Listening k.old.store.queues (H-Hal.dev h.old)
         × Painted k.old.store.queues (screen_at k.old.frames.base) (H-Hal.dev h.old)
+        × Plugged k.old.store.net (H-Hal.dev h.old).net
     }
     ensures { Handled k.old.sched k.new.sched result }
     ensures hopes { Hopes k.new result }
@@ -447,7 +454,18 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     ensures served { Attends k.new.store.keys (H-Hal.dev h.new) }
     ensures awake { Awake k.new.store k.new.sync.wait }
     ensures listening { Listening k.new.store.queues (H-Hal.dev h.new) }
-    ensures net { k.new.store.net ≡ k.old.store.net × (H-Hal.dev h.new).net ≡ (H-Hal.dev h.old).net }
+    ensures plugged { Plugged k.new.store.net (H-Hal.dev h.new).net }
+    ensures net {
+        (cause ≡ types.Timer → k.new.store.net ≡ k.old.store.net)
+        × (cause ≢ types.UserEcall → (H-Hal.dev h.new).net ≡ (H-Hal.dev h.old).net)
+        × (cause ≢ types.Timer → cause ≢ types.UserEcall → Hangs k.new.store.table k.old.store.net k.new.store.net)
+        × (cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
+             (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
+             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+             Networking (Fated k.old.sched k.new.sched k.new.sync.wait) (λ w. get_elem? k.new.sync.wait k.old.sched.thread ≡ Some w)
+                 (H-Hal.mem h.old) (H-Hal.mem h.new) t.root k.old.store.table k.new.store.table k.old.store.net k.new.store.net
+                 (H-Hal.dev h.old) (H-Hal.dev h.new) k.old.sched.current id a0 a1 a2 ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc)
+    }
     ensures painted { Painted k.new.store.queues (screen_at k.new.frames.base) (H-Hal.dev h.new) }
     ensures files {
         (cause ≡ types.Timer → k.new.store ≡ k.old.store)
@@ -479,7 +497,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         × (cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
              (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
              → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
-             Shows (Writes k.old.store.table k.old.sched.current a0 types.Stdout) (H-Hal.mem h.old) t.root (H-Hal.dev h.old) (H-Hal.dev h.new)
+             Shows (Writes k.old.store.table k.old.sched.current a0 types.Stdout) (ToSocket k.old.store.table k.old.sched.current a0) (H-Hal.mem h.old) t.root (H-Hal.dev h.old) (H-Hal.dev h.new)
                  id a1 a2 ctx.new.x)
     }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
@@ -522,7 +540,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
              × (id ≡ 93 → k.old.sched.thread ≢ k.old.sched.current → Fated k.old.sched k.new.sched k.new.sync.wait types.Quit)
              × (id ≡ 124 → Fated k.old.sched k.new.sched k.new.sync.wait types.Yield)
              × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 140 → id ≢ 63 → id ≢ 460 → (Syncing id → ⊥) →
-                  ((a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 → id ≡ 64 → ToPipe k.old.store.table k.old.sched.current a0 → ⊥) → Fated k.old.sched k.new.sched k.new.sync.wait types.Resume)
+                  ((a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 → id ≡ 64 → ToPipe k.old.store.table k.old.sched.current a0 ⊎ ToSocket k.old.store.table k.old.sched.current a0 → ⊥) → Fated k.old.sched k.new.sched k.new.sync.wait types.Resume)
              × (id ≡ 140 → (a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 →
                   (2 ≤ a0 → a0 < 2 ^ 63 → Fated k.old.sched k.new.sched k.new.sync.wait (types.Weigh a0))
                   × ((a0 < 2) ⊎ (2 ^ 63 ≤ a0) → Fated k.old.sched k.new.sched k.new.sync.wait types.Resume))
@@ -590,13 +608,14 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     }
     ensures resume {
         (cause ≡ types.UserEcall → (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 63 →
-           ((a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 → id ≡ 64 → ToPipe k.old.store.table k.old.sched.current a0 → ⊥) → ctx.new.sepc ≡ ctx.old.sepc + 4)
+           ((a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 → id ≡ 64 → ToPipe k.old.store.table k.old.sched.current a0 ⊎ ToSocket k.old.store.table k.old.sched.current a0 → ⊥) → ctx.new.sepc ≡ ctx.old.sepc + 4)
         × (cause ≢ types.UserEcall → ctx.new.sepc ≡ ctx.old.sepc)
     }
     ensures reads {
         cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
         (a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some 63 → get_elem? ctx.old.x 10 ≡ Some a0
-            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → (FromPipe k.old.store.table k.old.sched.current a0 → ⊥) →
+            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → (FromPipe k.old.store.table k.old.sched.current a0 → ⊥)
+            → (FromSocket k.old.store.table k.old.sched.current a0 → ⊥) →
             Reading (Fated k.old.sched k.new.sched k.new.sync.wait) (λ w. get_elem? k.new.sync.wait k.old.sched.thread ≡ Some w)
                 (Reads k.old.store.table k.old.sched.current a0 types.Stdin) (FromFile k.old.store.table k.old.sched.current a0)
                 (Fetches k.old.store k.new.store (H-Hal.mem h.old) (H-Hal.mem h.new) t.root (H-Hal.dev h.old) (H-Hal.dev h.new) k.old.sched.current a0 a1 a2)
@@ -643,7 +662,8 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? k.old.family.pid k.old.sched.current ≡ Some pid →
             (id ≡ 124 → ctx.new.x ≡ set ctx.old.x 10 0)
             × (Later id → ctx.new.x ≡ ctx.old.x)
-            × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 63 → id ≢ 59 → (id ≡ 64 → ToPipe k.old.store.table k.old.sched.current a0 → ⊥) → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
+            × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 63 → id ≢ 59 → (id ≡ 64 → ToPipe k.old.store.table k.old.sched.current a0 → ⊥)
+                 → (id ≡ 64 → ToSocket k.old.store.table k.old.sched.current a0 → ⊥) → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
                  (r : ℕ) × (ctx.new.x ≡ set ctx.old.x 10 r)
                  × Answer (Writes k.old.store.table k.old.sched.current a0 types.Stdout) (ToFile k.old.store.table k.old.sched.current a0) (H-Hal.mem h.old) k.old.frames (H-Hal.mem h.new)
                      (H-Hal.clock h.old) pid t t' id a0 a1 a2 r)
@@ -696,6 +716,7 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         Stored k.old.store k.old.family.life (H-Hal.dev h.old) × Tree k.old.family
         × ((p : ℕ) → Dooms outcome args.k.old.sched.current p → p < 128 × get_elem? k.old.family.life p ≡ Some types.Alive)
         × ((p : ℕ) → outcome ≡ types.Kill p → p ≢ 0 × p ≢ args.k.old.sched.current × get_elem? args.k.old.family.life p ≡ Some types.Alive)
+        × Socketed k.old.store.net.live k.old.store.net.socks k.old.store.table
     };
     match outcome {
         Outcome::Exit => end_process(h, &mut k.store, &mut k.family, &mut k.crew, &mut k.sync, &k.sched.home, current, code),
@@ -811,9 +832,13 @@ pub fn interrupt<H: Hal>(k: &mut Kernel, h: &mut H)
 /// read that makes room completes it. The disk is told that its interrupt is seen before the kernel looks at what it has finished, so that
 /// nothing is finished without an interrupt after the last look. The network device likewise (src/net.rt).
 fn serve<H: Hal>(s: &mut Store, h: &mut H)
-    requires { Attends s.old.keys (H-Hal.dev h.old) × Driven s.old.driver (H-Hal.dev h.old).disk × Plugged s.old.net (H-Hal.dev h.old).net }
+    requires {
+        Attends s.old.keys (H-Hal.dev h.old) × Driven s.old.driver (H-Hal.dev h.old).disk × Plugged s.old.net (H-Hal.dev h.old).net × Whole s.old.net.socks
+    }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
-    ensures attends { Attends s.new.keys (H-Hal.dev h.new) × Driven s.new.driver (H-Hal.dev h.new).disk × Plugged s.new.net (H-Hal.dev h.new).net }
+    ensures attends {
+        Attends s.new.keys (H-Hal.dev h.new) × Driven s.new.driver (H-Hal.dev h.new).disk × Plugged s.new.net (H-Hal.dev h.new).net × Whole s.new.net.socks
+    }
     ensures serves { Serves s.old s.new (H-Hal.dev h.old) (H-Hal.dev h.new) }
 {
     let source = h.claim();

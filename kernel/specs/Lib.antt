@@ -83,6 +83,7 @@ pub use Rattle.kernel.specs.Input as input
 -- Frames, and which the kernel takes. The network device, and what its driver keeps and does.
 pub mod Net
 pub use Rattle.kernel.specs.Net as net
+pub mod Sockets
 pub mod Wire
 pub mod Card
 pub use Rattle.kernel.specs.Card as card
@@ -95,6 +96,7 @@ pub mod Pipe
 -- What interrupts: what the kernel keeps for the console, an interrupt, and the calls on standard input.
 pub mod Devices
 pub use Rattle.kernel.specs.Pipe as pipe
+pub mod Datagrams
 pub mod Store
 pub use Rattle.kernel.specs.Store as store
 
@@ -120,6 +122,7 @@ from Rattle.kernel.specs.Account use NoLeak, Breaks
 from Rattle.kernel.specs.Stride use Paced, Reaped, Turn, Rest, Passed, Held, held_over, passed_keeps, turn_or_rest, Enlisted, Lowest, Admitted, Finished, Freed, Of, RousedTo, ahead, of_one, of_or_not, stride, paced_turn
 from Rattle.kernel.specs.Thread use
     Creates, Crewed, Disbanded, Quits, Threading, Threads, crewed_creates, crewed_disbanded, crewed_held, crewed_joins, crewed_quits
+from Rattle.kernel.specs.Datagrams use Socketed
 from Rattle.kernel.specs.Pipe use Parked, Plumbed, Stirred, parked_on, parked_sized, stirred_freed, stirred_parked
 from Rattle.kernel.specs.Waiting use
     Abandoned, Bare, Counts, Ended, Hopeful, Local, Sound, Ticked, abandoned_keeps, bare_counts, bare_ended, ended_keeps, counts_same, local_alive, local_enlisted, local_freed, local_ticked, sound_freed, sound_ticked, ticked_runs
@@ -560,19 +563,20 @@ abbrev pub Stripped : List process-Life → sync-Sync → Type 0
 Stripped life s = (p : ℕ) → p < 128 → get_elem? life p ≢ Some Alive → Bare s p
 
 -- The tables agree: processes with their main threads, blocked threads with what they wait for, mutexes with the threads that hold them,
--- numbers and seats with the threads that there are, what has been created with the processes that are alive, and pipes with the ends that are open and
--- with the threads that wait for them.
+-- numbers and seats with the threads that there are, what has been created with the processes that are alive, pipes with the ends that are open and
+-- with the threads that wait for them, and sockets with the descriptors.
 abbrev pub Procs : kernel-Kernel → Type 0
 Procs k = Tree k.family × Matched k.family.life k.sched.status × Coupled k.sched.status k.sync.wait × Sound k.sync
   × Local k.sched.home k.sched.status k.sync × Crewed k.crew k.sched.home k.sched.status × Stripped k.family.life k.sync
-  × Plumbed k.store.pipes k.store.table × Parked k.store k.sync.wait
+  × Plumbed k.store.pipes k.store.table × Parked k.store k.sync.wait × Socketed k.store.net.live k.store.net.socks k.store.table
 
 -- They do not mention the files, nor who has which memory.
 pub procs_on : (k k' : kernel-Kernel) → k'.family ≡ k.family → k'.sched ≡ k.sched → k'.sync ≡ k.sync → k'.crew ≡ k.crew →
-    k'.store.pipes ≡ k.store.pipes → k'.store.table ≡ k.store.table → k'.store.keys ≡ k.store.keys → Procs k → Procs k'
-procs_on k k' family sched sync crew pipes table keys p =
+    k'.store.pipes ≡ k.store.pipes → k'.store.table ≡ k.store.table → k'.store.keys ≡ k.store.keys → k'.store.net ≡ k.store.net → Procs k → Procs k'
+procs_on k k' family sched sync crew pipes table keys net p =
   let plumbed : Plumbed k'.store.pipes k'.store.table = rw (pipes, table) p.7 in
-  rw (family, sched, sync, crew) (p.0, p.1, p.2, p.3, p.4, p.5, p.6, plumbed, parked_on k.store k'.store k.sync.wait pipes table keys p.8)
+  let socketed : Socketed k'.store.net.live k'.store.net.socks k'.store.table = rw (net, table) p.9 in
+  rw (family, sched, sync, crew) (p.0, p.1, p.2, p.3, p.4, p.5, p.6, plumbed, parked_on k.store k'.store k.sync.wait pipes table keys net p.8, socketed)
 
 -- The TrapContext page of the process that runs holds the registers of the thread that does.
 abbrev pub Seated : kernel-Kernel → Type 0
@@ -744,8 +748,8 @@ mod _ (k : kernel-Kernel) (s : store-Store) (y : sync-Sync) (m : sched-Sched) (r
   pub woken_stays : (AtTrap k.sched → AtTrap m) × (AtRest k.sched → AtRest m) × ((t : ℕ) → get_elem? m.status t ≡ Some Exited → get_elem? k.sched.status t ≡ Some Exited)
   woken_stays = (roused_trap k.sched m y.wait r ls lp small, roused_rest k.sched m y.wait r ls lp small, woken_ended)
 
-  pub woken_procs : Procs k → Procs (record k { sched = m; sync = y; store = s })
-  woken_procs p =
+  pub woken_procs : Procs k → Socketed s.net.live s.net.socks k.store.table → Procs (record k { sched = m; sync = y; store = s })
+  woken_procs p socketed =
     let freed = stirred_freed 192 k.sync y s stir in
     let pipes : s.pipes ≡ k.store.pipes = ap (λ z. z.pipes) rest in
     let table : s.table ≡ k.store.table = ap (λ z. z.table) rest in
@@ -758,7 +762,8 @@ mod _ (k : kernel-Kernel) (s : store-Store) (y : sync-Sync) (m : sched-Sched) (r
     , rw (home) (roused_crewed k.sched m y.wait r ls lp small k.crew k.sched.home p.5)
     , λ q lt dead. bare_counts k.sync y q (counts_same k.sync y q (grind (freed.0)) (grind (freed.0)) (grind (freed.0)) (grind (freed.0))) (p.6 q lt dead)
     , rw (pipes, table) p.7
-    , stirred_parked 192 k.sync y s (omega (lw)) (parked_sized k.store k.sync.wait p.8) stir )
+    , stirred_parked 192 k.sync y s (omega (lw)) (parked_sized k.store k.sync.wait p.8) stir
+    , rw (table) socketed )
 
 -- sched: the states that the outcome o leaves, before another thread is picked.
 abbrev pub Leaves : sched-Sched → sched-Outcome → List sched-Status → Type 0
