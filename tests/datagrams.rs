@@ -163,8 +163,8 @@ fn reads() -> ! {
     exit(0)
 }
 
-/// While one thread waits for a datagram, another computes. Then all wait, and that is no deadlock, since one may come. And a socket that is closed keeps
-/// nobody waiting.
+/// While one thread waits for a datagram, another computes. Then all wait, and that is no deadlock, since one may come. One without
+/// any bytes wakes a thread too. And a socket that is closed keeps nobody waiting.
 fn waiting() {
     let fd = opened(HOST, PORT, FAR);
     FD.store(fd, SeqCst);
@@ -181,6 +181,8 @@ fn waiting() {
     assert_eq!(waittid(thread), 0);
     println!("all wait");
     gets(fd, b"at last");
+    println!("once more");
+    gets(fd, b"");
     ANSWER.store(WAITS, SeqCst);
     let thread = thread_create(reads as usize, 0) as usize;
     sleep_blocking(30);
@@ -256,6 +258,7 @@ pub fn main() -> i32 {
     waiting();
     shared();
     many();
+    step("end");
     println!("the sockets are as they should be");
     0
 }

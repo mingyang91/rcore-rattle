@@ -71,8 +71,9 @@ def datagram(data: bytes, mac: bytes = HOST, source: bytes = HOST_IP, sport: int
 
 
 def sent(data: bytes, mac: bytes = HOST, to: bytes = HOST_IP, sport: int = 2001, dport: int = 4000) -> bytes:
-    """What the kernel sends for a write to such a socket. A checksum that comes out as 0 is sent as 65535: in UDP 0 says that there is none (RFC 768)."""
-    head = struct.pack(">BBHHHBBH", 0x45, 0, 28 + len(data), 0, 0, 64, 17, 0) + GUEST_IP + to
+    """What the kernel sends for a write to such a socket: with DF, since the identification is always 0 (RFC 6864). A checksum that comes out as 0 is sent as 65535:
+    in UDP 0 says that there is none (RFC 768)."""
+    head = struct.pack(">BBHHHBBH", 0x45, 0, 28 + len(data), 0, 0x4000, 64, 17, 0) + GUEST_IP + to
     body = struct.pack(">HHHH", sport, dport, 8 + len(data), 0) + data
     check = checksum(GUEST_IP + to + struct.pack(">HH", 17, len(body)) + body) or 0xFFFF
     return mac + GUEST + b"\x08\0" + head[:10] + struct.pack(">H", checksum(head) or 0xFFFF) + head[12:] + body[:6] + struct.pack(">H", check) + data
@@ -262,6 +263,9 @@ def datagrams(machine: Wire) -> None:
     # Long enough for the kernel to look for a thread that can run, again and again.
     time.sleep(0.5)
     machine.send(datagram(b"at last"))
+    machine.expect(b"once more")
+    time.sleep(0.2)
+    machine.send(datagram(b""))
 
     machine.expect(b"two processes")
     machine.request("while two processes wait", 0)
@@ -272,6 +276,8 @@ def datagrams(machine: Wire) -> None:
     machine.send(datagram(b"for the parent"))
     machine.send(datagram(b"the same numbers", dport=2002))
     machine.comes("a write by the parent", sent(b"from the parent"))
+    # Nothing has come behind the last frame that should. The program waits for a line before it ends.
+    step("end")
     machine.expect(b"the sockets are as they should be")
 
 
@@ -295,6 +301,8 @@ def echo(log: str, command: list[str]) -> None:
             machine.qemu.wait(60)
         finally:
             machine.end(log)
+        if b"anicked" in machine.seen:
+            machine.fail("something panicked")
     print("the reference program got its reply")
 
 

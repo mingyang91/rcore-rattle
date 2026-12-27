@@ -112,15 +112,17 @@ arp_frame me q =
   b48 q.mac ++ b48 me.mac ++ (8 ∷ 6 ∷ 0 ∷ 1 ∷ 8 ∷ 0 ∷ 6 ∷ 4 ∷ 0 ∷ 2 ∷ []) ++ b48 me.mac ++ b32 me.ip ++ b48 q.mac ++ b32 q.ip
 
 -- What the sender writes in the checksum field when the other words add up to s: never 0, which in UDP says that there is no checksum (RFC 768).
+-- The checksum of an IPv4 header is this too, though RFC 791 has no such rule. Only when the other words add up to a multiple of 65535 is it all ones
+-- instead of 0, and a receiver that adds up all the words and wants all ones (RFC 1071) finds the same either way.
 abbrev pub tick : ℕ → ℕ
 tick s = 65535 - s % 65535
 
 -- The Ethernet header and the IPv4 header of a packet from us to the address `to` at the station `mac`, of protocol `proto` with `len` bytes after
--- the header: no options, identification 0, no fragments, and 64 hops to live.
+-- the header: no options, 64 hops to live, and not to be cut in pieces on the way (DF), so that the identification can always be 0 (RFC 6864, 4.1 and 4.3).
 abbrev pub headers : Host → ℕ → ℕ → ℕ → ℕ → List ℕ
 headers me mac to proto len =
-  b48 mac ++ b48 me.mac ++ (8 ∷ 0 ∷ 69 ∷ 0 ∷ []) ++ b16 (20 + len) ++ (0 ∷ 0 ∷ 0 ∷ 0 ∷ 64 ∷ proto ∷ [])
-  ++ b16 (tick (17664 + (20 + len) + (16384 + proto) + me.ip / 65536 + me.ip % 65536 + to / 65536 + to % 65536)) ++ b32 me.ip ++ b32 to
+  b48 mac ++ b48 me.mac ++ (8 ∷ 0 ∷ 69 ∷ 0 ∷ []) ++ b16 (20 + len) ++ (0 ∷ 0 ∷ 64 ∷ 0 ∷ 64 ∷ proto ∷ [])
+  ++ b16 (tick (17664 + (20 + len) + 16384 + (16384 + proto) + me.ip / 65536 + me.ip % 65536 + to / 65536 + to % 65536)) ++ b32 me.ip ++ b32 to
 
 -- The frame of a datagram from our port `sport` to the port `dport` there. The checksum is never left out.
 abbrev pub udp_head : Host → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
@@ -168,7 +170,7 @@ arp_round me q m i qm qi = (refl, omega (qm), omega (m), refl, refl, refl, refl,
 
 -- A frame with these fields is a datagram.
 carried : (me : Host) (f : List ℕ) (n : ℕ) → 42 + n ≤ length f → be48 f 0 ≡ me.mac → byte_in f 6 % 2 ≡ 0 → be16 f 12 ≡ 2048 → byte_in f 14 ≡ 69 → be16 f 16 ≡ 28 + n →
-    sum16 (take 20 (drop 14 f)) % 65535 ≡ 0 → be16 f 20 ≡ 0 → be32 f 30 ≡ me.ip → be32 f 26 ≢ 0 → be32 f 26 ≢ 4294967295 → be32 f 26 / 268435456 ≢ 14 → be32 f 26 ≢ me.ip →
+    sum16 (take 20 (drop 14 f)) % 65535 ≡ 0 → be16 f 20 ≡ 16384 → be32 f 30 ≡ me.ip → be32 f 26 ≢ 0 → be32 f 26 ≢ 4294967295 → be32 f 26 / 268435456 ≢ 14 → be32 f 26 ≢ me.ip →
     byte_in f 23 ≡ 17 → be16 f 38 ≡ 8 + n → (pseudo (be32 f 26) (be32 f 30) 17 (8 + n) + sum16 (take (8 + n) (drop 34 f))) % 65535 ≡ 0 →
     sort me f ≡ Carries (record { mac = be48 f 6; from = be32 f 26; sport = be16 f 34; dport = be16 f 36; at = 42; len = n })
 carried me f n long to one kind ver total sum piece ours s0 s1 s2 s3 proto len check = grind
