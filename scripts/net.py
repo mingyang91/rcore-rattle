@@ -20,12 +20,13 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from machine import Machine  # noqa: E402
 
 GUEST, HOST, ALL = bytes.fromhex("525400c0ffee"), bytes.fromhex("0200a1b2c3d4"), b"\xff" * 6
+GROUP = bytes.fromhex("01005e000001")
 GUEST_IP, HOST_IP = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 2])
 ARP, IPV4 = 0x0806, 0x0800
 
 
-def ethernet(kind: int, body: bytes, to: bytes = GUEST) -> bytes:
-    return to + HOST + struct.pack(">H", kind) + body
+def ethernet(kind: int, body: bytes, to: bytes = GUEST, source: bytes = HOST) -> bytes:
+    return to + source + struct.pack(">H", kind) + body
 
 
 def arp(operation: int = 1, form: bytes = bytes([0, 1, 8, 0, 6, 4]), asked: bytes = GUEST_IP, mac: bytes = HOST, ip: bytes = HOST_IP) -> bytes:
@@ -44,24 +45,28 @@ def checksum(data: bytes) -> int:
     return total ^ 0xFFFF
 
 
-def ip(protocol: int, body: bytes, total: int | None = None, first: int = 0x45, piece: int = 0, to: bytes = GUEST_IP, flip: int = 0) -> bytes:
+def ip(protocol: int, body: bytes, total: int | None = None, first: int = 0x45, piece: int = 0, to: bytes = GUEST_IP, flip: int = 0, source: bytes = HOST_IP) -> bytes:
     """A packet. The checksum of its header is right, but for the bits in flip."""
-    header = struct.pack(">BBHHHBBH", first, 0, 20 + len(body) if total is None else total, 7, piece, 64, protocol, 0) + HOST_IP + to
+    header = struct.pack(">BBHHHBBH", first, 0, 20 + len(body) if total is None else total, 7, piece, 64, protocol, 0) + source + to
     return header[:10] + struct.pack(">H", checksum(header) ^ flip) + header[12:] + body
 
 
-def segment(protocol: int, body: bytes, at: int, flip: int = 0) -> bytes:
+def segment(protocol: int, body: bytes, at: int, flip: int = 0, source: bytes = HOST_IP) -> bytes:
     """The body with the checksum of UDP or TCP put in its place."""
-    pseudo = HOST_IP + GUEST_IP + struct.pack(">HH", protocol, len(body))
+    pseudo = source + GUEST_IP + struct.pack(">HH", protocol, len(body))
     return body[:at] + struct.pack(">H", checksum(pseudo + body) ^ flip) + body[at + 2 :]
 
 
-def udp(data: bytes = b"hello", length: int | None = None, flip: int = 0) -> bytes:
-    return segment(17, struct.pack(">HHHH", 4000, 7, 8 + len(data) if length is None else length, 0) + data, 6, flip)
+def udp(data: bytes = b"hello", length: int | None = None, flip: int = 0, source: bytes = HOST_IP) -> bytes:
+    return segment(17, struct.pack(">HHHH", 4000, 7, 8 + len(data) if length is None else length, 0) + data, 6, flip, source)
 
 
 def tcp(data: bytes = b"hello", offset: int = 5, flip: int = 0) -> bytes:
     return segment(6, struct.pack(">HHIIBBHHH", 4000, 80, 1, 0, offset << 4, 2, 65535, 0, 0) + data, 16, flip)
+
+
+def sent_from(source: bytes) -> bytes:
+    return ethernet(IPV4, ip(17, udp(source=source), source=source))
 
 
 # Frames that the kernel must take without an answer, and without harm.
@@ -75,6 +80,10 @@ SILENT = {
     "a request to another station": ethernet(ARP, arp(), HOST),
     "a request for another address": ethernet(ARP, arp(asked=HOST_IP), ALL),
     "an answer to a request": ethernet(ARP, arp(2)),
+    "a request whose frame is from a group": ethernet(ARP, arp(), source=GROUP),
+    "a request whose frame is from all stations": ethernet(ARP, arp(), source=ALL),
+    "a request of a group": ethernet(ARP, arp(mac=GROUP)),
+    "a request of all stations": ethernet(ARP, arp(mac=ALL)),
     "ARP for another kind of network": ethernet(ARP, arp(form=bytes([0, 6, 8, 0, 6, 4]))),
     "ARP for another protocol": ethernet(ARP, arp(form=bytes([0, 1, 0x86, 0xDD, 6, 4]))),
     "ARP with longer station addresses": ethernet(ARP, arp(form=bytes([0, 1, 8, 0, 8, 4]))),
@@ -90,6 +99,12 @@ SILENT = {
     "the first fragment": ethernet(IPV4, ip(17, udp(), piece=0x2000)),
     "a later fragment": ethernet(IPV4, ip(17, udp(), piece=1)),
     "another address": ethernet(IPV4, ip(17, udp(), to=HOST_IP)),
+    "UDP to all stations": ethernet(IPV4, ip(17, udp()), ALL),
+    "a packet from address 0": sent_from(bytes(4)),
+    "a packet from the address of all": sent_from(b"\xff" * 4),
+    "a packet from the first address of a group": sent_from(bytes([224, 0, 0, 0])),
+    "a packet from the last address of a group": sent_from(b"\xef\xff\xff\xff"),
+    "a packet from our own address": sent_from(GUEST_IP),
     "ICMP": ethernet(IPV4, ip(1, bytes([8, 0, 0xF7, 0xFF, 0, 0, 0, 0]))),
     "UDP without a header": ethernet(IPV4, ip(17, b"")),
     "UDP of 7 bytes": ethernet(IPV4, ip(17, udp(length=7))),
@@ -142,6 +157,9 @@ class Wire(Machine):
     def passes(self) -> None:
         """All frames of the test, whatever the program does meanwhile."""
         self.request("requests of many lengths", 0, 18, 1, 1472, 1996)
+        # A probe, by a station that has no address yet and wants to know whether ours is taken (RFC 5227).
+        self.send(ethernet(ARP, arp(ip=bytes(4)), ALL))
+        self.comes("a probe", answer(HOST, bytes(4)))
         for what, frame in SILENT.items():
             self.send(frame)
             self.request(what, 0)
@@ -199,7 +217,7 @@ def main() -> None:
             machine.end(log)
         if b"anicked" in machine.seen:
             machine.fail("something panicked")
-    print(f"the kernel answered what it should ({card})")
+    print("the kernel answered what it should" if card == "card" else f"the kernel ran as it should without a network device ({card})")
 
 
 if __name__ == "__main__":

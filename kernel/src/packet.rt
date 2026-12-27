@@ -10,8 +10,10 @@ ghost { from Rattle.kernel.specs.Net use arp_frame, be16 as word, be32 as long, 
 pub enum Reason {
     /// It ends before the header that it should have.
     Runt,
-    /// It is for another station: neither our MAC address nor all stations.
+    /// It is for another station: neither to our MAC address nor, if it is not IPv4, to all stations.
     Stranger,
+    /// It gives a sender that no answer may go to: a MAC address of a group of stations, or an IPv4 address of none, of many, or our own.
+    Sender,
     /// Neither ARP nor IPv4.
     Kind,
     /// ARP, but no request over Ethernet for our IPv4 address.
@@ -48,7 +50,7 @@ pub struct Datagram {
     pub len: usize,
 }
 
-/// A TCP segment, likewise, with the sequence and the acknowledgment number and the six flags (FIN 1, SYN 2, RST 4, PSH 8, ACK 16, URG 32).
+/// A TCP segment, likewise, with the sequence and the acknowledgment number, the six flags (FIN 1, SYN 2, RST 4, PSH 8, ACK 16, URG 32), and the window.
 #[derive(Clone, Copy)]
 pub struct Segment {
     pub mac: u64,
@@ -58,6 +60,7 @@ pub struct Segment {
     pub seq: u32,
     pub ack: u32,
     pub flags: u8,
+    pub window: u16,
     pub at: usize,
     pub len: usize,
 }
@@ -126,8 +129,12 @@ pub fn sort(mac: u64, ip: u32, f: &[u8]) -> Sorted
         return Sorted::Drops(Reason::Runt);
     }
     let to = be48(f, 0);
-    if to != mac && to != EVERYONE {
+    if to != mac && (to != EVERYONE || be16(f, 12) == 0x0800) {
         return Sorted::Drops(Reason::Stranger);
+    }
+    // The lowest bit of a MAC address's first byte marks a group.
+    if f[6] % 2 == 1 {
+        return Sorted::Drops(Reason::Sender);
     }
     match be16(f, 12) {
         0x0806 => sort_arp(ip, f),
@@ -144,6 +151,9 @@ fn sort_arp(ip: u32, f: &[u8]) -> Sorted
         return Sorted::Drops(Reason::Runt);
     }
     if be16(f, 14) == 1 && be16(f, 16) == 0x0800 && f[18] == 6 && f[19] == 4 && be16(f, 20) == 1 && be32(f, 38) == ip {
+        if f[22] % 2 == 1 {
+            return Sorted::Drops(Reason::Sender);
+        }
         Sorted::Asks(Query { mac: be48(f, 22), ip: be32(f, 28) })
     } else {
         Sorted::Drops(Reason::Idle)
@@ -174,6 +184,10 @@ fn sort_ip(ip: u32, f: &[u8]) -> Sorted
     }
     if be32(f, 30) != ip {
         return Sorted::Drops(Reason::Elsewhere);
+    }
+    let from = be32(f, 26);
+    if from == 0 || from == 0xffff_ffff || from / 0x1000_0000 == 14 || from == ip {
+        return Sorted::Drops(Reason::Sender);
     }
     match f[23] {
         17 => sort_udp(f, total),
@@ -233,6 +247,7 @@ fn sort_tcp(f: &[u8], total: usize) -> Sorted
         seq: be32(f, 38),
         ack: be32(f, 42),
         flags: f[47] % 64,
+        window: be16(f, 48),
         at: 34 + 4 * words,
         len: total - 20 - 4 * words,
     })
