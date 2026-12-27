@@ -1,0 +1,213 @@
+-- Why each write of `commit` may be made: for a log of n blocks, what a boot leaves if the power goes after it. o is the disk
+-- when the transaction began, with no transaction in its log; `home` and `slot` are the table, and the goal is `rep o home slot n`.
+from RattleGenerated.Prelude use List, [], Some, false, length, true, ℕ, ◌++◌, ◌∷◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+from native.List use get_elem?, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, has_some, same_or_not
+from Rattle.log.specs use Agree, Among, Blocks, Crash, Only, Safe, Wrote, inside, inside_all, inside_cong, keep, live, put, recover, recover_same, redo, rep, rep_other, rep_same, seen, untouched, view, view_last, word, row
+
+pub view_untouched : (P : ℕ → Type 0) (f : Blocks) (p : List (ℕ × (ℕ → ℕ))) → Only P p → (s j : ℕ) → (P s → ⊥) → view f p s j ≡ f s j
+view_untouched P f p only s j out = elim (seen p f s) [ | inl same ↦ same j | inr w ↦ absurd (out (only s (view f p s) w)) ]
+
+pub among_at : (home : ℕ → ℕ) (k i : ℕ) → i < k → Among home k (home i)
+among_at home zero i lt = absurd (omega (lt))
+among_at home (suc k) i lt = elim (same_or_not i k) [ | inl e ↦ inl (rw (e) refl) | inr ne ↦ inr (among_at home k i (omega (lt, ne))) ]
+
+pub among_below : (h : ℕ) (home : ℕ → ℕ) (k s : ℕ) → ((i : ℕ) → i < k → home i < h) → Among home k s → s < h
+among_below h home zero s below a = elim a [ ]
+among_below h home (suc k) s below a = elim a [
+  | inl here ↦ rw (sym here) (below k omega)
+  | inr earlier ↦ among_below h home k s (λ i lt. below i (omega (lt))) earlier ]
+
+pub among_or_not : (home : ℕ → ℕ) (k s : ℕ) → Among home k s ⊎ ((i : ℕ) → i < k → home i ≢ s)
+among_or_not home zero s = inr (λ i lt. absurd (omega (lt)))
+among_or_not home (suc k) s = elim (same_or_not (home k) s) [
+  | inl here ↦ inl (inl here)
+  | inr other ↦ elim (among_or_not home k s) [
+    | inl earlier ↦ inl (inr earlier)
+    | inr none ↦ inr (λ i lt. elim (same_or_not i k) [ | inl e ↦ rw (e) other | inr ne ↦ none i (omega (lt, ne)) ]) ] ]
+
+-- The table going to its places a second time changes nothing.
+pub rep_twice : (o : Blocks) (home : ℕ → ℕ) (slot : ℕ → ℕ → ℕ) (n s j : ℕ) → rep (rep o home slot n) home slot n s j ≡ rep o home slot n s j
+rep_twice o home slot n s j = rep_same (rep o home slot n) o home slot n s j (elim (among_or_not home n s) [
+  | inl a ↦ inl a
+  | inr none ↦ inr (rep_other o home slot n s j none) ])
+
+-- A disk that has what o has in the head of the log and below it has no transaction in its log either, and a boot leaves it alone.
+pub quiet : (h : ℕ) (t o : Blocks) → live h o ≡ false → ((s j : ℕ) → s ≤ h → t s j ≡ o s j) → Agree h (recover h t) (recover h o)
+quiet h t o dead same =
+  let i = inside_cong h (t h) (o h) (t h 0) (λ i. same h i omega) in
+  let c = same h 0 omega in
+  λ s j lt lj. let e = same s j (omega (lt)) in grind (dead, i, c, e)
+
+-- The first loop: while only the slots are written, a boot leaves the disk as it was.
+pub logging : (h : ℕ) (o g : Blocks) (p : List (ℕ × (ℕ → ℕ))) → live h o ≡ false → Only (λ s. h < s) p → Safe h (recover h o) g o p
+logging h o g p dead only = λ t crash.
+  inl (quiet h t o dead (λ s j le. untouched (λ s. h < s) o t p only crash s j (λ far. omega (far, le))))
+
+-- With one write pending, every other block is as it was.
+pub single : (f t : Blocks) (a : ℕ) (v : ℕ → ℕ) → Crash f ((a, v) ∷ []) t → (s j : ℕ) → s ≢ a → t s j ≡ f s j
+single f t a v crash s j other = elim (crash s) [
+  | inl e ↦ e j
+  | inr w ↦ elim w [ | inl here ↦ absurd (other (sym here.0)) | inr none ↦ elim none [ ] ] ]
+
+-- One write with nothing else pending is lost or not. It may be made if a boot would leave the first outcome now, or would
+-- leave the same with and without the write. The first is the write of the head that commits, the second the one that clears it.
+pub alone : (h : ℕ) (b f : Blocks) (a : ℕ) (v : ℕ → ℕ) → Agree h (recover h f) b ⊎ Agree h (recover h f) (recover h (put f a v)) →
+  Safe h b (recover h (view f ((a, v) ∷ []))) f ((a, v) ∷ [])
+alone h b f a v either = λ t crash.
+  let others : (s j : ℕ) → s ≢ a → t s j ≡ f s j = single f t a v crash in
+  elim (crash a) [
+  | inl lost ↦
+    let same : (s j : ℕ) → recover h t s j ≡ recover h f s j = recover_same h t f (λ s j. elim (same_or_not s a) [
+      | inl e ↦ rw (e) (lost j)
+      | inr ne ↦ others s j ne ]) in
+    elim either [
+    | inl first ↦ inl (λ s j lt lj. same s j ∙ first s j lt lj)
+    | inr both ↦ inr (λ s j lt lj. same s j ∙ both s j lt lj) ]
+  | inr w ↦ elim w [
+    | inl here ↦ inr (λ s j lt lj. recover_same h t (put f a v) (λ s j. elim (same_or_not s a) [
+        | inl e ↦ let x = sym (here.1 j) in grind (e, x)
+        | inr ne ↦ let x = others s j ne in grind (ne, x) ]) s j)
+    | inr none ↦ elim none [ ] ] ]
+
+-- Every pending write may land.
+pub wrote_more : (p q : List (ℕ × (ℕ → ℕ))) (s : ℕ) (v : ℕ → ℕ) → Wrote p s v → Wrote (p ++ q) s v
+wrote_more [] q s v w = elim w [ ]
+wrote_more (u ∷ p) q s v w = elim w [ | inl here ↦ inl here | inr later ↦ inr (wrote_more p q s v later) ]
+
+pub landed : (f : Blocks) (p q : List (ℕ × (ℕ → ℕ))) → Crash f (p ++ q) (view f p)
+landed f p q = λ s. elim (seen p f s) [ | inl same ↦ inl same | inr w ↦ inr (wrote_more p q s (view f p s) w) ]
+
+pub all_landed : (f : Blocks) (p : List (ℕ × (ℕ → ℕ))) → Crash f p (view f p)
+all_landed f p = λ s. seen p f s
+
+-- The second loop: the head and the slots are stable, and only places of the table are written. A boot leaves the table in its
+-- places, whatever they hold.
+pub installed : (h n : ℕ) (o f : Blocks) (home : ℕ → ℕ) (slot : ℕ → ℕ → ℕ) (p : List (ℕ × (ℕ → ℕ))) → 1 ≤ n → n ≤ 63 →
+  ((i : ℕ) → i < n → home i < h) → f h 0 ≡ n → ((i : ℕ) → i < n → f h (suc i) ≡ home i) →
+  ((i j : ℕ) → i < n → j < 64 → f (h + 1 + i) j ≡ slot i j) → ((s j : ℕ) → s < h → f s j ≡ o s j) →
+  Only (Among home n) p → (t : Blocks) → Crash f p t → Agree h (recover h t) (rep o home slot n)
+installed h n o f home slot p one most below count places blocks same only t crash =
+  let kept : (s j : ℕ) → h ≤ s → t s j ≡ f s j = λ s j far.
+    untouched (Among home n) f t p only crash s j (λ a. omega (among_below h home n s below a, far)) in
+  redo h n t o home slot one most (kept h 0 omega ∙ count) (λ i lt. kept h (suc i) omega ∙ places i lt) below
+    (λ i j lt lj. kept (h + 1 + i) j omega ∙ blocks i j lt lj)
+    (λ s j lt lj. elim (crash s) [ | inl e ↦ inr (e j ∙ same s j lt) | inr w ↦ inl (only s (t s) w) ])
+
+pub installing : (h n : ℕ) (o f b : Blocks) (home : ℕ → ℕ) (slot : ℕ → ℕ → ℕ) (p : List (ℕ × (ℕ → ℕ))) → 1 ≤ n → n ≤ 63 →
+  ((i : ℕ) → i < n → home i < h) → f h 0 ≡ n → ((i : ℕ) → i < n → f h (suc i) ≡ home i) →
+  ((i j : ℕ) → i < n → j < 64 → f (h + 1 + i) j ≡ slot i j) → ((s j : ℕ) → s < h → f s j ≡ o s j) →
+  Only (Among home n) p → Safe h b (recover h (view f p)) f p
+installing h n o f b home slot p one most below count places blocks same only = λ t crash.
+  let x = installed h n o f home slot p one most below count places blocks same only t crash in
+  let y = installed h n o f home slot p one most below count places blocks same only (view f p) (all_landed f p) in
+  inr (λ s j lt lj. x s j lt lj ∙ sym (y s j lt lj))
+
+-- The last write, which clears the head: the table is in its places, and a boot leaves it there with the head and without.
+pub clearing : (h n : ℕ) (g f b : Blocks) (home : ℕ → ℕ) (slot : ℕ → ℕ → ℕ) (v : ℕ → ℕ) → v 0 ≡ 0 → 1 ≤ n → n ≤ 63 →
+  ((i : ℕ) → i < n → home i < h) → f h 0 ≡ n → ((i : ℕ) → i < n → f h (suc i) ≡ home i) →
+  ((i j : ℕ) → i < n → j < 64 → f (h + 1 + i) j ≡ slot i j) → ((s j : ℕ) → s < h → j < 64 → f s j ≡ rep g home slot n s j) →
+  Safe h b (recover h (view f ((h, v) ∷ []))) f ((h, v) ∷ [])
+clearing h n g f b home slot v none one most below count places blocks same =
+  let with = redo h n f (rep g home slot n) home slot one most count places below blocks (λ s j lt lj. inr (same s j lt lj)) in
+  let without = keep h (put f h v) (rep g home slot n) (grind (none)) (λ s j lt lj. let e = same s j lt lj in grind (e, lt)) in
+  alone h b f h v (inr (λ s j lt lj. with s j lt lj ∙ rep_twice g home slot n s j ∙ sym (without s j lt lj)))
+
+-- What the loops of `apply` need.
+
+pub put_same : (f : Blocks) (a : ℕ) (v : ℕ → ℕ) (j : ℕ) → put f a v a j ≡ v j
+put_same f a v j = grind
+
+pub put_other : (f : Blocks) (a : ℕ) (v : ℕ → ℕ) (s j : ℕ) → s ≢ a → put f a v s j ≡ f s j
+put_other f a v s j other = grind (other)
+
+pub word_at : (l : List ℕ) (i x : ℕ) → get_elem? l i ≡ Some x → word l i ≡ x
+word_at l i x e = rw (e) refl
+
+pub row_at : (l : List (List ℕ)) (i : ℕ) (b : List ℕ) (j : ℕ) → get_elem? l i ≡ Some b → row l i j ≡ word b j
+row_at l i b j e = rw (e) refl
+
+pub word_set_same : (l : List ℕ) (a x : ℕ) → a < length l → word (set l a x) a ≡ x
+word_set_same l a x lt = word_at (set l a x) a x (at_set_same l a x lt)
+
+pub word_set_other : (l : List ℕ) (a b x : ℕ) → a ≢ b → word (set l a x) b ≡ word l b
+word_set_other l a b x other = rw (at_set_other l a b x (λ e. other (sym e))) refl
+
+-- One more slot is written.
+pub slot_views : (o : Blocks) (p : List (ℕ × (ℕ → ℕ))) (h i : ℕ) (v : ℕ → ℕ) (slot : ℕ → ℕ → ℕ) →
+  ((k j : ℕ) → k < i → view o p (h + 1 + k) j ≡ slot k j) → ((j : ℕ) → v j ≡ slot i j) →
+  (k j : ℕ) → k < i + 1 → view o (p ++ ((h + 1 + i, v) ∷ [])) (h + 1 + k) j ≡ slot k j
+slot_views o p h i v slot old new k j lt = elim (same_or_not k i) [
+  | inl e ↦ let a = view_last p o (h + 1 + i, v) (h + 1 + k) j in let b = new j in grind (a, b, e)
+  | inr ne ↦ let a = view_last p o (h + 1 + i, v) (h + 1 + k) j in let b = old k j (omega (lt, ne)) in grind (a, b, ne) ]
+
+-- One more block of the table is in its place.
+pub rep_next : (f g : Blocks) (home : ℕ → ℕ) (slot : ℕ → ℕ → ℕ) (m m' a : ℕ) (v : ℕ → ℕ) → m' ≡ suc m → home m ≡ a → ((j : ℕ) → j < 64 → v j ≡ slot m j) →
+  ((s j : ℕ) → j < 64 → g s j ≡ rep f home slot m s j) → (s j : ℕ) → j < 64 → put g a v s j ≡ rep f home slot m' s j
+rep_next f g home slot m m' a v next place block so s j lj = rw (next) (elim (same_or_not s a) [
+  | inl e ↦ let x = block j lj in grind (x, e, place)
+  | inr ne ↦ let x = so s j lj in grind (x, ne, place) ])
+
+-- When the last loop is done and its writes are flushed: the head and the slots are as they were, and below them the table is
+-- in its places on the disk o.
+pub installed_all : (h n : ℕ) (o f : Blocks) (home : ℕ → ℕ) (slot : ℕ → ℕ → ℕ) (p : List (ℕ × (ℕ → ℕ))) → n ≤ 63 →
+  ((i : ℕ) → i < n → home i < h) → f h 0 ≡ n → ((i : ℕ) → i < n → f h (suc i) ≡ home i) →
+  ((i j : ℕ) → i < n → j < 64 → f (h + 1 + i) j ≡ slot i j) → ((s j : ℕ) → s < h → f s j ≡ o s j) →
+  ((s j : ℕ) → j < 64 → view f p s j ≡ rep f home slot n s j) →
+  (view f p h 0 ≡ n) × ((i : ℕ) → i < n → view f p h (suc i) ≡ home i)
+  × ((i j : ℕ) → i < n → j < 64 → view f p (h + 1 + i) j ≡ slot i j) × ((s j : ℕ) → s < h → j < 64 → view f p s j ≡ rep o home slot n s j)
+installed_all h n o f home slot p most below count places blocks same views =
+  let far : (s j : ℕ) → h ≤ s → j < 64 → view f p s j ≡ f s j = λ s j le lj.
+    views s j lj ∙ rep_other f home slot n s j (λ i lt e. omega (below i lt, e, le)) in
+  ( far h 0 omega omega ∙ count, λ i lt. far h (suc i) omega (omega (lt, most)) ∙ places i lt, λ i j lt lj. far (h + 1 + i) j omega lj ∙ blocks i j lt lj
+  , λ s j lt lj. views s j lj ∙ rep_same f o home slot n s j (inr (same s j lt)) )
+
+-- What the boot's `recover` needs: when the head names a place outside the file system, the log holds no transaction, and when
+-- all its places are inside and their number is right, it holds one.
+pub inside_bad : (h : ℕ) (head : ℕ → ℕ) (k i : ℕ) → i < k → h ≤ head (suc i) → inside h head k ≡ false
+inside_bad h head zero i lt bad = absurd (omega (lt))
+inside_bad h head (suc k) i lt bad = elim (same_or_not i k) [
+  | inl e ↦ grind (bad, e)
+  | inr ne ↦ let ih = inside_bad h head k i (omega (lt, ne)) bad in grind (ih) ]
+
+pub not_live : (h : ℕ) (t : Blocks) (i : ℕ) → i < t h 0 → h ≤ t h (suc i) → live h t ≡ false
+not_live h t i lt bad = let x = inside_bad h (t h) (t h 0) i lt bad in grind (x)
+
+pub alive : (h : ℕ) (t : Blocks) → 1 ≤ t h 0 → t h 0 ≤ 63 → ((i : ℕ) → i < t h 0 → t h (suc i) < h) → live h t ≡ true
+alive h t one most below = let x = inside_all h (t h) (t h 0) below in grind (x, one, most)
+
+-- What the table in memory needs. The entry for a block is what the file system sees there, since no two entries are for one block.
+pub rep_hit : (f : Blocks) (home : ℕ → ℕ) (slot : ℕ → ℕ → ℕ) (n i s j : ℕ) → i < n → home i ≡ s →
+  ((k : ℕ) → k < n → home k ≡ s → k ≡ i) → rep f home slot n s j ≡ slot i j
+rep_hit f home slot zero i s j lt place one = absurd (omega (lt))
+rep_hit f home slot (suc n) i s j lt place one = elim (same_or_not (home n) s) [
+  | inl here ↦ let u = one n omega here in grind (here, u)
+  | inr other ↦ elim (same_or_not i n) [
+    | inl e ↦ absurd (other (rw (sym e) place))
+    | inr d ↦ let ih = rep_hit f home slot n i s j (omega (lt, d)) place (λ k lk. one k (omega (lk))) in grind (ih, other) ] ]
+
+-- Only the entries for a block matter to what the file system sees there.
+pub rep_slot : (f : Blocks) (home : ℕ → ℕ) (slot slot' : ℕ → ℕ → ℕ) (n s j : ℕ) → ((k : ℕ) → k < n → home k ≡ s → slot k j ≡ slot' k j) →
+  rep f home slot n s j ≡ rep f home slot' n s j
+rep_slot f home slot slot' zero s j same = refl
+rep_slot f home slot slot' (suc n) s j same =
+  let ih = rep_slot f home slot slot' n s j (λ k lk. same k (omega (lk))) in
+  elim (same_or_not (home n) s) [
+  | inl here ↦ let x = same n omega here in grind (ih, x, here)
+  | inr other ↦ grind (ih, other) ]
+
+pub row_set_same : (l : List (List ℕ)) (a : ℕ) (b : List ℕ) (j : ℕ) → a < length l → row (set l a b) a j ≡ word b j
+row_set_same l a b j lt = row_at (set l a b) a b j (at_set_same l a b lt)
+
+pub row_set_other : (l : List (List ℕ)) (a k : ℕ) (b : List ℕ) (j : ℕ) → a ≢ k → row (set l a b) k j ≡ row l k j
+row_set_other l a k b j other = rw (at_set_other l a k b (λ e. other (sym e))) refl
+
+-- Two disks with the same words are the same disk.
+pub same_blocks : (f g : Blocks) → ((s j : ℕ) → f s j ≡ g s j) → f ≡ g
+same_blocks f g e = λ i s j. e s j i
+
+pub at_word : (l : List ℕ) (w : ℕ) → w < length l → get_elem? l w ≡ Some (word l w)
+at_word l w lt = let x = has_some l w lt in x.1 ∙ ap Some (sym (word_at l w x.0 x.1))

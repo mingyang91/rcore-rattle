@@ -1,0 +1,254 @@
+-- A disk that may lose power, a log of up to 63 blocks at its end, and what a boot makes of the log.
+--
+-- A block is 64 words. With h = capacity - 64, the blocks below h are the file system's, block h is the head of the log and
+-- the blocks h + 1 to h + 63 are its slots. Word 0 of the head is how many blocks the log holds, word 1 + i is where the
+-- block in slot i belongs. One write of the head commits a transaction, since the head is one sector.
+from RattleGenerated.Prelude use Bool, List, [], ◌++◌, ◌∷◌, None, Option, Some, cond, eqb, false, leb, true, ℕ, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+
+-- The theorem about any number of losses of power.
+pub mod Power
+-- What holds of the log in memory.
+pub mod Kept
+-- Why each write of `commit` may be made.
+pub mod Steps
+-- A change of two blocks without the log, which the premise of a write turns down.
+pub mod Torn
+
+abbrev pub Blocks : Type 0
+Blocks = ℕ → ℕ → ℕ
+
+abbrev pub zeros : ℕ → ℕ
+zeros j = 0
+
+-- The disk f with block a set to v.
+abbrev pub put : Blocks → ℕ → (ℕ → ℕ) → Blocks
+put f a v s = cond (eqb s a) v (f s)
+
+-- What a read finds: the stable disk f after the pending writes p, the oldest first.
+abbrev pub view : Blocks → List (ℕ × (ℕ → ℕ)) → Blocks
+view f [] = f
+view f (w ∷ p) = view (put f w.0 w.1) p
+
+-- One of the writes p sets block s to v.
+abbrev pub Wrote : List (ℕ × (ℕ → ℕ)) → ℕ → (ℕ → ℕ) → Type 0
+Wrote [] s v = ⊥
+Wrote (w ∷ p) s v = ((w.0 ≡ s) × ((j : ℕ) → w.1 j ≡ v j)) ⊎ Wrote p s v
+
+-- t is what may be on the disk after a loss of power: each block, for itself, has its stable value or that of any pending
+-- write to it. So writes may be lost and may land in any order, and no block is half written. A block has 64 words; the model
+-- gives it one for every j, and nothing that the kernel reads depends on those from 64 on.
+abbrev pub Crash : Blocks → List (ℕ × (ℕ → ℕ)) → Blocks → Type 0
+Crash f p t = (s : ℕ) → ((j : ℕ) → t s j ≡ f s j) ⊎ Wrote p s (t s)
+
+-- The disk f after the first k entries of a table went to their places: entry i is the block `slot i`, for block `home i`.
+abbrev pub rep : Blocks → (ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → Blocks
+rep f home slot zero = f
+rep f home slot (suc k) = put (rep f home slot k) (home k) (slot k)
+
+-- Block s is the place of one of the first k entries.
+abbrev pub Among : (ℕ → ℕ) → ℕ → ℕ → Type 0
+Among home zero s = ⊥
+Among home (suc k) s = (home k ≡ s) ⊎ Among home k s
+
+-- The first k places that the head names are the file system's.
+abbrev pub inside : ℕ → (ℕ → ℕ) → ℕ → Bool
+inside h head zero = true
+inside h head (suc k) = leb (head (suc k) + 1) h && inside h head k
+
+-- The log on t holds a transaction that committed.
+abbrev pub live : ℕ → Blocks → Bool
+live h t = leb 1 (t h 0) && leb (t h 0) 63 && inside h (t h) (t h 0)
+
+abbrev pub homes : ℕ → Blocks → ℕ → ℕ
+homes h t i = t h (suc i)
+
+abbrev pub slots : ℕ → Blocks → ℕ → ℕ → ℕ
+slots h t i = t (h + 1 + i)
+
+-- The disk after a whole run of the boot's `recover` on t.
+abbrev pub recover : ℕ → Blocks → Blocks
+recover h t = cond (live h t) (put (rep t (homes h t) (slots h t) (t h 0)) h zeros) t
+
+-- The file system's blocks of d are those of o.
+abbrev pub Agree : ℕ → Blocks → Blocks → Type 0
+Agree h d o = (s j : ℕ) → s < h → j < 64 → d s j ≡ o s j
+
+-- If the power goes now, a boot leaves the file system's blocks as o or as n.
+abbrev pub Safe : ℕ → Blocks → Blocks → Blocks → List (ℕ × (ℕ → ℕ)) → Type 0
+Safe h o n f p = (t : Blocks) → Crash f p t → Agree h (recover h t) o ⊎ Agree h (recover h t) n
+
+-- What the contracts know of a disk: what is stable, what is pending, the first of the two outcomes that a loss of power may
+-- have until the next `begin`, and what each `begin` so far made that outcome, the oldest first.
+abbrev pub Model : Type 0
+Model = Blocks × List (ℕ × (ℕ → ℕ)) × Blocks × List Blocks
+
+abbrev pub stable : Model → Blocks
+stable m = m.0
+
+abbrev pub pending : Model → List (ℕ × (ℕ → ℕ))
+pending m = m.1
+
+abbrev pub before : Model → Blocks
+before m = m.2
+
+abbrev pub begins : Model → List Blocks
+begins m = m.3
+
+abbrev pub wrote : Model → ℕ → (ℕ → ℕ) → Model
+wrote m s v = (m.0, m.1 ++ ((s, v) ∷ []), m.2, m.3)
+
+abbrev pub synced : Model → Model
+synced m = (view m.0 m.1, [], m.2, m.3)
+
+-- From here on the first outcome is what a boot would leave now.
+abbrev pub begun : ℕ → Model → Model
+begun h m = (m.0, m.1, recover h m.0, m.3 ++ (recover h m.0 ∷ []))
+
+-- What a boot would leave if the power went now and no pending write were lost.
+abbrev pub ahead : ℕ → Model → Blocks
+ahead h m = recover h (view m.0 m.1)
+
+-- If the power goes now, a boot leaves the file system's blocks as they were at the last `begin`, or as they would be with
+-- nothing lost. No caller names the second outcome: it is what the disk reads as. `Power.fixed` shows that between two
+-- `begin`s it takes one value besides the first outcome.
+abbrev pub Sure : ℕ → Model → Type 0
+Sure h m = Safe h m.2 (ahead h m) m.0 m.1
+
+-- Word j of a block in memory.
+abbrev pub word : List ℕ → ℕ → ℕ
+word l j = elim (get_elem? l j) [ | Some x ↦ x | None ↦ 0 ]
+
+-- Word j of block i of a table in memory.
+abbrev pub row : List (List ℕ) → ℕ → ℕ → ℕ
+row l i j = elim (get_elem? l i) [ | Some b ↦ word b j | None ↦ 0 ]
+
+-- Every pending write is to a block that P holds of.
+abbrev pub Only : (ℕ → Type 0) → List (ℕ × (ℕ → ℕ)) → Type 0
+Only P p = (s : ℕ) (v : ℕ → ℕ) → Wrote p s v → P s
+
+-- Lemmas for a log of any length.
+
+-- A write among p and one more is that one or among p.
+pub wrote_last : (p : List (ℕ × (ℕ → ℕ))) (w : ℕ × (ℕ → ℕ)) (s : ℕ) (v : ℕ → ℕ) →
+  Wrote (p ++ (w ∷ [])) s v → Wrote p s v ⊎ ((w.0 ≡ s) × ((j : ℕ) → w.1 j ≡ v j))
+wrote_last [] w s v h = elim h [ | inl here ↦ inr here | inr none ↦ elim none [ ] ]
+wrote_last (u ∷ p) w s v h = elim h [
+  | inl here ↦ inl (inl here)
+  | inr later ↦ elim (wrote_last p w s v later) [ | inl among ↦ inl (inr among) | inr last ↦ inr last ] ]
+
+pub only_last : (P : ℕ → Type 0) (p : List (ℕ × (ℕ → ℕ))) (w : ℕ × (ℕ → ℕ)) → Only P p → P w.0 → Only P (p ++ (w ∷ []))
+only_last P p w only here = λ s v h. elim (wrote_last p w s v h) [ | inl among ↦ only s v among | inr last ↦ rw (sym last.0) here ]
+
+-- What a read finds after one more write.
+pub view_last : (p : List (ℕ × (ℕ → ℕ))) (f : Blocks) (w : ℕ × (ℕ → ℕ)) (s j : ℕ) →
+  view f (p ++ (w ∷ [])) s j ≡ put (view f p) w.0 w.1 s j
+view_last [] f w s j = refl
+view_last (u ∷ p) f w s j = view_last p (put f u.0 u.1) w s j
+
+-- What a read finds in a block is its stable value or that of a pending write.
+pub seen : (p : List (ℕ × (ℕ → ℕ))) (f : Blocks) (s : ℕ) → ((j : ℕ) → view f p s j ≡ f s j) ⊎ Wrote p s (view f p s)
+seen [] f s = inl (λ j. refl)
+seen (w ∷ p) f s = elim (seen p (put f w.0 w.1) s) [
+  | inl same ↦ elim (same_or_not s w.0) [
+    | inl here ↦ inr (inl (sym here, λ j. let e = same j in grind (e, here)))
+    | inr other ↦ inl (λ j. let e = same j in grind (e, other)) ]
+  | inr later ↦ inr (inr later) ]
+
+-- With nothing pending, a loss of power leaves the disk as it is.
+pub settled : (f t : Blocks) → Crash f [] t → (s j : ℕ) → t s j ≡ f s j
+settled f t crash s j = elim (crash s) [ | inl e ↦ e j | inr w ↦ elim w [ ] ]
+
+-- A block that no pending write is to keeps its stable value, in a read and after a loss of power.
+pub untouched : (P : ℕ → Type 0) (f t : Blocks) (p : List (ℕ × (ℕ → ℕ))) → Only P p → Crash f p t →
+  (s j : ℕ) → (P s → ⊥) → t s j ≡ f s j
+untouched P f t p only crash s j out = elim (crash s) [ | inl e ↦ e j | inr w ↦ absurd (out (only s (t s) w)) ]
+
+-- Entries that are the same go to the same places.
+pub rep_cong : (f : Blocks) (home home' : ℕ → ℕ) (slot slot' : ℕ → ℕ → ℕ) (k s j : ℕ) →
+  ((i : ℕ) → i < k → home i ≡ home' i) → ((i : ℕ) → i < k → slot i j ≡ slot' i j) → rep f home slot k s j ≡ rep f home' slot' k s j
+rep_cong f home home' slot slot' zero s j eh es = refl
+rep_cong f home home' slot slot' (suc k) s j eh es =
+  let ih = rep_cong f home home' slot slot' k s j (λ i lt. eh i (omega (lt))) (λ i lt. es i (omega (lt))) in
+  let a = eh k (omega) in let b = es k (omega) in
+  grind (ih, a, b)
+
+-- The heart of the redo log: where two disks differ only in the places of the table, they are the same once the table went
+-- to its places. So it does not matter what a place held when the power went.
+pub rep_same : (f g : Blocks) (home : ℕ → ℕ) (slot : ℕ → ℕ → ℕ) (k s j : ℕ) →
+  Among home k s ⊎ (f s j ≡ g s j) → rep f home slot k s j ≡ rep g home slot k s j
+rep_same f g home slot zero s j h = elim h [ | inl a ↦ elim a [ ] | inr e ↦ e ]
+rep_same f g home slot (suc k) s j h = elim (same_or_not s (home k)) [
+  | inl here ↦ grind (here)
+  | inr other ↦
+    let ih = rep_same f g home slot k s j (elim h [
+      | inl a ↦ elim a [ | inl e ↦ absurd (other (sym e)) | inr b ↦ inl b ]
+      | inr e ↦ inr e ]) in
+    grind (ih, other) ]
+
+-- A table whose places are all outside a block leaves it alone.
+pub rep_other : (f : Blocks) (home : ℕ → ℕ) (slot : ℕ → ℕ → ℕ) (k s j : ℕ) → ((i : ℕ) → i < k → home i ≢ s) → rep f home slot k s j ≡ f s j
+rep_other f home slot zero s j out = refl
+rep_other f home slot (suc k) s j out =
+  let ih = rep_other f home slot k s j (λ i lt. out i (omega (lt))) in let o = out k (omega) in grind (ih, o)
+
+pub inside_all : (h : ℕ) (head : ℕ → ℕ) (k : ℕ) → ((i : ℕ) → i < k → head (suc i) < h) → inside h head k ≡ true
+inside_all h head zero all = refl
+inside_all h head (suc k) all = let ih = inside_all h head k (λ i lt. all i (omega (lt))) in let a = all k (omega) in grind (ih, a)
+
+pub inside_at : (h : ℕ) (head : ℕ → ℕ) (k i : ℕ) → inside h head k ≡ true → i < k → head (suc i) < h
+inside_at h head zero i all lt = absurd (omega (lt))
+inside_at h head (suc k) i all lt = elim (same_or_not i k) [
+  | inl e ↦ grind (all, e)
+  | inr ne ↦ inside_at h head k i (grind (all)) (omega (lt, ne)) ]
+
+-- No transaction committed: the boot leaves the disk alone.
+pub keep : (h : ℕ) (t o : Blocks) → live h t ≡ false → ((s j : ℕ) → s < h → j < 64 → t s j ≡ o s j) → Agree h (recover h t) o
+keep h t o dead same = λ s j lt lj. let e = same s j lt lj in grind (dead, e)
+
+-- One committed, with n blocks: whatever their places hold, the boot leaves there what the table has.
+pub redo : (h n : ℕ) (t o : Blocks) (home : ℕ → ℕ) (slot : ℕ → ℕ → ℕ) → 1 ≤ n → n ≤ 63 → t h 0 ≡ n →
+  ((i : ℕ) → i < n → t h (suc i) ≡ home i) → ((i : ℕ) → i < n → home i < h) →
+  ((i j : ℕ) → i < n → j < 64 → t (h + 1 + i) j ≡ slot i j) →
+  ((s j : ℕ) → s < h → j < 64 → Among home n s ⊎ (t s j ≡ o s j)) →
+  Agree h (recover h t) (rep o home slot n)
+redo h n t o home slot one most count places below blocks rest = λ s j lt lj.
+  let alive : live h t ≡ true =
+    let all = inside_all h (t h) n (λ i at. rw (sym (places i at)) at (below i at)) in grind (one, most, count, all) in
+  let a = rep_cong t (homes h t) home (slots h t) slot n s j places (λ i at. blocks i j at lj) in
+  let b = rep_same t o home slot n s j (rest s j lt lj) in
+  grind (alive, count, a, b, lt)
+
+-- A write of v is one of anything that has v's words.
+pub still : (p : List (ℕ × (ℕ → ℕ))) (s : ℕ) (v u : ℕ → ℕ) → ((j : ℕ) → v j ≡ u j) → Wrote p s v → Wrote p s u
+still [] s v u e h = elim h [ ]
+still (w ∷ p) s v u e h = elim h [
+  | inl here ↦ inl (here.0, λ j. here.1 j ∙ e j)
+  | inr later ↦ inr (still p s v u e later) ]
+
+-- A flush cannot make a loss of power worse: what is on the disk after it could have been there before it.
+pub flushed : (f t : Blocks) (p : List (ℕ × (ℕ → ℕ))) → Crash (view f p) [] t → Crash f p t
+flushed f t p crash = λ s. elim (seen p f s) [
+  | inl same ↦ inl (λ j. settled (view f p) t crash s j ∙ same j)
+  | inr w ↦ inr (still p s (view f p s) (t s) (λ j. sym (settled (view f p) t crash s j)) w) ]
+
+pub safe_flushed : (h : ℕ) (o n f : Blocks) (p : List (ℕ × (ℕ → ℕ))) → Safe h o n f p → Safe h o n (view f p) []
+safe_flushed h o n f p safe = λ t crash. safe t (flushed f t p crash)
+
+-- Two disks with the same words are left the same by a boot.
+pub inside_cong : (h : ℕ) (head head' : ℕ → ℕ) (k : ℕ) → ((i : ℕ) → head i ≡ head' i) → inside h head k ≡ inside h head' k
+inside_cong h head head' zero e = refl
+inside_cong h head head' (suc k) e = let ih = inside_cong h head head' k e in let a = e (suc k) in grind (ih, a)
+
+pub recover_same : (h : ℕ) (t f : Blocks) → ((s j : ℕ) → t s j ≡ f s j) → (s j : ℕ) → recover h t s j ≡ recover h f s j
+recover_same h t f e s j =
+  let n = e h 0 in
+  let i = inside_cong h (t h) (f h) (t h 0) (e h) in
+  let a = rep_cong t (homes h t) (homes h f) (slots h t) (slots h f) (t h 0) s j (λ i lt. e h (suc i)) (λ i lt. e (h + 1 + i) j) in
+  let b = rep_same t f (homes h f) (slots h f) (t h 0) s j (inr (e s j)) in
+  let c = e s j in
+  grind (n, i, a, b, c)

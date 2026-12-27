@@ -23,18 +23,21 @@
 
 from Prim.Native.Nat use suc, zero
 from native.List use drop, get_elem?, take
-from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, not, true, ◌&&◌, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, None, Option, Some, cond, eqb, false, not, true, ◌&&◌, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from std.List use ◌++◌
 from std.Path use refl
+from Rattle.log.specs use Blocks, Sure, recover, view
 
 -- The driver wrote the value x to the register at offset r of the device, or read it there.
 pub data Step : Type 0 where
   Put : ℕ → ℕ → Step
   Got : ℕ → ℕ → Step
 
--- A request: whether it writes to the disk, its second and third descriptors, where its parts lie, and the sector.
+-- A request: whether it writes to the disk, whether it is a flush, its second and third descriptors, where its parts lie, and the
+-- sector. A flush has no data, so its first descriptor leads to its third.
 pub record Ask : Type 0 where
   pub write : Bool
+  pub flush : Bool
   pub second : ℕ
   pub third : ℕ
   pub header : ℕ
@@ -60,6 +63,14 @@ pub record Disk : Type 0 where
   pub sectors : ℕ → ℕ → ℕ
   -- How many sectors the disk has. No request may go past them (virtio 1.2, 5.2.6.1).
   pub capacity : ℕ
+  -- What a loss of power cannot take, and the writes since the last flush that the device did, the oldest first, each a sector and
+  -- its 64 words (5.2.6.2). After a loss of power a sector has its stable value or that of any pending write to it
+  -- (`Crash` in the log's specs).
+  pub stable : Blocks
+  pub pending : List (ℕ × (ℕ → ℕ))
+  -- What a boot would have left of the disk at the last `disk_begin`, and the same for every `disk_begin` so far, the oldest first.
+  pub before : Blocks
+  pub begins : List Blocks
   -- The sectors that the device said it could not read or write, one for each such request, the oldest first; a list for each
   -- first descriptor, so that a caller that waits for its own request sees what became of that one.
   pub refused : ℕ → List ℕ
@@ -97,17 +108,19 @@ Word a = (a % 8 ≡ 0) × (a < 16384) × ((a < 256) ⊎ (512 ≤ a)) × ((a < 40
 abbrev pub Placed : ℕ → (ℕ → ℕ) → ℕ → Ask → Type 0
 Placed dma ram h q =
   (h < 16) × (q.second < 16) × (q.third < 16) × (h ≢ q.second) × (h ≢ q.third) × (q.second ≢ q.third)
-  × (ram (16 * h) ≡ dma + q.header) × (ram (16 * h + 8) ≡ 16 + 1 * 2 ^ 32 + q.second * 2 ^ 48)
-  × (ram (16 * q.second) ≡ dma + q.place) × (ram (16 * q.second + 8) ≡ 512 + cond q.write 1 3 * 2 ^ 32 + q.third * 2 ^ 48)
+  × (ram (16 * h) ≡ dma + q.header) × (ram (16 * h + 8) ≡ 16 + 1 * 2 ^ 32 + cond q.flush q.third q.second * 2 ^ 48)
+  × (q.flush ≡ false → (ram (16 * q.second) ≡ dma + q.place) × (ram (16 * q.second + 8) ≡ 512 + cond q.write 1 3 * 2 ^ 32 + q.third * 2 ^ 48))
   × (ram (16 * q.third) ≡ dma + q.status) × (ram (16 * q.third + 8) ≡ 1 + 2 * 2 ^ 32)
   × (q.header % 8 ≡ 0) × (512 ≤ q.header) × (q.header + 16 ≤ 4096)
   × (q.place % 8 ≡ 0) × (8192 ≤ q.place) × (q.place + 512 ≤ 16384)
   × (q.status % 8 ≡ 0) × (4352 ≤ q.status) × (q.status + 8 ≤ 8192)
-  × (ram q.header ≡ cond q.write 1 0) × (ram (q.header + 8) ≡ q.sector)
+  × (ram q.header ≡ cond q.flush 4 (cond q.write 1 0)) × (ram (q.header + 8) ≡ q.sector)
+  × (q.flush ≡ true → (q.write ≡ false) × (q.sector ≡ 0))
 
 -- No other request on its way has to do with q's sector, unless both read it.
 abbrev pub Alone : (ℕ → Option Ask) → Ask → Type 0
-Alone out q = (h : ℕ) (p : Ask) → out h ≡ Some p → p.sector ≡ q.sector → (p.write ≡ false) × (q.write ≡ false)
+Alone out q = (h : ℕ) (p : Ask) → out h ≡ Some p →
+  (p.sector ≡ q.sector → (p.write ≡ false) × (q.write ≡ false)) × (q.flush ≡ true → p.write ≡ false) × (p.flush ≡ true → q.write ≡ false)
 
 -- The next entry of the available ring names a request that may go: it is well-formed, its sector is one of the disk's and
 -- nobody else's meanwhile, and none of its memory is on loan.
@@ -123,8 +136,23 @@ put out h v x = cond (eqb x h) v (out x)
 abbrev pub Torn : Disk → Ask → (ℕ → ℕ → ℕ) → Type 0
 Torn d q s = (n j : ℕ) → (q.write ≡ false) ⊎ (n ≢ q.sector) → s n j ≡ d.sectors n j
 
+-- The 64 words at offset a of the area.
+abbrev pub block : (ℕ → ℕ) → ℕ → ℕ → ℕ
+block ram a j = ram (a + 8 * j)
+
+-- A write is pending from the moment it is published: the device may have done it at any time from then on.
 abbrev pub lend : Disk → Ask → (ℕ → ℕ → ℕ) → Disk
-lend d q s = record d { queued = d.queued + 1; out = put d.out (d.ring (d.queued % 16)) (Some q); fenced = false; sectors = s }
+lend d q s = record d {
+  queued = d.queued + 1; out = put d.out (d.ring (d.queued % 16)) (Some q); fenced = false; sectors = s;
+  pending = cond q.write (d.pending ++ ((q.sector, block d.ram q.place) ∷ [])) d.pending }
+
+-- What the log's specs know of the disk.
+abbrev pub model : Disk → Blocks × List (ℕ × (ℕ → ℕ)) × Blocks × List Blocks
+model d = (d.stable, d.pending, d.before, d.begins)
+
+-- The disk after `disk_begin`: the first outcome of a loss of power is what a boot would leave now.
+abbrev pub begun : Disk → Disk
+begun d = record d { before = recover (d.capacity - 64) d.stable; begins = d.begins ++ (recover (d.capacity - 64) d.stable ∷ []) }
 
 -- What the device leaves of the request q, in the memory ram and on the disk s: it wrote only what q lets it write. If the
 -- status byte is 0, the sector of a read is in the buffer, and what was in the buffer of a write is in the sector.
@@ -139,7 +167,9 @@ logged r h n ok x = cond (eqb x h && not ok) (r x ++ (n ∷ [])) (r x)
 abbrev pub given_back : Disk → ℕ → Ask → (ℕ → ℕ) → (ℕ → ℕ → ℕ) → Disk
 given_back d h q ram s = record d {
   ram = ram; popped = d.popped + 1; out = put d.out h None; fenced = false; sectors = s;
-  refused = logged d.refused h q.sector (eqb (ram q.status % 256) 0) }
+  refused = logged d.refused h q.sector (eqb (ram q.status % 256) 0);
+  stable = cond (q.flush && eqb (ram q.status % 256) 0) (view d.stable d.pending) d.stable;
+  pending = cond (q.flush && eqb (ram q.status % 256) 0) [] d.pending }
 
 -- The kernel is waiting for something.
 abbrev pub Busy : Disk → Type 0
@@ -148,7 +178,7 @@ Busy d = (h : ℕ) × (q : Ask) × (d.out h ≡ Some q)
 -- The features that the driver accepts of those that the device offers, f: RO, bit 5 (5.2.3), and ANY_LAYOUT, bit 27 (6.3), if they
 -- are offered, and no other. So the queue has no event index and no indirect descriptors.
 abbrev pub accepted : ℕ → ℕ
-accepted f = f / 2 ^ 5 % 2 * 2 ^ 5 + f / 2 ^ 27 % 2 * 2 ^ 27
+accepted f = f / 2 ^ 5 % 2 * 2 ^ 5 + f / 2 ^ 9 % 2 * 2 ^ 9 + f / 2 ^ 27 % 2 * 2 ^ 27
 
 -- The registers of the legacy interface (virtio 1.2, table 4.2) in the order in which the driver reads and writes them to start
 -- the device: 3.1.1 without the steps 5 and 6, as 3.1.2 asks, and the seven steps that 4.2.4 gives for the queue. MagicValue is
@@ -163,7 +193,7 @@ starting dma f n =
   ∷ Put 112 7 ∷ []
 
 abbrev pub Started : ℕ → List Step → Type 0
-Started dma steps = (f n : ℕ) × (16 ≤ n) × (steps ≡ starting dma f n)
+Started dma steps = (f n : ℕ) × (16 ≤ n) × (f / 2 ^ 9 % 2 ≡ 1) × (steps ≡ starting dma f n)
 
 -- After these steps, s may be the next one of those that start the device.
 abbrev pub Next : ℕ → List Step → Step → Type 0
@@ -173,7 +203,8 @@ Next dma steps s = (f n : ℕ) × (rest : List Step) × (starting dma f n ≡ st
 -- no block device, a status that is not 0 after the reset, a queue that is in use, or one with fewer than 16 descriptors.
 abbrev pub Wrong : ℕ → ℕ → Type 0
 Wrong r x =
-  ((r ≡ 0) × (x ≢ 1953655158)) ⊎ (((r ≡ 4) × (x ≢ 1)) ⊎ (((r ≡ 8) × (x ≢ 2)) ⊎ (((r ≡ 112) × (x ≢ 0)) ⊎ (((r ≡ 64) × (x ≢ 0)) ⊎ ((r ≡ 52) × (x < 16))))))
+  ((r ≡ 0) × (x ≢ 1953655158)) ⊎ (((r ≡ 4) × (x ≢ 1)) ⊎ (((r ≡ 8) × (x ≢ 2)) ⊎ (((r ≡ 112) × (x ≢ 0)) ⊎ (((r ≡ 64) × (x ≢ 0)) ⊎ (((r ≡ 52) × (x < 16))
+    ⊎ ((r ≡ 16) × (x / 2 ^ 9 % 2 ≡ 0)))))))
 
 -- The driver gave up for what it read last. Until then it had done what starts a device, so a device that it can use does not
 -- give such an answer.
@@ -186,6 +217,7 @@ Unfit dma steps = (r x y : ℕ) × (before : List Step) × (steps ≡ before ++ 
 abbrev pub Untried : Disk → Type 0
 Untried d =
   (d.steps ≡ []) × (d.live ≡ false) × (d.queued ≡ 0) × (d.ready ≡ 0) × (d.popped ≡ 0) × ((h : ℕ) → d.out h ≡ None)
+  × (d.pending ≡ []) × ((n j : ℕ) → j < 64 → d.sectors n j ≡ d.stable n j)
 
 -- Lemmas.
 
