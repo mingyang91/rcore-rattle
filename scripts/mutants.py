@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Prove the kernel and fs, then check that each mutant fails verification at the goal it names.
+"""Prove the kernel, fs and log, then check that each mutant fails verification at the goal it names.
 
 Usage: python3 -I scripts/mutants.py [--cold] [--jobs N] [--memory-mb N] [--part I/N] [mutants/NAME.tsv ...]
        python3 -I scripts/mutants.py --target LABEL TABLE...
 
-A line of a mutants file is: a file of a crate (kernel/... or fs/...), a sed expression (GNU sed), the goal that
+A line of a mutants file is: a file of a crate (kernel/..., fs/... or log/...), a sed expression (GNU sed), the goal that
 must fail, and what the mutant breaks, separated by tabs, none of them empty. A goal is named as in proofs/: a
 function and its goal, such as `space-mmap-returns-clause-mapped`, which Rattle reports as not proved; or an
 answer in proofs/Lib.antt, a loop invariant in proofs/Invariants.antt or a lemma in specs/, which Rattle reports
 as no longer checking. Without a file, every mutant of mutants/ runs. --part 1/10 to --part 10/10 split them between
 ten machines.
 
-The real proof is `bazel build //kernel`, which proves fs too. It starts from an empty cache of AnTT and never reads
+The real proof is `bazel build //kernel`, which proves fs and log too. It starts from an empty cache of AnTT and never reads
 the ones below; Bazel skips it if nothing that it reads has changed since it last passed. Beside it, the script fills
-a cache for each crate with the command of `bazel run //kernel:kernel.dev`, or that of fs. Each mutant then gets its own
+a cache for each crate with the command of `bazel run //kernel:kernel.dev`, or that of fs or log. Each mutant then gets its own
 copy of its crate's sources and cache, and the same command checks that crate, so AnTT rechecks only what the mutant
 reaches. With --cold a mutant gets no cache. That takes far longer; use it to compare the two after a change of the toolchain.
 
@@ -55,7 +55,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-CRATES = ("fs", "kernel")
+CRATES = ("fs", "log", "kernel")
 CORES = len(os.sched_getaffinity(0))
 # A mutant takes up to 830 MB on one thread (measured on 2026-12-22).
 MUTANT_BYTES = 900 << 20
@@ -240,7 +240,7 @@ def failing(log: str, folder: pathlib.Path) -> set[str]:
             function = header[1]
         elif goal := re.match(r"    goal +([^ ]+?),?(?: |$)", line):
             found.add(f"{function}-{goal[1]}")
-    for path, at in re.findall(r"--> ((?:kernel|fs|sail/[a-z]+)/(?:proofs|specs)/[A-Za-z]*\.antt):([0-9]+)", log):
+    for path, at in re.findall(r"--> ((?:kernel|fs|log|sail/[a-z]+)/(?:proofs|specs)/[A-Za-z]*\.antt):([0-9]+)", log):
         found.add(declaration((folder / path).read_text().split("\n"), int(at)))
     return found
 
@@ -298,7 +298,7 @@ def main() -> None:
         with subprocess.Popen(["bazel", "build", "//kernel"], cwd=ROOT) as proof:
             caches = {} if options.cold else {crate: checker.warm(crate) for crate in CRATES}
         if proof.returncode != 0:
-            raise SystemExit("the kernel or fs is not proved")
+            raise SystemExit("the kernel, fs or log is not proved")
         proved = time.monotonic()
         before = [digest(cache) for cache in caches.values()]
         with ThreadPoolExecutor(jobs) as pool:

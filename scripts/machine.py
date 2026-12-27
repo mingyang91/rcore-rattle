@@ -1,4 +1,4 @@
-"""A machine that runs in QEMU, with its serial line and a QMP monitor. scripts/input.py, scripts/reads.py, scripts/screen.py and scripts/net.py use it."""
+"""A machine that runs in QEMU, with its serial line and a QMP monitor. scripts/input.py, scripts/reads.py, scripts/screen.py, scripts/net.py and scripts/cut.py use it."""
 
 import json
 import pathlib
@@ -50,8 +50,8 @@ class Machine:
         except BrokenPipeError:
             self.fail(f"QEMU ended before {text!r} was typed")
 
-    def ask(self, command: str, **arguments: Any) -> None:
-        """One QMP command. QEMU also sends events of its own, which are passed over."""
+    def ask(self, command: str, **arguments: Any) -> Any:
+        """One QMP command, and what it returns. QEMU also sends events of its own, which are passed over."""
         try:
             self.monitor.sendall(json.dumps({"execute": command, "arguments": arguments}).encode() + b"\n")
             while line := self.answers.readline():
@@ -59,7 +59,7 @@ class Machine:
                 if "error" in answer:
                     self.fail(f"QEMU refuses {command}: {answer['error']}")
                 if "return" in answer:
-                    return
+                    return answer["return"]
         except OSError as error:
             self.fail(f"QEMU does not answer {command}: {error}")
         self.fail(f"QEMU ended before it answered {command}")

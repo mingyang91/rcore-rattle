@@ -298,6 +298,8 @@ impl Hal for Platform {
         unsafe { area::<u32>(USED + 4 + 8 * (turn % 16)).read_volatile() }
     }
 
+    fn disk_begin(&mut self) {}
+
     fn heed(&mut self, source: u32) {
         assert!(source < 32);
         write_plic(PRIORITIES + 4 * source as u64, 1);
