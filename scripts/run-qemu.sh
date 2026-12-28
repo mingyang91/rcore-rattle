@@ -47,6 +47,9 @@ unchanged() { # <name of the boot> [<image>]
 }
 same_files() { # <an image> <another>: the blocks of the file system are the same, and neither log holds a transaction. Its other blocks may differ.
   cmp -n $((14001 * 512)) "$1" "$2"
+  empty_log "$1"
+}
+empty_log() { # <an image>: the log holds no transaction.
   cmp -n 512 -i $((14000 * 512)):0 "$1" /dev/zero
 }
 
@@ -173,6 +176,7 @@ for time in first second; do
   [ "$(used)" -eq "$blocks" ]
 done
 # Signals that are held back, to children that have a file open without a name when one ends them, and at last to the initial process, which ends by it.
+# The file is freed in a transaction, which is over when the machine goes off.
 packed signals
 blocks=$(used)
 for time in first second; do
@@ -181,6 +185,7 @@ for time in first second; do
   absent signals "[Pp]anicked"
   absent signals "did not end its process\|the initial process went on"
   [ "$(used)" -eq "$blocks" ]
+  empty_log "$image"
 done
 packed writes
 ran writes
@@ -194,12 +199,12 @@ unchanged read-only
 # The machine ends while the program writes. What it finds the next time is not what it left or expects, but the disk is sound.
 for writes in 300 4000 16000; do
   packed writes
-  python3 -I scripts/cut.py "Hello, world" $writes "$work/qemu-cut-$writes.log" "${machine[@]}" "${disk[@]}"
+  timeout 180 python3 -I scripts/cut.py "Hello, world" $writes "$work/qemu-cut-$writes.log" "${machine[@]}" "${disk[@]}"
   ran writes
 done
 # The machine ends while a file grows up to where a write starts.
 packed grows
-python3 -I scripts/cut.py "the next write starts at" 100 "$work/qemu-cut-grows.log" "${machine[@]}" "${disk[@]}" -set drive.disk.throttling.iops-write=200
+timeout 180 python3 -I scripts/cut.py "the next write starts at" 100 "$work/qemu-cut-grows.log" "${machine[@]}" "${disk[@]}" -set drive.disk.throttling.iops-write=200
 ran grows
 grep -q "zeros and nothing else" "$work/qemu-grows.log"
 # A log that holds a transaction is finished when the kernel starts, and one whose head is damaged holds none.
