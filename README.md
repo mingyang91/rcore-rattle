@@ -33,6 +33,8 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/pipes-report.md`: pipes, and who waits for one and who is woken.
 - `docs/kill-report.md`: `kill`, and the exit codes of a fault.
 - `docs/signal-report.md`: signals that are held back and those that pend.
+- `docs/handlers-report.md`: signal handlers, how the main thread enters one, and `sigreturn`.
+- `docs/handler-rounds-report.md`: what the main thread gets back after its handlers, over any number of traps.
 - `docs/irq-report.md`: external interrupts, and the bytes that come from the console.
 - `docs/input-report.md`: the keyboard and the mouse.
 - `docs/screen-report.md`: the screen.
