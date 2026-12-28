@@ -11,7 +11,8 @@ extern crate user_lib;
 use core::convert::TryInto;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use user_lib::{
-    close, console::getchar, exec, exit, fork, get_time, kill, open, pipe, read, sleep_blocking, thread_create, unlink, waitpid, waittid, write, yield_, OpenFlags,
+    close, console::getchar, exec, exit, fork, get_time, kill, open, pipe, read, sigaction, sigreturn, sleep_blocking, thread_create, unlink,
+    waitpid, waittid, write, yield_, OpenFlags, SignalAction, SignalFlags, SIGUSR1,
 };
 
 const BLOCK: usize = 512;
@@ -185,6 +186,37 @@ fn draws() {
     for time in FLUSHED.iter().take(n) {
         println!("flushed {}", time.load(SeqCst));
     }
+}
+
+static HANDLED: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn handles(_: usize) {
+    HANDLED.fetch_add(1, SeqCst);
+    sigreturn();
+}
+
+/// A process reads, and another one sends it a signal every 10 ms, which it handles. Each read gets what is in the file all the same.
+fn signals() {
+    let child = fork();
+    if child == 0 {
+        let action = SignalAction { handler: handles as usize, mask: SignalFlags::empty() };
+        check!(sigaction(SIGUSR1, Some(&action), Some(&mut SignalAction::default())) == 0);
+        let fd = opened(NAMES[4], OpenFlags::RDONLY);
+        let mut during = 0;
+        for block in 0..12 {
+            let before = HANDLED.load(SeqCst);
+            check!(next(fd) == (WHOLE, number(4, 0, block)));
+            during += (HANDLED.load(SeqCst) > before) as i32;
+        }
+        println!("handled {}", during);
+        exit(0);
+    }
+    let mut code = 0x5a5a;
+    while ended(child, &mut code) == -2 {
+        check!(kill(child as usize, SIGUSR1) == 0);
+        sleep_blocking(10);
+    }
+    check!(code == 0);
 }
 
 /// More processes read at once than the driver has requests, each another file.
@@ -507,6 +539,7 @@ pub fn main() -> i32 {
             }
             b"computes" => computes(),
             b"draws" => draws(),
+            b"signals" => signals(),
             b"crowd" => crowd(),
             b"cut" => cut(),
             b"shut" => shut(),

@@ -23,7 +23,7 @@ const WAITPID: usize = 260;
 const USR1: i32 = 10;
 const ALL: usize = 0xffff_ffff;
 
-/// One system call. The library's sigprocmask takes and gives an i32 on some versions, and its waitpid waits.
+/// One system call. The library's sigprocmask takes only the low half of the register, and its waitpid waits.
 fn call(id: usize, a0: usize, a1: usize, a2: usize) -> isize {
     let answer: isize;
     // SAFETY: of the calls made here only waitpid changes memory in use, the exit code that a1 points to.
