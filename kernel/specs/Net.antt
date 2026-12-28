@@ -5,7 +5,7 @@
 -- dropped here; what then becomes of a datagram or a segment is in Sockets.antt.
 
 from Prim.Native.Nat use suc
-from native.List use drop, get_elem?, take
+from native.List use drop, get_elem?, take, take-length
 from RattleGenerated.Prelude use List, [], ◌∷◌, cond, eqb, ltb, not, length, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌&&◌, ◌||◌
 from std.List use append-nil, append_assoc, ◌++◌
 from std.Path use ap, refl, sym, ◌∙◌
@@ -165,12 +165,16 @@ carried : (me : Host) (f : List ℕ) (n : ℕ) → 42 + n ≤ length f → be48 
     sort me f ≡ Carries (record { mac = be48 f 6; from = be32 f 26; sport = be16 f 34; dport = be16 f 36; at = 42; len = n })
 carried me f n long to one kind ver total sum piece ours s0 s1 s2 s3 proto len check = grind
 
-pub take_all : (xs : List ℕ) → take (length xs) xs ≡ xs
-take_all [] = refl
-take_all (x ∷ xs) = ap (λ z. x ∷ z) (take_all xs)
+-- And with these, a segment.
+brought : (me : Host) (f : List ℕ) (n : ℕ) → 54 + n ≤ length f → be48 f 0 ≡ me.mac → byte_in f 6 % 2 ≡ 0 → be16 f 12 ≡ 2048 → byte_in f 14 ≡ 69 → be16 f 16 ≡ 40 + n →
+    sum16 (take 20 (drop 14 f)) % 65535 ≡ 0 → be16 f 20 ≡ 16384 → be32 f 30 ≡ me.ip → be32 f 26 ≢ 0 → be32 f 26 ≢ 4294967295 → be32 f 26 / 268435456 ≢ 14 → be32 f 26 ≢ me.ip →
+    byte_in f 23 ≡ 6 → byte_in f 46 ≡ 80 → (pseudo (be32 f 26) (be32 f 30) 6 (20 + n) + sum16 (take (20 + n) (drop 34 f))) % 65535 ≡ 0 →
+    sort me f ≡ Brings (record { mac = be48 f 6; from = be32 f 26; sport = be16 f 34; dport = be16 f 36; seq = be32 f 38; ack = be32 f 42; flags = byte_in f 47 % 64;
+      window = be16 f 48; at = 54; len = n })
+brought me f n long to one kind ver total sum piece ours s0 s1 s2 s3 proto offset check = grind
 
 take_past : (hs xs : List ℕ) → take (length hs + length xs) (hs ++ xs) ≡ hs ++ xs
-take_past [] xs = let e : 0 + length xs ≡ length xs = omega in rw (e) (take_all xs)
+take_past [] xs = let e : 0 + length xs ≡ length xs = omega in rw (e) (take-length xs)
 take_past (h ∷ hs) xs = let e : length (h ∷ hs) + length xs ≡ suc (length hs + length xs) = omega in rw (e) (ap (λ z. h ∷ z) (take_past hs xs))
 
 -- What the kernel sends as a datagram, the station with that MAC and IP address takes as that datagram, by the same rules by which the kernel takes one: the lengths,
@@ -190,7 +194,7 @@ udp_round me mac to sport dport xs m one m' i i0 i1 i2 i3 t s d short =
   let all : take (8 + length xs) (drop 34 f) ≡ take 8 (drop 34 f) ++ xs = take_past (take 8 (drop 34 f)) xs in
   let is = carried (record { mac = mac; ip = to }) f (length xs) omega (omega (m')) (omega (one)) refl refl (omega (short)) (omega (short, i, t)) refl (omega (t))
              (rw (from) i0) (rw (from) i1) (rw (from) i2) (rw (from) i3) refl (omega (short)) (rw (all) (omega (short, i, t, s, d))) in
-  (is ∙ rw (src, from, sp, dp) refl, take_all xs, omega)
+  (is ∙ rw (src, from, sp, dp) refl, take-length xs, omega)
 
 -- And what it sends as a segment, the station there takes as that segment, by the same rules: the numbers, the flags and the window are what they should be, and so are the
 -- bytes.
@@ -201,4 +205,18 @@ pub tcp_round : (me : Host) (mac to sport dport seq ack flags window : ℕ) (xs 
     (sort (record { mac = mac; ip = to }) f ≡ Brings (record { mac = me.mac; from = me.ip; sport = sport; dport = dport; seq = seq; ack = ack; flags = flags; window = window;
         at = 54; len = length xs }))
     × (take (length xs) (drop 54 f) ≡ xs) × (length f ≡ 54 + length xs)
-tcp_round me mac to sport dport seq ack flags window xs m one m' i i0 i1 i2 i3 t s d n a fl w short = ?
+unfolding sum16
+tcp_round me mac to sport dport seq ack flags window xs m one m' i i0 i1 i2 i3 t s d n a fl w short =
+  let f = tcp_frame me mac to sport dport seq ack flags window xs in
+  let from : be32 f 26 ≡ me.ip = omega (i) in
+  let src : be48 f 6 ≡ me.mac = omega (m) in
+  let sp : be16 f 34 ≡ sport = omega (s) in
+  let dp : be16 f 36 ≡ dport = omega (d) in
+  let sq : be32 f 38 ≡ seq = omega (n) in
+  let ac : be32 f 42 ≡ ack = omega (a) in
+  let fs : byte_in f 47 % 64 ≡ flags = omega (fl) in
+  let wi : be16 f 48 ≡ window = omega (w) in
+  let all : take (20 + length xs) (drop 34 f) ≡ take 20 (drop 34 f) ++ xs = take_past (take 20 (drop 34 f)) xs in
+  let is = brought (record { mac = mac; ip = to }) f (length xs) omega (omega (m')) (omega (one)) refl refl (omega (short)) (omega (short, i, t)) refl (omega (t))
+             (rw (from) i0) (rw (from) i1) (rw (from) i2) (rw (from) i3) refl refl (rw (all) (omega (short, i, t, s, d, n, a, fl, w))) in
+  (is ∙ rw (src, from, sp, dp, sq, ac, fs, wi) refl, take-length xs, omega)

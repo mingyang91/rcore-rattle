@@ -6,8 +6,10 @@ from native.List use drop, take
 from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, cond, eqb, false, length, ltb, not, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌&&◌, ◌||◌
 from std.List use ◌++◌
 from std.Logic use inl, inr
+from std.Path use refl
 from Rattle.kernel.types use Broken, Connection, Datagrams, Finished, Listener, Talking, packet-Segment, socket-End, socket-Kind, socket-Syn
 from Rattle.kernel.specs.Net use Host, tcp_frame
+from Rattle.kernel.specs.Space use bool_split
 
 -- A socket as a program knows it. One that is `on` is somebody's. Its kind says what it is for:
 --   Datagrams   the UDP datagrams that come from port `far` of the host `peer` to our port `port`. `inbox` has those that no read has taken, the oldest first.
@@ -120,10 +122,39 @@ parting me s = elim s.kind [ | Connection ↦ elim s.end [ | Broken ↦ [] | _ �
 
 -- Lemmas.
 
+-- A segment leaves the connection as it is, or breaks it, or it is the next one, there is room for it, and it is taken.
+abbrev pub Advanced : Sock → packet-Segment → List ℕ → Sock × List (List ℕ) → Type 0
+Advanced s g text r =
+  (r.0 ≡ s) ⊎ ((r.0 ≡ record s { end = Broken }) ⊎ ((r.0 ≡ grown s g text) × (g.seq ≡ s.expects) × (s.end ≡ Talking) × (length text ≤ room s)))
+
+pub advanced : (me : Host) (s : Sock) (g : packet-Segment) (text : List ℕ) → Advanced s g text (advance me s g text)
+advanced me s g text =
+  elim (bool_split (elim s.end [ | Broken ↦ true | _ ↦ false ])) [ | inl y ↦ rw (y) (inl refl) | inr whole ↦ rw (whole) (
+  elim (bool_split (flagged 4 g.flags)) [
+  | inl y ↦ rw (y) (elim (bool_split (eqb g.seq s.expects)) [
+    | inl y ↦ rw (y) (inr (inl refl))
+    | inr n ↦ rw (n) (elim (bool_split (ltb (past g.seq s.expects) (room s))) [ | inl y ↦ rw (y) (inl refl) | inr n ↦ rw (n) (inl refl) ]) ])
+  | inr n ↦ rw (n) (
+  elim (bool_split (flagged 2 g.flags || not (eqb g.seq s.expects))) [ | inl y ↦ rw (y) (inl refl) | inr next ↦ rw (next) (
+  elim (bool_split (flagged 16 g.flags)) [ | inr n ↦ rw (n) (inl refl) | inl y ↦ rw (y) (
+  elim (bool_split (ltb 0 (past g.ack s.next) && ltb (past g.ack s.next) 2147483648)) [ | inl y ↦ rw (y) (inl refl) | inr n ↦ rw (n) (
+  elim (bool_split ((eqb (length text) 0 && not (flagged 1 g.flags)) || elim s.end [ | Finished ↦ true | _ ↦ false ])) [ | inl y ↦ rw (y) (inl refl) | inr some ↦ rw (some) (
+  elim (bool_split (ltb (room s) (length text))) [ | inl y ↦ rw (y) (inl refl) | inr fits ↦
+    rw (fits) (inr (inr (refl, grind (next), talking s.end whole some, grind (fits)))) ]) ]) ]) ]) ]) ]) ]
+  where
+    talking : (e : socket-End) → elim e [ | Broken ↦ true | _ ↦ false ] ≡ false →
+      ((eqb (length text) 0 && not (flagged 1 g.flags)) || elim e [ | Finished ↦ true | _ ↦ false ]) ≡ false → e ≡ Talking
+    talking Talking _ _ = refl
+    talking Finished _ some = absurd (grind (some))
+    talking Broken whole _ = absurd (grind (whole))
+
 -- A segment adds to the stream only if it has the number that is expected, and then all of its bytes: byte i of it has the number `expects + i`. What comes twice, or too
 -- early, adds nothing.
 pub in_order : (me : Host) (s : Sock) (g : packet-Segment) (text : List ℕ) → let s' = (advance me s g text).0 in
     ((s'.stream ≡ s.stream) × (s'.expects ≡ s.expects) × (s'.next ≡ s.next))
     ⊎ ((g.seq ≡ s.expects) × (s.end ≡ Talking) × (length text ≤ room s) × (s'.stream ≡ s.stream ++ text)
        × (s'.expects ≡ (s.expects + length text + g.flags % 2) % 4294967296) × (s'.next ≡ s.next))
-in_order me s g text = ?
+in_order me s g text = elim (advanced me s g text) [
+  | inl same ↦ rw (same) (inl (refl, refl, refl))
+  | inr (inl broken) ↦ rw (broken) (inl (refl, refl, refl))
+  | inr (inr r) ↦ rw (r.0) (inr (r.1, r.2, r.3, refl, refl, refl)) ]
