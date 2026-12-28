@@ -312,12 +312,15 @@ class Peer:
         self.machine, self.port, self.dport, self.mac, self.host = machine, port, dport, mac, host
         self.next, self.theirs, self.room = first, 0, ROOM
 
-    def send(self, data: bytes = b"", flags: int = ACK, ahead: int = 0, ack: int = 0, flip: int = 0, options: bytes = b"") -> None:
+    def frame(self, data: bytes = b"", flags: int = ACK, ahead: int = 0, ack: int = 0, flip: int = 0, options: bytes = b"") -> bytes:
         """A segment that starts so many bytes past the next one, and acknowledges so many past what came."""
         numbers = (self.next + ahead) % 2**32, (self.theirs + ack) % 2**32
         head = struct.pack(">HHIIBBHHH", self.port, self.dport, *numbers, 5 + len(options) // 4 << 4, flags, 65535, 0, 0)
         body = segment(6, head + options + data, 16, flip, self.host)
-        self.machine.send(ethernet(IPV4, ip(6, body, source=self.host), source=self.mac))
+        return ethernet(IPV4, ip(6, body, source=self.host), source=self.mac)
+
+    def send(self, *what: bytes | int, **how: bytes | int) -> None:
+        self.machine.send(self.frame(*what, **how))
 
     def comes(self, what: str, flags: int = ACK, data: bytes = b"") -> None:
         head = struct.pack(">HHIIBBHHH", self.dport, self.port, self.theirs, self.next, 0x50, flags, self.room, 0, 0)
@@ -554,6 +557,25 @@ def connections(machine: Wire) -> None:
     peers = [opened(6009), opened(6010)]
     for peer in peers:
         peer.ends()
+
+    peer = opened(6011)
+    machine.begins("checksum")
+    # Two segments that differ in the 2 bytes of the checksum of TCP, and nowhere else.
+    wrong, right = (peer.frame(b"checked", ACK | PSH, flip=flip) for flip in (1, 0))
+    if [i for i, (a, b) in enumerate(zip(wrong, right, strict=True)) if a != b] != [51]:
+        machine.fail("the two segments differ elsewhere")
+    machine.send(wrong)
+    machine.request("a segment with a wrong checksum", 0)
+    machine.send(right)
+    peer.next, peer.room = peer.next + 7, ROOM - 7
+    peer.comes("the answer to the same segment with the right checksum")
+    machine.goes("one of two segments")
+    machine.begins("the child has it")
+    machine.goes("the parent has closed it")
+    peer.ends()
+    machine.begins("killed")
+    machine.goes("a signal has ended the last process that had it")
+    peer.send()
     machine.begins("end")
     machine.goes("nothing more")
     machine.expect(b"the connections are as they should be")

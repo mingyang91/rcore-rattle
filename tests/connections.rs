@@ -1,5 +1,5 @@
 //! listen and accept, and read, write and close on a TCP connection: which segments it takes, what it answers, how much it keeps, how a write is cut into segments, what the
-//! end of a connection does on either side, how many SYNs a listener keeps, and who has a connection after fork, close and exit. `scripts/net.py` starts this as the initial
+//! end of a connection does on either side, how many SYNs a listener keeps, and who has a connection after fork, close, exit and a signal. `scripts/net.py` starts this as the initial
 //! process and is the other end of the cable. Before each step this prints the step's name and waits for a line, so that the script knows when segments may come; what the
 //! script sends, and what must come back, is written there. This says that all was as it should be; a check that fails panics.
 
@@ -10,7 +10,7 @@
 extern crate user_lib;
 
 use core::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::SeqCst};
-use user_lib::{accept, close, connect, console::getchar, dup, exit, fork, listen, read, sleep_blocking, thread_create, wait, waittid, write};
+use user_lib::{accept, close, connect, console::getchar, dup, exit, fork, kill, listen, read, sleep_blocking, thread_create, wait, waittid, write, SIGKILL};
 
 const HOST: u32 = 0x0a00_0202;
 const PORT: u16 = 80;
@@ -299,6 +299,26 @@ fn shared(door: usize) {
     ended();
 }
 
+/// Of two segments that differ in the checksum alone, a connection takes the one whose checksum is right. Then a signal ends the last process that has the connection, which
+/// waits for bytes, and the connection ends once.
+fn killed(door: usize) {
+    let fd = accepts(door);
+    step("checksum");
+    gets(fd, b"checked");
+    let child = fork();
+    if child == 0 {
+        read(fd, &mut [0]);
+        panic!("nothing comes, and the connection does not end");
+    }
+    closes(&[fd]);
+    step("the child has it");
+    assert_eq!(kill(child as usize, SIGKILL), 0);
+    let mut code = 0;
+    assert_eq!(wait(&mut code), child);
+    assert_eq!(code, -SIGKILL);
+    step("killed");
+}
+
 #[no_mangle]
 pub fn main() -> i32 {
     let door = listening();
@@ -312,6 +332,7 @@ pub fn main() -> i32 {
     asks(door);
     no_room(door);
     shared(door);
+    killed(door);
     closes(&[door]);
     step("end");
     println!("the connections are as they should be");
