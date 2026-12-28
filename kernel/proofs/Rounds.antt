@@ -58,12 +58,12 @@ from Rattle.kernel.specs.Pipe use key_sized, parked_on
 from std.List use append-nil, append_assoc, ◌++◌
 from Rattle.kernel.specs.Isolation use Entry, Inv, Live, Saved, Untouched, UserMode, frames_apart, home_lent, home_owned, iso_draws, iso_step, trap_entry, trap_write, untouched_trans
 from Rattle.fs.specs use octet
-from Rattle.kernel.specs.Paging use IsTable, Unread, byte, satp, slot, translate, unread_by, unread_refl
+from Rattle.kernel.specs.Paging use IsTable, Unread, byte, satp, slot, store, translate, unread_by, unread_refl
 from Rattle.kernel.specs.Process use Added, Collected, Holds, Left, Tree
-from Rattle.kernel.specs.Perform use Acts
+from Rattle.kernel.specs.Perform use Acts, ReadsWord
 from Rattle.kernel.specs.Signal use
-    Calls, Calm, Catchable, Decided, Delivers, Diverts, Doomed, Entered, Fate, Foremost, Handles, Held, Lethal, Masked, Pends, Posted, Returns, Signalled, Signalling, Target, Unsent, Upon, Victim,
-    at_upon, code_of, decided_less, decided_acted, decided_masked, decided_posted, decided_returns, delivers_regs, doomed_one, no_signal, posted_keeps, renewed_keeps, signalled_decides, signalling_or_not, upon
+    Acted, Awaits, Calls, Calm, Catchable, Decided, Delivers, Diverts, Doomed, Entered, Fate, Foremost, Handles, Held, Lethal, Masked, Pends, Posted, Returns, Signalled, Signalling, Target, Unsent, Upon, Victim,
+    at_upon, code_of, decided_less, decided_acted, decided_masked, decided_posted, decided_returns, delivers_regs, doomed_one, no_signal, pends_posted, posted_keeps, renewed_keeps, signalled_decides, signalling_or_not, upon
 from Rattle.kernel.specs.Space use Screen as OnScreen
 from Rattle.kernel.specs.Space use Step as SpaceStep
 from Rattle.kernel.specs.Space use aside_refl, bool_split, confined_data, pool_back, translate_same, Owned, Space, LowWrites, Unseen, UserAt, UserByte, UserBytes, lent_high, lent_none, local_aside, local_data, local_of_low, user_not_lent
@@ -75,7 +75,7 @@ from Rattle.fs.specs.Store use Finds, Live as LiveFile
 from Rattle.fs.specs.Write use SameFile, linked, same_file_refl, same_file_trans
 from Rattle.fs.types use volume-Volume
 from Rattle.kernel.specs.Stride use RousedTo
-from Rattle.kernel.specs.Syscall use Failed, Later, MmapFails, OnFiles
+from Rattle.kernel.specs.Syscall use Barred, Failed, Later, MmapFails, OnFiles
 from Rattle.kernel.specs.Virtio use Untried
 from Rattle.kernel.specs.Queue use Asleep
 from Rattle.kernel.specs.Input use Hears, Listening, hears_others, hears_rest, listening_kept, listening_on
@@ -227,6 +227,10 @@ create_fails mo fo mn r old new so sn p entry arg n len made failed = elim made 
   | inr why ↦ elim why.5 [
     | inl full ↦ inl (λ t lo e. full t lo (omega (at_bound old.tid t e, len)) e)
     | inr rest ↦ inr rest ] ]
+
+-- A word that has been written holds what was written.
+written : (m : ℕ → ℕ) (a v : ℕ) → store m a v a ≡ v
+written m a v = grind
 
 -- H is the platform and I its ghost members; code is the instruction at each address of the kernel's text, and c the two
 -- tables that trampoline::code returns, with what it ensures of them.
@@ -543,6 +547,25 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       go Wait p = absurd (p.0.1 s.thread at.0.0 run)
       go Stuck p = absurd (p.0.1 s.thread at.0.0 run)
       go Shutdown p = absurd (all.6 0 omega (λ r. e.0 (grind (r, reaping))) at.4 p)
+
+  -- So does whoever makes a call that ends nobody and waits for nothing.
+  pub resume_runs_on : (s s1 : sched-Sched) (wait : List sync-Wait) (next : sched-Next) → length s.pass ≡ 192 → AtTrap s → Handled s s1 next →
+      Fated s s1 wait Resume → (next ≡ Run s.current) × (s1.thread ≡ s.thread)
+  resume_runs_on s s1 wait next lp at all f = (go next all.4, rw (f.2, f.1.0) refl)
+    where
+      current : s1.current ≡ s.current
+      current = rw (f.2, f.1.0) refl
+      reaping : s1.reaping ≡ None
+      reaping = rw (f.2, f.1.0) at.2
+      run : get_elem? s1.status s.thread ≡ Some Running
+      run =
+        let p = has_some s.pass s.thread (omega (at.0.0, lp)) in
+        rw (f.2) (elim (f.1.3 s.thread p.0 Running at.0.2 p.1) [ | inl up ↦ absurd (grind (up.1.0)) | inr same ↦ same.1 ])
+      go : (n : sched-Next) → Picked s1 n → n ≡ Run s.current
+      go (Run n) p = ap Run (sym p.0 ∙ current)
+      go Wait p = absurd (p.0.1 s.thread at.0.0 run)
+      go Stuck p = absurd (p.0.1 s.thread at.0.0 run)
+      go Shutdown p = absurd (all.6 0 omega (λ r. absurd (grind (r, reaping))) at.4 p)
 
   -- Nothing waits to be freed when a trap begins. After kill it is the memory of the process that it ended, if it ended one: of the one with that pid
   -- if it returned 0, and of the caller's own if it did not return. If it returned -1, nothing waits to be freed. What `trap` says for that process,
@@ -2704,11 +2727,11 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
             let some : y.k1.request ≢ Nothing = λ n. absurd (grind (n, e)) in
             elim (((done.done some).3.1 y.t (task some)).3 e) [ | inl f ↦ same some f.5 | inr n ↦ same some n.0.4 ]
 
-  -- One step, by any thread but s: s has its registers still, or its handler starts.
-  pub step_regs : (k k' : kernel-Kernel) (h h' : H) (i j s p q pc : ℕ) (x : ℕ → ℕ) (next : sched-Next) → Rests h k (Run i) →
+  -- The trap of any thread but s leaves s its registers, with the page given back.
+  pub trap_regs : (k k' : kernel-Kernel) (h h' : H) (i j s p q pc : ℕ) (x : ℕ → ℕ) (next : sched-Next) → Rests h k (Run i) →
       (y : Step k h k' h' next) → There k j s → k.sched.thread ≢ s → Holds k'.family j Alive p q → p < k.family.next_pid →
-      RegsIn (I.mem h) k j s x pc → Keeps (I.mem h') k' next j s x pc
-  step_regs k k' h h' i j s p q pc x next rests y there away held old regs = reap_regs k k' h h' i j s p sp.between.0 pc x next rests y sp.trapped sp.between.1 (λ _. away) mid
+      RegsIn (I.mem h) k j s x pc → RegsIn (I.mem y.h3) y.k1 j s x pc
+  trap_regs k k' h h' i j s p q pc x next rests y there away held old regs = mid
     where
       steps : TrapNeeds (both k y.k1) (both y.h1 y.h2) (both y.ctx y.ctx') y.cause y.stval × ReapNeeds next (both y.k1 k') (both y.h3 h') × Rests h' k' next
       steps = step_rests k k' h h' i next rests y
@@ -2727,7 +2750,6 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       other e = λ q. away (grind (q, e, st.6))
       lj : Live k.sched.live j
       lj = st.0.1 j there.0.0 ((st.3.1 j there.0.0).0 sp.before.1.0.0)
-      -- After the trap, with the page given back.
       mid : RegsIn (I.mem y.h3) y.k1 j s x pc
       mid = elim (seated_or_filed (I.mem h) k j s pc x regs) [
         | inr filed ↦ filed_stays (I.mem h) (I.mem y.h3) k y.k1 j s pc x files.0 filed.0 filed.1 filed.2
@@ -2743,6 +2765,14 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
               let fb : (u.trap_frame * 4096 + b) / 4096 ≡ u.trap_frame = omega (lt) in
               y.returns.2 (u.trap_frame * 4096 + b) (λ e. far (sym fb ∙ e)) ∙ gives.bytes j u ne lj seated.2 (u.trap_frame * 4096 + b) (rw (fb) own) in
             seated_stays (I.mem h) (I.mem y.h3) k y.k1 j s pc x u (files.1 ne ∙ seated.0) (gives.still.0 j ne ∙ seated.2) (λ b lt. p2 b lt ∙ p1 b lt) seated.3 seated.4 ]
+
+  -- One step, by any thread but s: s has its registers still, or its handler starts.
+  pub step_regs : (k k' : kernel-Kernel) (h h' : H) (i j s p q pc : ℕ) (x : ℕ → ℕ) (next : sched-Next) → Rests h k (Run i) →
+      (y : Step k h k' h' next) → There k j s → k.sched.thread ≢ s → Holds k'.family j Alive p q → p < k.family.next_pid →
+      RegsIn (I.mem h) k j s x pc → Keeps (I.mem h') k' next j s x pc
+  step_regs k k' h h' i j s p q pc x next rests y there away held old regs =
+    let sp = spared k k' h h' i j s p q next rests y there away held old in
+    reap_regs k k' h h' i j s p sp.between.0 pc x next rests y sp.trapped sp.between.1 (λ _. away) (trap_regs k k' h h' i j s p q pc x next rests y there away held old regs)
 
   -- A turn of another thread that an external interrupt ends leaves s its registers. No thread takes a seat then.
   pub pause_regs : (k k' : kernel-Kernel) (h h' : H) (i j s pc : ℕ) (x : ℕ → ℕ) → Rests h k (Run i) → (y : Pause k h k' h') → There k j s → k.sched.thread ≢ s →
@@ -3000,6 +3030,646 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       trapped ((gives.family.3 ecall id a0 e17 e10).1 (inl (far 93 omega omega)) (far 129 omega omega) (far 134 omega omega) (far 135 omega omega) (far 260 omega omega))
       ((gives.crew.2 ecall id a0 e17 e10).0 (far 93 omega omega) (no_signal id (far 129 omega omega) (far 134 omega omega) (far 135 omega omega)) (far 460 omega omega) (far 462 omega omega)) (gives.still.3 ecall id e17 (far 214 omega omega)) waits.1 halts in
     (end, waits.2, waits.3, waits.4)
+
+  -- Handlers. The main thread of a process may be taken into one whenever it is to run, and sigreturn takes it back. The theorems from here on say what comes of
+  -- it over many traps. That the main thread ever gets to run, or that its handler ever calls sigreturn, is claimed by none of them.
+
+  -- What the kernel keeps for the main thread of process j is as it was: whether it runs a handler, and what that interrupted.
+  abbrev pub Unturned : signal-Signals → signal-Signals → ℕ → Type 0
+  Unturned g g' j = (get_elem? g'.handling j ≡ get_elem? g.handling j) × (get_elem? g'.x j ≡ get_elem? g.x j) × (get_elem? g'.sepc j ≡ get_elem? g.sepc j)
+
+  -- So is all else that it knows of the signals of j: what pends, what is held back, and the handlers.
+  abbrev pub Alike : signal-Signals → signal-Signals → ℕ → Type 0
+  Alike g g' j = Unturned g g' j × (get_elem? g'.pending j ≡ get_elem? g.pending j) × (get_elem? g'.mask j ≡ get_elem? g.mask j)
+    × (get_elem? g'.handler j ≡ get_elem? g.handler j)
+
+  -- A trap changes nothing about the signals, or it is one of four calls: a kill whose signal pends from now on; or sigprocmask, sigaction or sigreturn by the
+  -- process itself. sigreturn is by its main thread then, and leaves that what the kernel kept.
+  abbrev pub Signs : kernel-Kernel → trap-Cause → trap-TrapContext → trap-TrapContext → signal-Signals → Type 0
+  Signs k cause ctx ctx' g' =
+    (g' ≡ k.signals)
+    ⊎ (((j a0 s : ℕ) × (cause ≡ UserEcall) × (get_elem? ctx.x 17 ≡ Some 129) × (get_elem? ctx.x 10 ≡ Some a0) × Target k.family j a0 × Posted k.signals g' j s)
+    ⊎ (((m b : ℕ) × Masked k.signals g' k.sched.current m b)
+    ⊎ (((s a b : ℕ) × Acted k.signals g' k.sched.current s a b)
+    ⊎ ((s : ℕ) × (cause ≡ UserEcall) × (get_elem? ctx.x 17 ≡ Some 139) × (k.sched.thread ≡ k.sched.current) × Handles k.signals k.sched.current s ctx'.x ctx'.sepc
+         × (g' ≡ record k.signals { handling = set k.signals.handling k.sched.current 0 })))))
+
+  pub trap_signs : (k k' : kernel-Kernel) (h h' : H) (i : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      Signs k y.cause y.ctx y.ctx' y.k1.signals
+  trap_signs k k' h h' i next rests y = go y.cause refl
+    where
+      gives : TrapGives (both k y.k1) (both y.h1 y.h2) (both y.ctx y.ctx') y.cause y.stval next
+      gives = y.traps (step_rests k k' h h' i next rests y).0
+      go : (c : trap-Cause) → y.cause ≡ c → Signs k y.cause y.ctx y.ctx' y.k1.signals
+      go Timer e = inl (gives.signals.0 (λ u. absurd (grind (u, e))))
+      go PageFault e = inl (gives.signals.0 (λ u. absurd (grind (u, e))))
+      go IllegalInstruction e = inl (gives.signals.0 (λ u. absurd (grind (u, e))))
+      go Other e = inl (gives.signals.0 (λ u. absurd (grind (u, e))))
+      go UserEcall e =
+        let id = I.mem y.h1 (y.t.trap_frame * 4096 + 8 * 17) in
+        let e17 = y.lends.1.5 17 omega in
+        let e10 = y.lends.1.5 10 omega in
+        let did = gives.signals.1 e _ _ e17 e10 in
+        let is = λ (n : ℕ) (q : id ≡ n). e17 ∙ ap (λ z. Some z) q in
+        elim (same_or_not id 135) [
+        | inl hold ↦ let w = did.2 hold in inr (inr (inl (_, w.0, w.1)))
+        | inr n135 ↦ elim (same_or_not id 134) [
+        | inl act ↦ elim (did.1 act y.t y.at _ _ (y.lends.1.5 11 omega) (y.lends.1.5 12 omega)) [
+          | inl w ↦ inr (inr (inr (inl (_, w.0, w.1, w.4))))
+          | inr w ↦ inl w.1 ]
+        | inr n134 ↦ elim (same_or_not id 139) [
+        | inl back ↦ elim (did.3 back).0 [
+          | inl w ↦ inr (inr (inr (inr (w.0, e, is 139 back, w.1, w.2, w.3))))
+          | inr w ↦ inl w.0 ]
+        | inr n139 ↦ elim (same_or_not id 129) [
+          | inr n129 ↦ inl (did.0 n129 n134 n135 n139)
+          | inl kill ↦ elim (gives.kills e _ _ (is 129 kill) e10 (y.lends.1.5 11 omega)) [
+            | inl a ↦ inl a.5
+            | inr z ↦ elim z [
+              | inl a ↦ inl a.3
+              | inr z ↦ elim z [
+                | inl a ↦ inr (inl (a.0, _, _, e, is 129 kill, e10, a.1, a.4))
+                | inr a ↦ inl a.2 ] ] ] ] ] ] ]
+
+  -- So what the kernel keeps for the main thread of j is touched by one trap only: that thread's own sigreturn.
+  pub trap_turns : (k k' : kernel-Kernel) (h h' : H) (i j : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      Unturned k.signals y.k1.signals j
+      ⊎ ((s : ℕ) × (k.sched.thread ≡ j) × (k.sched.current ≡ j) × (y.cause ≡ UserEcall) × (get_elem? y.ctx.x 17 ≡ Some 139)
+         × Handles k.signals j s y.ctx'.x y.ctx'.sepc × Calm y.k1.signals j)
+  trap_turns k k' h h' i j next rests y = elim (trap_signs k k' h h' i next rests y) [
+    | inl same ↦ inl (rw (same) (refl, refl, refl))
+    | inr r ↦ elim r [
+      | inl w ↦ inl (rw (w.7.2) (refl, refl, refl))
+      | inr r ↦ elim r [
+        | inl w ↦ inl (rw (w.2.1) (refl, refl, refl))
+        | inr r ↦ elim r [
+          | inl w ↦ inl (rw (w.3.3) (refl, refl, refl))
+          | inr w ↦ elim (same_or_not j k.sched.current) [
+            | inr ne ↦ inl (rw (w.5) (at_set_other k.signals.handling k.sched.current j 0 ne, refl, refl))
+            | inl me ↦ inr (w.0, w.3 ∙ sym me, sym me, w.1, w.2, rw (me) w.4
+                , rw (w.5, me) (at_set_same k.signals.handling k.sched.current 0 (at_bound k.signals.handling k.sched.current w.4.0))) ] ] ] ] ]
+
+  -- And when a thread is given the processor, only the main thread of the process that runs next finds anything changed: it enters a handler.
+  pub handed_apart : (next : sched-Next) (t : ℕ) (g g' : signal-Signals) (j : ℕ) → Handed next t g g' →
+      Alike g g' j ⊎ ((next ≡ Run j) × (t ≡ j) × Calm g j × (s a pc : ℕ) × (l : List ℕ) × Entered g g' j s l pc a)
+  handed_apart next t g g' j hands = elim hands [
+    | inl same ↦ inl (rw (same) ((refl, refl, refl), refl, refl, refl))
+    | inr into ↦
+        let e = into.9 in
+        elim (same_or_not j into.0) [
+        | inr ne ↦ inl (rw (e.3) ( (at_set_other g.handling into.0 j into.1 ne, at_set_other g.x into.0 j into.4 ne, at_set_other g.sepc into.0 j into.3 ne)
+                                 , at_set_other g.pending into.0 j _ ne, refl, refl ))
+        | inl me ↦ inr (into.5 ∙ ap (λ z. Run z) (sym me), into.6 ∙ sym me, rw (me) into.7, into.1, into.2, into.3, into.4, rw (me) e) ] ]
+
+  -- The step's process j was there after the trap, if it is after the step and was not made in it.
+  pub lived : (k k' : kernel-Kernel) (h h' : H) (i j p q : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      Holds k'.family j Alive p q → p < k.family.next_pid → (q1 : ℕ) × Holds y.k1.family j Alive p q1
+  lived k k' h h' i j p q next rests y held old =
+    let r = step_rests k k' h h' i next rests y in
+    let gives = y.traps r.0 in
+    let asks : (y.k1.request ≡ Nothing) ⊎ (get_elem? y.k1.tasks y.k1.sched.current ≡ Some y.t) = elim (trap_asks k y.k1 y.h1 y.h2 y.ctx y.ctx' y.cause y.stval next y.t.trap_frame gives y.lends.1) [
+      | inl none ↦ inl none
+      | inr same ↦ inr (grind (same.0, same.1, y.at)) ] in
+    alive_before y.k1.family k'.family j p q (reap_ages y.k1 k' y.h3 h' next y.t (y.reaps r.1) asks) held
+      (omega (old, (trap_ages k y.k1 y.h1 y.h2 y.ctx y.ctx' y.cause y.stval next y.t r.0 gives y.at y.lends.1).0))
+
+  -- The trap is no exec by process j.
+  abbrev pub NoExec : kernel-Kernel → trap-Cause → trap-TrapContext → ℕ → Type 0
+  NoExec k cause ctx j = k.sched.current ≡ j → cause ≡ UserEcall → get_elem? ctx.x 17 ≢ Some 221
+
+  -- What reap does to the signals of process j, which was there before it and did not call exec: nothing, or its main thread enters a handler.
+  pub reap_apart : (k k' : kernel-Kernel) (h h' : H) (i j p q : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      Holds y.k1.family j Alive p q → NoExec k y.cause y.ctx j →
+      Alike y.k1.signals k'.signals j
+      ⊎ ((y.k1.request ≡ Nothing) × (next ≡ Run j) × (y.k1.sched.thread ≡ j) × Calm y.k1.signals j × (s a pc : ℕ) × (l : List ℕ) × Entered y.k1.signals k'.signals j s l pc a)
+  reap_apart k k' h h' i j p q next rests y held no_exec = go y.k1.request refl
+    where
+      steps : TrapNeeds (both k y.k1) (both y.h1 y.h2) (both y.ctx y.ctx') y.cause y.stval × ReapNeeds next (both y.k1 k') (both y.h3 h') × Rests h' k' next
+      steps = step_rests k k' h h' i next rests y
+      gives : TrapGives (both k y.k1) (both y.h1 y.h2) (both y.ctx y.ctx') y.cause y.stval next
+      gives = y.traps steps.0
+      done : ReapGives next (both y.k1 k') (both y.h3 h')
+      done = y.reaps steps.1
+      Goal : Type 0
+      Goal = Alike y.k1.signals k'.signals j
+        ⊎ ((y.k1.request ≡ Nothing) × (next ≡ Run j) × (y.k1.sched.thread ≡ j) × Calm y.k1.signals j × (s a pc : ℕ) × (l : List ℕ) × Entered y.k1.signals k'.signals j s l pc a)
+      asked : y.k1.request ≢ Nothing → (y.k1.sched.current ≡ k.sched.current) × (y.k1.tasks ≡ k.tasks) × (y.k1.sched.thread ≡ k.sched.thread)
+      asked n = elim (trap_asks k y.k1 y.h1 y.h2 y.ctx y.ctx' y.cause y.stval next y.t.trap_frame gives y.lends.1) [ | inl none ↦ absurd (n none) | inr a ↦ a ]
+      task : (n : y.k1.request ≢ Nothing) → get_elem? y.k1.tasks y.k1.sched.current ≡ Some y.t
+      task n = let a = asked n in grind (a.0, a.1, y.at)
+      same : k'.signals ≡ y.k1.signals → Goal
+      same e = inl (rw (e) ((refl, refl, refl), refl, refl, refl))
+      -- The entry of a new process was free, and j's was not.
+      apart : (n : ℕ) → get_elem? y.k1.family.life n ≡ Some Free → j ≢ n
+      apart n free is = absurd (grind (held.0.0, free, is))
+      -- Only the call exec asks for one.
+      execs : y.k1.request ≡ Exec → j ≢ k.sched.current
+      execs e me = go y.cause refl
+        where
+          go : (c : trap-Cause) → y.cause ≡ c → ⊥
+          go Timer z = absurd (grind (e, gives.request.1 (λ u. absurd (grind (u, z)))))
+          go PageFault z = absurd (grind (e, gives.request.1 (λ u. absurd (grind (u, z)))))
+          go IllegalInstruction z = absurd (grind (e, gives.request.1 (λ u. absurd (grind (u, z)))))
+          go Other z = absurd (grind (e, gives.request.1 (λ u. absurd (grind (u, z)))))
+          go UserEcall z =
+            let id = I.mem y.h1 (y.t.trap_frame * 4096 + 8 * 17) in
+            let e17 = y.lends.1.5 17 omega in
+            let a = gives.request.0 z _ e17 in
+            elim (same_or_not id 221) [
+            | inl is ↦ no_exec (sym me) z (e17 ∙ ap (λ z. Some z) is)
+            | inr far ↦ absurd (grind (e, a.4 (λ l. elim l [
+                | inl f ↦ grind (e, a.0 f)
+                | inr l ↦ elim l [ | inl x ↦ far x | inr l ↦ elim l [ | inl s ↦ grind (e, a.2 s) | inr s ↦ grind (e, a.3 s) ] ] ]))) ]
+      go : (a : syscall-Request) → y.k1.request ≡ a → Goal
+      go Nothing e = elim (handed_apart next k'.sched.thread y.k1.signals k'.signals j (reap_hands y.k1 k' y.h3 h' next done e)) [
+        | inl alike ↦ inl alike
+        | inr into ↦ inr (e, into.0, sym (done.memory e).1.7 ∙ into.1, into.2, into.3, into.4, into.5, into.6, into.7) ]
+      go Fork e =
+        let some : y.k1.request ≢ Nothing = λ n. absurd (grind (n, e)) in
+        let g = y.k1.signals in
+        elim (((done.done some).3.1 y.t (task some)).0 e) [
+        | inr not ↦ same not.0.5
+        | inl c ↦
+            let ne = apart c.1 c.3.0.0 in
+            let w = c.9 in
+            inl (rw (w.10) ( (at_set_other g.handling c.1 j w.1 ne, at_set_other g.x c.1 j w.4 ne, at_set_other g.sepc c.1 j w.2 ne)
+                           , at_set_other g.pending c.1 j (replicate 32 false) ne, at_set_other g.mask c.1 j w.0 ne, at_set_other g.handler c.1 j w.3 ne )) ]
+      go Exec e =
+        let some : y.k1.request ≢ Nothing = λ n. absurd (grind (n, e)) in
+        let g = y.k1.signals in
+        let me = y.k1.sched.current in
+        elim (((done.done some).3.1 y.t (task some)).1 e) [
+        | inr not ↦ same not.0.5
+        | inl c ↦
+            let ne : j ≢ me = λ q. execs e (q ∙ (asked some).0) in
+            inl (rw (c.9.1) ( (at_set_other g.handling me j 0 ne, refl, refl)
+                            , at_set_other g.pending me j c.9.0 ne, refl, at_set_other g.handler me j (replicate 32 0) ne )) ]
+      go Spawn e =
+        let some : y.k1.request ≢ Nothing = λ n. absurd (grind (n, e)) in
+        let g = y.k1.signals in
+        elim (((done.done some).3.1 y.t (task some)).2 e) [
+        | inr not ↦ same not.0.5
+        | inl c ↦
+            let ne = apart c.0 c.3.0.0 in
+            inl (rw (c.6) ( (at_set_other g.handling c.0 j 0 ne, refl, refl)
+                          , at_set_other g.pending c.0 j (replicate 32 false) ne, at_set_other g.mask c.0 j 0 ne, at_set_other g.handler c.0 j (replicate 32 0) ne )) ]
+      go Screen e =
+        let some : y.k1.request ≢ Nothing = λ n. absurd (grind (n, e)) in
+        elim (((done.done some).3.1 y.t (task some)).3 e) [ | inl c ↦ same c.6 | inr not ↦ same not.0.5 ]
+
+  -- One process's signals are no other's business. In a step that a thread of another process makes, the trap changes nothing about the signals of j, unless it
+  -- is a kill of j, whose signal then pends. After it nothing changes either, unless j's main thread is the one to run next, and enters a handler.
+  pub signals_apart : (k k' : kernel-Kernel) (h h' : H) (i j p q : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      k.sched.current ≢ j → Holds k'.family j Alive p q → p < k.family.next_pid →
+      (Alike k.signals y.k1.signals j
+       ⊎ ((a0 s : ℕ) × (y.cause ≡ UserEcall) × (get_elem? y.ctx.x 17 ≡ Some 129) × (get_elem? y.ctx.x 10 ≡ Some a0) × Target k.family j a0 × Posted k.signals y.k1.signals j s))
+      × (Alike y.k1.signals k'.signals j ⊎ ((next ≡ Run j) × (s a pc : ℕ) × (l : List ℕ) × Entered y.k1.signals k'.signals j s l pc a))
+  signals_apart k k' h h' i j p q next rests y other held old =
+    let me = k.sched.current in
+    let g = k.signals in
+    let ne : j ≢ me = λ e. other (sym e) in
+    ( elim (trap_signs k k' h h' i next rests y) [
+      | inl same ↦ inl (rw (same) ((refl, refl, refl), refl, refl, refl))
+      | inr r ↦ elim r [
+        | inl w ↦ elim (same_or_not j w.0) [
+          | inl is ↦ inr (w.1, w.2, w.3, w.4, w.5, rw (is) w.6, rw (is) w.7)
+          | inr far ↦ inl (rw (w.7.2) ((refl, refl, refl), at_set_other g.pending w.0 j _ far, refl, refl)) ]
+        | inr r ↦ elim r [
+          | inl w ↦ inl (rw (w.2.1) ((refl, refl, refl), refl, at_set_other g.mask me j w.0 ne, refl))
+          | inr r ↦ elim r [
+            | inl w ↦ inl (rw (w.3.3) ((refl, refl, refl), refl, refl, at_set_other g.handler me j _ ne))
+            | inr w ↦ inl (rw (w.5) ((at_set_other g.handling me j 0 ne, refl, refl), refl, refl, refl)) ] ] ] ]
+    , elim (reap_apart k k' h h' i j p _ next rests y (lived k k' h h' i j p q next rests y held old).1 (λ e. absurd (other e))) [
+      | inl alike ↦ inl alike
+      | inr into ↦ inr (into.1, into.4, into.5, into.6, into.7, into.8) ] )
+
+  -- What Unturned leaves.
+  still_handles : (g g' : signal-Signals) (j s pc : ℕ) (l : List ℕ) → Unturned g g' j → Handles g j s l pc → Handles g' j s l pc
+  still_handles g g' j s pc l same runs = (same.0 ∙ runs.0, runs.1, same.1 ∙ runs.2, same.2 ∙ runs.3)
+
+  -- In none of these steps does the main thread of j call sigreturn, or any thread of j exec. The process may do anything else, its handler may make any other
+  -- call, trap and lose the processor any number of times, and so may all the other threads.
+  pub Unreturned : ℕ → {k0 : kernel-Kernel} {h0 : H} {next0 : sched-Next} {n : ℕ} {k : kernel-Kernel} {h : H} {next : sched-Next} →
+      After k0 h0 next0 n k h next → Type 0
+  Unreturned j Here = ⊤
+  Unreturned j (Then n i k k' h h' next run y) =
+    Unreturned j run × (k.sched.thread ≡ j → y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≢ Some 139) × NoExec k y.cause y.ctx j
+  Unreturned j (Else n k k' h h' next run y) = Unreturned j run
+  Unreturned j (Also n i k k' h h' run y) = Unreturned j run
+
+  -- So long the main thread runs the same handler, and the kernel keeps the same registers and the same pc for it.
+  pub kept_aside : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) (j s p q pc : ℕ) (l : List ℕ) →
+      Rests h0 k0 next0 → (run : After k0 h0 next0 n k h next) → Unreturned j run → Holds k.family j Alive p q → p < k0.family.next_pid →
+      Handles k0.signals j s l pc → Handles k.signals j s l pc
+  unfolding Unreturned
+  kept_aside k0 h0 next0 _ _ _ _ j s p q pc l rests Here quiet held old runs = runs
+  kept_aside k0 h0 next0 _ _ _ _ j s p q pc l rests (Then n i k k' h h' next run y) quiet held old runs =
+    let so = after_rests k0 h0 next0 n k h (Run i) rests run in
+    let below : p < k.family.next_pid = omega (old, so.1.0) in
+    let one = after_rests k h (Run i) 1 k' h' next so.0 (Then 0 i k k' h h' next Here y) in
+    let was = alive_before k.family k'.family j p q one.1 held below in
+    let mid = kept_aside k0 h0 next0 n k h (Run i) j s p was.0 pc l rests run quiet.0 was.1 old runs in
+    let trapped : Handles y.k1.signals j s l pc = elim (trap_turns k k' h h' i j next so.0 y) [
+      | inl same ↦ still_handles k.signals y.k1.signals j s pc l same mid
+      | inr back ↦ absurd (quiet.1 back.1 back.3 back.4) ] in
+    elim (reap_apart k k' h h' i j p _ next so.0 y (lived k k' h h' i j p q next so.0 y held below).1 quiet.2) [
+    | inl alike ↦ still_handles y.k1.signals k'.signals j s pc l alike.0 trapped
+    | inr into ↦ absurd (trapped.1 (grind (trapped.0, into.3))) ]
+  kept_aside k0 h0 next0 _ _ _ _ j s p q pc l rests (Else n k k' h h' next run y) quiet held old runs =
+    let so = after_rests k0 h0 next0 n k h Wait rests run in
+    let ready = poll_rests k k' h h' next so.0 y in
+    let mid = kept_aside k0 h0 next0 n k h Wait j s p q pc l rests run quiet (rw ((y.polls ready.1).still.2, ready.3.family) at held) old runs in
+    elim (handed_apart next k'.sched.thread k.signals k'.signals j (held_idle k k' h h' next so.0 y)) [
+    | inl alike ↦ still_handles k.signals k'.signals j s pc l alike.0 mid
+    | inr into ↦ absurd (mid.1 (grind (mid.0, into.2))) ]
+  kept_aside k0 h0 next0 _ _ _ _ j s p q pc l rests (Also n i k k' h h' run y) quiet held old runs =
+    let c = (pause_rests k k' h h' i (after_rests k0 h0 next0 n k h (Run i) rests run).0 y).2 in
+    rw (c.signals) (kept_aside k0 h0 next0 n k h (Run i) j s p q pc l rests run quiet (rw (c.family) at held) old runs)
+
+  -- Process j's main thread is outside of any handler, and x and pc are its registers and its pc. Or it runs one, and x and pc are what the kernel keeps for it.
+  -- Either way they are what it goes on with outside of the handler.
+  abbrev pub Interrupted : (ℕ → ℕ) → kernel-Kernel → ℕ → (ℕ → ℕ) → ℕ → Type 0
+  Interrupted m k j x pc = (Calm k.signals j × RegsIn m k j j x pc)
+    ⊎ ((s : ℕ) × (l : List ℕ) × Handles k.signals j s l pc × ((r : ℕ) → r < 32 → get_elem? l r ≡ Some (x r)))
+
+  -- The main thread of j takes the seat of its process, or has it. If a signal awaits a handler and none runs, it is at the start of that of the least one: a0
+  -- is the signal, the pc is the handler's address, and the kernel keeps the registers and the pc that it had. Else no signal awaits one, or a handler runs.
+  pub diverted : (mo mid mn : ℕ → ℕ) (k1 : kernel-Kernel) (c : thread-Crew) (g : signal-Signals) (t : kernel-Task) (j pc : ℕ) (x : ℕ → ℕ) →
+      get_elem? k1.tasks j ≡ Some t → Sat mo mid t.trap_frame k1.crew c j j → Delivers mid mn t.trap_frame k1.signals g j j → RegsIn mo k1 j j x pc →
+      ((d : Diverts mn g t.trap_frame j x pc) × Foremost k1.signals j d.0) ⊎ ((g ≡ k1.signals) × ((Calm k1.signals j → ⊥) ⊎ ((s : ℕ) → Awaits k1.signals j s → ⊥)))
+  diverted mo mid mn k1 c g t j pc x task sat delivers regs = elim delivers [
+    | inr none ↦ inr (none.0, elim none.2 [ | inl ne ↦ absurd (ne refl) | inr why ↦ why ])
+    | inl into ↦
+        let f = t.trap_frame in
+        let page = into.8 in
+        let had : ((r : ℕ) → r < 32 → mid (f * 4096 + 8 * r) ≡ x r) × (mid (f * 4096 + 264) ≡ pc) = elim (seated_or_filed mo k1 j j pc x regs) [
+          | inl a ↦ elim sat [
+            | inl same ↦ let u : a.1 ≡ t = grind (a.2, task) in (rw (same.2, ← u) a.3, rw (same.2, ← u) a.4)
+            | inr go ↦ absurd (go.2 (grind (go.1, a.0))) ]
+          | inr b ↦ elim sat [
+            | inl same ↦ absurd (b.0 same.0)
+            | inr go ↦ let w = go.7 in ((λ r lt. grind (w.4.0 r lt, w.2, b.1.1, b.1.2 r lt)), grind (w.4.1, w.3, b.2)) ] ] in
+        let some = into.6.0.3 in
+        let there : some.0 ≡ into.1 = grind (some.1.1, some.1.2, into.9.2.1, into.9.2.2) in
+        let runs = into.13 in
+        inl ( ( into.0, into.1, into.3, (runs.0, runs.1, runs.2, runs.3 ∙ ap (λ z. Some z) (page.1 ∙ had.1)), λ r lt. page.0 r lt ∙ ap (λ z. Some z) (had.0 r lt)
+              , rw (into.9.3) into.9.2, λ z. some.2 (there ∙ z), into.10, into.11
+              , λ r lt ten. into.12 (f * 4096 + 8 * r) (λ q. absurd (ten (omega (q)))) (λ q. absurd (omega (q, lt))) ∙ had.0 r lt )
+            , into.6 ) ]
+
+  -- The current thread s of process j traps, and the trap changes neither the threads nor the tasks. Its page then has the registers and the pc that trap returns.
+  pub back_in_page : (k k' : kernel-Kernel) (h h' : H) (i j s pc : ℕ) (x : ℕ → ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      k.sched.current ≡ j → k.sched.thread ≡ s → y.k1.crew ≡ k.crew → y.k1.tasks ≡ k.tasks →
+      ((r : ℕ) → r < 32 → get_elem? y.ctx'.x r ≡ Some (x r)) → y.ctx'.sepc ≡ pc → RegsIn (I.mem y.h3) y.k1 j s x pc
+  back_in_page k k' h h' i j s pc x next rests y me th crew tasks xs pcs =
+    ( y.t.trap_frame
+    , inl (rw (crew, ← me, ← th) (rests.2 i refl).0.6, (λ r lt. grind (y.returns.1.5 r lt, xs r lt)), y.returns.1.1 ∙ pcs)
+    , λ _. (y.t, rw (tasks, ← me) y.at, refl) )
+
+  -- The main thread of a process that is alive is there.
+  pub main_there : (k : kernel-Kernel) (j p q : ℕ) → Procs k → j < 128 → Holds k.family j Alive p q → There k j j
+  main_there k j p q procs small held = ((small, inl (small, refl)), (procs.1 j small).0 held.0.0)
+
+  -- reap leaves the main thread what it has or what is kept for it, if j did not call exec, nor the main thread anything that reap has to do.
+  pub reap_aside : (k k' : kernel-Kernel) (h h' : H) (i j p q pc : ℕ) (x : ℕ → ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) → j < 128 →
+      Holds y.k1.family j Alive p q → NoExec k y.cause y.ctx j → (Calm y.k1.signals j → y.k1.request ≢ Nothing → k.sched.thread ≢ j) →
+      Interrupted (I.mem y.h3) y.k1 j x pc → Interrupted (I.mem h') k' j x pc
+  reap_aside k k' h h' i j p q pc x next rests y small held no_exec away was =
+    let steps = step_rests k k' h h' i next rests y in
+    let gives = y.traps steps.0 in
+    let done = y.reaps steps.1 in
+    let apart = reap_apart k k' h h' i j p q next rests y held no_exec in
+    elim was [
+    | inr runs ↦ elim apart [
+      | inl alike ↦ inr (runs.0, runs.1, still_handles y.k1.signals k'.signals j runs.0 pc runs.1 alike.0 runs.2, runs.3)
+      | inr into ↦ absurd (runs.2.1 (grind (runs.2.0, into.3))) ]
+    | inl calm ↦ elim (reap_regs k k' h h' i j j p q pc x next rests y (main_there y.k1 j p q gives.procs small held) held (away calm.0) calm.1) [
+      | inr into ↦ let d = into.5 in inr (d.0, d.2, d.3, d.4)
+      | inl kept ↦ elim apart [
+        | inl alike ↦ inl (alike.0.0 ∙ calm.0, kept)
+        | inr into ↦
+            let w = done.seat.0 into.0 j into.1 in
+            let sat = subst (λ z. Sat (I.mem y.h3) w.1 w.0.trap_frame y.k1.crew k'.crew j z) into.2 w.3 in
+            let delivers = subst (λ z. Delivers w.1 (I.mem h') w.0.trap_frame y.k1.signals k'.signals j z) into.2 w.4 in
+            elim (diverted (I.mem y.h3) w.1 (I.mem h') y.k1 k'.crew k'.signals w.0 j pc x w.2 sat delivers calm.1) [
+            | inl entered ↦ let d = entered.0 in inr (d.0, d.2, d.3, d.4)
+            | inr none ↦ inl (rw (none.0) calm.0, kept) ] ] ] ]
+
+  -- One step. The main thread of j does not run in it, or runs a handler. It may call sigreturn, but j does not call exec.
+  pub step_aside : (k k' : kernel-Kernel) (h h' : H) (i j p q pc : ℕ) (x : ℕ → ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) → j < 128 →
+      Holds k'.family j Alive p q → p < k.family.next_pid → (k.sched.thread ≡ j → Calm k.signals j → ⊥) → NoExec k y.cause y.ctx j →
+      Interrupted (I.mem h) k j x pc → Interrupted (I.mem h') k' j x pc
+  step_aside k k' h h' i j p q pc x next rests y small held old aside no_exec was =
+    let gives = y.traps (step_rests k k' h h' i next rests y).0 in
+    let between = lived k k' h h' i j p q next rests y held old in
+    let end = reap_aside k k' h h' i j p between.0 pc x next rests y small between.1 no_exec in
+    elim (trap_turns k k' h h' i j next rests y) [
+    | inl same ↦ elim was [
+      | inr runs ↦
+          let still = still_handles k.signals y.k1.signals j runs.0 pc runs.1 same runs.2 in
+          end (λ calm. absurd (runs.2.1 (grind (calm, still.0)))) (inr (runs.0, runs.1, still, runs.3))
+      | inl calm ↦
+          let away : k.sched.thread ≢ j = λ e. aside e calm.0 in
+          let before = alive_before k.family y.k1.family j p between.0
+            (trap_ages k y.k1 y.h1 y.h2 y.ctx y.ctx' y.cause y.stval next y.t (step_rests k k' h h' i next rests y).0 gives y.at y.lends.1) between.1 old in
+          let there = main_there k j p before.0 (rests.2 i refl).0.3 small before.1 in
+          end (λ _ _. away) (inl (same.0 ∙ calm.0, trap_regs k k' h h' i j j p q pc x next rests y there away held old calm.1)) ]
+    | inr back ↦
+        let e = back.3 in
+        let e17 = back.4 in
+        let none : y.k1.request ≡ Nothing = (gives.request.0 e 139 e17).4 (λ l. absurd (omega (l))) in
+        let crew = (gives.crew.2 e 139 _ e17 (y.lends.1.5 10 omega)).0 omega (no_signal 139 omega omega omega) omega omega in
+        elim was [
+        | inl calm ↦ absurd (aside back.1 calm.0)
+        | inr runs ↦
+            let l : y.ctx'.x ≡ runs.1 = grind (back.5.2, runs.2.2) in
+            end (λ _ n. absurd (n none))
+              (inl (back.6, back_in_page k k' h h' i j j pc x next rests y back.2 back.1 crew (gives.still.3 e 139 e17 omega) (rw (l) runs.3) (grind (back.5.3, runs.2.3)))) ] ]
+
+  pub poll_aside : (k k' : kernel-Kernel) (h h' : H) (next : sched-Next) (j p q pc : ℕ) (x : ℕ → ℕ) → Rests h k Wait → (y : Poll k h k' h' next) → j < 128 →
+      Holds k.family j Alive p q → Interrupted (I.mem h) k j x pc → Interrupted (I.mem h') k' j x pc
+  poll_aside k k' h h' next j p q pc x rests y small held was =
+    let ready = poll_rests k k' h h' next rests y in
+    let c = ready.3 in
+    let apart = handed_apart next k'.sched.thread k.signals k'.signals j (held_idle k k' h h' next rests y) in
+    elim was [
+    | inr runs ↦ elim apart [
+      | inl alike ↦ inr (runs.0, runs.1, still_handles k.signals k'.signals j runs.0 pc runs.1 alike.0 runs.2, runs.3)
+      | inr into ↦ absurd (runs.2.1 (grind (runs.2.0, into.2))) ]
+    | inl calm ↦ elim (poll_regs k k' h h' next j j pc x rests y (main_there k j p q (rests.3 (inl refl)).2 small held) calm.1) [
+      | inr into ↦ let d = into.5 in inr (d.0, d.2, d.3, d.4)
+      | inl kept ↦ elim apart [
+        | inl alike ↦ inl (alike.0.0 ∙ calm.0, kept)
+        | inr into ↦
+            let w = (y.polls ready.1).seat.0 j into.0 in
+            let sat = subst (λ z. Sat (I.mem y.h2) w.1 w.0.trap_frame y.k1.crew k'.crew j z) into.1 w.3 in
+            let delivers = subst (λ z. Delivers w.1 (I.mem h') w.0.trap_frame y.k1.signals k'.signals j z) into.1 w.4 in
+            let regs : RegsIn (I.mem y.h2) y.k1 j j x pc = rw (c.still.0, y.waits.0, c.crew, c.tasks) calm.1 in
+            elim (diverted (I.mem y.h2) w.1 (I.mem h') y.k1 k'.crew k'.signals w.0 j pc x w.2 sat delivers regs) [
+            | inl entered ↦ let d = entered.0 in inr (d.0, d.2, d.3, d.4)
+            | inr none ↦ inl (rw (none.0, c.signals) calm.0, kept) ] ] ] ]
+
+  -- In these steps the main thread of j runs in handlers only, and no thread of j calls exec. There may be any number of handlers, one after the other, each with
+  -- its own sigreturn, and between any two steps any other threads may run.
+  pub Detours : ℕ → {k0 : kernel-Kernel} {h0 : H} {next0 : sched-Next} {n : ℕ} {k : kernel-Kernel} {h : H} {next : sched-Next} →
+      After k0 h0 next0 n k h next → Type 0
+  Detours j Here = ⊤
+  Detours j (Then n i k k' h h' next run y) = Detours j run × (k.sched.thread ≡ j → Calm k.signals j → ⊥) × NoExec k y.cause y.ctx j
+  Detours j (Else n k k' h h' next run y) = Detours j run
+  Detours j (Also n i k k' h h' run y) = Detours j run × (k.sched.thread ≡ j → Calm k.signals j → ⊥)
+
+  -- However many such steps there are, what the main thread goes on with outside of the handlers stays the same.
+  pub detour : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) (j p q pc : ℕ) (x : ℕ → ℕ) →
+      Rests h0 k0 next0 → (run : After k0 h0 next0 n k h next) → Detours j run → j < 128 → Holds k.family j Alive p q → p < k0.family.next_pid →
+      Interrupted (I.mem h0) k0 j x pc → Interrupted (I.mem h) k j x pc
+  unfolding Detours
+  detour k0 h0 next0 _ _ _ _ j p q pc x rests Here aside small held old was = was
+  detour k0 h0 next0 _ _ _ _ j p q pc x rests (Then n i k k' h h' next run y) aside small held old was =
+    let so = after_rests k0 h0 next0 n k h (Run i) rests run in
+    let below : p < k.family.next_pid = omega (old, so.1.0) in
+    let one = after_rests k h (Run i) 1 k' h' next so.0 (Then 0 i k k' h h' next Here y) in
+    let before = alive_before k.family k'.family j p q one.1 held below in
+    step_aside k k' h h' i j p q pc x next so.0 y small held below aside.1 aside.2
+      (detour k0 h0 next0 n k h (Run i) j p before.0 pc x rests run aside.0 small before.1 old was)
+  detour k0 h0 next0 _ _ _ _ j p q pc x rests (Else n k k' h h' next run y) aside small held old was =
+    let so = after_rests k0 h0 next0 n k h Wait rests run in
+    let ready = poll_rests k k' h h' next so.0 y in
+    let held' = rw ((y.polls ready.1).still.2, ready.3.family) at held in
+    poll_aside k k' h h' next j p q pc x so.0 y small held' (detour k0 h0 next0 n k h Wait j p q pc x rests run aside small held' old was)
+  detour k0 h0 next0 _ _ _ _ j p q pc x rests (Also n i k k' h h' run y) aside small held old was =
+    let so = after_rests k0 h0 next0 n k h (Run i) rests run in
+    let c = (pause_rests k k' h h' i so.0 y).2 in
+    let held' = rw (c.family) at held in
+    elim (detour k0 h0 next0 n k h (Run i) j p q pc x rests run aside.0 small held' old was) [
+    | inr runs ↦ inr (runs.0, runs.1, rw (c.signals) runs.2, runs.3)
+    | inl calm ↦ inl (rw (c.signals) calm.0
+        , pause_regs k k' h h' i j j pc x so.0 y (main_there k j p q (so.0.2 i refl).0.3 small held') (λ e. aside.1 e calm.0) calm.1) ]
+
+  -- A handler ends as if nothing had interrupted the main thread of process j. From some state on, the kernel keeps the registers x and the pc pc for that thread,
+  -- which runs the handler of the signal s. Any number of steps later, in the step y, the thread calls sigreturn, for the first time since. Then the trap
+  -- returns all 32 registers, a0 among them, and the pc, exactly as they were, and no handler runs. When the step is over, they are what the thread goes on
+  -- with, though another handler may come first (`Interrupted`). The kernel has picked this very thread to run next, and not only its process: `next` is what the
+  -- glue does with k', and its thread is the one that the glue takes up then. The length is that of the Rust type.
+  pub handled : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k k' : kernel-Kernel) (h h' : H) (next : sched-Next) (i j s p q pc : ℕ) (x : ℕ → ℕ) (l : List ℕ) →
+      Rests h0 k0 next0 → Handles k0.signals j s l pc → ((r : ℕ) → r < 32 → get_elem? l r ≡ Some (x r)) → j < 128 →
+      (run : After k0 h0 next0 n k h (Run i)) → Unreturned j run → Holds k'.family j Alive p q → p < k0.family.next_pid →
+      (y : Step k h k' h' next) → k.sched.thread ≡ j → y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≡ Some 139 →
+      ((r : ℕ) → r < 32 → get_elem? y.ctx'.x r ≡ Some (x r)) × (y.ctx'.sepc ≡ pc) × Calm y.k1.signals j × Interrupted (I.mem h') k' j x pc
+      × (length k.sched.pass ≡ 192 → (next ≡ Run j) × (k'.sched.thread ≡ j))
+  handled k0 h0 next0 n k k' h h' next i j s p q pc x l rests runs xs small run quiet held old y again ecall e17 =
+    let so = after_rests k0 h0 next0 n k h (Run i) rests run in
+    let below : p < k.family.next_pid = omega (old, so.1.0) in
+    let one = after_rests k h (Run i) 1 k' h' next so.0 (Then 0 i k k' h h' next Here y) in
+    let before = alive_before k.family k'.family j p q one.1 held below in
+    let kept = kept_aside k0 h0 next0 n k h (Run i) j s p before.0 pc l rests run quiet before.1 old runs in
+    let steps = step_rests k k' h h' i next so.0 y in
+    let gives = y.traps steps.0 in
+    let st = (so.0.2 i refl).0 in
+    let me : k.sched.current ≡ j = of_one k.sched.home j k.sched.current j (rw (← again) st.0.0.1) (small, inl (small, refl)) in
+    let did = (gives.signals.1 ecall 139 _ e17 (y.lends.1.5 10 omega)).3 refl in
+    let same : (y.ctx'.x ≡ l) × (y.ctx'.sepc ≡ pc) × Calm y.k1.signals j = elim did.0 [
+      | inl w ↦
+          let was : Handles k.signals j w.0 y.ctx'.x y.ctx'.sepc = rw (← me) w.2 in
+          ( grind (was.2, kept.2), grind (was.3, kept.3)
+          , rw (w.3, ← me) (at_set_same k.signals.handling k.sched.current 0 (at_bound k.signals.handling k.sched.current w.2.0)) )
+      | inr w ↦ absurd (elim w.3 [ | inl ne ↦ ne (again ∙ sym me) | inr calm ↦ kept.1 (grind (kept.0, rw (me) at calm)) ]) ] in
+    ( rw (same.0) xs, same.1, same.2
+    , step_aside k k' h h' i j p q pc x next so.0 y small held below (λ _ calm. kept.1 (grind (calm, kept.0))) (λ _ _ e. absurd (grind (e, e17))) (inr (s, l, kept, xs))
+    , λ lp.
+        let on = resume_runs_on k.sched y.k1.sched y.k1.sync.wait next lp steps.0.0 gives.value did.1 in
+        let none : y.k1.request ≡ Nothing = (gives.request.0 ecall 139 e17).4 (λ l. absurd (omega (l))) in
+        (on.0 ∙ ap (λ z. Run z) me, ((y.reaps steps.1).memory none).1.7 ∙ (on.1 ∙ again)) )
+
+  -- When the main thread of j starts a turn outside of a handler, it has the registers and the pc that it is to go on with. The turn is that of a
+  -- `Step` or of a `Pause`: it does not matter here whether a trap or an external interrupt ends it.
+  pub taken_up : (k : kernel-Kernel) (h : H) (i j pc : ℕ) (x : ℕ → ℕ) (t : kernel-Task) (m' : ℕ → ℕ) → Rests h k (Run i) →
+      get_elem? k.tasks k.sched.current ≡ Some t → (y : Turn k t (I.mem h) m') → j < 128 → k.sched.thread ≡ j → Calm k.signals j → Interrupted (I.mem h) k j x pc →
+      ((r : ℕ) → 0 < r → r < 32 → y.s1.x r ≡ x r) × (y.s1.pc ≡ pc - pc % 2)
+  taken_up k h i j pc x t m' rests at y small again calm was =
+    let st = (rests.2 i refl).0 in
+    let me : k.sched.current ≡ j = of_one k.sched.home j k.sched.current j (rw (← again) st.0.0.1) (small, inl (small, refl)) in
+    let hart = turned k k.sched.current t (I.mem h) m' rests.1 (st.1, st.2, current_live k.sched st.0, at) st.4 y in
+    elim was [
+    | inr runs ↦ absurd (runs.2.1 (grind (runs.2.0, calm)))
+    | inl on ↦ elim (seated_or_filed (I.mem h) k j j pc x on.1) [
+      | inr away ↦ absurd (away.0 (rw (← me) (st.6 ∙ ap (λ z. Some (Some z)) (again ∙ sym me))))
+      | inl here ↦
+          let same : here.1 ≡ t = grind (here.2, at, me) in
+          let regs = rw (same) at here.3 in
+          let at_pc = rw (same) at here.4 in
+          (λ r lo hi. hart.starts.0 r lo hi ∙ regs r hi, rw (hart.starts.1, at_pc) refl) ] ]
+
+  -- A timer interrupt and the handlers after it go unnoticed by the registers. In the step y0 the interrupt takes the processor from the main thread of process
+  -- j, which runs no handler. Whatever handlers that thread runs then, one after the other, and whatever other threads run in between: when it next starts
+  -- a turn outside of a handler, y, its registers are those that it trapped with, and its pc is the one that it trapped at, but for the lowest bit, which
+  -- sepc does not keep. `unnoticed` says so of any thread up to its next turn, which may be one in a handler.
+  pub back_at_turn : (k0 k1 : kernel-Kernel) (h0 h1 : H) (next1 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (i j p q : ℕ) (t : kernel-Task) (m' : ℕ → ℕ) →
+      Rests h0 k0 (Run j) → (y0 : Step k0 h0 k1 h1 next1) → y0.cause ≡ Timer → k0.sched.thread ≡ j → Calm k0.signals j →
+      (run : After k1 h1 next1 n k h (Run i)) → Detours j run → Holds k.family j Alive p q → p < k0.family.next_pid →
+      get_elem? k.tasks k.sched.current ≡ Some t → (y : Turn k t (I.mem h) m') → k.sched.thread ≡ j → Calm k.signals j →
+      ((r : ℕ) → 0 < r → r < 32 → y.s1.x r ≡ y0.turn.u.x r) × (y.s1.pc ≡ y0.turn.u.pc - y0.turn.u.pc % 2)
+  back_at_turn k0 k1 h0 h1 next1 n k h i j p q t m' rests y0 timer main calm run aside held old at y again calm' =
+    let first = step_rests k0 k1 h0 h1 j next1 rests y0 in
+    let gives = y0.traps first.0 in
+    let quiet : y0.cause ≢ UserEcall = λ e. absurd (grind (e, timer)) in
+    let none = gives.request.1 quiet in
+    let me : k0.sched.current ≡ j = rests.0.1 in
+    let st = (rests.2 j refl).0 in
+    let small : j < 128 = rw (← me) st.0.0.1.0 in
+    let family : k1.family ≡ k0.family = ((y0.reaps first.1).memory none).0 ∙ gives.family.0 timer in
+    let so = after_rests k1 h1 next1 n k h (Run i) first.2 run in
+    let below : p < k1.family.next_pid = rw (family) old in
+    let was = alive_before k1.family k.family j p q so.1 held below in
+    let f = y0.t.trap_frame in
+    let hart0 = turned k0 k0.sched.current y0.t (I.mem h0) (I.mem y0.h1) rests.1 (st.1, st.2, current_live k0.sched st.0, y0.at) st.4 y0.turn in
+    let trapped = back_in_page k0 k1 h0 h1 j j j (I.mem y0.h1 (f * 4096 + 264)) (λ r. I.mem y0.h1 (f * 4096 + 8 * r)) next1 rests y0 me main
+      (gives.crew.0 timer) (gives.still.1 quiet).1 (λ r lt. rw (gives.registers quiet) (y0.lends.1.5 r lt)) (gives.resume.1 quiet ∙ sym y0.lends.1.1) in
+    let mid = reap_aside k0 k1 h0 h1 j j p was.0 _ _ next1 rests y0 small (rw (((y0.reaps first.1).memory none).0) at was.1) (λ _ e. absurd (quiet e)) (λ _ a. absurd (a none))
+      (inl (rw (gives.signals.0 quiet) calm, trapped)) in
+    let end = taken_up k h i j _ _ t m' so.0 at y small again calm' (detour k1 h1 next1 n k h (Run i) j p q _ _ first.2 run aside small held below mid) in
+    let even : (v : ℕ) → v - v % 2 - (v - v % 2) % 2 ≡ v - v % 2 = λ v. omega in
+    (λ r lo hi. end.0 r lo hi ∙ hart0.ends.0 r lo hi, rw (end.1, hart0.ends.1) (even y0.turn.u.pc))
+
+  -- So it is if a trap ends that turn.
+  pub comes_back : (k0 k1 : kernel-Kernel) (h0 h1 : H) (next1 : sched-Next) (n : ℕ) (k k' : kernel-Kernel) (h h' : H) (next : sched-Next) (i j p q : ℕ) →
+      Rests h0 k0 (Run j) → (y0 : Step k0 h0 k1 h1 next1) → y0.cause ≡ Timer → k0.sched.thread ≡ j → Calm k0.signals j →
+      (run : After k1 h1 next1 n k h (Run i)) → Detours j run → Holds k.family j Alive p q → p < k0.family.next_pid →
+      (y : Step k h k' h' next) → k.sched.thread ≡ j → Calm k.signals j →
+      ((r : ℕ) → 0 < r → r < 32 → y.turn.s1.x r ≡ y0.turn.u.x r) × (y.turn.s1.pc ≡ y0.turn.u.pc - y0.turn.u.pc % 2)
+  comes_back k0 k1 h0 h1 next1 n k k' h h' next i j p q rests y0 timer main calm run aside held old y again calm' =
+    back_at_turn k0 k1 h0 h1 next1 n k h i j p q y.t (I.mem y.h1) rests y0 timer main calm run aside held old y.at y.turn again calm'
+
+  -- And so it is if an external interrupt ends it, after which neither trap nor reap runs.
+  pub comes_back_paused : (k0 k1 : kernel-Kernel) (h0 h1 : H) (next1 : sched-Next) (n : ℕ) (k k' : kernel-Kernel) (h h' : H) (i j p q : ℕ) →
+      Rests h0 k0 (Run j) → (y0 : Step k0 h0 k1 h1 next1) → y0.cause ≡ Timer → k0.sched.thread ≡ j → Calm k0.signals j →
+      (run : After k1 h1 next1 n k h (Run i)) → Detours j run → Holds k.family j Alive p q → p < k0.family.next_pid →
+      (y : Pause k h k' h') → k.sched.thread ≡ j → Calm k.signals j →
+      ((r : ℕ) → 0 < r → r < 32 → y.turn.s1.x r ≡ y0.turn.u.x r) × (y.turn.s1.pc ≡ y0.turn.u.pc - y0.turn.u.pc % 2)
+  comes_back_paused k0 k1 h0 h1 next1 n k k' h h' i j p q rests y0 timer main calm run aside held old y again calm' =
+    back_at_turn k0 k1 h0 h1 next1 n k h i j p q y.t (I.mem y.h1) rests y0 timer main calm run aside held old y.at y.turn again calm'
+
+  -- The main thread of j, which runs no handler, sends its own process a signal s that it handles at a and does not hold back, and no lesser signal awaits a
+  -- handler. When the step is over, it is at the start of that handler: the kernel has picked it, and not only its process, to run next, a0 is s and the pc
+  -- is a. What the kernel keeps for sigreturn is what kill returns: the registers with 0 in a0, and the pc behind the call. The two lengths are those of the
+  -- Rust types.
+  pub self_signal : (k k' : kernel-Kernel) (h h' : H) (i j a a0 a1 : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      k.sched.current ≡ j → k.sched.thread ≡ j → Calm k.signals j → y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≡ Some 129 →
+      get_elem? y.ctx.x 10 ≡ Some a0 → get_elem? y.ctx.x 11 ≡ Some a1 → Target k.family j a0 → Catchable (a1 % 2 ^ 32) →
+      Calls k.signals j (a1 % 2 ^ 32) a → a ≢ 0 → (Held k.signals j (a1 % 2 ^ 32) → ⊥) → ((u : ℕ) → u < a1 % 2 ^ 32 → Awaits k.signals j u → ⊥) →
+      length k.sched.pass ≡ 192 → ((row : List Bool) → get_elem? k.signals.pending j ≡ Some row → length row ≡ 32) →
+      (next ≡ Run j) × (k'.sched.thread ≡ j) × (t : kernel-Task) × (get_elem? k'.tasks j ≡ Some t)
+      × (I.mem h' (t.trap_frame * 4096 + 80) ≡ a1 % 2 ^ 32) × (I.mem h' (t.trap_frame * 4096 + 264) ≡ a)
+      × (l : List ℕ) × Handles k'.signals j (a1 % 2 ^ 32) l (y.ctx.sepc + 4) × ((r : ℕ) → r < 32 → get_elem? l r ≡ get_elem? (set y.ctx.x 10 0) r)
+  self_signal k k' h h' i j a a0 a1 next rests y me main calm ecall e17 e10 e11 target may calls some free least lp row32 =
+    let s = a1 % 2 ^ 32 in
+    let steps = step_rests k k' h h' i next rests y in
+    let gives = y.traps steps.0 in
+    let done = y.reaps steps.1 in
+    let one_at : (u v : ℕ) → Calls k.signals j s u → Calls k.signals j s v → u ≡ v = λ u v c d. grind (c.1, c.2, d.1, d.2) in
+    let mild : Lethal k.signals j s → ⊥ = λ l. elim l.1 [ | inl nine ↦ may.2 nine | inr none ↦ some (one_at a 0 calls none.0) ] in
+    let did = kill_posts k k' h h' i j a0 a1 next rests y ecall e17 e10 e11 target may mild in
+    let posted = did.1 in
+    let g = y.k1.signals in
+    let none : y.k1.request ≡ Nothing = (gives.request.0 ecall 129 e17).4 (λ l. absurd (omega (l))) in
+    let on = resume_runs_on k.sched y.k1.sched y.k1.sync.wait next lp steps.0.0 gives.value did.3.5 in
+    let nx : next ≡ Run j = on.0 ∙ ap (λ z. Run z) me in
+    let row = set posted.0 s true in
+    let long : s < length posted.0 = omega (may.1, row32 posted.0 posted.1) in
+    let pends : Pends g j s = (row, rw (posted.2) (at_set_same k.signals.pending j row (at_bound k.signals.pending j posted.1)), at_set_same posted.0 s true long) in
+    let first : Foremost g j s =
+      ( (may.0, pends, (λ m. free (rw (posted.2) at m)), (a, rw (posted.2) calls, some))
+      , λ u lt w. elim (pends_posted k.signals g j s j u posted w.1) [
+        | inl both ↦ absurd (omega (both.1, lt))
+        | inr was ↦ least u lt (w.0, was, rw (posted.2) at w.2, rw (posted.2) at w.3) ] ) in
+    let f = y.t.trap_frame in
+    let e = gives.resume.0 ecall 129 e17 omega omega (λ _ _ q _. absurd (omega (q))) in
+    let x = λ (r : ℕ). I.mem y.h3 (f * 4096 + 8 * r) in
+    let regs = back_in_page k k' h h' i j j (y.ctx.sepc + 4) x next rests y me main did.3.3 (gives.still.3 ecall 129 e17 omega) (λ r lt. y.returns.1.5 r lt) e in
+    let w = done.seat.0 none j nx in
+    let th : y.k1.sched.thread ≡ j = on.1 ∙ main in
+    let sat = subst (λ z. Sat (I.mem y.h3) w.1 w.0.trap_frame y.k1.crew k'.crew j z) th w.3 in
+    let delivers = subst (λ z. Delivers w.1 (I.mem h') w.0.trap_frame g k'.signals j z) th w.4 in
+    let unburied : y.k1.sched.reaping ≢ Some j = λ q. absurd (grind (q, fated_reaping k.sched y.k1.sched y.k1.sync.wait Resume steps.0.0 did.3.5)) in
+    let task = (done.others j w.0 (inl none) unburied (grind (gives.value.1, current_live k.sched (rests.2 i refl).0.0, me)) w.2).0 in
+    let rows : k'.signals.handler ≡ k.signals.handler = elim did.2 [ | inl same ↦ rw (same, posted.2) refl | inr into ↦ rw (into.9.3, posted.2) refl ] in
+    let order : (u v : ℕ) → (u < v) ⊎ ((v < u) ⊎ (u ≡ v)) = λ u v. omega in
+    elim (diverted (I.mem y.h3) w.1 (I.mem h') y.k1 k'.crew k'.signals w.0 j (y.ctx.sepc + 4) x w.2 sat delivers regs) [
+    | inr idle ↦ absurd (elim idle.1 [ | inl busy ↦ busy (rw (posted.2) calm) | inr nobody ↦ nobody s first.0 ])
+    | inl entered ↦
+        let d = entered.0 in
+        let which : d.0 ≡ s = elim (order d.0 s) [
+          | inl lt ↦ absurd (first.1 d.0 lt entered.1.0)
+          | inr ge ↦ elim ge [ | inl gt ↦ absurd (entered.1.1 s gt first.0) | inr is ↦ is ] ] in
+        let at_a : d.1 ≡ a = one_at d.1 a (d.5.0, rw (← rows) d.5.1, rw (← which) d.5.2) calls in
+        ( nx, (done.memory none).1.7 ∙ th, w.0, task, d.7 ∙ which, d.8 ∙ at_a, d.2, rw (← which) d.3, λ r lt. d.4 r lt ∙ (sym (y.returns.1.5 r lt) ∙ ap (λ z. get_elem? z r) did.0) ) ]
+
+  -- What process j holds back and what pends for it stays so, through any number of steps in which j does not call sigprocmask: whatever handlers run, and
+  -- whatever other processes do.
+  pub Withheld : ℕ → {k0 : kernel-Kernel} {h0 : H} {next0 : sched-Next} {n : ℕ} {k : kernel-Kernel} {h : H} {next : sched-Next} →
+      After k0 h0 next0 n k h next → Type 0
+  Withheld j Here = ⊤
+  Withheld j (Then n i k k' h h' next run y) = Withheld j run × (j ≡ k.sched.current → y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≢ Some 135)
+  Withheld j (Else n k k' h h' next run y) = Withheld j run
+  Withheld j (Also n i k k' h h' run y) = Withheld j run
+
+  pub held_on : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (next : sched-Next) (j s p q : ℕ) →
+      Rests h0 k0 next0 → (run : After k0 h0 next0 n k h next) → Withheld j run → Holds k.family j Alive p q → p < k0.family.next_pid →
+      Pends k0.signals j s → Held k0.signals j s → Pends k.signals j s × Held k.signals j s
+  unfolding Withheld
+  held_on k0 h0 next0 _ _ _ _ j s p q rests Here quiet alive old pends held = (pends, held)
+  held_on k0 h0 next0 _ _ _ _ j s p q rests (Then n i k k' h h' next run y) quiet alive old pends held =
+    let so = after_rests k0 h0 next0 n k h (Run i) rests run in
+    let below : p < k.family.next_pid = omega (old, so.1.0) in
+    let one = after_rests k h (Run i) 1 k' h' next so.0 (Then 0 i k k' h h' next Here y) in
+    let was = alive_before k.family k'.family j p q one.1 alive below in
+    let mid = held_on k0 h0 next0 n k h (Run i) j s p was.0 rests run quiet.0 was.1 old pends held in
+    held_kept k k' h h' i j s p q next so.0 y quiet.1 alive below mid.0 mid.1
+  held_on k0 h0 next0 _ _ _ _ j s p q rests (Else n k k' h h' next run y) quiet alive old pends held =
+    let so = after_rests k0 h0 next0 n k h Wait rests run in
+    let ready = poll_rests k k' h h' next so.0 y in
+    let mid = held_on k0 h0 next0 n k h Wait j s p q rests run quiet (rw ((y.polls ready.1).still.2, ready.3.family) at alive) old pends held in
+    handed_keeps next k'.sched.thread k.signals k'.signals j s (held_idle k k' h h' next so.0 y) mid.0 mid.1
+  held_on k0 h0 next0 _ _ _ _ j s p q rests (Also n i k k' h h' run y) quiet alive old pends held =
+    let c = (pause_rests k k' h h' i (after_rests k0 h0 next0 n k h (Run i) rests run).0 y).2 in
+    rw (c.signals) (held_on k0 h0 next0 n k h (Run i) j s p q rests run quiet (rw (c.family) at alive) old pends held)
+
+  -- An exec in a handler. If it fails, nothing about the signals changes, and the handler goes on: its sigreturn still leads back. If it is done, no handler
+  -- runs, and j has none, so no signal awaits one. What was kept is given up with the program that it belonged to.
+  pub exec_forgets : (k k' : kernel-Kernel) (h h' : H) (i : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≡ Some 221 →
+      ((k'.signals ≡ k.signals) × (k'.tasks ≡ k.tasks) × (I.mem h' (y.t.trap_frame * 4096 + 80) ≡ 18446744073709551615))
+      ⊎ (((s pc : ℕ) (l : List ℕ) → Handles k'.signals k.sched.current s l pc → ⊥) × ((s : ℕ) → Awaits k'.signals k.sched.current s → ⊥))
+  exec_forgets k k' h h' i next rests y ecall e17 =
+    let steps = step_rests k k' h h' i next rests y in
+    let gives = y.traps steps.0 in
+    let done = y.reaps steps.1 in
+    let e : y.k1.request ≡ Exec = (gives.request.0 ecall 221 e17).1 refl in
+    let some : y.k1.request ≢ Nothing = λ n. absurd (grind (n, e)) in
+    let asked : (y.k1.sched.current ≡ k.sched.current) × (y.k1.tasks ≡ k.tasks) × (y.k1.sched.thread ≡ k.sched.thread) = elim (trap_asks k y.k1 y.h1 y.h2 y.ctx y.ctx' y.cause y.stval next y.t.trap_frame gives y.lends.1) [ | inl none ↦ absurd (some none) | inr a ↦ a ] in
+    let me = k.sched.current in
+    let was : y.k1.signals ≡ k.signals = (gives.signals.1 ecall 221 _ e17 (y.lends.1.5 10 omega)).0 omega omega omega omega in
+    let d = done.done some in
+    elim ((d.3.1 y.t (grind (asked.0, asked.1, y.at))).1 e) [
+    | inr not ↦
+        let same : d.2 ≡ y.t = grind (d.4, not.0.2, not.0.3, asked.0, asked.1, y.at) in
+        inl (not.0.5 ∙ was, not.0.3 ∙ asked.1, rw (d.5, same, not.0.0) (written d.0 (y.t.trap_frame * 4096 + 80) 18446744073709551615))
+    | inl c ↦
+        let g = y.k1.signals in
+        let here = c.9 in
+        inr ( λ s pc l runs. elim (at_set g.handling me me 0 (rw (here.1, asked.0) at runs.0)) [ | inl mine ↦ runs.1 mine.1 | inr far ↦ far.0 refl ]
+            , λ s w. elim (at_set g.handler me me (replicate 32 0) (rw (here.1, asked.0) at w.3.1.1)) [
+              | inl mine ↦ w.3.2 (every_one 32 s 0 w.3.0 (rw (mine.1) at w.3.1.2)).1
+              | inr far ↦ far.0 refl ] ) ]
+
+  -- A sigaction for a signal that may be handled is done if the kernel can read the new address and may write the old one. The addresses are user memory's.
+  pub sigaction_done : (k k' : kernel-Kernel) (h h' : H) (i a0 a1 a2 : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
+      y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≡ Some 134 → get_elem? y.ctx.x 10 ≡ Some a0 → get_elem? y.ctx.x 11 ≡ Some a1 → get_elem? y.ctx.x 12 ≡ Some a2 →
+      Catchable (a0 % 2 ^ 32) → (a : ℕ) × ReadsWord (I.mem y.h1) y.t.root a1 a → (Barred (I.mem y.h1) y.t.root a2 8 2 → ⊥) →
+      (a b : ℕ) × ReadsWord (I.mem y.h1) y.t.root a1 a × Acted k.signals y.k1.signals k.sched.current (a0 % 2 ^ 32) a b
+  sigaction_done k k' h h' i a0 a1 a2 next rests y ecall e17 e10 e11 e12 may new old =
+    elim (((y.traps (step_rests k k' h h' i next rests y).0).signals.1 ecall 134 a0 e17 e10).1 refl y.t y.at a1 a2 e11 e12) [
+    | inl w ↦ (w.0, w.1, w.3, w.4)
+    | inr w ↦ absurd (elim w.2 [ | inl never ↦ never may | inr r ↦ elim r [ | inl unread ↦ unread new.0 new.1 | inr barred ↦ old barred ] ]) ]
 
   -- While no thread of process j runs, its memory is undisturbed. When the process's next turn begins, in the step y, every address below 2^38
   -- that it could use at the interrupt leads to the same byte with the same permissions. The screen lies above, and there other processes draw.
