@@ -6,7 +6,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, pipes, `kill`, `sigaction`, `sigprocmask`, `sigreturn`, external interrupts and the console's input, reads of files that wait for the disk, `key_pressed`, `event_get` for the keyboard and the mouse, `framebuffer` and `framebuffer_flush` for the screen, answers to ARP requests on the network, UDP sockets with `connect`, `exec` with arguments, `dup`, `close`, `openat`, `read`, `write`, `linkat`, `unlinkat` and `fstat`, with programs loaded from the disk, as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, pipes, `kill`, `sigaction`, `sigprocmask`, `sigreturn`, external interrupts and the console's input, reads of files that wait for the disk, `key_pressed`, `event_get` for the keyboard and the mouse, `framebuffer` and `framebuffer_flush` for the screen, answers to ARP requests on the network, UDP sockets with `connect`, TCP connections with `listen` and `accept`, `exec` with arguments, `dup`, `close`, `openat`, `read`, `write`, `linkat`, `unlinkat` and `fstat`, with programs loaded from the disk, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `fs/`: the file system, a crate of its own: the block cache, the check of a whole easy-fs image when it is mounted, and
   finding, reading, making, writing, emptying, linking and deleting files.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
@@ -40,6 +40,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/screen-report.md`: the screen.
 - `docs/net-report.md`: the network device, the frames that the kernel takes, and its answers to ARP requests.
 - `docs/udp-report.md`: UDP sockets: `connect`, and `read` and `write` on them.
+- `docs/tcp-report.md`: TCP connections: `listen` and `accept`, what a connection does with a segment, and what is missing from RFC 9293.
 - `docs/adisk-report.md`: reads of files that wait for the disk's interrupt.
 - `docs/processes-report.md`: room for 128 processes.
 - `docs/links-report.md`: links, unlinking and `fstat`.
