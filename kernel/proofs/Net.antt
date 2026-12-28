@@ -14,8 +14,11 @@ from Rattle.kernel.crate.needs use
     net-lend-net_post-requires-goal, net-start-loop-b-init-goal, net-start-lend-requires-goal,
     net-word-loop-j-preserved-goal, net-word-returns-goal,
     net-send-word-requires-goal, net-send-wire_write-requires-goal, net-send-wire_write-2-requires-goal, net-send-wire_write-3-requires-goal, net-send-net_post-requires-goal,
-    net-answer-at-returns-clause-sockets, net-write-at-send-requires, net-answer-returns-clause-sockets-goal, net-connect-returns-clause-sockets-goal, net-connect-returns-clause-connects-goal,
-    net-write-send-requires-goal, net-write-returns-clause-writes-goal, net-answer-loop-i-preserved-goal, net-answer-send-requires-goal, net-answer-returns-clause-dev-goal,
+    net-say-at-send-requires, net-write-at-send-requires,
+    net-say-send-requires-goal, net-say-returns-clause-says-goal, net-answer-take_in-requires-goal, net-answer-say-requires-goal,
+    net-answer-returns-clause-quiet-goal, net-answer-returns-clause-sockets-goal, net-answer-returns-clause-dev-goal,
+    net-answer-returns-else-connection-clause-sockets-goal, net-answer-returns-else-connection-clause-dev-goal, net-connect-returns-clause-sockets-goal, net-connect-returns-clause-connects-goal,
+    net-write-send-requires-goal, net-write-returns-clause-writes-goal, net-answer-loop-i-preserved-goal, net-answer-send-requires-goal,
     net-collect-loop-count-init-goal, net-collect-net_done-b-requires-goal, net-collect-answer-requires-goal, net-collect-loop-count-preserved-goal,
     net-collect-loop-i-init-goal, net-collect-lend-requires-goal, net-collect-loop-i-preserved-goal, net-collect-returns-clause-plugged-goal,
     net-collect-returns-clause-same-goal, net-collect-returns-clause-answers-goal
@@ -23,22 +26,22 @@ from Rattle.kernel.crate.needs use packet-join-loop-i-preserved-goal, packet-joi
     packet-arp-returns-goal, packet-sort-returns-goal, packet-sum-loop-i-preserved-goal, packet-sum-returns-goal
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, same_or_not
 from Rattle.core.specs.Traits.Cmp use least, nat_cmp
-from Rattle.kernel.types use Asks, Brings, Carries, Drops, Socket, files-Object, files-Open, files-Table, packet-Sorted
+from Rattle.kernel.types use Asks, Brings, Carries, Drops, Socket, files-Object, files-Open, files-Table, packet-Segment, packet-Sorted, net-Net, socket-Socket
 from Rattle.kernel.specs.Console use user_byte, span_length, span_more, span_none, user_span, Io, byte_in, length_more, span_is, wired
-from Rattle.kernel.specs.Card use Back, came, gone, slot, slots, us
-from Rattle.kernel.specs.Net use udp_frame, Host, arp_frame, be16, sort, sum16
+from Rattle.kernel.specs.Card use Back, at_map, came, from_map, gone, slot, slots, us
+from Rattle.kernel.specs.Net use udp_frame, tcp_frame, Host, arp_frame, be16, sort, sum16
 from Rattle.kernel.specs.Paging use byte
 from Rattle.kernel.specs.Queue use Chain, Sends, holds
 from Rattle.kernel.crate.proofs.Pipe use stands_more
 from Rattle.kernel.specs.Files use Fresh, Standing
-from Rattle.kernel.specs.Connection use Sock
-from Rattle.kernel.specs.Sockets use fresh, map_set, delivered, admit, admit_all, admit_append, view, taken_more
+from Rattle.kernel.specs.Connection use Sock, advance, line, queued
+from Rattle.kernel.specs.Sockets use Sound, Whole, admit, admit_all, admit_append, delivered, first, first_at, first_none, first_one, fresh, heeds, joined_own, joins, map_set, segment, taken_more, view
 from Rattle.kernel.specs.Virtio use Got, Put, Step, Within, rebuild
 from Rattle.kernel.specs.Wire use Absent, Lent, Nic, Offers, Onto, Unfit, returned, wiring
-from RattleGenerated.Prelude use List, None, Option, Some, [], ◌∷◌, false, true, length, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, false, true, length, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from std.List use append-nil, append_assoc, map, map-append, ◌++◌
 from Prim.Native.Nat use suc, zero
-from native.List use drop, drop-drop, get_elem?, length-drop, length-set, replicate, set, take, take-length, take-set_of_le
+from native.List use drop, drop-drop, drop-take, get_elem?, length-drop, length-set, replicate, set, take, take-length, take-set_of_le
 from native.Nat use add-zero
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
@@ -393,62 +396,195 @@ net-answer-loop-i-preserved gen known =
       | inl same ↦ rw (same) (grind (at_set_same bytes i v room) ∙ new)
       | inr ne ↦ let old = inv.4 k (omega (lt, ne, known.i.is)) in rw (at_set_other bytes i k v ne) old ])
 
+byte_taken : (n : ℕ) (l : List ℕ) (i : ℕ) → i < n → byte_in (take n l) i ≡ byte_in l i
+byte_taken zero l i lt = absurd (omega (lt))
+byte_taken (suc n) [] i lt = refl
+byte_taken (suc n) (x ∷ l) zero lt = refl
+byte_taken (suc n) (x ∷ l) (suc i) lt = byte_taken n l i (omega (lt))
+
+-- A frame that starts with the header of the device, which is zeros: that they are, and that the rest is what the device sends.
+headed : (n i : ℕ) (frame out : List ℕ) → take (10 + n) frame ≡ replicate 10 0 ++ out → i < 10 → byte_in frame i ≡ 0
+headed n i frame out all lt = sym (byte_taken (10 + n) frame i (omega (lt))) ∙ (rw (all) (lead 10 out i lt))
+
+sent_out : (n : ℕ) (ram : ℕ → ℕ) (frame out : List ℕ) → take (10 + n) frame ≡ replicate 10 0 ++ out → 10 + n ≤ length frame →
+    ((i : ℕ) → i < 10 + n → byte ram (6144 + i) ≡ byte_in frame i) → gone (6144, 10 + n, ram) ≡ out
+unfolding native.List.replicate
+sent_out n ram frame out all long same =
+  let size : 10 + n - 10 ≡ n = omega in
+  rw (size) (span_is ram 6154 n (drop 10 frame) (rw (length-drop 10 frame) (omega (long)))
+      (λ k lt. let at : 6154 + k ≡ 6144 + (10 + k) = omega in rw (at, byte_drop 10 frame k) (same (10 + k) (omega (lt)))))
+    ∙ ((rw (size) at (sym (drop-take 10 (10 + n) frame))) ∙ ap (drop 10) all)
+
+-- say. The frame, with the header of the device before it.
+said {𝓁} : (gen : _) (known : net-say-at-send-requires {𝓁} gen) → let s = known.element-n-socks.value in let m = known.args.m in
+    take (10 + (54 + known.len.result)) known.tcp-frame.result
+      ≡ replicate 10 0 ++ tcp_frame (us known.args.n.old) s.mac s.peer s.port s.far m.seq m.ack m.flags m.window known.args.body.now
+said gen known = let e : 10 + (54 + known.len.result) ≡ 64 + length known.args.body.now = omega (known.len.ensures.value) in ap (λ n. take n known.tcp-frame.result) e ∙ known.tcp-frame.ensures.value
+
+pub net-say-send-requires {𝓁} : net-say-send-requires-goal {𝓁}
+net-say-send-requires gen known =
+  let w = known.requires in let size = known.tcp-frame.range-length in let long = known.len.ensures.value in
+  ( omega, omega (long, w.0), omega (long, w.0, size), omega (size), rw (size) refl, λ i lt. headed (54 + known.len.result) i known.tcp-frame.result _ (said gen known) lt
+  , w.1, w.2, w.5 )
+
+pub net-say-returns-clause-says {𝓁} : net-say-returns-clause-says-goal {𝓁}
+net-say-returns-clause-says gen known s at =
+  let same : known.element-n-socks.value ≡ s = grind only (at, known.element-n-socks.is) in
+  let e = known.send.ensures.dev in let n = 54 + known.len.result in let total : 10 + n ≡ 64 + known.len.result = omega in
+  let out = rw (total) at (sent_out n e.0 known.tcp-frame.result _ (said gen known.at-send-requires)
+              (omega (known.len.ensures.value, known.requires.0, known.tcp-frame.range-length)) (λ i lt. e.2 i (omega (lt)))) in
+  rw (← same) ((6144, 64 + known.len.result, e.0) ∷ [], ap (λ z. z.net) e.1, ap (λ z. z ∷ []) out)
+
 pub net-answer-send-requires {𝓁} : net-answer-send-requires-goal {𝓁}
 unfolding native.List.replicate
 net-answer-send-requires gen known =
   let inv = known.loop-i.invariant in let w = known.requires in let a = known.arp.ensures.value in
   (omega, omega, rw (a) omega, rw (a) omega, rw (a) refl, rw (a) (lead 10 (arp_frame (us known.args.n.old) known.in-Asks.field-0 ++ replicate 4 0)), rw (inv.3) w.1, rw (inv.3) w.2, rw (inv.3) w.4)
 
-replies_to : (me : Host) (f : List ℕ) (s : packet-Sorted) → sort me f ≡ s → replies me f ≡ elim s [ | Asks q ↦ arp_frame me q ∷ [] | _ ↦ [] ]
-replies_to me f s e = ap (λ z. elim z [ | Asks q ↦ arp_frame me q ∷ [] | _ ↦ [] ]) e
+-- A segment does not reach past its frame.
+brings_fit : (me : Host) (f : List ℕ) (g : packet-Segment) → sort me f ≡ Brings g → g.at + g.len ≤ length f
+brings_fit me f g is = grind (is)
+
+whole_set : (socks : List socket-Socket) (q : ℕ) (s : socket-Socket) → Whole socks → Sound s → Whole (set socks q s)
+whole_set socks q s all one i x at = elim (at_set socks q i s at) [ | inl here ↦ rw (here.1) one | inr far ↦ all i x far.1 ]
 
 -- What the kernel read is what came.
-read_is {𝓁} : (gen : _) (known : net-answer-at-returns-clause-sockets {𝓁} gen) →
-    let x : ℕ × (ℕ → ℕ) = (known.args.len, λ a. (gen.H-Hal.dev known.args.h.old).net.ram (8192 + 2048 * known.args.b + a)) in
-    came x ≡ take known.saturating_sub-size.result known.loop-i.bytes
-read_is gen known =
-  let inv = known.loop-i.invariant in let old = (gen.H-Hal.dev known.args.h.old).net in let bytes = known.loop-i.bytes in
-  let x : ℕ × (ℕ → ℕ) = (known.args.len, λ a. old.ram (8192 + 2048 * known.args.b + a)) in
-  let size : known.saturating_sub-size.result ≡ min known.args.len 2048 - 10 = grind (sized known.args.len 2048, known.min.ensures.value, known.wide_words.address_space, known.saturating_sub-size.ensures.value) in
-  let all : known.loop-i.i ≡ known.saturating_sub-size.result = omega (inv.0, known.loop-i-test.is) in
-  span_is x.1 10 (min known.args.len 2048 - 10) bytes (omega (known.ranges-loop-i.bytes-length)) (λ k lt. sym (inv.4 k (omega (lt, all, size)))) ∙ (rw (← size) refl)
+read_is : (ram : ℕ → ℕ) (len b w m size i : ℕ) (bytes : List ℕ) → m ≡ least nat_cmp len (2048 % w) → w ≡ 2 ^ 64 → size ≡ m - 10 → size ≤ i → i ≤ size → length bytes ≡ 2038 →
+    ((k : ℕ) → k < i → byte_in bytes k ≡ byte (λ a. ram (8192 + 2048 * b + a)) (10 + k)) → came (len, λ a. ram (8192 + 2048 * b + a)) ≡ take size bytes
+read_is ram len b w m size i bytes least wide less end below long at =
+  let is : size ≡ min len 2048 - 10 = grind (sized len 2048, least, wide, less) in
+  span_is (λ a. ram (8192 + 2048 * b + a)) 10 (min len 2048 - 10) bytes (omega (long)) (λ k lt. sym (at k (omega (lt, end, is)))) ∙ (rw (← is) refl)
 
-admits : (me : Host) (ss : List Sock) (f : List ℕ) (s : packet-Sorted) → sort me f ≡ s →
-    admit me ss f ≡ elim s [ | Asks q ↦ ss | Carries d ↦ delivered ss d (take d.len (drop d.at f)) | Brings g ↦ ss | Drops why ↦ ss ]
-admits me ss f s e = ap (λ z. elim z [ | Asks q ↦ ss | Carries d ↦ delivered ss d (take d.len (drop d.at f)) | Brings g ↦ ss | Drops why ↦ ss ]) e
+-- A segment of a connection, and one of none.
+joined : (me : Host) (socks : List socket-Socket) (g : packet-Segment) (text : List ℕ) (q : ℕ) (s : socket-Socket) → get_elem? socks q ≡ Some s → joins (view s) g ≡ true →
+    ((i : ℕ) (t : socket-Socket) → i < q → get_elem? socks i ≡ Some t → joins (view t) g ≡ false) →
+    segment me (map view socks) g text ≡ (set (map view socks) q (advance me (view s) g text).0, (advance me (view s) g text).1)
+joined me socks g text q s at yes_ none =
+  rw (first_at (λ s. joins s g) (λ s. advance me s g text) (map view socks) q (view s) (at_map view socks q s at) yes_
+      (λ i t lt e. let o = from_map view socks i t e in rw (← o.2) (none i o.0 lt o.1))) refl
 
--- So a datagram goes to its socket, and nothing else changes any.
+knocked : (me : Host) (socks : List socket-Socket) (g : packet-Segment) (text : List ℕ) → ((i : ℕ) (t : socket-Socket) → get_elem? socks i ≡ Some t → joins (view t) g ≡ false) →
+    segment me (map view socks) g text ≡ (elim (first (λ s. heeds s g) (λ s. (queued s g, [])) (map view socks)) [ | Some r ↦ r.0 | None ↦ map view socks ], [])
+knocked me socks g text none =
+  rw (first_none (λ s. joins s g) (λ s. advance me s g text) (map view socks) (λ i t e. let o = from_map view socks i t e in rw (← o.2) (none i o.0 o.1)))
+    (elim (first_one (λ s. heeds s g) (λ s. (queued s g, [])) (map view socks)) [ | inl none ↦ rw (none.0) refl | inr r ↦ rw (r.4) refl ])
+
+admits : (me : Host) (ss : List Sock) (f : List ℕ) (s : packet-Sorted) → sort me f ≡ s → admit me ss f ≡ elim s [
+    | Asks q ↦ (ss, arp_frame me q ∷ []) | Carries d ↦ (delivered ss d (take d.len (drop d.at f)), []) | Brings g ↦ segment me ss g (take g.len (drop g.at f)) | Drops why ↦ (ss, []) ]
+admits me ss f s e = ap (λ z. elim z [
+    | Asks q ↦ (ss, arp_frame me q ∷ []) | Carries d ↦ (delivered ss d (take d.len (drop d.at f)), []) | Brings g ↦ segment me ss g (take g.len (drop g.at f)) | Drops why ↦ (ss, []) ]) e
+
+pub net-answer-take_in-requires {𝓁} : net-answer-take_in-requires-goal {𝓁}
+net-answer-take_in-requires gen known =
+  let q = known.in-Some.field-0 in let g = known.in-Brings.field-0 in let s = known.element-n-socks.value in
+  let c = (known.connection-q.ensures.some q known.in-Some.is).0 in let same : c.0 ≡ s = grind only (c.1, known.element-n-socks.is) in
+  let f = known.checked_subslice.result.now in let me = us known.args.n.old in
+  let kind = (joined_own (view s) g (rw (same) at c.2)).4 in
+  let fit : g.at + g.len ≤ length f = brings_fit me f g (sym known.sort.ensures.value ∙ known.in-Brings.is) in
+  (known.requires.5 q s known.element-n-socks.is, kind, rw (known.checked_subslice-in-Brings.ensures.picks, ← known.checked_subslice.ensures.picks) fit)
+
+pub net-answer-say-requires {𝓁} : net-answer-say-requires-goal {𝓁}
+net-answer-say-requires gen known =
+  let inv = known.loop-i.invariant in let w = known.requires in
+  (omega, rw (inv.3) w.1, rw (inv.3) w.2, whole_set known.args.n.old.socks known.in-Some.field-0 known.borrow-take_in.new w.5 known.take_in.ensures.sound.0
+  , known.check_bound-in-Brings.ensures.value, rw (inv.3) w.4)
+
+-- What came, and what the kernel makes of it: the sockets then, and what it sends.
+pub net-answer-returns-else-connection-clause-sockets {𝓁} : net-answer-returns-else-connection-clause-sockets-goal {𝓁}
+net-answer-returns-else-connection-clause-sockets gen known =
+  let me = us known.args.n.old in let socks = known.args.n.old.socks in let g = known.in-Brings.field-0 in
+  let f = came (known.args.len, λ a. (gen.H-Hal.dev known.args.h.old).net.ram (8192 + 2048 * known.args.b + a)) in
+  let what : sort me f ≡ Brings g = rw (read_is (gen.H-Hal.dev known.args.h.old).net.ram known.args.len known.args.b _ _ _ known.loop-i.i known.loop-i.bytes known.min.ensures.value known.wide_words.address_space
+        known.saturating_sub-size.ensures.value known.loop-i-test.is known.loop-i.invariant.0 known.ranges-loop-i.bytes-length known.loop-i.invariant.4, ← known.checked_subslice.ensures.picks) (sym known.sort.ensures.value ∙ known.in-Brings.is) in
+  rw (known.end-n) (known.knock.ensures.value
+    ∙ ap (λ z. z.0) (sym (admits me (map view socks) f _ what ∙ knocked me socks g (take g.len (drop g.at f)) (known.connection-q.ensures.none known.in-None.is))))
+
+pub net-answer-returns-else-connection-clause-dev {𝓁} : net-answer-returns-else-connection-clause-dev-goal {𝓁}
+net-answer-returns-else-connection-clause-dev gen known =
+  let me = us known.args.n.old in let socks = known.args.n.old.socks in let g = known.in-Brings.field-0 in
+  let f = came (known.args.len, λ a. (gen.H-Hal.dev known.args.h.old).net.ram (8192 + 2048 * known.args.b + a)) in
+  let what : sort me f ≡ Brings g = rw (read_is (gen.H-Hal.dev known.args.h.old).net.ram known.args.len known.args.b _ _ _ known.loop-i.i known.loop-i.bytes known.min.ensures.value known.wide_words.address_space
+        known.saturating_sub-size.ensures.value known.loop-i-test.is known.loop-i.invariant.0 known.ranges-loop-i.bytes-length known.loop-i.invariant.4, ← known.checked_subslice.ensures.picks) (sym known.sort.ensures.value ∙ known.in-Brings.is) in
+  ( [], rw (append-nil (gen.H-Hal.dev known.args.h.old).net.went, known.end-h, known.loop-i.invariant.3) refl
+  , ap (λ z. z.1) (sym (admits me (map view socks) f _ what ∙ knocked me socks g (take g.len (drop g.at f)) (known.connection-q.ensures.none known.in-None.is))) )
+
+-- The connection q takes the segment g of the frame f, becomes `new`, and sends an ACK or nothing.
+took : (me : Host) (socks : List socket-Socket) (f : List ℕ) (g : packet-Segment) (q : ℕ) (s new : socket-Socket) (acks : Bool) → sort me f ≡ Brings g → get_elem? socks q ≡ Some s →
+    joins (view s) g ≡ true → ((i : ℕ) (t : socket-Socket) → i < q → get_elem? socks i ≡ Some t → joins (view t) g ≡ false) →
+    (view new, elim acks [ | true ↦ line me (view new) 16 [] ∷ [] | false ↦ [] ]) ≡ advance me (view s) g (take g.len (drop g.at f)) →
+    admit me (map view socks) f ≡ (map view (set socks q new), elim acks [ | true ↦ line me (view new) 16 [] ∷ [] | false ↦ [] ])
+took me socks f g q s new acks what at yes_ none did =
+  admits me (map view socks) f _ what ∙ (joined me socks g (take g.len (drop g.at f)) q s at yes_ none ∙ (rw (← did, map_set view socks q new) refl))
+
+-- That the driver keeps of itself what it kept, if only the sockets changed.
+apart_from : (n n' : net-Net) (socks : List socket-Socket) → n' ≡ record n { sent = n'.sent; socks = socks } → n' ≡ record n { sent = n'.sent; socks = n'.socks }
+apart_from n n' socks e = e ∙ ap (λ z. record n { sent = n'.sent; socks = z }) (sym (ap (λ z. z.socks) e))
+
+pub net-answer-returns-clause-quiet {𝓁} : net-answer-returns-clause-quiet-goal {𝓁}
+net-answer-returns-clause-quiet gen known =
+  let w = known.requires in let n = known.args.n.old in let n' = known.args.n.new in let same = known.loop-i.invariant.3 in
+  elim known.match-sort.branch [
+  | inl way ↦ let e = way.send.ensures.quiet in (e.0, apart_from n n' n.socks e.1, rw (ap (λ z. z.socks) e.1) w.5)
+  | inr (inl way) ↦ rw (way.end-n, way.end-h, same) (w.2, refl, way.deliver.ensures.sound)
+  | inr (inr (inl way)) ↦
+      let q = way.in-Some.field-0 in let new = way.borrow-take_in.new in let all = whole_set n.socks q new w.5 way.take_in.ensures.sound.0 in
+      elim way.if-take_in.branch [
+      | inl y ↦ let e = y.say.ensures.quiet in (e.0, apart_from n n' (set n.socks q new) e.1, rw (ap (λ z. z.socks) e.1) all)
+      | inr y ↦ rw (y.end-n, y.end-h, same) (w.2, refl, all) ]
+  | inr (inr (inr way)) ↦ rw (way.end-n, way.end-h, same) (w.2, refl, w.5) ]
+
 pub net-answer-returns-clause-sockets {𝓁} : net-answer-returns-clause-sockets-goal {𝓁}
 net-answer-returns-clause-sockets gen known =
-  let me = us known.args.n.old in let ss = map view known.args.n.old.socks in let picked = known.checked_subslice.ensures.picks in
+  let me = us known.args.n.old in let socks = known.args.n.old.socks in let ss = map view socks in let picked = known.checked_subslice.ensures.picks in
   let f = came (known.args.len, λ a. (gen.H-Hal.dev known.args.h.old).net.ram (8192 + 2048 * known.args.b + a)) in
-  let read : f ≡ known.checked_subslice.result.now = read_is gen known ∙ sym picked in
+  let read : f ≡ known.checked_subslice.result.now = read_is (gen.H-Hal.dev known.args.h.old).net.ram known.args.len known.args.b _ _ _ known.loop-i.i known.loop-i.bytes known.min.ensures.value known.wide_words.address_space
+        known.saturating_sub-size.ensures.value known.loop-i-test.is known.loop-i.invariant.0 known.ranges-loop-i.bytes-length known.loop-i.invariant.4 ∙ sym picked in
   let what : sort me f ≡ known.sort.result = rw (read) (sym known.sort.ensures.value) in
   elim known.match-sort.branch [
-  | inl way ↦ ap (λ z. map view z.socks) way.send.ensures.quiet.1 ∙ sym (admits me ss f _ (what ∙ way.in-Asks.is))
+  | inl way ↦ ap (λ z. map view z.socks) way.send.ensures.quiet.1 ∙ sym (ap (λ z. z.0) (admits me ss f _ (what ∙ way.in-Asks.is)))
   | inr (inl way) ↦
-      rw (way.end-n) (way.deliver.ensures.value ∙ (rw (read, picked, ← way.checked_subslice-in-Carries.ensures.picks) refl) ∙ sym (admits me ss f _ (what ∙ way.in-Carries.is)))
-  | inr (inr way) ↦
-      rw (way.end-n) (sym (elim way.in_default.is [ | inl u ↦ admits me ss f _ (what ∙ u.is) | inr r ↦ admits me ss f _ (what ∙ r.is) ])) ]
+      rw (way.end-n) (way.deliver.ensures.value ∙ (rw (read, picked, ← way.checked_subslice-in-Carries.ensures.picks) refl) ∙ sym (ap (λ z. z.0) (admits me ss f _ (what ∙ way.in-Carries.is))))
+  | inr (inr (inl way)) ↦
+      let q = way.in-Some.field-0 in let g = way.in-Brings.field-0 in let new = way.borrow-take_in.new in
+      let c = way.connection-q.ensures.some q way.in-Some.is in let mine : c.0.0 ≡ way.element-n-socks.value = grind only (c.0.1, way.element-n-socks.is) in
+      let now : known.args.n.new.socks ≡ set socks q new = elim way.if-take_in.branch [ | inl y ↦ ap (λ z. z.socks) y.say.ensures.quiet.1 | inr y ↦ ap (λ z. z.socks) y.end-n ] in
+      rw (now) (sym (ap (λ z. z.0) (took me socks f g q way.element-n-socks.value new way.take_in.result (what ∙ way.in-Brings.is) way.element-n-socks.is (rw (mine) at c.0.2) c.1
+        (way.take_in.ensures.value me ∙ (rw (read, picked, ← way.checked_subslice-in-Brings.ensures.picks) refl)))))
+  | inr (inr (inr way)) ↦ rw (way.end-n) (sym (ap (λ z. z.0) (admits me ss f _ (what ∙ way.in-Drops.is)))) ]
 
--- And what the kernel sent is what the frame asks for.
 pub net-answer-returns-clause-dev {𝓁} : net-answer-returns-clause-dev-goal {𝓁}
 unfolding native.List.replicate
 net-answer-returns-clause-dev gen known =
-  let inv = known.loop-i.invariant in let old = (gen.H-Hal.dev known.args.h.old).net in let me = us known.args.n.old in
-  let x : ℕ × (ℕ → ℕ) = (known.args.len, λ a. old.ram (8192 + 2048 * known.args.b + a)) in
-  let what : sort me (came x) ≡ known.sort.result = rw (read_is gen known, ← known.checked_subslice.ensures.picks) (sym known.sort.ensures.value) in
+  let inv = known.loop-i.invariant in let old = gen.H-Hal.dev known.args.h.old in let me = us known.args.n.old in let socks = known.args.n.old.socks in let ss = map view socks in
+  let f = came (known.args.len, λ a. old.net.ram (8192 + 2048 * known.args.b + a)) in let picked = known.checked_subslice.ensures.picks in
+  let read : f ≡ known.checked_subslice.result.now = read_is (gen.H-Hal.dev known.args.h.old).net.ram known.args.len known.args.b _ _ _ known.loop-i.i known.loop-i.bytes known.min.ensures.value known.wide_words.address_space
+        known.saturating_sub-size.ensures.value known.loop-i-test.is known.loop-i.invariant.0 known.ranges-loop-i.bytes-length known.loop-i.invariant.4 ∙ sym picked in
+  let what : sort me f ≡ known.sort.result = rw (read) (sym known.sort.ensures.value) in
   elim known.match-sort.branch [
   | inl way ↦
-      let e = way.send.ensures.dev in let a = way.arp.ensures.value in
-      let frame : gone (6144, 52, e.0) ≡ arp_frame me way.in-Asks.field-0 =
-        span_is e.0 6154 42 (drop 10 way.arp.result) (rw (a) omega) (λ k lt. let at : 6154 + k ≡ 6144 + (10 + k) = omega in rw (at, byte_drop 10 way.arp.result k) (e.2 (10 + k) (omega (lt)))) ∙ (rw (a) refl) in
-      ( (6144, 52, e.0) ∷ [], rw (← inv.3) e.1
-      , rw (replies_to me (came x) _ (what ∙ way.in-Asks.is)) (ap (λ z. z ∷ []) frame) )
-  | inr (inl way) ↦ ([], rw (append-nil old.went, way.end-h, inv.3) refl, sym (replies_to me (came x) _ (what ∙ way.in-Carries.is)))
-  | inr (inr way) ↦
-      ( [], rw (append-nil old.went, way.end-h, inv.3) refl
-      , sym (elim way.in_default.is [ | inl u ↦ replies_to me (came x) _ (what ∙ u.is) | inr r ↦ replies_to me (came x) _ (what ∙ r.is) ]) ) ]
+      let e = way.send.ensures.dev in let a = way.arp.ensures.value in let frame = arp_frame me way.in-Asks.field-0 in
+      let out : gone (6144, 52, e.0) ≡ frame = sent_out 42 e.0 way.arp.result frame (rw (a) refl) (rw (a) omega) (λ i lt. e.2 i lt) in
+      ((6144, 52, e.0) ∷ [], rw (← inv.3) e.1, ap (λ z. z ∷ []) out ∙ sym (ap (λ z. z.1) (admits me ss f _ (what ∙ way.in-Asks.is))))
+  | inr (inl way) ↦ ([], rw (append-nil old.net.went, way.end-h, inv.3) refl, sym (ap (λ z. z.1) (admits me ss f _ (what ∙ way.in-Carries.is))))
+  | inr (inr (inl way)) ↦
+      let q = way.in-Some.field-0 in let g = way.in-Brings.field-0 in let new = way.borrow-take_in.new in
+      let c = way.connection-q.ensures.some q way.in-Some.is in let mine : c.0.0 ≡ way.element-n-socks.value = grind only (c.0.1, way.element-n-socks.is) in
+      let did = took me socks f g q way.element-n-socks.value new way.take_in.result (what ∙ way.in-Brings.is) way.element-n-socks.is (rw (mine) at c.0.2) c.1
+        (way.take_in.ensures.value me ∙ (rw (read, picked, ← way.checked_subslice-in-Brings.ensures.picks) refl)) in
+      elim way.if-take_in.branch [
+      | inl y ↦
+          let x = y.say.ensures.says y.element-n-socks-2.value y.element-n-socks-2.is in
+          let is : y.element-n-socks-2.value ≡ new = grind only (y.element-n-socks-2.is, at_set_same socks q new (at_bound socks q way.element-n-socks.is)) in
+          ( x.0, y.say.ensures.same.2 ∙ (rw (inv.3) (ap (wired old) (rw (inv.3) at x.1)))
+          , x.2 ∙ (rw (y.mark-m.ensures.value, is) (rw (y.if-take_in.is) at (sym (ap (λ z. z.1) did)))) )
+      | inr y ↦ ([], rw (append-nil old.net.went, y.end-h, inv.3) refl, rw (y.if-take_in.is) at (sym (ap (λ z. z.1) did))) ]
+  | inr (inr (inr way)) ↦ ([], rw (append-nil old.net.went, way.end-h, inv.3) refl, sym (ap (λ z. z.1) (admits me ss f _ (what ∙ way.in-Drops.is)))) ]
+
+-- One frame more.
+admit_more : (me : Host) (ss : List Sock) (fs : List (List ℕ)) (f : List ℕ) →
+    admit_all me ss (fs ++ (f ∷ [])) ≡ ((admit me (admit_all me ss fs).0 f).0, (admit_all me ss fs).1 ++ (admit me (admit_all me ss fs).0 f).1)
+unfolding admit_all
+admit_more me ss fs f = admit_append me ss fs (f ∷ []) ∙ (rw (append-nil (admit me (admit_all me ss fs).0 f).1) refl)
 
 -- Buffer b came back: it was with the device, so it is one of the 16, and `back` did not name it yet.
 back_taken : (back : List ℕ) (n b : ℕ) (c : Chain) (out : ℕ → Option Chain) → n < length back → Back back 0 n out → out b ≡ Some c →
@@ -496,7 +632,7 @@ net-collect-loop-count-init gen known =
   let p = known.requires.0.1 (sym known.requires.0.0 ∙ known.if-not-live.is) in let old = (gen.H-Hal.dev known.args.h.old).net in
   ( omega, refl, refl, refl, refl, refl, p.5, rw (← p.2) omega, rw (← p.2) at p.3
   , (λ x. inl (p.4 x), λ j x _ lt _. absurd (omega (lt)), λ i j x _ _ lt _ _. absurd (omega (lt)))
-  , ([], [], refl, sym (append-nil old.looks), sym (append-nil old.went), sym (replies_none (us known.args.n.old)), refl), known.requires.1 )
+  , ([], [], refl, sym (append-nil old.looks), sym (append-nil old.went), refl), known.requires.1 )
 
 pub net-collect-net_done-b-requires {𝓁} : net-collect-net_done-b-requires-goal {𝓁}
 net-collect-net_done-b-requires gen known = let inv = known.loop-count.invariant in (omega, sym inv.7, rw (inv.8) (omega (known.loop-count-test.is)))
@@ -527,15 +663,13 @@ net-collect-loop-count-preserved gen known =
   let looks : new.looks ≡ old.looks ++ map Some (fs ++ (x ∷ [])) =
     ap (λ z. z.looks) now ∙ (rw (inv.10.3, map-append Some fs (x ∷ [])) (append_assoc old.looks (map Some fs) (Some x ∷ []))) in
   let went : new.went ≡ old.went ++ (ws ++ a.dev.0) = ap (λ z. z.went) now ∙ (rw (inv.10.4) (append_assoc old.went ws a.dev.0)) in
-  let said : map gone a.dev.0 ≡ replies me (came x) =
-    a.dev.2 ∙ (ap (λ z. replies (us z) (came (len, λ i. (gen.H-Hal.dev known.borrow-net_done.new).net.ram (8192 + 2048 * b + i)))) inv.5
-      ∙ ap (λ m. replies me (came (len, λ i. m (8192 + 2048 * b + i)))) (ap (λ z. z.ram) is)) in
-  let sent : map gone (ws ++ a.dev.0) ≡ all_replies me (map came (fs ++ (x ∷ []))) =
-    rw (map-append gone ws a.dev.0, map-append came fs (x ∷ []), replies_more me (map came fs) (came x), said, inv.10.5) refl in
-  let socks : map view known.borrow-answer.new.socks ≡ admit_all me (map view known.args.n.old.socks) (map came (fs ++ (x ∷ []))) =
-    a.sockets ∙ (ap (λ z. admit (us z) (map view known.loop-count.n.socks) (came (len, λ i. (gen.H-Hal.dev known.borrow-net_done.new).net.ram (8192 + 2048 * b + i)))) inv.5
-      ∙ (ap (λ m. admit me (map view known.loop-count.n.socks) (came (len, λ i. m (8192 + 2048 * b + i)))) (ap (λ z. z.ram) is)
-      ∙ (rw (map-append came fs (x ∷ []), admit_append me (map view known.args.n.old.socks) (map came fs) (came x ∷ []), inv.10.6) refl))) in
+  let here : admit (us known.loop-count.n) (map view known.loop-count.n.socks) (came (len, λ i. (gen.H-Hal.dev known.borrow-net_done.new).net.ram (8192 + 2048 * b + i)))
+      ≡ admit me (map view known.loop-count.n.socks) (came x) =
+    ap (λ z. admit (us z) (map view known.loop-count.n.socks) (came (len, λ i. (gen.H-Hal.dev known.borrow-net_done.new).net.ram (8192 + 2048 * b + i)))) inv.5
+      ∙ ap (λ m. admit me (map view known.loop-count.n.socks) (came (len, λ i. m (8192 + 2048 * b + i)))) (ap (λ z. z.ram) is) in
+  let did : (map view known.borrow-answer.new.socks, map gone (ws ++ a.dev.0)) ≡ admit_all me (map view known.args.n.old.socks) (map came (fs ++ (x ∷ []))) =
+    rw (map-append gone ws a.dev.0, map-append came fs (x ∷ []), admit_more me (map view known.args.n.old.socks) (map came fs) (came x), ← inv.10.5
+        , a.sockets ∙ ap (λ z. z.0) here, a.dev.2 ∙ ap (λ z. z.1) here) refl in
   ( omega (known.count.is, known.loop-count-test.is), a.same.0 ∙ (same.0 ∙ inv.1), a.same.1 ∙ (same.1 ∙ inv.2)
   , wired_on (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.borrow-net_done.new) (gen.H-Hal.dev known.borrow-answer-2.new) _
       (wired_on (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.loop-count.h) (gen.H-Hal.dev known.borrow-net_done.new) _ inv.3 e.4) a.dev.1
@@ -543,7 +677,7 @@ net-collect-loop-count-preserved gen known =
   , a.quiet.1 ∙ ap (λ z. record z { sent = known.borrow-answer.new.sent; socks = known.borrow-answer.new.socks }) inv.5, a.quiet.0
   , omega (ap (λ z. z.rx.popped) now, inv.7, known.count.is), ap (λ z. z.rx.queued) now ∙ inv.8
   , rw (ap (λ z. z.rx.out) now, known.count.is) t.2
-  , (fs ++ (x ∷ []), ws ++ a.dev.0, rw (length_more fs (x ∷ []), inv.10.2, known.count.is) refl, looks, went, sent, socks), a.quiet.2 )
+  , (fs ++ (x ∷ []), ws ++ a.dev.0, rw (length_more fs (x ∷ []), inv.10.2, known.count.is) refl, looks, went, did), a.quiet.2 )
 
 pub net-collect-loop-i-init {𝓁} : net-collect-loop-i-init-goal {𝓁}
 net-collect-loop-i-init gen known =
@@ -563,7 +697,7 @@ net-collect-loop-i-init gen known =
          ≡ record known.args.n.old { popped = known.args.n.old.popped + known.loop-count.count; sent = known.loop-count.n.sent; socks = known.loop-count.n.socks } = ap (λ z. record z { popped = known.args.n.old.popped + known.loop-count.count }) inv.5 in
   ( omega, got.0, got.1, wired_on (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.loop-count.h) (gen.H-Hal.dev h') _ inv.3 got.2
   , ( n', nic_on old new (ap (λ z. z.steps) now ∙ ap (λ z. z.steps) inv.4) (ap (λ z. z.live) now ∙ ap (λ z. z.live) inv.4) (ap (λ z. z.mac) now ∙ ap (λ z. z.mac) inv.4)
-    , (inv.10.0, inv.10.1, omega (inv.10.2, inv.0), found, ap (λ z. z.went) now ∙ inv.10.4, inv.10.5, inv.10.6) )
+    , (inv.10.0, inv.10.1, omega (inv.10.2, inv.0), found, ap (λ z. z.went) now ∙ inv.10.4, inv.10.5) )
   , rw (ap (λ z. z.tx) now) inv.6, ap (λ z. z.rx.popped) now ∙ inv.7, omega (ap (λ z. z.rx.queued) now, inv.8), rw (ap (λ z. z.rx.out) now) inv.9, inv.11 )
 
 pub net-collect-lend-requires {𝓁} : net-collect-lend-requires-goal {𝓁}
@@ -584,7 +718,7 @@ net-collect-loop-i-preserved gen known =
     ap (λ z. z.net) e.dev in
   ( omega (known.i.is, known.loop-i-test.is), e.same.0 ∙ inv.1, e.same.1 ∙ inv.2, wired_on (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.loop-i.h) (gen.H-Hal.dev known.borrow-lend.new) _ inv.3 e.dev
   , ( was.0, nic_on old new (ap (λ z. z.steps) now ∙ ap (λ z. z.steps) was.1) (ap (λ z. z.live) now ∙ ap (λ z. z.live) was.1) (ap (λ z. z.mac) now ∙ ap (λ z. z.mac) was.1)
-    , (was.2.0, was.2.1, was.2.2, rw (ap (λ z. z.looks) now) was.2.3, ap (λ z. z.went) now ∙ was.2.4, was.2.5, was.2.6) )
+    , (was.2.0, was.2.1, was.2.2, rw (ap (λ z. z.looks) now) was.2.3, ap (λ z. z.went) now ∙ was.2.4, was.2.5) )
   , rw (ap (λ z. z.tx) now) inv.5, ap (λ z. z.rx.popped) now ∙ inv.6, omega (ap (λ z. z.rx.queued) now, known.i.is)
   , rw (ap (λ z. z.rx.out) now, known.i.is) (back_lent known.loop-count.back known.loop-i.i known.loop-count.count known.element-back.value d.rx.out known.loop-i-test.is known.element-back.is inv.8), inv.9 )
 
@@ -670,18 +804,6 @@ framed gen known =
   let frame = known.udp-frame.result in
   ap (λ n. take (52 + n) frame) (sym long)
     ∙ subst (λ b. take (52 + length b) frame ≡ replicate 10 0 ++ udp_frame (us known.args.n.old) s.mac s.peer s.port s.far b) picked known.udp-frame.ensures.value
-
-byte_taken : (n : ℕ) (l : List ℕ) (i : ℕ) → i < n → byte_in (take n l) i ≡ byte_in l i
-byte_taken zero l i lt = absurd (omega (lt))
-byte_taken (suc n) [] i lt = refl
-byte_taken (suc n) (x ∷ l) zero lt = refl
-byte_taken (suc n) (x ∷ l) (suc i) lt = byte_taken n l i (omega (lt))
-
-drop_taken : (k n : ℕ) (l : List ℕ) → drop k (take (k + n) l) ≡ take n (drop k l)
-drop_taken zero n l = let e : 0 + n ≡ n = omega in rw (e) refl
-drop_taken (suc k) zero [] = let e : suc k + 0 ≡ suc k = omega in rw (e) refl
-drop_taken (suc k) (suc n) [] = let e : suc k + suc n ≡ suc (k + suc n) = omega in rw (e) refl
-drop_taken (suc k) n (x ∷ l) = let e : suc k + n ≡ suc (k + n) = omega in rw (e) (drop_taken k n l)
 
 pub net-write-send-requires {𝓁} : net-write-send-requires-goal {𝓁}
 net-write-send-requires gen known =
