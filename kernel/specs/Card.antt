@@ -115,16 +115,63 @@ Frames d d' fs = map came (taken d'.looks) ≡ map came (taken d.looks) ++ fs
 pub answers_come : (n n' : net-Net) (d d' : Nic) → Answers n n' d d' →
     (fs : List (List ℕ)) × Frames d d' fs × (us n' ≡ us n) × (map gone d'.went ≡ map gone d.went ++ (admit_all (us n) (map view n.socks) fs).1)
       × (map view n'.socks ≡ (admit_all (us n) (map view n.socks) fs).0)
-answers_come n n' d d' did = ?
+unfolding taken
+answers_come n n' d d' did =
+  let fs = did.2.0 in
+  let new : taken d'.looks ≡ taken d.looks ++ fs = elim did.2.3 [
+    | inl none ↦ rw (none, taken_append (d.looks ++ map Some fs) (None ∷ []), taken_append d.looks (map Some fs), taken_all fs) (append-nil (taken d.looks ++ fs))
+    | inr full ↦ rw (full.1, taken_append d.looks (map Some fs), taken_all fs) refl ] in
+  ( map came fs, rw (new) (map-append came (taken d.looks) fs), rw (did.0) refl
+  , rw (did.2.4, map-append gone d.went did.2.1) (ap (λ z. map gone d.went ++ z.1) did.2.5), ap (λ z. z.0) did.2.5 )
+
+arrived_append : (acts bs : List Act) → arrived (acts ++ bs) ≡ arrived acts ++ arrived bs
+unfolding arrived
+arrived_append [] bs = refl
+arrived_append (Arrives ss f ∷ acts) bs = ap (λ z. f ∷ z) (arrived_append acts bs)
+arrived_append (Speaks s xs ∷ acts) bs = arrived_append acts bs
+arrived_append (Greets s ∷ acts) bs = arrived_append acts bs
+arrived_append (Parts s ∷ acts) bs = arrived_append acts bs
+
+pub spoken_append : (me : Host) (acts bs : List Act) → spoken me (acts ++ bs) ≡ spoken me acts ++ spoken me bs
+unfolding spoken
+spoken_append me [] bs = refl
+spoken_append me (Arrives ss f ∷ acts) bs = rw (spoken_append me acts bs) (sym (append_assoc (admit me ss f).1 (spoken me acts) (spoken me bs)))
+spoken_append me (Speaks s xs ∷ acts) bs = rw (spoken_append me acts bs) (sym (append_assoc (sends me s xs) (spoken me acts) (spoken me bs)))
+spoken_append me (Greets s ∷ acts) bs = rw (spoken_append me acts bs) (sym (append_assoc (greeting me s) (spoken me acts) (spoken me bs)))
+spoken_append me (Parts s ∷ acts) bs = rw (spoken_append me acts bs) (sym (append_assoc (parting me s) (spoken me acts) (spoken me bs)))
+
+arrives : (me : Host) (ss : List Sock) (fs : List (List ℕ)) → (arrived (comes me ss fs) ≡ fs) × (spoken me (comes me ss fs) ≡ (admit_all me ss fs).1)
+unfolding arrived spoken comes admit_all
+arrives me ss [] = (refl, refl)
+arrives me ss (f ∷ fs) = let r = arrives me (admit me ss f).0 fs in (ap (λ z. f ∷ z) r.0, ap (λ z. (admit me ss f).1 ++ z) r.1)
 
 pub answered_come : (n n' : net-Net) (d d' : Nic) (acts : List Act) (fs : List (List ℕ)) → Frames d d' fs → us n' ≡ us n →
     map gone d'.went ≡ map gone d.went ++ (admit_all (us n) (map view n.socks) fs).1 → Answered n d acts → Answered n' d' (acts ++ comes (us n) (map view n.socks) fs)
-answered_come n n' d d' acts fs come same went was = ?
+answered_come n n' d d' acts fs come same went was =
+  let new = comes (us n) (map view n.socks) fs in let a = arrives (us n) (map view n.socks) fs in
+  ( rw (arrived_append acts new, a.0, was.0) (sym come)
+  , rw (same, went, spoken_append (us n) acts new, a.1, was.1) refl )
 
 -- A step that takes no frame.
 pub answered_said : (n n' : net-Net) (d d' : Nic) (acts bs : List Act) → arrived bs ≡ [] → d'.looks ≡ d.looks → us n' ≡ us n →
     map gone d'.went ≡ map gone d.went ++ spoken (us n) bs → Answered n d acts → Answered n' d' (acts ++ bs)
-answered_said n n' d d' acts bs none looks same went was = ?
+answered_said n n' d d' acts bs none looks same went was =
+  ( rw (arrived_append acts bs, none, looks, was.0) (append-nil (map came (taken d.looks)))
+  , rw (same, went, spoken_append (us n) acts bs, was.1) refl )
+
+-- Every request for the address of the kernel among the frames has its answer among what was sent.
+answer_there : (me : Host) (acts : List Act) (i : ℕ) (f : List ℕ) (q : packet-Query) → get_elem? (arrived acts) i ≡ Some f → sort me f ≡ Asks q →
+    (j : ℕ) × (get_elem? (spoken me acts) j ≡ Some (arp_frame me q))
+unfolding arrived spoken
+answer_there me [] i f q at asks = absurd (grind (at))
+answer_there me (Speaks s xs ∷ acts) i f q at asks = let r = answer_there me acts i f q at asks in (length (sends me s xs) + r.0, behind (sends me s xs) (spoken me acts) r.0 ∙ r.1)
+answer_there me (Greets s ∷ acts) i f q at asks = let r = answer_there me acts i f q at asks in (length (greeting me s) + r.0, behind (greeting me s) (spoken me acts) r.0 ∙ r.1)
+answer_there me (Parts s ∷ acts) i f q at asks = let r = answer_there me acts i f q at asks in (length (parting me s) + r.0, behind (parting me s) (spoken me acts) r.0 ∙ r.1)
+answer_there me (Arrives ss g ∷ acts) zero f q at asks =
+  let same : g ≡ f = grind (at) in
+  (0, rw (same, asks) refl)
+answer_there me (Arrives ss g ∷ acts) (suc i) f q at asks =
+  let r = answer_there me acts i f q at asks in (length (admit me ss g).1 + r.0, behind (admit me ss g).1 (spoken me acts) r.0 ∙ r.1)
 
 -- So a station that asked for the address of the kernel has its answer: a frame that went out is to it, and says it (`arp_round`, Net.antt).
 pub at_map : {A B : Type 0} (f : A → B) (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x → get_elem? (map f l) i ≡ Some (f x)
@@ -141,7 +188,11 @@ pub asked_answered : (n : net-Net) (d : Nic) (i : ℕ) (x : ℕ × (ℕ → ℕ)
     get_elem? (taken d.looks) i ≡ Some x → sort (us n) (came x) ≡ Asks q →
     (j : ℕ) × (w : ℕ × ℕ × (ℕ → ℕ)) × (get_elem? d.went j ≡ Some w)
     × (let f = gone w in (length f ≡ 42) × (be48 f 0 ≡ q.mac) × (be16 f 12 ≡ 2054) × (be16 f 20 ≡ 2) × (be48 f 22 ≡ n.mac) × (be32 f 28 ≡ 167772687) × (be48 f 32 ≡ q.mac) × (be32 f 38 ≡ q.ip))
-asked_answered n d i x q acts all mac qm qi at asks = ?
+asked_answered n d i x q acts all mac qm qi at asks =
+  let r = answer_there (us n) acts i (came x) q (rw (all.0) (at_map came (taken d.looks) i x at)) asks in
+  let w = from_map gone d.went r.0 (arp_frame (us n) q) (rw (all.1) r.1) in
+  let f = arp_round (us n) q mac omega qm qi in
+  (r.0, w.0, w.1, rw (w.2) (f.0, f.1, f.3, f.8, f.9, f.10, f.11, f.12))
 
 -- While it serves the interrupt: the buffers that `back` names from place k to place n - 1, each once, are not with the device, and all others are.
 abbrev pub Back : List ℕ → ℕ → ℕ → (ℕ → Option Chain) → Type 0
