@@ -143,6 +143,7 @@ SILENT = {
     "UDP that is sound, with padding": ethernet(IPV4, ip(17, udp()) + bytes(9)),
     "as much UDP as a frame has": ethernet(IPV4, ip(17, udp(bytes(range(256)) * 5 + bytes(192)))),
     "TCP without a header": ethernet(IPV4, ip(6, b"")),
+    "TCP that ends inside its header": ethernet(IPV4, ip(6, bytes(12))),
     "TCP with a header of 16 bytes": ethernet(IPV4, ip(6, tcp(offset=4))),
     "TCP with a header past its end": ethernet(IPV4, ip(6, tcp(offset=15))),
     "TCP with a checksum that is wrong": ethernet(IPV4, ip(6, tcp(flip=0x100))),
@@ -157,7 +158,7 @@ SILENT = {
 
 class Wire(Machine):
     def __init__(self, arguments: list[str], socket_of_script: socket.socket, socket_of_card: str) -> None:
-        self.cable, self.card, self.asked = socket_of_script, socket_of_card, 0
+        self.cable, self.card, self.asked, self.first = socket_of_script, socket_of_card, 0, 0
         super().__init__(arguments)
 
     def send(self, frame: bytes) -> None:
@@ -331,6 +332,10 @@ class Peer:
         """The answer to the SYN. The kernel chooses its first number, and that is taken from the frame."""
         frame = self.machine.cable.recv(65536, socket.MSG_PEEK)
         self.theirs, self.next = int.from_bytes(frame[38:42]), (self.next + 1) % 2**32
+        # It goes up with the time (RFC 9293, 3.4.1).
+        if not 0 < (self.theirs - self.machine.first) % 2**32 < 2**31:
+            self.machine.fail(f"port {self.port}: the first number is {self.theirs}, after {self.machine.first}")
+        self.machine.first = self.theirs
         self.comes("the answer to the SYN", SYN | ACK)
         self.theirs = (self.theirs + 1) % 2**32
         self.send()
@@ -393,6 +398,10 @@ def connections(machine: Wire) -> None:
     peer.send(b"def", flip=1)
     peer.send(b"def", flags=PSH)
     machine.request("a wrong checksum, and no ACK", 0)
+    elsewhere = Peer(machine, 5001, peer.next, 82)
+    elsewhere.theirs = peer.theirs
+    elsewhere.send(b"def")
+    machine.request("a segment for another port", 0)
     peer.send(b"def", ack=1)
     peer.comes("an ACK of what was not sent")
     for flags in SYN, SYN | ACK:
@@ -416,6 +425,8 @@ def connections(machine: Wire) -> None:
     # The numbers start again from 0 in the first segment.
     peer = opened(5002, 2**32 - 100)
     machine.begins("full")
+    peer.send(flags=RST, ahead=200)
+    peer.comes("a reset with a number in the window, past the largest")
     for at in 0, 1460, 2920:
         peer.gives(pattern[at : min(at + SIZE, ROOM)])
     peer.send(pattern[ROOM : ROOM + 1])

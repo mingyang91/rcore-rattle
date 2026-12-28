@@ -177,5 +177,13 @@ fn main() {
             }
         }
     }
-    println!("frames: lengths that QEMU does not give, and more frames than buffers");
+    // Our own numbers start again from 0 too, which takes longer than a test on QEMU has. So many bytes were sent, from number 2 ^ 32 - 2 on.
+    let syn = socket::Syn { mac: 0, peer: 0, far: 0, seq: 0 };
+    for (bytes, ack, taken) in [(0, u32::MAX - 1, 1), (0, 1, 0), (5, 2, 1), (5, 3, 1), (5, u32::MAX, 1), (5, 4, 0)] {
+        let mut s = socket::meet(80, syn, u32::MAX - 2);
+        socket::sent(&mut s, bytes);
+        let g = packet::Segment { mac: 0, from: 0, sport: 0, dport: 80, seq: 1, ack, flags: 16, window: 0, at: 0, len: 1 };
+        assert_eq!((socket::take_in(&mut s, g, &[7]), s.bytes.len), (true, taken), "a byte that comes with an ACK of {ack} after {bytes} bytes");
+    }
+    println!("frames: lengths that QEMU does not give, and more frames than buffers, and numbers that start again");
 }
