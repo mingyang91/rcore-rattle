@@ -1,5 +1,5 @@
 //! connect, and read, write and close on a socket: which datagrams a socket gets, in what order, how many it keeps, what a read and a write do with each length, when a
-//! read waits, and who has a socket after fork, close and exit. `scripts/net.py` starts this as the initial process and is the other end of the cable. Before
+//! read waits, what a signal does to one that waits, and who has a socket after fork, close and exit. `scripts/net.py` starts this as the initial process and is the other end of the cable. Before
 //! each step this prints the step's name and waits for a line, so that the script knows when frames may come; what the script sends is written there. This says
 //! that all was as it should be; a check that fails panics.
 
@@ -10,7 +10,10 @@
 extern crate user_lib;
 
 use core::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::SeqCst};
-use user_lib::{close, connect, console::getchar, dup, exit, fork, read, sleep_blocking, thread_create, wait, waittid, write};
+use user_lib::{
+    close, connect, console::getchar, dup, exit, fork, getpid, gettid, kill, read, sigaction, sigreturn, sleep_blocking, thread_create, wait, waittid, write, SignalAction,
+    SignalFlags, SIGUSR1,
+};
 
 const HOST: u32 = 0x0a00_0202;
 const OTHER: u32 = 0x0a00_0203;
@@ -191,6 +194,40 @@ fn waiting() {
     assert_eq!(ANSWER.load(SeqCst), -1);
 }
 
+/// How many handlers have run.
+static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn handles(signal: usize) {
+    assert_eq!((gettid(), signal), (0, SIGUSR1 as usize));
+    RUNS.fetch_add(1, SeqCst);
+    sigreturn();
+}
+
+/// Sends the process a signal while the main thread waits, and says only later that a datagram may come.
+fn signals() -> ! {
+    sleep_blocking(30);
+    assert_eq!(kill(getpid() as usize, SIGUSR1), 0);
+    sleep_blocking(30);
+    // A signal wakes nobody, and this thread does not run the handler.
+    assert_eq!(RUNS.load(SeqCst), 0);
+    println!("signalled");
+    exit(0)
+}
+
+/// A signal comes while the main thread waits for a datagram. The thread waits on. Once the datagram has come it runs the handler first, and then the read returns the bytes.
+fn signalled() {
+    let action = SignalAction { handler: handles as usize, mask: SignalFlags::empty() };
+    assert_eq!(sigaction(SIGUSR1, Some(&action), Some(&mut SignalAction::default())), 0);
+    let fd = opened(HOST, PORT, FAR);
+    let thread = thread_create(signals as usize, 0) as usize;
+    let mut buffer = [0; 64];
+    let n = read(fd, &mut buffer);
+    assert_eq!(RUNS.load(SeqCst), 1);
+    assert_eq!(&buffer[..n as usize], b"after the signal");
+    assert_eq!(waittid(thread), 0);
+    assert_eq!(close(fd), 0);
+}
+
 /// After fork both processes have the socket. Each datagram goes to one of them, and the socket is there until both have closed it.
 fn shared() {
     let ours = opened(HOST, PORT, FAR);
@@ -256,6 +293,7 @@ pub fn main() -> i32 {
     lengths();
     full();
     waiting();
+    signalled();
     shared();
     many();
     step("end");

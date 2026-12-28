@@ -1,10 +1,15 @@
-//! Signals: which have been sent to each process and pend there, and which it holds back. A signal that ends its target does so in the trap of the
-//! `kill` that sends it (kernel.rt), so it never pends. One that the target holds back pends, and ends it as soon as it lets go of it.
+//! Signals: which have been sent to each process and pend there, which it holds back, and which it handles. A signal that ends its target does so in the
+//! trap of the `kill` that sends it (kernel.rt), so it never pends. One that the target holds back or handles pends, and ends it if it lets go of it or
+//! handles it no more. A handler runs in the main thread, which enters it when it gets the seat of its process (`deliver`). What the thread did until then
+//! is kept here, where no process can reach it, and sigreturn takes it back to that.
 
-ghost { from native.List use get_elem? };
-ghost { from Rattle.kernel.specs.Signal use Blank, Catchable, Doomed, Inherits, Lethal, Masked, Pends, Posted, Target, Unsent, Victim };
+ghost { from native.List use get_elem?, set };
+ghost { from Rattle.kernel.specs.Signal use Acted, Awaits, Blank, Calm, Catchable, Delivers, Doomed, Entered, Foremost, Handles, Inherits, Lethal, Masked, Pends, Posted, Renewed, Target, Unsent, Victim };
 
+use crate::config::PAGE_SIZE;
+use crate::hal::Hal;
 use crate::process::{self, Family};
+use crate::thread;
 
 #[derive(Drop)]
 pub struct Signals {
@@ -12,10 +17,18 @@ pub struct Signals {
     pub pending: [[bool; 32]; 128],
     /// The signals that it holds back: bit s is for signal s.
     pub mask: [u32; 128],
+    /// Where it handles each signal, or 0 if it does not.
+    pub handler: [[u64; 32]; 128],
+    /// The signal whose handler its main thread runs, or 0 if that runs none.
+    pub handling: [u32; 128],
+    /// The registers and the pc that the handler interrupted, as long as one runs.
+    pub x: [[u64; 32]; 128],
+    pub sepc: [u64; 128],
 }
 
 impl Signals {
-    pub const EMPTY: Signals = Signals { pending: [[false; 32]; 128], mask: [0; 128] };
+    pub const EMPTY: Signals =
+        Signals { pending: [[false; 32]; 128], mask: [0; 128], handler: [[0; 32]; 128], handling: [0; 128], x: [[0; 32]; 128], sepc: [0; 128] };
 }
 
 /// What comes of a signal that is sent: it ends the process of this entry, it pends, or it is not sent at all.
@@ -34,9 +47,17 @@ fn lethal(g: &Signals, p: usize, s: u32) -> bool
 {
     match s {
         9 => true,
-        2 | 4 | 6 | 8 | 11 => (g.mask[p] >> s) % 2 == 0,
+        2 | 4 | 6 | 8 | 11 => g.handler[p][s as usize] == 0 && (g.mask[p] >> s) % 2 == 0,
         _ => false,
     }
+}
+
+/// Whether a process can handle signal `s`, and hold it back.
+#[total]
+pub fn catchable(s: u32) -> bool
+    ensures { (result ≡ true → Catchable s) × (result ≡ false → Catchable s → ⊥) }
+{
+    s != 0 && s <= 31 && s != 9 && s != 18 && s != 19
 }
 
 /// kill: sends `signal` to the process with this pid. It notes a signal that is to pend; the caller of this ends the process that is to end.
@@ -54,7 +75,7 @@ pub fn send(g: &mut Signals, f: &Family, pid: u64, signal: u32) -> Sent
     if lethal(g, j, signal) {
         return if j == 0 { Sent::Refused } else { Sent::Ends(j) };
     }
-    if signal == 0 || signal > 31 || signal == 9 || signal == 18 || signal == 19 {
+    if !catchable(signal) {
         return Sent::Refused;
     }
     g.pending[j][signal as usize] = true;
@@ -72,7 +93,18 @@ pub fn hold(g: &mut Signals, p: usize, mask: u32) -> u32
     old
 }
 
-/// The signal that ends process `p`, now that it has let go of some: the least that pends and is lethal.
+/// sigaction: process `p` handles signal `s` at `handler` from now on, or not at all if that is 0. Returns where it did.
+#[total]
+pub fn act(g: &mut Signals, p: usize, s: u32, handler: u64) -> u64
+    requires { p < 128 × s < 32 }
+    ensures { Acted g.old g.new p s handler result }
+{
+    let old = g.handler[p][s as usize];
+    g.handler[p][s as usize] = handler;
+    old
+}
+
+/// The signal that ends process `p`, now that it has let go of some or handles them no more: the least that pends and is lethal.
 #[total]
 pub fn doom(g: &Signals, p: usize) -> Option<u32>
     requires { p < 128 }
@@ -89,7 +121,72 @@ pub fn doom(g: &Signals, p: usize) -> Option<u32>
     None
 }
 
-/// boot and spawn: process `i`, which is new, holds nothing back, and nothing pends for it.
+/// The signal whose handler the main thread of process `p` is to enter, if there is one: the least that pends, is handled and is not held back.
+#[total]
+fn due(g: &Signals, p: usize) -> Option<u32>
+    requires { p < 128 }
+    ensures some { (s : ℕ) → result ≡ Some s → s < 32 × Foremost g.now p s }
+    ensures none { result ≡ None → (s : ℕ) → Awaits g.now p s → ⊥ }
+{
+    let mut s: u32 = 1;
+    while s < 32 {
+        if g.pending[p][s as usize] && g.handler[p][s as usize] != 0 && (g.mask[p] >> s) % 2 == 0 {
+            return Some(s);
+        }
+        s += 1;
+    }
+    None
+}
+
+/// The main thread of process `p`, which has the registers `x` and the pc `sepc`, enters the handler of signal `s`. Returns where that is.
+#[total]
+fn enter(g: &mut Signals, p: usize, s: u32, x: [u64; 32], sepc: u64) -> u64
+    requires { p < 128 × s < 32 }
+    ensures { Entered g.old g.new p s x sepc result }
+{
+    g.pending[p][s as usize] = false;
+    g.handling[p] = s;
+    g.x[p] = x;
+    g.sepc[p] = sepc;
+    g.handler[p][s as usize]
+}
+
+/// Thread `t` of process `p`, whose TrapContext page is the frame `f`, has the seat and runs next. If it is the main thread and a signal waits for it, it
+/// enters the handler, with the signal in a0. All that the kernel had to write to its registers is in the page by now. No page is lent.
+pub fn deliver<H: Hal>(h: &mut H, g: &mut Signals, f: u64, p: usize, t: usize)
+    requires { H-Hal.lent h.old ≡ None × p < 128 × f < 2 ^ 44 }
+    ensures lent { H-Hal.lent h.new ≡ None × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures delivers { Delivers (H-Hal.mem h.old) (H-Hal.mem h.new) f g.old g.new p t }
+{
+    if t != p || g.handling[p] != 0 {
+        return;
+    }
+    let Some(s) = due(g, p) else {
+        return;
+    };
+    let (x, sepc) = thread::file(h, f);
+    let handler = enter(g, p, s, x, sepc);
+    h.write_u64(f * PAGE_SIZE + 80, s as u64);
+    h.write_u64(f * PAGE_SIZE + thread::SEPC, handler);
+}
+
+/// sigreturn: the registers and the pc that the handler of process `p` interrupted, if its main thread runs one, which it then does no longer.
+#[total]
+pub fn leave(g: &mut Signals, p: usize) -> Option<([u64; 32], u64)>
+    requires { p < 128 }
+    ensures some {
+        (x : List ℕ) (pc : ℕ) → result ≡ Some (x, pc) → (s : ℕ) × Handles g.old p s x pc × g.new ≡ record g.old { handling = set g.old.handling p 0 }
+    }
+    ensures none { result ≡ None → Calm g.old p × g.new ≡ g.old }
+{
+    if g.handling[p] == 0 {
+        return None;
+    }
+    g.handling[p] = 0;
+    Some((g.x[p], g.sepc[p]))
+}
+
+/// boot and spawn: process `i`, which is new, handles nothing and holds nothing back, and nothing pends for it.
 #[total]
 pub fn blank(g: &mut Signals, i: usize)
     requires { i < 128 }
@@ -97,9 +194,11 @@ pub fn blank(g: &mut Signals, i: usize)
 {
     g.pending[i] = [false; 32];
     g.mask[i] = 0;
+    g.handler[i] = [0; 32];
+    g.handling[i] = 0;
 }
 
-/// fork: process `i`, which is new, holds back what its parent `p` does, and nothing pends for it.
+/// fork: process `i`, which is new, handles and holds back what its parent `p` does, and runs the same handler. Nothing pends for it.
 #[total]
 pub fn inherit(g: &mut Signals, p: usize, i: usize)
     requires { p < 128 × i < 128 }
@@ -107,4 +206,25 @@ pub fn inherit(g: &mut Signals, p: usize, i: usize)
 {
     g.pending[i] = [false; 32];
     g.mask[i] = g.mask[p];
+    g.handler[i] = g.handler[p];
+    g.handling[i] = g.handling[p];
+    g.x[i] = g.x[p];
+    g.sepc[i] = g.sepc[p];
+}
+
+/// exec: the handlers of process `p` were in its old program, so it has none now. The signals that pend and would end it now are dropped.
+#[total]
+pub fn renew(g: &mut Signals, p: usize)
+    requires { p < 128 }
+    ensures { Renewed g.old g.new p }
+{
+    g.handler[p] = [0; 32];
+    g.handling[p] = 0;
+    let mut s: u32 = 0;
+    while s < 32 {
+        if lethal(g, p, s) {
+            g.pending[p][s as usize] = false;
+        }
+        s += 1;
+    }
 }

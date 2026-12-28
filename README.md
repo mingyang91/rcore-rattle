@@ -6,7 +6,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, pipes, `kill`, `sigprocmask`, external interrupts and the console's input, reads of files that wait for the disk, `key_pressed`, `event_get` for the keyboard and the mouse, `framebuffer` and `framebuffer_flush` for the screen, answers to ARP requests on the network, UDP sockets with `connect`, `exec` with arguments, `dup`, `close`, `openat`, `read`, `write`, `linkat`, `unlinkat` and `fstat`, with programs loaded from the disk, as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, pipes, `kill`, `sigaction`, `sigprocmask`, `sigreturn`, external interrupts and the console's input, reads of files that wait for the disk, `key_pressed`, `event_get` for the keyboard and the mouse, `framebuffer` and `framebuffer_flush` for the screen, answers to ARP requests on the network, UDP sockets with `connect`, `exec` with arguments, `dup`, `close`, `openat`, `read`, `write`, `linkat`, `unlinkat` and `fstat`, with programs loaded from the disk, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `fs/`: the file system, a crate of its own: the block cache, the check of a whole easy-fs image when it is mounted, and
   finding, reading, making, writing, emptying, linking and deleting files.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
@@ -33,6 +33,8 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/pipes-report.md`: pipes, and who waits for one and who is woken.
 - `docs/kill-report.md`: `kill`, and the exit codes of a fault.
 - `docs/signal-report.md`: signals that are held back and those that pend.
+- `docs/handlers-report.md`: signal handlers, how the main thread enters one, and `sigreturn`.
+- `docs/handler-rounds-report.md`: what the main thread gets back after its handlers, over any number of traps.
 - `docs/irq-report.md`: external interrupts, and the bytes that come from the console.
 - `docs/input-report.md`: the keyboard and the mouse.
 - `docs/screen-report.md`: the screen.
@@ -40,5 +42,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/udp-report.md`: UDP sockets: `connect`, and `read` and `write` on them.
 - `docs/adisk-report.md`: reads of files that wait for the disk's interrupt.
 - `docs/processes-report.md`: room for 128 processes.
+- `docs/links-report.md`: links, unlinking and `fstat`.
 - `docs/rwfs-report.md`: making, writing and emptying files.
 - `docs/rofs-report.md`: the read-only file system, and programs loaded from it.
+- `docs/mutants-report.md`: how the table of mutants became faster, and what each of its eleven jobs answers for.

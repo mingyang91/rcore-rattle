@@ -1,8 +1,9 @@
 -- What the calls connect, read and write do with a UDP socket, and what the kernel keeps of the sockets between two calls. Sockets.antt has what a socket is.
 
+from Prim.Native.Nat use suc
 from native.List use get_elem?, length-set, length-take, set, take
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
-from RattleGenerated.Prelude use length, min, Bool, List, None, Option, Some, [], false, true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use length, min, Bool, List, None, Option, Some, [], false, true, ℕ, ◌∷◌, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from std.List use map, ◌++◌
 from std.Path use ap, refl, sym, ◌∙◌
 from std.Logic use inl, inr
@@ -66,7 +67,7 @@ abbrev pub ToSocket : files-Table → ℕ → ℕ → Type 0
 ToSocket t p fd = (q : ℕ) × Writes t p fd (Socket q)
 
 -- What system call id does to the sockets, n to n', and to the network device, made by p with the arguments a0 to a2; what the trap makes of a read or a write is as for a
--- pipe (`Settles`, Pipe.antt), but it waits for a datagram. Every other call leaves the device alone, and only closes sockets: close, exit, kill and sigprocmask may, and no other call.
+-- pipe (`Settles`, Pipe.antt), but it waits for a datagram. Every other call leaves the device alone, and only closes sockets: close, exit, kill, sigaction and sigprocmask may, and no other call.
 abbrev pub Networking : (sched-Outcome → Type 0) → (sync-Wait → Type 0) → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → files-Table → files-Table → net-Net → net-Net →
     Io → Io → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
 Networking Goes Stops mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc' =
@@ -117,6 +118,22 @@ stays_by t t' none still q = (still q, none (Socket q) (λ e. absurd (grind (e))
 
 pub hangs_same : (live : Bool) (n n' : net-Net) (t : files-Table) → n' ≡ n → Socketed live n.socks t → Hangs t n n'
 hangs_same live n n' t same was = rw (same) (refl, refl, λ q s at. inl (at, (was.0 q s at).1))
+
+-- If the descriptors are as they were, nothing is closed.
+pub hangs_still : (live : Bool) (n n' : net-Net) (t : files-Table) → Hangs t n n' → Socketed live n.socks t → n' ≡ n
+hangs_still live n n' t hangs was = hangs.0 ∙ (rw (alike n'.socks n.socks hangs.1 each) refl)
+  where
+    alike : (xs ys : List socket-Socket) → length xs ≡ length ys → ((q : ℕ) (s : socket-Socket) → get_elem? ys q ≡ Some s → get_elem? xs q ≡ Some s) → xs ≡ ys
+    alike [] [] _ _ = refl
+    alike [] (y ∷ ys) long _ = absurd (grind (long))
+    alike (x ∷ xs) [] long _ = absurd (grind (long))
+    alike (x ∷ xs) (y ∷ ys) long h = grind only (h 0 y refl, alike xs ys (grind (long)) (λ q. h (suc q)))
+    each : (q : ℕ) (s : socket-Socket) → get_elem? n.socks q ≡ Some s → get_elem? n'.socks q ≡ Some s
+    each q s at = elim (hangs.2 q s at) [
+      | inl stay ↦ stay.0
+      | inr shut ↦ elim (bool_split s.open) [
+        | inl up ↦ absurd (shut.1 ((was.0 q s at).1 up))
+        | inr down ↦ shut.0 ∙ ap (λ b. Some (record s { «open» = b })) (sym down) ] ]
 
 -- One descriptor after the other.
 pub hangs_more : (t t' : files-Table) (a b c : net-Net) → ((q : ℕ) → Standing t' (Socket q) → Standing t (Socket q)) → Hangs t a b → Hangs t' b c → Hangs t' a c

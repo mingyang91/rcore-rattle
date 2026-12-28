@@ -1,5 +1,5 @@
 //! What the console sends, and those who read it: bytes that come before anybody reads, more of them than the kernel keeps, two processes that read
-//! at once, one that is killed while it waits, a read that fails, and `key_pressed`. `scripts/shell.py` types what each line that ends in `: ` asks for, and waits first where the
+//! at once, one that is killed while it waits, one that handles a signal then, a read that fails, and `key_pressed`. `scripts/shell.py` types what each line that ends in `: ` asks for, and waits first where the
 //! line says so. A check that fails panics.
 
 #![no_std]
@@ -9,7 +9,10 @@
 extern crate user_lib;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
-use user_lib::{close, exit, fork, get_time, kill, pipe, read, sleep_blocking, thread_create, wait, waittid, write, yield_, SIGKILL};
+use user_lib::{
+    close, exit, fork, get_time, getpid, kill, pipe, read, sigaction, sigreturn, sleep_blocking, thread_create, wait, waittid, write, yield_, SignalAction,
+    SignalFlags, SIGKILL, SIGUSR1,
+};
 
 /// key_pressed (3001), which the library does not have: 1 if a byte of the console is there to read, and 0 if none is.
 fn key_pressed() -> isize {
@@ -70,6 +73,23 @@ fn ask() {
     while !READ.load(SeqCst) {
         assert!([7, b'z'].contains(&BYTE.load(SeqCst)));
     }
+    exit(0)
+}
+
+static HANDLED: AtomicU8 = AtomicU8::new(0);
+
+extern "C" fn handles(_: usize) {
+    HANDLED.fetch_add(1, SeqCst);
+    sigreturn();
+}
+
+/// Sends a signal while the main thread waits for a byte, and then asks for that. The handler runs only when the byte is there.
+fn send() {
+    settle();
+    assert_eq!(kill(getpid() as usize, SIGUSR1), 0);
+    settle();
+    assert_eq!(HANDLED.load(SeqCst), 0);
+    println!("the last one, for a thread that has to handle a signal first: ");
     exit(0)
 }
 
@@ -175,6 +195,11 @@ pub fn main() -> i32 {
     assert_eq!(read(0, unsafe { core::slice::from_raw_parts_mut(BYTE.as_ptr(), 1) }), 1);
     assert_eq!(BYTE.load(SeqCst), b'z');
     READ.store(true, SeqCst);
+    assert_eq!(waittid(other), 0);
+    assert_eq!(sigaction(SIGUSR1, Some(&SignalAction { handler: handles as usize, mask: SignalFlags::empty() }), Some(&mut SignalAction::default())), 0);
+    let other = thread_create(send as usize, 0) as usize;
+    assert_eq!(key(), b'x');
+    assert_eq!(HANDLED.load(SeqCst), 1);
     assert_eq!(waittid(other), 0);
     println!("the console is heard as it should be");
     0

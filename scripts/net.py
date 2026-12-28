@@ -266,6 +266,8 @@ def datagrams(machine: Wire) -> None:
     machine.expect(b"once more")
     time.sleep(0.2)
     machine.send(datagram(b""))
+    machine.expect(b"signalled")
+    machine.send(datagram(b"after the signal"))
 
     machine.expect(b"two processes")
     machine.request("while two processes wait", 0)
