@@ -15,7 +15,8 @@ from Rattle.kernel.crate.proofs.Pipe use moved_less
 from Rattle.kernel.types use File, Socket, UserEcall, files-Open, files-Table, keys-Keys, pipe-Flow, queue-Queues, store-Store
 from Rattle.kernel.specs use Mild
 from Rattle.kernel.specs.Virtio use Put
-from Rattle.kernel.specs.Datagrams use Connects, Hangs, Socketed, Stays, closes_stand, hangs_socketed, stands_set, stays_by, stays_fresh
+from Rattle.kernel.specs.Card use Plugged
+from Rattle.kernel.specs.Datagrams use Listens, Connects, Hangs, Socketed, Stays, closes_stand, hangs_socketed, stands_set, stays_by, stays_fresh
 from Rattle.kernel.specs.Files use Shaped, Standing, before_points, given_recounted
 from Rattle.kernel.specs.Pipe use standing_before
 from Rattle.kernel.specs.Store use Moved, answer, to_file_or_not
@@ -166,7 +167,7 @@ pub queue-attach-returns-clause-not {𝓁} : queue-attach-returns-clause-not-goa
 queue-attach-returns-clause-not gen known off = absurd (grind (off, known.end-h, known.loop-b.invariant.4))
 
 pub store-vacate-returns-clause-queues {𝓁} : store-vacate-returns-clause-queues-goal {𝓁}
-store-vacate-returns-clause-queues gen known = let inv = known.loop-fd.invariant in rw (known.end-s) (inv.9, inv.10)
+store-vacate-returns-clause-queues gen known = let inv = known.loop-fd.invariant in rw (known.end-s, known.end-h) (inv.9, inv.10, inv.12)
 
 -- read and write: the console and the disk are other devices.
 takes_quiet : (input : Type 0) (mo mn : ℕ → ℕ) (r : ℕ) (k k' : keys-Keys) (old new : Io) (va len : ℕ) (got : pipe-Flow) → Takes input mo mn r k k' old new va len got →
@@ -224,18 +225,18 @@ Quieted s s' old new = (s' ≡ s) × (new.queues ≡ old.queues) × (new.panel �
 pub stays_moved : (t t' : files-Table) (j at : ℕ) (e : files-Open) → get_elem? t.opens j ≡ Some e → Moved t t' j e at → Stays t t'
 stays_moved t t' j at e is moved = stays_by t t' (moved_less t t' j at e is moved) (λ q. stands_set t t' j e (record e { offset = at }) is moved.1 refl (λ some. some) (Socket q))
 
--- The network device is left alone here, and so is what the kernel knows of it, but for the sockets. close may leave some, and connect takes one.
-abbrev pub Networked : ℕ → store-Store → store-Store → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
-Networked id s s' p a0 a1 a2 r =
-  ((id ≢ 29) × (s'.net ≡ s.net) × Stays s.table s'.table)
-  ⊎ (((id ≡ 57) × Hangs s'.table s.net s'.net × Socketed s'.net.live s'.net.socks s'.table)
-  ⊎ ((id ≡ 29) × (got : Option ℕ) × Connects s.net s'.net s.table s'.table p (a0 % 2 ^ 32) (a1 % 2 ^ 16) (a2 % 2 ^ 16) got × (r ≡ answer got)
-       × Socketed s'.net.live s'.net.socks s'.table))
+-- What the kernel knows of the network device stays, but for the sockets: close may leave some, and connect and listen take one. Only close has the device do anything.
+abbrev pub Networked : ℕ → store-Store → store-Store → Io → Io → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Networked id s s' old new p a0 a1 a2 r =
+  ((id ≢ 29) × (id ≢ 30) × (s'.net ≡ s.net) × (new.net ≡ old.net) × Stays s.table s'.table)
+  ⊎ (((id ≡ 57) × Hangs s'.table s.net s'.net old.net new.net × Plugged s'.net new.net × Socketed s'.net.live s'.net.socks s'.table)
+  ⊎ ((new.net ≡ old.net) × Socketed s'.net.live s'.net.socks s'.table
+       × (((id ≡ 29) × (got : Option ℕ) × Connects s.net s'.net s.table s'.table p (a0 % 2 ^ 32) (a1 % 2 ^ 16) (a2 % 2 ^ 16) got × (r ≡ answer got))
+          ⊎ ((id ≡ 30) × (got : Option ℕ) × Listens s.net s'.net s.table s'.table p (a0 % 2 ^ 16) got × (r ≡ answer got)))))
 
 pub quiet_call {𝓁} : (gen : _) (known : syscall-dispatch-at-returns-clause-listening {𝓁} gen) →
-    (((gen.H-Hal.dev known.args.h.new).net ≡ (gen.H-Hal.dev known.args.h.old).net)
-       × Networked known.element-ctx-x.value known.args.store.old known.args.store.new known.args.me known.element-ctx-x-2.value known.element-ctx-x-3.value known.element-ctx-x-4.value
-           known.match-id.result)
+    Networked known.element-ctx-x.value known.args.store.old known.args.store.new (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.new) known.args.me known.element-ctx-x-2.value known.element-ctx-x-3.value known.element-ctx-x-4.value
+        known.match-id.result
     × (Quieted known.args.store.old.queues known.args.store.new.queues (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.new)
     ⊎ (((get_elem? known.args.ctx.old.x 17 ≡ Some 3000) × Listening known.args.store.new.queues (gen.H-Hal.dev known.args.h.new)
          × (known.args.store.new.queues.linked ≡ known.args.store.old.queues.linked) × (known.args.store.new.queues.turn ≡ known.args.store.old.queues.turn)
@@ -249,52 +250,59 @@ quiet_call gen known =
   let life = known.args.family.old.life in let tabled = known.requires.11.table in
   let shape : Shaped t = (known.ranges.store-table-slots-length, known.ranges.store-table-slots-items-length, known.ranges.store-table-opens-length) in
   let same : t' ≡ t → Stays t t' = λ e. rw (e) (λ q. (λ up. up, λ up. up)) in
-  let Said : Type 0 = ((new.net ≡ old.net) × Networked known.element-ctx-x.value s known.args.store.new me known.element-ctx-x-2.value known.element-ctx-x-3.value known.element-ctx-x-4.value known.match-id.result)
+  let Said : Type 0 = Networked known.element-ctx-x.value s known.args.store.new old new me known.element-ctx-x-2.value known.element-ctx-x-3.value known.element-ctx-x-4.value known.match-id.result
       × (Quieted s.queues known.args.store.new.queues old new
       ⊎ (((get_elem? known.args.ctx.old.x 17 ≡ Some 3000) × Listening known.args.store.new.queues new
            × (known.args.store.new.queues.linked ≡ s.queues.linked) × (known.args.store.new.queues.turn ≡ s.queues.turn) × (new.panel ≡ old.panel) × (new.queues 2 ≡ old.queues 2))
       ⊎ ((get_elem? known.args.ctx.old.x 17 ≡ Some 2001) × (known.args.store.new.queues ≡ record s.queues { turn = known.args.store.new.queues.turn })
            × Painted known.args.store.new.queues (screen_at known.args.frames.old.base) new × ((q : ℕ) → q < 2 → new.queues q ≡ old.queues q)))) in
-  let quiet : (known.args.store.new.queues ≡ s.queues) × (known.args.store.new.net ≡ s.net) → new ≡ on old new.disk → known.element-ctx-x.value ≢ 29 → Stays t t' → Said = λ q e ne stays.
-    ((ap (λ z. z.net) e, inl (ne, q.1, stays)), inl (q.0, ap (λ z. z.queues) e, ap (λ z. z.panel) e)) in
-  let calm : known.args.store.new ≡ s → new ≡ on old new.disk → known.element-ctx-x.value ≢ 29 → Said = λ q e ne. quiet (ap (λ z. z.queues) q, ap (λ z. z.net) q) e ne (same (ap (λ z. z.table) q)) in
+  let quiet : (known.args.store.new.queues ≡ s.queues) × (known.args.store.new.net ≡ s.net) → new ≡ on old new.disk → (known.element-ctx-x.value ≢ 29) × (known.element-ctx-x.value ≢ 30) → Stays t t' → Said = λ q e ne stays.
+    (inl (ne.0, ne.1, q.1, ap (λ z. z.net) e, stays), inl (q.0, ap (λ z. z.queues) e, ap (λ z. z.panel) e)) in
+  let calm : known.args.store.new ≡ s → new ≡ on old new.disk → (known.element-ctx-x.value ≢ 29) × (known.element-ctx-x.value ≢ 30) → Said = λ q e ne. quiet (ap (λ z. z.queues) q, ap (λ z. z.net) q) e ne (same (ap (λ z. z.table) q)) in
   elim known.match-id.branch [
   | inl way ↦
       let now = way.dup-result.ensures.table life tabled known.requires.12 in
-      quiet (rw (way.end-store) (refl, refl)) (rw (way.end-h) refl) (λ e. absurd (omega (e, way.in_24.is))) (rw (way.end-store) (elim way.dup-result.ensures.dups [
+      quiet (rw (way.end-store) (refl, refl)) (rw (way.end-h) refl) (omega (way.in_24.is), omega (way.in_24.is)) (rw (way.end-store) (elim way.dup-result.ensures.dups [
         | inl y ↦ stays_by t way.borrow-dup.new
             (standing_before t way.borrow-dup.new life life tabled now shape (given_recounted t way.borrow-dup.new me way.dup-result.result y.0 y.3)
               (before_points t way.borrow-dup.new me way.dup-result.result (Some y.0) y.3.0 (λ i e. (known.element-ctx-x-2.value, rw (some_one y.0 i e) at y.1))))
             (λ q. stands_set t way.borrow-dup.new y.0 y.3.1.0 (record y.3.1.0 { refs = y.3.1.0.refs + 1 }) y.3.1.1 y.3.1.2 refl (λ _. omega) (Socket q))
         | inr y ↦ rw (y.1) (λ q. (λ up. up, λ up. up)) ]))
   | inr r0 ↦ elim r0 [
-  | inl way ↦ ( ( rw (way.end-h) refl
-        , inr (inr ( way.in_29.is, way.connect.result
-                   , rw (way.end-store) way.connect.ensures.connects
-                   , way.result-is ∙ (elim way.match-connect.branch [
-                       | inl x ↦ rw (x.in-Some-connect.is) (x.result-is ∙ x.result.is)
-                       | inr x ↦ rw (x.in-None-connect.is) x.result-is ])
-                   , rw (way.end-store) way.connect.ensures.sockets )) )
+  | inl way ↦
+      ( inr (inr ( rw (way.end-h) refl, rw (way.end-store) way.connect.ensures.sockets
+                 , inl ( way.in_29.is, way.connect.result, rw (way.end-store) way.connect.ensures.connects
+                       , way.result-is ∙ (elim way.match-connect.branch [
+                           | inl x ↦ rw (x.in-Some-connect.is) (x.result-is ∙ x.result.is)
+                           | inr x ↦ rw (x.in-None-connect.is) x.result-is ]) ) ))
+      , inl (rw (way.end-store) refl, rw (way.end-h) refl, rw (way.end-h) refl) )
+  | inr r30 ↦ elim r30 [
+  | inl way ↦
+      ( inr (inr ( rw (way.end-h) refl, rw (way.end-store) way.listen.ensures.sockets
+                 , inr ( way.in_30.is, way.listen.result, rw (way.end-store) way.listen.ensures.listens
+                       , way.result-is ∙ (elim way.match-listen.branch [
+                           | inl x ↦ rw (x.in-Some-listen.is) (x.result-is ∙ x.result.is)
+                           | inr x ↦ rw (x.in-None-listen.is) x.result-is ]) ) ))
       , inl (rw (way.end-store) refl, rw (way.end-h) refl, rw (way.end-h) refl) )
   | inr r29 ↦ elim r29 [
-  | inl way ↦ quiet way.«open».ensures.queues way.«open».ensures.same.2 (λ e. absurd (omega (e, way.in_56.is))) (elim way.«open».ensures.opens [
+  | inl way ↦ quiet way.«open».ensures.queues way.«open».ensures.same.2 (omega (way.in_56.is), omega (way.in_56.is)) (elim way.«open».ensures.opens [
       | inl y ↦ stays_fresh t t' me y.2 y.3 _ y.8 (λ q e. absurd (grind only (e)))
       | inr y ↦ same y.1 ])
   | inr r1 ↦ elim r1 [
   | inl way ↦
-      let hangs = way.close.ensures.queues.1 in let e = way.close.ensures.same.2 in
+      let c = way.close.ensures.queues in let e = way.close.ensures.same.2 in
       let less : (q : ℕ) → Standing t' (Socket q) → Standing t (Socket q) = λ q. elim (bool_split way.close.result) [
         | inr not ↦ rw (ap (λ z. z.table) (way.close.ensures.no not).0) (λ up. up)
         | inl did ↦ let c = (way.close.ensures.yes did).0 in (closes_stand t t' me _ c.0 c.1 c.2 q).1 ] in
-      ( (ap (λ z. z.net) e, inr (inl ( way.in_57.is, hangs
-                                    , rw (ap (λ z. z.live) hangs.0) (hangs_socketed s.net.live s.net known.args.store.new.net t t' less hangs known.requires.17) )))
-      , inl (way.close.ensures.queues.0, ap (λ z. z.queues) e, ap (λ z. z.panel) e) )
+      ( inr (inl ( way.in_57.is, c.1, c.2
+                 , rw (ap (λ z. z.live) c.1.0) (hangs_socketed s.net.live s.net known.args.store.new.net t t' old.net new.net less c.1 known.requires.17) ))
+      , inl (c.0, ap (λ z. z.queues) e, ap (λ z. z.panel) e) )
   | inr ra ↦ elim ra [
-  | inl way ↦ quiet way.unlink.ensures.queues way.unlink.ensures.same.2 (λ e. absurd (omega (e, way.in_35.is))) (same way.unlink.ensures.table)
+  | inl way ↦ quiet way.unlink.ensures.queues way.unlink.ensures.same.2 (omega (way.in_35.is), omega (way.in_35.is)) (same way.unlink.ensures.table)
   | inr rb ↦ elim rb [
-  | inl way ↦ quiet way.link.ensures.queues way.link.ensures.same.2 (λ e. absurd (omega (e, way.in_37.is))) (same way.link.ensures.table)
+  | inl way ↦ quiet way.link.ensures.queues way.link.ensures.same.2 (omega (way.in_37.is), omega (way.in_37.is)) (same way.link.ensures.table)
   | inr rc ↦ elim rc [
-  | inl way ↦ quiet way.stat.ensures.queues way.stat.ensures.stats.0.0 (λ e. absurd (omega (e, way.in_80.is))) (same way.stat.ensures.table)
+  | inl way ↦ quiet way.stat.ensures.queues way.stat.ensures.stats.0.0 (omega (way.in_80.is), omega (way.in_80.is)) (same way.stat.ensures.table)
   | inr r3 ↦ elim r3 [
   | inl way ↦
       let e = way.write-result.ensures.queues in
@@ -303,40 +311,40 @@ quiet_call gen known =
         | inl f ↦ elim (way.write-result.ensures.file f.1.0 f.1.1 f.0 f.1.2 f.1.3 f.1.4).2.1 [
           | inl y ↦ stays_moved t t' f.1.0 _ f.1.1 f.1.2.1 y.11
           | inr y ↦ same y.1 ] ] in
-      ((e.4, inl ((λ e. absurd (omega (e, way.in_64.is))), e.3, stays)), inl (e.0, e.1, e.2))
+      (inl (omega (way.in_64.is), omega (way.in_64.is), e.3, e.4, stays), inl (e.0, e.1, e.2))
   | inr r4 ↦ elim r4 [
-  | inl way ↦ calm way.end-store (rw (way.get_time-result.ensures.dev) refl) (λ e. absurd (omega (e, way.in_169.is)))
+  | inl way ↦ calm way.end-store (rw (way.get_time-result.ensures.dev) refl) (omega (way.in_169.is), omega (way.in_169.is))
   | inr r5 ↦ elim r5 [
-  | inl way ↦ calm way.end-store (rw (way.mmap.ensures.dev) refl) (λ e. absurd (omega (e, way.in_222.is)))
+  | inl way ↦ calm way.end-store (rw (way.mmap.ensures.dev) refl) (omega (way.in_222.is), omega (way.in_222.is))
   | inr r6 ↦ elim r6 [
-  | inl way ↦ calm way.end-store (rw (way.munmap.ensures.dev) refl) (λ e. absurd (omega (e, way.in_215.is)))
+  | inl way ↦ calm way.end-store (rw (way.munmap.ensures.dev) refl) (omega (way.in_215.is), omega (way.in_215.is))
   | inr r7 ↦ elim r7 [
-  | inl way ↦ calm way.end-store (rw (way.sbrk-result.ensures.dev) refl) (λ e. absurd (omega (e, way.in_214.is)))
+  | inl way ↦ calm way.end-store (rw (way.sbrk-result.ensures.dev) refl) (omega (way.in_214.is), omega (way.in_214.is))
   | inr r8 ↦ elim r8 [
-  | inl way ↦ calm way.end-store (rw (way.waitpid-result.ensures.dev) refl) (λ e. absurd (omega (e, way.in_260.is)))
+  | inl way ↦ calm way.end-store (rw (way.waitpid-result.ensures.dev) refl) (omega (way.in_260.is), omega (way.in_260.is))
   | inr r9 ↦ elim r9 [
-  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (λ e. absurd (omega (e, way.in_172.is)))
+  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (omega (way.in_172.is), omega (way.in_172.is))
   | inr rk ↦ elim rk [
-  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (λ e. absurd (omega (e, way.in_129.is)))
+  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (omega (way.in_129.is), omega (way.in_129.is))
   | inr rm ↦ elim rm [
-  | inl way ↦ calm way.end-store (rw (way.sigaction.ensures.dev) refl) (λ e. absurd (omega (e, way.in_134.is)))
+  | inl way ↦ calm way.end-store (rw (way.sigaction.ensures.dev) refl) (omega (way.in_134.is), omega (way.in_134.is))
   | inr rs ↦ elim rs [
-  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (λ e. absurd (omega (e, way.in_135.is)))
+  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (omega (way.in_135.is), omega (way.in_135.is))
   | inr rt ↦ elim rt [
-  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (λ e. absurd (omega (e, way.in_139.is)))
+  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (omega (way.in_139.is), omega (way.in_139.is))
   | inr r10 ↦ elim r10 [
-  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (λ e. absurd (omega (e, way.in_140.is)))
+  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (omega (way.in_140.is), omega (way.in_140.is))
   | inr r11 ↦ elim r11 [
-  | inl way ↦ calm way.end-store (rw (way.synchronize.ensures.still.2) refl) (λ e. absurd (omega (e, syncing_one _ way.in_101.is)))
+  | inl way ↦ calm way.end-store (rw (way.synchronize.ensures.still.2) refl) (let some = syncing_one _ way.in_101.is in (omega (some), omega (some)))
   | inr r12 ↦ elim r12 [
-  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (λ e. absurd (omega (e, way.in_178.is)))
+  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (omega (way.in_178.is), omega (way.in_178.is))
   | inr r13 ↦ elim r13 [
-  | inl way ↦ calm way.end-store (rw (way.create-result.ensures.lent.1) refl) (λ e. absurd (omega (e, way.in_460.is)))
+  | inl way ↦ calm way.end-store (rw (way.create-result.ensures.lent.1) refl) (omega (way.in_460.is), omega (way.in_460.is))
   | inr r14 ↦ elim r14 [
-  | inl way ↦ calm way.end-store (rw (way.join-result.ensures.lent.1) refl) (λ e. absurd (omega (e, way.in_462.is)))
+  | inl way ↦ calm way.end-store (rw (way.join-result.ensures.lent.1) refl) (omega (way.in_462.is), omega (way.in_462.is))
   | inr r15 ↦ elim r15 [
   | inl way ↦
-      quiet (let e = way.pipe-result.ensures.store.1 in (ap (λ z. z.queues) e, ap (λ z. z.net) e)) (rw (way.pipe-result.ensures.same.1) refl) (λ e. absurd (omega (e, way.in_59.is))) (elim way.pipe-result.ensures.makes [
+      quiet (let e = way.pipe-result.ensures.store.1 in (ap (λ z. z.queues) e, ap (λ z. z.net) e)) (rw (way.pipe-result.ensures.same.1) refl) (omega (way.in_59.is), omega (way.in_59.is)) (elim way.pipe-result.ensures.makes [
         | inl y ↦ λ q.
             let a = stays_fresh t y.5 me y.1 y.3 _ y.11 (λ i e. absurd (grind only (e))) q in
             let b = stays_fresh y.5 t' me y.2 y.4 _ y.13 (λ i e. absurd (grind only (e))) q in
@@ -345,14 +353,14 @@ quiet_call gen known =
   | inr r3000 ↦ elim r3000 [
   | inl way ↦
       let e = way.hear-result.ensures in
-      rw (way.end-store) ((ap (λ z. z.net) (hears_rest old new _ e.hears), inl ((λ e. absurd (omega (e, way.in_3000.is))), refl, λ q. (λ up. up, λ up. up))), inr (inl (grind (known.element-ctx-x.is, way.in_3000.is), e.listening, e.beside.0, e.beside.1, ap (λ z. z.panel) (hears_rest old new _ e.hears), hears_others old new _ e.hears)))
+      rw (way.end-store) (inl (omega (way.in_3000.is), omega (way.in_3000.is), refl, ap (λ z. z.net) (hears_rest old new _ e.hears), λ q. (λ up. up, λ up. up)), inr (inl (grind (known.element-ctx-x.is, way.in_3000.is), e.listening, e.beside.0, e.beside.1, ap (λ z. z.panel) (hears_rest old new _ e.hears), hears_others old new _ e.hears)))
   | inr r2001 ↦ elim r2001 [
   | inl way ↦
       let e = way.flush-result.ensures in
-      rw (way.end-store) ((ap (λ z. z.net) (e.flushes _ known.requires.16).0.0, inl ((λ e. absurd (omega (e, way.in_2001.is))), refl, λ q. (λ up. up, λ up. up))), inr (inr (grind (known.element-ctx-x.is, way.in_2001.is), e.record, e.painted _ known.requires.16, λ q lt. (e.flushes _ known.requires.16).0.1 q (omega (lt)))))
+      rw (way.end-store) (inl (omega (way.in_2001.is), omega (way.in_2001.is), refl, ap (λ z. z.net) (e.flushes _ known.requires.16).0.0, λ q. (λ up. up, λ up. up)), inr (inr (grind (known.element-ctx-x.is, way.in_2001.is), e.record, e.painted _ known.requires.16, λ q lt. (e.flushes _ known.requires.16).0.1 q (omega (lt)))))
   | inr rl ↦ elim rl [
-  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (λ e. absurd (omega (e, way.in_3001.is)))
-  | inr way ↦ calm way.end-store (rw (way.end-h) refl) (λ e. absurd (grind (e, way.in_default.is))) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
+  | inl way ↦ calm way.end-store (rw (way.end-h) refl) (omega (way.in_3001.is), omega (way.in_3001.is))
+  | inr way ↦ calm way.end-store (rw (way.end-h) refl) (λ e. absurd (grind (e, way.in_default.is)), λ e. absurd (grind (e, way.in_default.is))) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
 
 pub syscall-dispatch-returns-clause-listening {𝓁} : syscall-dispatch-returns-clause-listening-goal {𝓁}
 syscall-dispatch-returns-clause-listening gen known = elim (quiet_call gen known).1 [
@@ -376,6 +384,8 @@ syscall-dispatch-returns-clause-flushes gen known e17 =
   | inl way ↦ absurd (omega (ev, way.in_24.is))
   | inr r0 ↦ elim r0 [
   | inl way ↦ absurd (omega (ev, way.in_29.is))
+  | inr r30 ↦ elim r30 [
+  | inl way ↦ absurd (omega (ev, way.in_30.is))
   | inr r29 ↦ elim r29 [
   | inl way ↦ absurd (omega (ev, way.in_56.is))
   | inr r1 ↦ elim r1 [
@@ -426,7 +436,7 @@ syscall-dispatch-returns-clause-flushes gen known e17 =
   | inl way ↦ (way.flush-result.result, refl, rw (known.end-ctx, way.result-is) refl, way.flush-result.ensures.flushes _ known.requires.16)
   | inr rl ↦ elim rl [
   | inl way ↦ absurd (omega (ev, way.in_3001.is))
-  | inr way ↦ absurd (omega (ev, way.in_default.is)) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
+  | inr way ↦ absurd (omega (ev, way.in_default.is)) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
 
 pub syscall-dispatch-returns-clause-deaf {𝓁} : syscall-dispatch-returns-clause-deaf-goal {𝓁}
 syscall-dispatch-returns-clause-deaf gen known other = elim (quiet_call gen known).1 [

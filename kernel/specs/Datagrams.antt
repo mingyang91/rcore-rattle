@@ -5,7 +5,7 @@ from native.List use get_elem?, length-set, length-take, set, take
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
 from RattleGenerated.Prelude use length, min, Bool, List, None, Option, Some, [], false, true, ℕ, ◌∷◌, ◌%◌, ◌/◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from std.List use append-nil, append_assoc, map, map-append, ◌++◌
-from std.Path use ap, refl, sym, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
 from std.Logic use inl, inr
 from Rattle.kernel.types use Arrival, Block, Fails, Connection, Datagrams, File, Listener, Talking, Moved, Parks, Reader, Resume, Socket, Stdin, Stdout, Writer, files-Object, files-Open, files-Table, net-Net, pipe-Flow, process-Life, sched-Outcome, socket-Kind, socket-Socket, socket-Syn, store-Store, sync-Wait
 from Rattle.kernel.specs.Card use Act, Parts, at_map, from_map, gone, spoken, spoken_append, us
@@ -175,6 +175,29 @@ pub socketed_kept : (live : Bool) (socks : List socket-Socket) (t t' : files-Tab
 socketed_kept live socks t t' stays was =
   (λ q s at. let w = was.0 q s at in (w.0, λ on. (stays q).0 (w.1 on), λ stands. w.2 ((stays q).1 stands), w.3), λ q stands. was.1 q ((stays q).1 stands), was.2)
 
+-- Nor does what happens to one socket, if it stays sound, is for the same frames, and has the SYNs that it had, but for the first k.
+pub socketed_set : (live : Bool) (socks : List socket-Socket) (t : files-Table) (q k : ℕ) (s s' : socket-Socket) → get_elem? socks q ≡ Some s → Steady (view s) (view s') →
+    ((a : ℕ) → get_elem? (view s').asks a ≡ get_elem? (view s).asks (k + a)) → Sound s' → Socketed live socks t → Socketed live (set socks q s') t
+socketed_set live socks t q k s s' there steady asks sound w =
+  ( λ i x at. elim (at_set socks q i s' at) [
+      | inl here ↦ let o = w.0 q s there in let on = steady.0 in
+          rw (here.1, here.0) (sound, λ up. o.1 (sym on ∙ up), λ st. on ∙ o.2 st, λ up. o.3 (sym on ∙ up))
+      | inr far ↦ w.0 i x far.1 ]
+  , w.1
+  , ( λ i j a b ei ej ne r. let u = back i a ei in let v = back j b ej in
+        w.2.0 i j u.0 v.0 u.2 v.2 ne (steady_rivals (view u.0) (view a) (view v.0) u.3 (rivals_flip (view v.0) (view a) (steady_rivals (view v.0) (view b) (view a) v.3 (rivals_flip (view a) (view b) r))))
+    , λ i a m z at open_ kind asked. let u = back i m at in
+        let o = w.2.1 i (u.1 + a) u.0 z u.2 (sym u.3.0 ∙ open_) (sym u.3.4 ∙ kind) (sym (u.4 a) ∙ asked) in
+        ( λ j b ej r. let v = back j b ej in
+            o.0 j v.0 v.2 (subst (λ p. Rivals (view v.0) (met p z 0)) u.3.1 (steady_rivals (view v.0) (view b) (met m.port z 0) v.3 r))
+        , λ b x e p f. omega (o.1 (u.1 + b) x (sym (u.4 b) ∙ e) p f) ) ) )
+  where
+    back : (i : ℕ) (x : socket-Socket) → get_elem? (set socks q s') i ≡ Some x →
+      (x0 : socket-Socket) × (n : ℕ) × (get_elem? socks i ≡ Some x0) × Steady (view x0) (view x) × ((a : ℕ) → get_elem? (view x).asks a ≡ get_elem? (view x0).asks (n + a))
+    back i x at = elim (at_set socks q i s' at) [
+      | inl here ↦ rw (here.1, here.0) (s, k, there, steady, asks)
+      | inr far ↦ (x, 0, far.1, (refl, refl, refl, refl, refl), λ a. let e : 0 + a ≡ a = omega in rw (e) refl) ]
+
 pub stays_born : (t t' : files-Table) → NoNewEnd t t' → NoNewEnd t' t → Stays t t'
 stays_born t t' none all q = (all (Socket q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))), none (Socket q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))))
 
@@ -221,12 +244,12 @@ hangs_still live n n' t d d' hangs was =
     unsent [] _ = refl
     unsent (w ∷ ws) e = absurd (grind (e))
 
-at_joined : {A : Type 0} (xs ys : List A) (i : ℕ) (x : A) → get_elem? (xs ++ ys) i ≡ Some x → (get_elem? xs i ≡ Some x) ⊎ ((j : ℕ) × (i ≡ length xs + j) × (get_elem? ys j ≡ Some x))
+pub at_joined : {A : Type 0} (xs ys : List A) (i : ℕ) (x : A) → get_elem? (xs ++ ys) i ≡ Some x → (get_elem? xs i ≡ Some x) ⊎ ((j : ℕ) × (i ≡ length xs + j) × (get_elem? ys j ≡ Some x))
 at_joined [] ys i x at = inr (i, omega, at)
 at_joined (y ∷ xs) ys zero x at = inl at
 at_joined (y ∷ xs) ys (suc i) x at = elim (at_joined xs ys i x at) [ | inl a ↦ inl a | inr b ↦ inr (b.0, omega (b.1), b.2) ]
 
-at_front : {A : Type 0} (xs ys : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → get_elem? (xs ++ ys) i ≡ Some x
+pub at_front : {A : Type 0} (xs ys : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → get_elem? (xs ++ ys) i ≡ Some x
 at_front [] ys i x at = absurd (grind (at))
 at_front (y ∷ xs) ys zero x at = at
 at_front (y ∷ xs) ys (suc i) x at = at_front xs ys i x at
@@ -352,6 +375,12 @@ pub connected : (n n' : net-Net) (t t' : files-Table) (p : ℕ) (new : Sock) (go
 connected n n' t t' p new (Some fd) c = (c.6, inr (fd, c.1, c.0, c.9))
 connected n n' t t' p new None c = (rw (c.0) refl, inl c.1)
 
+-- accept: at most a descriptor for a socket more; and only the network device did anything.
+pub taken_in : {n n' : net-Net} {t t' : files-Table} {old new : Io} {iss p fd : ℕ} {got : pipe-Flow} {w : sync-Wait} → Accepts n n' t t' old new iss p fd got w →
+    (new ≡ wired old new.net) × ((t' ≡ t) ⊎ ((fd' : ℕ) × (j : ℕ) × (q : ℕ) × Fresh t t' p fd' j (named q)))
+taken_in {old} {new} (inl a) = (a.18, inr (a.7, a.5, a.4, a.17))
+taken_in {old} {new} (inr a) = (a.2 ∙ ap (λ z. wired old z.net) (sym a.2), inl a.1)
+
 -- close: a socket has a descriptor still, unless this was the last of an entry for it.
 pub closes_stand : (t t' : files-Table) (p fd j : ℕ) (e : files-Open) → Closes t t' p fd j e → (q : ℕ) →
     (Standing t (Socket q) → Standing t' (Socket q) ⊎ ((e.refs ≤ 1) × (e.object ≡ Socket q))) × (Standing t' (Socket q) → Standing t (Socket q))
@@ -458,6 +487,26 @@ read_dry s s' mo mn root va len (inl r) = by_kind s.kind refl r
     by_kind Connection e r = elim r [
       | inl m ↦ absurd (grind only (m.0))
       | inr w ↦ (w.1, w.2, rw (e) (w.4, elim w.0 [ | inl t ↦ t.1 | inr b ↦ absurd (grind only (b.0)) ])) ]
+
+-- A read leaves the socket for the same frames, and its SYNs alone.
+pub read_steady : (s s' : Sock) (mo mn : ℕ → ℕ) (root va len : ℕ) (got : pipe-Flow) → ReadsSocket s s' mo mn root va len got → Steady s s' × (s'.asks ≡ s.asks)
+read_steady s s' mo mn root va len got (inr f) = rw (f.1) ((refl, refl, refl, refl, refl), refl)
+read_steady s s' mo mn root va len got (inl r) = by_kind s.kind r
+  where
+    by_kind : (k : socket-Kind) → (elim k [ | Datagrams ↦ ReadsDatagram s s' mo mn root va len got | Listener ↦ ⊥ | Connection ↦ ReadsStream s s' mo mn root va len got ]) →
+      Steady s s' × (s'.asks ≡ s.asks)
+    by_kind Datagrams r = elim r [ | inl m ↦ rw (m.3) ((refl, refl, refl, refl, refl), refl) | inr w ↦ rw (w.1) ((refl, refl, refl, refl, refl), refl) ]
+    by_kind Listener r = absurd r
+    by_kind Connection r = elim r [ | inl m ↦ rw (m.1) ((refl, refl, refl, refl, refl), refl) | inr w ↦ rw (w.1) ((refl, refl, refl, refl, refl), refl) ]
+
+-- A write leaves it sound: our numbers are counted modulo 2 ^ 32.
+pub counted_on : (s : socket-Socket) (len : ℕ) → Sound s → Sound (record s { next = elim s.kind [ | Connection ↦ (s.next + len) % 4294967296 | _ ↦ s.next ] })
+counted_on s len w = (w.0, w.1, w.2, w.3, w.4, w.5, small s.kind, w.7)
+  where
+    small : (k : socket-Kind) → (elim k [ | Connection ↦ (s.next + len) % 4294967296 | _ ↦ s.next ]) < 4294967296
+    small Datagrams = w.6
+    small Listener = w.6
+    small Connection = omega
 
 mod _ {mo mn : ℕ → ℕ} {root : ℕ} {t t' : files-Table} {n n' : net-Net} {old new : Io} {p id a0 a1 a2 : ℕ} {x x' : List ℕ} {pc pc' clock : ℕ} where
   pub networking_as : (F G : sched-Outcome → Type 0) (S T : sync-Wait → Type 0) → ((o : sched-Outcome) → F o → G o) → ((w : sync-Wait) → F Block → S w → T w) →

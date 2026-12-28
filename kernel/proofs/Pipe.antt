@@ -14,10 +14,11 @@ from std.List use append-nil, append_assoc, ◌++◌
 from std.Logic use inl, inr
 from std.Path use refl, sym, ◌∙◌, ap
 from Rattle.kernel.types use Reader, Socket, Stdout, Writer, files-Object, files-Open, files-Table, pipe-Ring, process-Life, File
-from Rattle.kernel.specs.Console use length_more, span_length, span_more, span_none, user_byte, user_byte_at, user_span
-from Rattle.kernel.specs.Datagrams use FromSocket, ToSocket, connected
+from Rattle.kernel.specs.Console use wired_on, length_more, span_length, span_more, span_none, user_byte, user_byte_at, user_span
+from Rattle.kernel.specs.Datagrams use counted_on, read_steady, socketed_set, taken_in, FromSocket, ToSocket, connected
 from Rattle.kernel.specs.Files use Free, Fresh, Least, Reads, Standing, Tabled, Vacant, Writes, opened, reads_one, writes_one, no_file_more, Shaped, before_points, closes_recounted, given_recounted
 from Rattle.kernel.specs.Pipe use FromPipe, Plumbed, Sizes, held, need, none_held, put_ok, ring_length, take_ok, NoNewEnd, reader_one, writer_one, MakesPipe, plumbed_less, standing_before, reads_stand, writes_stand, arrival_sized, bytes_sized, room_sized, need_cases
+from Rattle.kernel.specs.Sockets use view
 from Rattle.kernel.specs.Store use anchored_as, FromFile, Moved, from_file_or_not, to_file_or_not, filing_same
 from Rattle.kernel.specs.Space use UserOk, bool_split, byte_stays, local_of_low, low_of_user, lent_high, lent_off, only_more, step_refl, step_user, user_not_lent, writes_more
 from Rattle.kernel.specs.Waiting use Repeats, syncing_one
@@ -54,7 +55,7 @@ from Rattle.kernel.crate.needs use
     syscall-dispatch-transfer-flow-requires-goal,
     syscall-dispatch-returns-in-Some-clause-signals-goal, syscall-dispatch-returns-in-Some-clause-step-goal,
     syscall-dispatch-returns-in-Some-clause-still-goal,
-    syscall-dispatch-returns-in-Some-clause-files-goal,
+    syscall-dispatch-returns-in-Some-clause-files-goal, syscall-dispatch-returns-then-id-eq31-clause-plumbed-goal,
     syscall-dispatch-returns-in-Some-clause-answer-goal,
     syscall-dispatch-returns-in-Some-clause-sync-goal,
     syscall-dispatch-returns-in-Some-clause-detects-goal,
@@ -65,7 +66,7 @@ from Rattle.kernel.crate.needs use
     syscall-dispatch-returns-clause-pipes-goal,
     syscall-dispatch-returns-clause-plumbed-goal,
     syscall-channel-returns-clause-none-goal,
-    syscall-transfer-returns-clause-step-goal, syscall-transfer-write-flow-requires-goal,
+    syscall-transfer-returns-clause-socketed-goal, syscall-transfer-returns-clause-step-goal, syscall-transfer-write-flow-requires-goal,
     syscall-pipe-open-2-requires-goal,
     syscall-pipe-at-returns-clause-makes,
     syscall-pipe-returns-clause-makes-goal,
@@ -417,7 +418,28 @@ syscall-transfer-write-flow-requires gen known =
       let few : q < 16 = known.requires.2.1 q stands in
       let x = has_some n.socks q (omega (few, known.ranges.net-socks-length)) in
       let sock = known.requires.2.0 q x.0 x.1 in
-      (known.requires.3, sock.3 (sock.2 stands), few, known.requires.0) ]
+      (known.requires.3, sock.3 (sock.2 stands), few, λ i s at. (known.requires.2.0 i s at).0, known.requires.0) ]
+
+-- A socket that is read or written is for the same frames, and has the same SYNs.
+pub syscall-transfer-returns-clause-socketed {𝓁} : syscall-transfer-returns-clause-socketed-goal {𝓁}
+syscall-transfer-returns-clause-socketed gen known =
+  let n = known.args.net.old in let t = known.args.table.now in let was = known.requires.2 in
+  elim known.match-end.branch [
+  | inl way ↦ rw (way.end-net) was
+  | inr rest ↦ elim rest [
+  | inl way ↦ rw (way.end-net) was
+  | inr rest ↦ elim rest [
+  | inl way ↦
+      let q = way.in-Socket.field-0 in
+      elim way.if-id-eq63.branch [
+      | inl r ↦
+          let s = r.element-net-socks.value in let s' = r.borrow-read-then-id-eq63.new in let f = r.read-flow.ensures in
+          let stays = read_steady (view s) (view s') _ _ _ _ _ _ f.reads in
+          rw (r.end-net) (socketed_set n.live n.socks t q 0 s s' r.element-net-socks.is stays.0 (λ a. let e : 0 + a ≡ a = omega in rw (e, stays.1) refl) f.sound was)
+      | inr w ↦ elim w.write-flow.ensures.writes [
+        | inl y ↦ rw (y.4) (socketed_set n.live n.socks t q 0 y.0 _ y.2 (refl, refl, refl, refl, refl) (λ a. let e : 0 + a ≡ a = omega in rw (e) refl) (counted_on y.0 _ (was.0 q y.0 y.2).0) was)
+        | inr y ↦ rw (y.1) was ] ]
+  | inr way ↦ rw (way.end-net) was ] ] ]
 
 pub syscall-transfer-returns-clause-step {𝓁} : syscall-transfer-returns-clause-step-goal {𝓁}
 syscall-transfer-returns-clause-step gen known fr sp le =
@@ -568,7 +590,7 @@ moved_less t t' j at e is moved x _ _ s = elim (at_set t.opens j s.0 (record e {
   | inl here ↦ (j, e, is, rw (here.1) at s.3, rw (here.1) at s.4)
   | inr far ↦ (s.0, s.1, far.1, s.3, s.4) ]
 
--- What openat adds is a file, and what connect adds is a socket.
+-- What openat adds is a file, and what connect, listen and accept add is a socket.
 opened_plumbed : (rs : List pipe-Ring) (t t' : files-Table) (p fd j : ℕ) (e : files-Open) → Fresh t t' p fd j e → ((q : ℕ) → e.object ≢ Reader q) → ((q : ℕ) → e.object ≢ Writer q) →
     Plumbed rs t → Plumbed rs t'
 opened_plumbed rs t t' p fd j e f reads writes old = (old.0, λ q s. old.1 q (elim s [
@@ -637,6 +659,14 @@ syscall-dispatch-returns-in-Some-clause-still gen known id e17 quiet =
         | inr w ↦ (known.transfer-flow.ensures.sends s.0 s.1 (omega (w.0))).0 ] ] ]
   , known.end-task, known.end-frames )
 
+-- accept adds a socket at most.
+pub syscall-dispatch-returns-then-id-eq31-clause-plumbed {𝓁} : syscall-dispatch-returns-then-id-eq31-clause-plumbed-goal {𝓁}
+syscall-dispatch-returns-then-id-eq31-clause-plumbed gen known =
+  let s = known.args.store.old in let was = known.requires.13 in
+  rw (known.end-store) (elim (taken_in known.accept-flow.ensures.accepts).1 [
+    | inl same ↦ rw (same) was
+    | inr y ↦ opened_plumbed s.pipes s.table known.borrow-accept-then-id-eq31.new known.args.me y.0 y.1 _ y.3 (λ q e. absurd (grind only (e))) (λ q e. absurd (grind only (e))) was ])
+
 pub syscall-dispatch-returns-in-Some-clause-files {𝓁} : syscall-dispatch-returns-in-Some-clause-files-goal {𝓁}
 syscall-dispatch-returns-in-Some-clause-files gen known =
   ( λ ends. absurd (elim ends [ | inl e ↦ omega ((which_call gen known 93 e).1) | inr e ↦ elim e [ | inl e ↦ omega ((which_call gen known 129 e).1) | inr e ↦ elim e [
@@ -653,7 +683,7 @@ syscall-dispatch-returns-in-Some-clause-files gen known =
             | inr s ↦ elim s.2 [
               | inl x ↦ inl (c.0 ∙ x.0, λ f. absurd (grind only (reads_one known.args.store.old.table known.args.me a0 (File f.0) (Socket s.0) f.1 (rw (e0) at x.1))))
               | inr x ↦ inr (c.0 ∙ x.0, λ f. absurd (grind only (writes_one known.args.store.old.table known.args.me a0 (File f.0) (Socket s.0) f.1 (rw (e0) at x.1)))) ] ] ])
-        (rw (known.end-store) refl) (rw (known.transfer-flow.ensures.same.1) refl)) )
+        (rw (known.end-store) refl) (ap (λ z. z.disk) known.transfer-flow.ensures.same.1)) )
 
 pub syscall-dispatch-returns-in-Some-clause-signals {𝓁} : syscall-dispatch-returns-in-Some-clause-signals-goal {𝓁}
 syscall-dispatch-returns-in-Some-clause-signals gen known id a0 e17 e10 =
@@ -665,7 +695,7 @@ syscall-dispatch-returns-in-Some-clause-answer gen known id a0 a1 a2 pid e17 e10
   let c = which_call gen known id e17 in
   let e0 : known.element-ctx-x-2.value ≡ a0 = grind only (e10, known.element-ctx-x-2.is) in
   ( λ e. absurd (omega (e, c.1)), λ e. absurd (omega (e, c.1)), λ e. absurd (omega (e, c.1))
-  , λ _ _ _ _ _ _ nr _ nw ns _ _ _. absurd (elim (the_end gen known) [
+  , λ _ _ _ _ _ _ _ nr _ nw ns _ _ _. absurd (elim (the_end gen known) [
       | inl x ↦ nr (c.0 ∙ x.0)
       | inr rest ↦ elim rest [
         | inl x ↦ nw (c.0 ∙ x.0) (x.1.0, rw (e0) at x.1.2)
@@ -692,7 +722,7 @@ syscall-dispatch-returns-in-Some-clause-sync gen known id a0 a1 e17 e10 e11 =
           rw ((known.transfer-flow.ensures.apart.1 s.0 s.1).1) (tt, arrival_sized s.0 (known.requires.17.1 s.0 stands)) ] ] in
   ( λ _. elim known.settle.ensures.sync [
       | inl on ↦ inl (on.0, λ e. absurd (grind only (e, on.1)))
-      | inr halts ↦ inr (c.1, (w, fits.0, fits.1, halts.1, halts.2)) ]
+      | inr halts ↦ inr (inr c.1, (w, fits.0, fits.1, halts.1, halts.2)) ]
   , λ s. absurd (omega (s, c.1)) )
 
 pub syscall-dispatch-returns-in-Some-clause-detects {𝓁} : syscall-dispatch-returns-in-Some-clause-detects-goal {𝓁}
@@ -717,7 +747,7 @@ which_way gen known id a0 e17 e10 =
     | inr s ↦ elim s.2 [ | inl x ↦ inl (c.0 ∙ x.0, inr (s.0, rw (e0) at x.1)) | inr x ↦ inr (inr (c.0 ∙ x.0, (s.0, rw (e0) at x.1))) ] ] ]
 
 pub syscall-dispatch-returns-in-Some-clause-resume {𝓁} : syscall-dispatch-returns-in-Some-clause-resume-goal {𝓁}
-syscall-dispatch-returns-in-Some-clause-resume gen known id e17 nr _ nw =
+syscall-dispatch-returns-in-Some-clause-resume gen known id e17 _ nr _ nw =
   let a0 = known.element-ctx-x-2.value in let e10 = known.element-ctx-x-2.is in
   absurd (elim (which_way gen known id a0 e17 e10) [
   | inl r ↦ nr r.0
@@ -737,11 +767,7 @@ syscall-dispatch-returns-in-Some-clause-dev gen known id a0 a1 a2 e17 e10 e11 e1
       | inr w ↦ elim w [
         | inl w ↦ grind only (writes_one t me a0 (Writer w.1.0) Stdout w.1.2 out)
         | inr w ↦ grind only (writes_one t me a0 (Socket w.1.0) Stdout w.1.1 out) ] ])
-  , λ _ ns nr _ _. elim (which_way gen known id a0 e17 e10) [
-      | inl r ↦ absurd (nr r.0)
-      | inr w ↦ elim w [
-        | inl w ↦ rw ((known.transfer-flow.ensures.apart.0 (λ q e. absurd (grind only (e, w.1.1)))).1) refl
-        | inr w ↦ absurd (ns w.0 w.1) ] ] )
+  , λ _ _ _ _. wired_on (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.args.h.new) known.transfer-flow.ensures.same.1 )
 
 pub syscall-dispatch-returns-in-Some-clause-pipes {𝓁} : syscall-dispatch-returns-in-Some-clause-pipes-goal {𝓁}
 syscall-dispatch-returns-in-Some-clause-pipes gen known id a0 a1 a2 e17 e10 e11 e12 =
@@ -797,9 +823,13 @@ other_call gen known =
             (before_points t way.borrow-dup.new me way.dup-result.result (Some y.0) y.3.0 (λ i e. (known.element-ctx-x-2.value, rw (some_one y.0 i e) at y.1)))) old
         | inr y ↦ rw (y.1) old ]) )
   | inr r0 ↦ elim r0 [
-  | inl way ↦ inr (omega (way.in_29.is), ap (λ z. z.pipes) way.end-store, rw (way.end-store) (elim (connected _ _ t _ me _ _ _ _ way.connect.ensures.connects).1 [
+  | inl way ↦ inr (omega (way.in_29.is), ap (λ z. z.pipes) way.end-store, rw (way.end-store) (elim (connected _ _ t _ me _ _ way.connect.ensures.connects).1 [
       | inl same ↦ rw (same) old
       | inr y ↦ opened_plumbed s.pipes t way.borrow-connect-in_29.new me y.0 y.1 _ y.3 (λ q e. absurd (grind only (e))) (λ q e. absurd (grind only (e))) old ]))
+  | inr r30 ↦ elim r30 [
+  | inl way ↦ inr (omega (way.in_30.is), ap (λ z. z.pipes) way.end-store, rw (way.end-store) (elim (connected _ _ t _ me _ _ way.listen.ensures.listens).1 [
+      | inl same ↦ rw (same) old
+      | inr y ↦ opened_plumbed s.pipes t way.borrow-listen-in_30.new me y.0 y.1 _ y.3 (λ q e. absurd (grind only (e))) (λ q e. absurd (grind only (e))) old ]))
   | inr r29 ↦ elim r29 [
   | inl way ↦ inr (omega (way.in_56.is), way.«open».ensures.stored.2, elim way.«open».ensures.opens [
       | inl y ↦ opened_plumbed s.pipes t t' me y.2 y.3 _ y.8 (λ q e. absurd (grind only (e))) (λ q e. absurd (grind only (e))) old
@@ -860,7 +890,7 @@ other_call gen known =
   | inl way ↦ inr (λ e. absurd (omega (e, way.in_2001.is)), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
   | inr rl ↦ elim rl [
   | inl way ↦ inr (omega (way.in_3001.is), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store))
-  | inr way ↦ inr (λ e. absurd (grind (e, way.in_default.is)), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store)) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
+  | inr way ↦ inr (λ e. absurd (grind (e, way.in_default.is)), ap (λ z. z.pipes) way.end-store, same (ap (λ z. z.table) way.end-store)) ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
 
 pub syscall-dispatch-returns-clause-plumbed {𝓁} : syscall-dispatch-returns-clause-plumbed-goal {𝓁}
 syscall-dispatch-returns-clause-plumbed gen known = elim (other_call gen known) [ | inl y ↦ y.1 | inr y ↦ rw (y.1) y.2 ]
