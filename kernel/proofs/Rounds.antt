@@ -3448,13 +3448,14 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   -- A handler ends as if nothing had interrupted the main thread of process j. From some state on, the kernel keeps the registers x and the pc pc for that thread,
   -- which runs the handler of the signal s. Any number of steps later, in the step y, the thread calls sigreturn, for the first time since. Then the trap
   -- returns all 32 registers, a0 among them, and the pc, exactly as they were, and no handler runs. When the step is over, they are what the thread goes on
-  -- with, though another handler may come first (`Interrupted`); and it is the one that runs next.
+  -- with, though another handler may come first (`Interrupted`). The kernel has picked this very thread to run next, and not only its process: `next` is what the
+  -- glue does with k', and its thread is the one that the glue takes up then. The length is that of the Rust type.
   pub handled : (k0 : kernel-Kernel) (h0 : H) (next0 : sched-Next) (n : ℕ) (k k' : kernel-Kernel) (h h' : H) (next : sched-Next) (i j s p q pc : ℕ) (x : ℕ → ℕ) (l : List ℕ) →
       Rests h0 k0 next0 → Handles k0.signals j s l pc → ((r : ℕ) → r < 32 → get_elem? l r ≡ Some (x r)) → j < 128 →
       (run : After k0 h0 next0 n k h (Run i)) → Unreturned j run → Holds k'.family j Alive p q → p < k0.family.next_pid →
       (y : Step k h k' h' next) → k.sched.thread ≡ j → y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≡ Some 139 →
       ((r : ℕ) → r < 32 → get_elem? y.ctx'.x r ≡ Some (x r)) × (y.ctx'.sepc ≡ pc) × Calm y.k1.signals j × Interrupted (I.mem h') k' j x pc
-      × (length k.sched.pass ≡ 192 → next ≡ Run j)
+      × (length k.sched.pass ≡ 192 → (next ≡ Run j) × (k'.sched.thread ≡ j))
   handled k0 h0 next0 n k k' h h' next i j s p q pc x l rests runs xs small run quiet held old y again ecall e17 =
     let so = after_rests k0 h0 next0 n k h (Run i) rests run in
     let below : p < k.family.next_pid = omega (old, so.1.0) in
@@ -3474,36 +3475,40 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       | inr w ↦ absurd (elim w.3 [ | inl ne ↦ ne (again ∙ sym me) | inr calm ↦ kept.1 (grind (kept.0, rw (me) at calm)) ]) ] in
     ( rw (same.0) xs, same.1, same.2
     , step_aside k k' h h' i j p q pc x next so.0 y small held below (λ _ calm. kept.1 (grind (calm, kept.0))) (λ _ _ e. absurd (grind (e, e17))) (inr (s, l, kept, xs))
-    , λ lp. (resume_runs_on k.sched y.k1.sched y.k1.sync.wait next lp steps.0.0 gives.value did.1).0 ∙ ap (λ z. Run z) me )
+    , λ lp.
+        let on = resume_runs_on k.sched y.k1.sched y.k1.sync.wait next lp steps.0.0 gives.value did.1 in
+        let none : y.k1.request ≡ Nothing = (gives.request.0 ecall 139 e17).4 (λ l. absurd (omega (l))) in
+        (on.0 ∙ ap (λ z. Run z) me, ((y.reaps steps.1).memory none).1.7 ∙ (on.1 ∙ again)) )
 
-  -- When the main thread of j starts a turn outside of a handler, it has the registers and the pc that it is to go on with.
-  pub taken_up : (k k' : kernel-Kernel) (h h' : H) (i j pc : ℕ) (x : ℕ → ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) → j < 128 →
-      k.sched.thread ≡ j → Calm k.signals j → Interrupted (I.mem h) k j x pc →
-      ((r : ℕ) → 0 < r → r < 32 → y.turn.s1.x r ≡ x r) × (y.turn.s1.pc ≡ pc - pc % 2)
-  taken_up k k' h h' i j pc x next rests y small again calm was =
+  -- When the main thread of j starts a turn outside of a handler, it has the registers and the pc that it is to go on with. The turn is that of a
+  -- `Step` or of a `Pause`: it does not matter here whether a trap or an external interrupt ends it.
+  pub taken_up : (k : kernel-Kernel) (h : H) (i j pc : ℕ) (x : ℕ → ℕ) (t : kernel-Task) (m' : ℕ → ℕ) → Rests h k (Run i) →
+      get_elem? k.tasks k.sched.current ≡ Some t → (y : Turn k t (I.mem h) m') → j < 128 → k.sched.thread ≡ j → Calm k.signals j → Interrupted (I.mem h) k j x pc →
+      ((r : ℕ) → 0 < r → r < 32 → y.s1.x r ≡ x r) × (y.s1.pc ≡ pc - pc % 2)
+  taken_up k h i j pc x t m' rests at y small again calm was =
     let st = (rests.2 i refl).0 in
     let me : k.sched.current ≡ j = of_one k.sched.home j k.sched.current j (rw (← again) st.0.0.1) (small, inl (small, refl)) in
-    let hart = turned k k.sched.current y.t (I.mem h) (I.mem y.h1) rests.1 (st.1, st.2, current_live k.sched st.0, y.at) st.4 y.turn in
+    let hart = turned k k.sched.current t (I.mem h) m' rests.1 (st.1, st.2, current_live k.sched st.0, at) st.4 y in
     elim was [
     | inr runs ↦ absurd (runs.2.1 (grind (runs.2.0, calm)))
     | inl on ↦ elim (seated_or_filed (I.mem h) k j j pc x on.1) [
       | inr away ↦ absurd (away.0 (rw (← me) (st.6 ∙ ap (λ z. Some (Some z)) (again ∙ sym me))))
       | inl here ↦
-          let same : here.1 ≡ y.t = grind (here.2, y.at, me) in
+          let same : here.1 ≡ t = grind (here.2, at, me) in
           let regs = rw (same) at here.3 in
           let at_pc = rw (same) at here.4 in
           (λ r lo hi. hart.starts.0 r lo hi ∙ regs r hi, rw (hart.starts.1, at_pc) refl) ] ]
 
   -- A timer interrupt and the handlers after it go unnoticed by the registers. In the step y0 the interrupt takes the processor from the main thread of process
-  -- j, which runs no handler. Whatever handlers that thread runs then, one after the other, and whatever other threads run in between: when it next runs
-  -- outside of a handler, in the step y, its registers are those that it trapped with, and its pc is the one that it trapped at, but for the lowest bit, which
+  -- j, which runs no handler. Whatever handlers that thread runs then, one after the other, and whatever other threads run in between: when it next starts
+  -- a turn outside of a handler, y, its registers are those that it trapped with, and its pc is the one that it trapped at, but for the lowest bit, which
   -- sepc does not keep. `unnoticed` says so of any thread up to its next turn, which may be one in a handler.
-  pub comes_back : (k0 k1 : kernel-Kernel) (h0 h1 : H) (next1 : sched-Next) (n : ℕ) (k k' : kernel-Kernel) (h h' : H) (next : sched-Next) (i j p q : ℕ) →
+  pub back_at_turn : (k0 k1 : kernel-Kernel) (h0 h1 : H) (next1 : sched-Next) (n : ℕ) (k : kernel-Kernel) (h : H) (i j p q : ℕ) (t : kernel-Task) (m' : ℕ → ℕ) →
       Rests h0 k0 (Run j) → (y0 : Step k0 h0 k1 h1 next1) → y0.cause ≡ Timer → k0.sched.thread ≡ j → Calm k0.signals j →
       (run : After k1 h1 next1 n k h (Run i)) → Detours j run → Holds k.family j Alive p q → p < k0.family.next_pid →
-      (y : Step k h k' h' next) → k.sched.thread ≡ j → Calm k.signals j →
-      ((r : ℕ) → 0 < r → r < 32 → y.turn.s1.x r ≡ y0.turn.u.x r) × (y.turn.s1.pc ≡ y0.turn.u.pc - y0.turn.u.pc % 2)
-  comes_back k0 k1 h0 h1 next1 n k k' h h' next i j p q rests y0 timer main calm run aside held old y again calm' =
+      get_elem? k.tasks k.sched.current ≡ Some t → (y : Turn k t (I.mem h) m') → k.sched.thread ≡ j → Calm k.signals j →
+      ((r : ℕ) → 0 < r → r < 32 → y.s1.x r ≡ y0.turn.u.x r) × (y.s1.pc ≡ y0.turn.u.pc - y0.turn.u.pc % 2)
+  back_at_turn k0 k1 h0 h1 next1 n k h i j p q t m' rests y0 timer main calm run aside held old at y again calm' =
     let first = step_rests k0 k1 h0 h1 j next1 rests y0 in
     let gives = y0.traps first.0 in
     let quiet : y0.cause ≢ UserEcall = λ e. absurd (grind (e, timer)) in
@@ -3521,19 +3526,39 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
       (gives.crew.0 timer) (gives.still.1 quiet).1 (λ r lt. rw (gives.registers quiet) (y0.lends.1.5 r lt)) (gives.resume.1 quiet ∙ sym y0.lends.1.1) in
     let mid = reap_aside k0 k1 h0 h1 j j p was.0 _ _ next1 rests y0 small (rw (((y0.reaps first.1).memory none).0) at was.1) (λ _ e. absurd (quiet e)) (λ _ a. absurd (a none))
       (inl (rw (gives.signals.0 quiet) calm, trapped)) in
-    let end = taken_up k k' h h' i j _ _ next so.0 y small again calm' (detour k1 h1 next1 n k h (Run i) j p q _ _ first.2 run aside small held below mid) in
+    let end = taken_up k h i j _ _ t m' so.0 at y small again calm' (detour k1 h1 next1 n k h (Run i) j p q _ _ first.2 run aside small held below mid) in
     let even : (v : ℕ) → v - v % 2 - (v - v % 2) % 2 ≡ v - v % 2 = λ v. omega in
     (λ r lo hi. end.0 r lo hi ∙ hart0.ends.0 r lo hi, rw (end.1, hart0.ends.1) (even y0.turn.u.pc))
 
+  -- So it is if a trap ends that turn.
+  pub comes_back : (k0 k1 : kernel-Kernel) (h0 h1 : H) (next1 : sched-Next) (n : ℕ) (k k' : kernel-Kernel) (h h' : H) (next : sched-Next) (i j p q : ℕ) →
+      Rests h0 k0 (Run j) → (y0 : Step k0 h0 k1 h1 next1) → y0.cause ≡ Timer → k0.sched.thread ≡ j → Calm k0.signals j →
+      (run : After k1 h1 next1 n k h (Run i)) → Detours j run → Holds k.family j Alive p q → p < k0.family.next_pid →
+      (y : Step k h k' h' next) → k.sched.thread ≡ j → Calm k.signals j →
+      ((r : ℕ) → 0 < r → r < 32 → y.turn.s1.x r ≡ y0.turn.u.x r) × (y.turn.s1.pc ≡ y0.turn.u.pc - y0.turn.u.pc % 2)
+  comes_back k0 k1 h0 h1 next1 n k k' h h' next i j p q rests y0 timer main calm run aside held old y again calm' =
+    back_at_turn k0 k1 h0 h1 next1 n k h i j p q y.t (I.mem y.h1) rests y0 timer main calm run aside held old y.at y.turn again calm'
+
+  -- And so it is if an external interrupt ends it, after which neither trap nor reap runs.
+  pub comes_back_paused : (k0 k1 : kernel-Kernel) (h0 h1 : H) (next1 : sched-Next) (n : ℕ) (k k' : kernel-Kernel) (h h' : H) (i j p q : ℕ) →
+      Rests h0 k0 (Run j) → (y0 : Step k0 h0 k1 h1 next1) → y0.cause ≡ Timer → k0.sched.thread ≡ j → Calm k0.signals j →
+      (run : After k1 h1 next1 n k h (Run i)) → Detours j run → Holds k.family j Alive p q → p < k0.family.next_pid →
+      (y : Pause k h k' h') → k.sched.thread ≡ j → Calm k.signals j →
+      ((r : ℕ) → 0 < r → r < 32 → y.turn.s1.x r ≡ y0.turn.u.x r) × (y.turn.s1.pc ≡ y0.turn.u.pc - y0.turn.u.pc % 2)
+  comes_back_paused k0 k1 h0 h1 next1 n k k' h h' i j p q rests y0 timer main calm run aside held old y again calm' =
+    back_at_turn k0 k1 h0 h1 next1 n k h i j p q y.t (I.mem y.h1) rests y0 timer main calm run aside held old y.at y.turn again calm'
+
   -- The main thread of j, which runs no handler, sends its own process a signal s that it handles at a and does not hold back, and no lesser signal awaits a
-  -- handler. When the step is over, it is in that handler: it runs next, a0 is s and the pc is a. What the kernel keeps for sigreturn is what kill
-  -- returns: the registers with 0 in a0, and the pc behind the call. The two lengths are those of the Rust types.
+  -- handler. When the step is over, it is at the start of that handler: the kernel has picked it, and not only its process, to run next, a0 is s and the pc
+  -- is a. What the kernel keeps for sigreturn is what kill returns: the registers with 0 in a0, and the pc behind the call. The two lengths are those of the
+  -- Rust types.
   pub self_signal : (k k' : kernel-Kernel) (h h' : H) (i j a a0 a1 : ℕ) (next : sched-Next) → Rests h k (Run i) → (y : Step k h k' h' next) →
       k.sched.current ≡ j → k.sched.thread ≡ j → Calm k.signals j → y.cause ≡ UserEcall → get_elem? y.ctx.x 17 ≡ Some 129 →
       get_elem? y.ctx.x 10 ≡ Some a0 → get_elem? y.ctx.x 11 ≡ Some a1 → Target k.family j a0 → Catchable (a1 % 2 ^ 32) →
       Calls k.signals j (a1 % 2 ^ 32) a → a ≢ 0 → (Held k.signals j (a1 % 2 ^ 32) → ⊥) → ((u : ℕ) → u < a1 % 2 ^ 32 → Awaits k.signals j u → ⊥) →
       length k.sched.pass ≡ 192 → ((row : List Bool) → get_elem? k.signals.pending j ≡ Some row → length row ≡ 32) →
-      (next ≡ Run j) × (t : kernel-Task) × (get_elem? k'.tasks j ≡ Some t) × (I.mem h' (t.trap_frame * 4096 + 80) ≡ a1 % 2 ^ 32) × (I.mem h' (t.trap_frame * 4096 + 264) ≡ a)
+      (next ≡ Run j) × (k'.sched.thread ≡ j) × (t : kernel-Task) × (get_elem? k'.tasks j ≡ Some t)
+      × (I.mem h' (t.trap_frame * 4096 + 80) ≡ a1 % 2 ^ 32) × (I.mem h' (t.trap_frame * 4096 + 264) ≡ a)
       × (l : List ℕ) × Handles k'.signals j (a1 % 2 ^ 32) l (y.ctx.sepc + 4) × ((r : ℕ) → r < 32 → get_elem? l r ≡ get_elem? (set y.ctx.x 10 0) r)
   self_signal k k' h h' i j a a0 a1 next rests y me main calm ecall e17 e10 e11 target may calls some free least lp row32 =
     let s = a1 % 2 ^ 32 in
@@ -3576,7 +3601,7 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
           | inl lt ↦ absurd (first.1 d.0 lt entered.1.0)
           | inr ge ↦ elim ge [ | inl gt ↦ absurd (entered.1.1 s gt first.0) | inr is ↦ is ] ] in
         let at_a : d.1 ≡ a = one_at d.1 a (d.5.0, rw (← rows) d.5.1, rw (← which) d.5.2) calls in
-        ( nx, w.0, task, d.7 ∙ which, d.8 ∙ at_a, d.2, rw (← which) d.3, λ r lt. d.4 r lt ∙ (sym (y.returns.1.5 r lt) ∙ ap (λ z. get_elem? z r) did.0) ) ]
+        ( nx, (done.memory none).1.7 ∙ th, w.0, task, d.7 ∙ which, d.8 ∙ at_a, d.2, rw (← which) d.3, λ r lt. d.4 r lt ∙ (sym (y.returns.1.5 r lt) ∙ ap (λ z. get_elem? z r) did.0) ) ]
 
   -- What process j holds back and what pends for it stays so, through any number of steps in which j does not call sigprocmask: whatever handlers run, and
   -- whatever other processes do.
