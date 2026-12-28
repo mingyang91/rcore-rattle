@@ -26,6 +26,7 @@ mod hal {
         fn wire_write(&mut self, at: u64, value: u64);
         fn net_post(&mut self, l: u64, turn: u64, head: u64);
         fn net_done(&mut self, l: u64, turn: u64) -> Option<(u32, u32)>;
+        fn time(&mut self) -> u64;
     }
 }
 
@@ -128,6 +129,10 @@ impl hal::Hal for Card {
             let length = self.wire_read(4096 + 8) as usize;
             self.sent.push(self.area[6144..6144 + length].to_vec());
         }
+    }
+
+    fn time(&mut self) -> u64 {
+        0
     }
 
     fn net_done(&mut self, l: u64, _: u64) -> Option<(u32, u32)> {

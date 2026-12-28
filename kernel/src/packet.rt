@@ -3,7 +3,7 @@
 
 ghost { from native.List use drop, get_elem?, replicate, take };
 ghost { from std.List use ◌++◌ };
-ghost { from Rattle.kernel.specs.Net use arp_frame, be16 as word, be32 as long, be48 as station, sort as sorted, sort_arp as arp_is, sort_ip as ip_is, sort_tcp as tcp_is, sort_udp as udp_is, sum16, tick as tick_is, udp_frame };
+ghost { from Rattle.kernel.specs.Net use arp_frame, be16 as word, be32 as long, be48 as station, sort as sorted, sort_arp as arp_is, sort_ip as ip_is, sort_tcp as tcp_is, sort_udp as udp_is, sum16, tcp_frame, tick as tick_is, udp_frame };
 
 /// Why the kernel drops a frame.
 #[derive(Clone, Copy)]
@@ -337,6 +337,54 @@ pub fn udp(mac: u64, ip: u32, there: u64, to: u32, sport: u16, dport: u16, body:
         (to / 0x1000000 % 256) as u8, (to / 0x10000 % 256) as u8, (to / 0x100 % 256) as u8, (to % 256) as u8,
         // The ports, how long the datagram is, and its checksum.
         (sport / 256 % 256) as u8, (sport % 256) as u8, (dport / 256 % 256) as u8, (dport % 256) as u8, (len / 256 % 256) as u8, (len % 256) as u8, (check / 256 % 256) as u8, (check % 256) as u8,
+    ];
+    join(&head, body)
+}
+
+/// How long the frame of a segment is without its data, with the 10 bytes of the device's header before it; and how much there is room for: 1500 bytes are the most
+/// that an Ethernet frame carries, and the headers of IPv4 and TCP take 40 of them.
+pub const TCP: u64 = 64;
+pub const PART: usize = 1460;
+
+/// What a segment says beside its data: its sequence number, the number that it acknowledges, its flags and the window.
+#[derive(Clone, Copy)]
+pub struct Mark {
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub window: u16,
+}
+
+/// The frame of a segment, as `udp` makes that of a datagram.
+#[total]
+pub fn tcp(mac: u64, ip: u32, there: u64, to: u32, sport: u16, dport: u16, m: Mark, body: &[u8]) -> [u8; 1528]
+    requires { length body.now ≤ 1460 }
+    ensures {
+        take (64 + length body.now) result ≡
+            replicate 10 0 ++ tcp_frame (record { mac = mac; ip = ip }) there to sport dport m.seq m.ack m.flags m.window body.now
+    }
+{
+    let len = 20 + body.len() as u32;
+    let total = 20 + len;
+    let header = tick(17664 + total + 16384 + 16390 + ip / 65536 + ip % 65536 + to / 65536 + to % 65536);
+    let words = ip / 65536 + ip % 65536 + to / 65536 + to % 65536 + 6 + len + sport as u32 + dport as u32;
+    let numbers = m.seq / 65536 + m.seq % 65536 + m.ack / 65536 + m.ack % 65536;
+    let check = tick(words + numbers + (20480 + m.flags as u32) + m.window as u32 + sum(body, 0, body.len()));
+    let head = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        // To the station there, from us: IPv4.
+        (there / 0x10000000000 % 256) as u8, (there / 0x100000000 % 256) as u8, (there / 0x1000000 % 256) as u8, (there / 0x10000 % 256) as u8, (there / 0x100 % 256) as u8, (there % 256) as u8,
+        (mac / 0x10000000000 % 256) as u8, (mac / 0x100000000 % 256) as u8, (mac / 0x1000000 % 256) as u8, (mac / 0x10000 % 256) as u8, (mac / 0x100 % 256) as u8, (mac % 256) as u8,
+        8, 0,
+        // As in `udp`, but TCP.
+        69, 0, (total / 256 % 256) as u8, (total % 256) as u8, 0, 0, 64, 0, 64, 6, (header / 256 % 256) as u8, (header % 256) as u8,
+        (ip / 0x1000000 % 256) as u8, (ip / 0x10000 % 256) as u8, (ip / 0x100 % 256) as u8, (ip % 256) as u8,
+        (to / 0x1000000 % 256) as u8, (to / 0x10000 % 256) as u8, (to / 0x100 % 256) as u8, (to % 256) as u8,
+        // The ports, both numbers, a header of five words, the flags, the window, the checksum, and nothing urgent.
+        (sport / 256 % 256) as u8, (sport % 256) as u8, (dport / 256 % 256) as u8, (dport % 256) as u8,
+        (m.seq / 0x1000000 % 256) as u8, (m.seq / 0x10000 % 256) as u8, (m.seq / 0x100 % 256) as u8, (m.seq % 256) as u8,
+        (m.ack / 0x1000000 % 256) as u8, (m.ack / 0x10000 % 256) as u8, (m.ack / 0x100 % 256) as u8, (m.ack % 256) as u8,
+        80, m.flags, (m.window / 256 % 256) as u8, (m.window % 256) as u8, (check / 256 % 256) as u8, (check % 256) as u8, 0, 0,
     ];
     join(&head, body)
 }

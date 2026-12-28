@@ -1,8 +1,8 @@
 -- Frames: Ethernet II with ARP, or IPv4 with UDP or TCP. Which the kernel takes, and why it drops the others (`sort`), and what it answers. A frame is the list
 -- of its bytes, without the header of the network device (Wire.antt). Numbers on the wire are big-endian.
 --
--- src/packet.rt computes `sort`, `arp_frame` and `udp_frame`. So a frame that is dropped has one of the reasons of `Reason`, and one that has none of them is not
--- dropped here; what then becomes of a datagram is in Sockets.antt.
+-- src/packet.rt computes `sort`, `arp_frame`, `udp_frame` and `tcp_frame`. So a frame that is dropped has one of the reasons of `Reason`, and one that has none of them is not
+-- dropped here; what then becomes of a datagram or a segment is in Sockets.antt.
 
 from Prim.Native.Nat use suc
 from native.List use drop, get_elem?, take
@@ -133,28 +133,18 @@ udp_head me mac to sport dport body =
 abbrev pub udp_frame : Host → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
 udp_frame me mac to sport dport body = udp_head me mac to sport dport body ++ body
 
--- What the kernel sends for a frame that came, and for some of them, the first first. Nobody listens on a port yet, so only a request for its address has an answer.
-abbrev pub replies : Host → List ℕ → List (List ℕ)
-replies me f = elim (sort me f) [ | Asks q ↦ arp_frame me q ∷ [] | _ ↦ [] ]
+-- The frame of a TCP segment (RFC 9293, 3.1) from our port `sport` to the port `dport` there: its sequence number, the number that it acknowledges, its flags, the
+-- window, and the bytes that it carries. The header is five words, so it has no options.
+abbrev pub tcp_head : Host → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+tcp_head me mac to sport dport seq ack flags window body =
+  headers me mac to 6 (20 + length body) ++ b16 sport ++ b16 dport ++ b32 seq ++ b32 ack ++ (80 ∷ flags ∷ []) ++ b16 window
+  ++ b16 (tick (pseudo me.ip to 6 (20 + length body) + sport + dport + seq / 65536 + seq % 65536 + ack / 65536 + ack % 65536 + (20480 + flags) + window + sum16 body))
+  ++ (0 ∷ 0 ∷ [])
 
-unfoldable pub all_replies : Host → List (List ℕ) → List (List ℕ)
-all_replies me [] = []
-all_replies me (f ∷ fs) = replies me f ++ all_replies me fs
+abbrev pub tcp_frame : Host → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+tcp_frame me mac to sport dport seq ack flags window body = tcp_head me mac to sport dport seq ack flags window body ++ body
 
 -- Lemmas.
-
-pub replies_append : (me : Host) (fs gs : List (List ℕ)) → all_replies me (fs ++ gs) ≡ all_replies me fs ++ all_replies me gs
-unfolding all_replies
-replies_append me [] gs = refl
-replies_append me (f ∷ fs) gs = rw (replies_append me fs gs) (sym (append_assoc (replies me f) (all_replies me fs) (all_replies me gs)))
-
-pub replies_more : (me : Host) (fs : List (List ℕ)) (f : List ℕ) → all_replies me (fs ++ (f ∷ [])) ≡ all_replies me fs ++ replies me f
-unfolding all_replies
-replies_more me fs f = replies_append me fs (f ∷ []) ∙ ap (λ z. all_replies me fs ++ z) (append-nil (replies me f))
-
-pub replies_none : (me : Host) → all_replies me [] ≡ []
-unfolding all_replies
-replies_none me = refl
 
 pub behind : {A : Type 0} (xs ys : List A) (j : ℕ) → get_elem? (xs ++ ys) (length xs + j) ≡ get_elem? ys j
 behind [] ys j = let e : 0 + j ≡ j = omega in rw (e) refl
@@ -201,3 +191,14 @@ udp_round me mac to sport dport xs m one m' i i0 i1 i2 i3 t s d short =
   let is = carried (record { mac = mac; ip = to }) f (length xs) omega (omega (m')) (omega (one)) refl refl (omega (short)) (omega (short, i, t)) refl (omega (t))
              (rw (from) i0) (rw (from) i1) (rw (from) i2) (rw (from) i3) refl (omega (short)) (rw (all) (omega (short, i, t, s, d))) in
   (is ∙ rw (src, from, sp, dp) refl, take_all xs, omega)
+
+-- And what it sends as a segment, the station there takes as that segment, by the same rules: the numbers, the flags and the window are what they should be, and so are the
+-- bytes.
+pub tcp_round : (me : Host) (mac to sport dport seq ack flags window : ℕ) (xs : List ℕ) → me.mac < 281474976710656 → me.mac / 1099511627776 % 2 ≡ 0 → mac < 281474976710656 →
+    me.ip < 4294967296 → me.ip ≢ 0 → me.ip ≢ 4294967295 → me.ip / 268435456 ≢ 14 → me.ip ≢ to → to < 4294967296 → sport < 65536 → dport < 65536 →
+    seq < 4294967296 → ack < 4294967296 → flags < 64 → window < 65536 → length xs ≤ 1460 →
+    let f = tcp_frame me mac to sport dport seq ack flags window xs in
+    (sort (record { mac = mac; ip = to }) f ≡ Brings (record { mac = me.mac; from = me.ip; sport = sport; dport = dport; seq = seq; ack = ack; flags = flags; window = window;
+        at = 54; len = length xs }))
+    × (take (length xs) (drop 54 f) ≡ xs) × (length f ≡ 54 + length xs)
+tcp_round me mac to sport dport seq ack flags window xs m one m' i i0 i1 i2 i3 t s d n a fl w short = ?
