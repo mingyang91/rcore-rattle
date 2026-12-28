@@ -1,14 +1,15 @@
--- Signals. A process sends one with kill. It ends its target in that very trap, or it pends there: since the target holds it back (sigprocmask), or
--- since it is none that ends a process. No process can handle one yet, so what pends does so until the process ends, or until it lets go of a signal
--- that ends it.
+-- Signals. A process sends one with kill. It ends its target in that very trap, or it pends there: since the target holds it back (sigprocmask), since
+-- the target handles it (sigaction), or since it is none that ends a process. The main thread of the target enters the handler of one that pends when it
+-- next gets its process's seat, unless the process holds the signal back or a handler runs already, and sigreturn takes it back to what it did.
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, inl, inr, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, replicate, set
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, same_or_not
-from std.Path use subst, ◌∙◌
-from Rattle.kernel.types use Alive, Kill, Resume, Exit, process-Family, process-Life, sched-Outcome, signal-Signals
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.kernel.types use Alive, Kill, Resume, Exit, process-Family, process-Life, sched-Outcome, signal-Signals, thread-Crew
 from Rattle.kernel.specs.Files use every_one
 from Rattle.kernel.specs.Process use Holds, Left, Tree
+from Rattle.kernel.specs.Thread use Beside, Paged, RegsAt
 
 -- The signals that end a process, by their numbers: INT, ILL, ABRT, FPE, KILL and SEGV.
 abbrev pub Fatal : ℕ → Type 0
@@ -38,9 +39,29 @@ Pends g p s = (row : List Bool) × (get_elem? g.pending p ≡ Some row) × (get_
 abbrev pub Held : signal-Signals → ℕ → ℕ → Type 0
 Held g p s = (m : ℕ) × (get_elem? g.mask p ≡ Some m) × ((m / 2 ^ s) % 2 ≡ 1)
 
--- Signal s ends process p as things are.
+-- Process p handles signal s at the address a. It does not handle it if a is 0.
+abbrev pub Calls : signal-Signals → ℕ → ℕ → ℕ → Type 0
+Calls g p s a = (row : List ℕ) × (get_elem? g.handler p ≡ Some row) × (get_elem? row s ≡ Some a)
+
+-- Signal s ends process p as things are: it is one that ends a process, and it is KILL, or p neither handles it nor holds it back.
 abbrev pub Lethal : signal-Signals → ℕ → ℕ → Type 0
-Lethal g p s = Fatal s × ((s ≡ 9) ⊎ (Held g p s → ⊥))
+Lethal g p s = Fatal s × ((s ≡ 9) ⊎ (Calls g p s 0 × (Held g p s → ⊥)))
+
+-- Signal s waits for the main thread of p to enter its handler.
+abbrev pub Awaits : signal-Signals → ℕ → ℕ → Type 0
+Awaits g p s = (1 ≤ s) × Pends g p s × (Held g p s → ⊥) × ((a : ℕ) × Calls g p s a × (a ≢ 0))
+
+-- The one whose turn it is: the least.
+abbrev pub Foremost : signal-Signals → ℕ → ℕ → Type 0
+Foremost g p s = Awaits g p s × ((u : ℕ) → u < s → Awaits g p u → ⊥)
+
+-- The main thread of p runs no handler.
+abbrev pub Calm : signal-Signals → ℕ → Type 0
+Calm g p = get_elem? g.handling p ≡ Some 0
+
+-- It runs that of signal s, which interrupted it with the registers l at pc.
+abbrev pub Handles : signal-Signals → ℕ → ℕ → List ℕ → ℕ → Type 0
+Handles g p s l pc = (get_elem? g.handling p ≡ Some s) × (s ≢ 0) × (get_elem? g.x p ≡ Some l) × (get_elem? g.sepc p ≡ Some pc)
 
 -- The invariant. What pends for a process that is alive would not end it, or it would have done so in the trap that made it so.
 abbrev pub Decided : List process-Life → signal-Signals → Type 0
@@ -54,22 +75,62 @@ Posted g g' p s = (row : List Bool) × (get_elem? g.pending p ≡ Some row) × (
 abbrev pub Masked : signal-Signals → signal-Signals → ℕ → ℕ → ℕ → Type 0
 Masked g g' p m b = (get_elem? g.mask p ≡ Some b) × (g' ≡ record g { mask = set g.mask p m })
 
--- What a new process i starts with: nothing pends. A child of fork holds back what its parent p does, and one of spawn nothing.
+-- act: p handles s at a from now on, and did at b.
+abbrev pub Acted : signal-Signals → signal-Signals → ℕ → ℕ → ℕ → ℕ → Type 0
+Acted g g' p s a b = (row : List ℕ) × (get_elem? g.handler p ≡ Some row) × (get_elem? row s ≡ Some b) × (g' ≡ record g { handler = set g.handler p (set row s a) })
+
+-- enter: the main thread of p enters the handler of s, at a. The registers l and the pc that it had are kept, and s pends no longer.
+abbrev pub Entered : signal-Signals → signal-Signals → ℕ → ℕ → List ℕ → ℕ → ℕ → Type 0
+Entered g g' p s l pc a = (row : List Bool) × (get_elem? g.pending p ≡ Some row) × Calls g p s a
+  × (g' ≡ record g { pending = set g.pending p (set row s false); handling = set g.handling p s; x = set g.x p l; sepc = set g.sepc p pc })
+
+-- What a new process i starts with: nothing pends. A child of fork has the handlers of its parent p and holds back what that does; and if the parent
+-- runs a handler, so does the child, and its own sigreturn takes it back. One of spawn has no handlers and holds nothing back.
 abbrev pub Blank : signal-Signals → signal-Signals → ℕ → Type 0
-Blank g g' i = g' ≡ record g { pending = set g.pending i (replicate 32 false); mask = set g.mask i 0 }
+Blank g g' i = g' ≡ record g { pending = set g.pending i (replicate 32 false); mask = set g.mask i 0; handler = set g.handler i (replicate 32 0)
+                             ; handling = set g.handling i 0 }
 
 abbrev pub Inherits : signal-Signals → signal-Signals → ℕ → ℕ → Type 0
-Inherits g g' p i = (m : ℕ) × (get_elem? g.mask p ≡ Some m) × (g' ≡ record g { pending = set g.pending i (replicate 32 false); mask = set g.mask i m })
+Inherits g g' p i = (m s pc : ℕ) × (row l : List ℕ) × (get_elem? g.mask p ≡ Some m) × (get_elem? g.handler p ≡ Some row) × (get_elem? g.handling p ≡ Some s)
+  × (get_elem? g.x p ≡ Some l) × (get_elem? g.sepc p ≡ Some pc)
+  × (g' ≡ record g { pending = set g.pending i (replicate 32 false); mask = set g.mask i m; handler = set g.handler i row; handling = set g.handling i s
+                   ; x = set g.x i l; sepc = set g.sepc i pc })
+
+-- exec, by process p: the handlers were in the old program, so there are none now, and none runs. What p holds back it still does, and what pends still
+-- does, but for the signals that would end p now that it does not handle them: they are dropped.
+abbrev pub Renewed : signal-Signals → signal-Signals → ℕ → Type 0
+Renewed g g' p = (row : List Bool)
+  × (g' ≡ record g { pending = set g.pending p row; handler = set g.handler p (replicate 32 0); handling = set g.handling p 0 })
+  × ((s : ℕ) → (Pends g' p s → Pends g p s × (Lethal g' p s → ⊥)) × (Pends g p s → (Lethal g' p s → ⊥) → Pends g' p s))
 
 -- The signal that ends p, if a call of p itself has made one do so: the least that pends and is lethal.
 abbrev pub Doomed : signal-Signals → ℕ → ℕ → Type 0
 Doomed g p s = Pends g p s × Lethal g p s × ((u : ℕ) → u < s → Pends g p u → Lethal g p u → ⊥)
 
--- sigprocmask (135), by process me, whose signals are those of the low half of a0 from now on. If a signal that pends ends it then, the least such one, s,
--- does so in this very trap (`Ends s`). Else the call returns the ones that it held back (`Goes`).
+-- What becomes of the process me when a call of its own has left the signals g. If one that pends ends it now, the least such one, s, does so in this very
+-- trap (`Ends s`). Else the call returns r (`Goes`).
+abbrev pub Fate : signal-Signals → ℕ → List ℕ → List ℕ → ℕ → (ℕ → Type 0) → Type 0 → Type 0
+Fate g me x x' r Ends Goes = ((s : ℕ) × Doomed g me s × Ends s) ⊎ (((s : ℕ) → Pends g me s → Lethal g me s → ⊥) × (x' ≡ set x 10 r) × Goes)
+
+-- sigprocmask (135), by process me, which holds back the signals of the low half of a0 from now on. The call returns the ones that it did.
 abbrev pub Withholds : signal-Signals → signal-Signals → ℕ → ℕ → List ℕ → List ℕ → (ℕ → Type 0) → Type 0 → Type 0
-Withholds g g' me a0 x x' Ends Goes = (b : ℕ) × Masked g g' me (a0 % 2 ^ 32) b
-  × (((s : ℕ) × Doomed g' me s × Ends s) ⊎ (((s : ℕ) → Pends g' me s → Lethal g' me s → ⊥) × (x' ≡ set x 10 b) × Goes))
+Withholds g g' me a0 x x' Ends Goes = (b : ℕ) × Masked g g' me (a0 % 2 ^ 32) b × Fate g' me x x' b Ends Goes
+
+-- sigreturn (139), by thread t of process p with the registers x at pc. The main thread, if it runs a handler, gets back what that interrupted: all the
+-- registers, a0 with them, and the pc. Any other caller gets -1 and goes on behind the call.
+abbrev pub Returns : signal-Signals → signal-Signals → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Returns g g' p t x x' pc pc' =
+  ((s : ℕ) × (t ≡ p) × Handles g p s x' pc' × (g' ≡ record g { handling = set g.handling p 0 }))
+  ⊎ ((g' ≡ g) × (x' ≡ set x 10 18446744073709551615) × (pc' ≡ pc + 4) × ((t ≢ p) ⊎ Calm g p))
+
+-- What the kernel does for thread t of process p, which runs next and whose TrapContext page is the frame f, once t has the seat. If t is the main
+-- thread, runs no handler and a signal awaits one, it enters the handler of the least: what was in the page is kept, a0 is the signal and the pc is the
+-- handler's address, and no other word of memory changes. Else nothing changes at all.
+abbrev pub Delivers : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → signal-Signals → signal-Signals → ℕ → ℕ → Type 0
+Delivers mo mn f g g' p t =
+  ((s a pc : ℕ) × (l : List ℕ) × (t ≡ p) × Calm g p × Foremost g p s × (length l ≡ 32) × Paged mo f l pc × Entered g g' p s l pc a
+     × (mn (f * 4096 + 80) ≡ s) × (mn (f * 4096 + 264) ≡ a) × ((b : ℕ) → b ≢ f * 4096 + 80 → b ≢ f * 4096 + 264 → mn b ≡ mo b) × Handles g' p s l pc)
+  ⊎ ((g' ≡ g) × (mn ≡ mo) × ((t ≢ p) ⊎ ((Calm g p → ⊥) ⊎ ((s : ℕ) → Awaits g p s → ⊥))))
 
 -- Why kill fails, for the pid p and the signal s: the kernel does not know the signal, no process that is alive has the pid, or the signal would end the
 -- initial process.
@@ -88,17 +149,19 @@ Signalled f f' g g' me a0 a1 x x' Goes =
   ⊎ (((j : ℕ) × Target f j a0 × Catchable (a1 % 2 ^ 32) × (Lethal g j (a1 % 2 ^ 32) → ⊥) × Posted g g' j (a1 % 2 ^ 32) × (f' ≡ f) × (x' ≡ set x 10 0) × Goes Resume)
   ⊎ ((x' ≡ set x 10 18446744073709551615) × (f' ≡ f) × (g' ≡ g) × Goes Resume × Unsent f g a0 (a1 % 2 ^ 32))))
 
--- The calls that may end a process by a signal.
+-- The calls that may end a process by a signal: kill, sigaction and sigprocmask.
 abbrev pub Signalling : ℕ → Type 0
-Signalling id = (id ≡ 129) ⊎ (id ≡ 135)
+Signalling id = (id ≡ 129) ⊎ ((id ≡ 134) ⊎ (id ≡ 135))
 
-pub no_signal : (id : ℕ) → id ≢ 129 → id ≢ 135 → Signalling id → ⊥
-no_signal id a b s = elim s [ | inl x ↦ a x | inr y ↦ b y ]
+pub no_signal : (id : ℕ) → id ≢ 129 → id ≢ 134 → id ≢ 135 → Signalling id → ⊥
+no_signal id a b c s = elim s [ | inl x ↦ a x | inr y ↦ elim y [ | inl z ↦ b z | inr z ↦ c z ] ]
 
 pub signalling_or_not : (id : ℕ) → Signalling id ⊎ (Signalling id → ⊥)
 signalling_or_not id = elim (same_or_not id 129) [
   | inl kill ↦ inl (inl kill)
-  | inr a ↦ elim (same_or_not id 135) [ | inl hold ↦ inl (inr hold) | inr b ↦ inr (no_signal id a b) ] ]
+  | inr a ↦ elim (same_or_not id 134) [
+    | inl act ↦ inl (inr (inl act))
+    | inr b ↦ elim (same_or_not id 135) [ | inl hold ↦ inl (inr (inr hold)) | inr c ↦ inr (no_signal id a b c) ] ] ]
 
 -- What a trap does with the process whose memory waits to be freed then, which is the one that it ended, and what if there is none.
 abbrev pub Upon : Option ℕ → (ℕ → Type 0) → Type 0 → Type 0
@@ -128,8 +191,11 @@ pends_fresh g g' i q u e pends = elim (at_set g.pending i q (replicate 32 false)
   | inl here ↦ absurd (grind ((every_one 32 u false true (rw (here.1) at pends.2)).1))
   | inr far ↦ (far.0, (pends.0, far.1, pends.2)) ]
 
-pub lethal_same : (g g' : signal-Signals) (q u : ℕ) → get_elem? g'.mask q ≡ get_elem? g.mask q → Lethal g' q u → Lethal g q u
-lethal_same g g' q u e l = (l.0, elim l.1 [ | inl nine ↦ inl nine | inr free ↦ inr (λ h. free (h.0, e ∙ h.1, h.2)) ])
+-- What ends q depends on what q itself handles and holds back.
+pub lethal_same : (g g' : signal-Signals) (q u : ℕ) → get_elem? g'.mask q ≡ get_elem? g.mask q → get_elem? g'.handler q ≡ get_elem? g.handler q →
+    Lethal g' q u → Lethal g q u
+lethal_same g g' q u e d l =
+  (l.0, elim l.1 [ | inl nine ↦ inl nine | inr free ↦ inr ((free.0.0, sym d ∙ free.0.1, free.0.2), λ h. free.1 (h.0, e ∙ h.1, h.2)) ])
 
 -- What pended still does after another signal has been posted, or this one again.
 pub posted_keeps : (g g' : signal-Signals) (p s q u : ℕ) → Posted g g' p s → Pends g q u → Pends g' q u
@@ -157,21 +223,112 @@ doomed_one g p s u a b = elim (same_or_not s u) [
 -- Each of these keeps the invariant. kill, of a signal that is not lethal:
 pub decided_posted : (life : List process-Life) (g g' : signal-Signals) (p s : ℕ) → Decided life g → Posted g g' p s → Catchable s → (Lethal g p s → ⊥) → Decided life g'
 decided_posted life g g' p s decided posted may mild q u alive pends =
-  let mask : g'.mask ≡ g.mask = rw (posted.2) refl in
-  let was : Lethal g' q u → Lethal g q u = lethal_same g g' q u (rw (mask) refl) in
+  let was : Lethal g' q u → Lethal g q u = lethal_same g g' q u (rw (posted.2) refl) (rw (posted.2) refl) in
   elim (pends_posted g g' p s q u posted pends) [
   | inl both ↦ (rw (both.1) may, λ l. mild (rw (both.0, both.1) at (was l)))
   | inr old ↦ let d = decided q u alive old in (d.0, λ l. d.1 (was l)) ]
 
--- sigprocmask, if no lethal signal pends afterwards, or if the process ends for it.
+-- What p does to its own mask and handlers, if no lethal signal pends afterwards, or if the process ends for it.
+pub decided_own : (life life' : List process-Life) (g g' : signal-Signals) (p : ℕ) → Decided life g → g'.pending ≡ g.pending →
+    ((q : ℕ) → q ≢ p → (get_elem? g'.mask q ≡ get_elem? g.mask q) × (get_elem? g'.handler q ≡ get_elem? g.handler q)) →
+    ((q : ℕ) → get_elem? life' q ≡ Some Alive → (get_elem? life q ≡ Some Alive) × ((q ≢ p) ⊎ ((s : ℕ) → Pends g' p s → Lethal g' p s → ⊥))) → Decided life' g'
+decided_own life life' g g' p decided pend far rest q u alive pends =
+  let r = rest q alive in
+  let d = decided q u r.0 (pends.0, subst (λ z. get_elem? z q ≡ Some pends.0) pend pends.1, pends.2) in
+  (d.0, elim (same_or_not q p) [
+    | inr ne ↦ λ l. d.1 (lethal_same g g' q u (far q ne).0 (far q ne).1 l)
+    | inl e ↦ elim r.1 [ | inl ne ↦ absurd (ne e) | inr calm ↦ λ l. calm u (rw (e) at pends) (rw (e) at l) ] ])
+
 pub decided_masked : (life life' : List process-Life) (g g' : signal-Signals) (p m b : ℕ) → Decided life g → Masked g g' p m b →
     ((q : ℕ) → get_elem? life' q ≡ Some Alive → (get_elem? life q ≡ Some Alive) × ((q ≢ p) ⊎ ((s : ℕ) → Pends g' p s → Lethal g' p s → ⊥))) → Decided life' g'
-decided_masked life life' g g' p m b decided masked rest q u alive pends =
-  let r = rest q alive in
-  let d = decided q u r.0 (pends.0, subst (λ z. get_elem? z q ≡ Some pends.0) (rw (masked.1) refl) pends.1, pends.2) in
-  (d.0, elim (same_or_not q p) [
-    | inr ne ↦ λ l. d.1 (lethal_same g g' q u (rw (masked.1) (at_set_other g.mask p q m ne)) l)
-    | inl e ↦ elim r.1 [ | inl ne ↦ absurd (ne e) | inr calm ↦ λ l. calm u (rw (e) at pends) (rw (e) at l) ] ])
+decided_masked life life' g g' p m b decided masked =
+  decided_own life life' g g' p decided (rw (masked.1) refl) (λ q ne. (rw (masked.1) (at_set_other g.mask p q m ne), rw (masked.1) refl))
+
+pub decided_acted : (life life' : List process-Life) (g g' : signal-Signals) (p s a b : ℕ) → Decided life g → Acted g g' p s a b →
+    ((q : ℕ) → get_elem? life' q ≡ Some Alive → (get_elem? life q ≡ Some Alive) × ((q ≢ p) ⊎ ((u : ℕ) → Pends g' p u → Lethal g' p u → ⊥))) → Decided life' g'
+decided_acted life life' g g' p s a b decided acted =
+  decided_own life life' g g' p decided (rw (acted.3) refl) (λ q ne. (rw (acted.3) refl, rw (acted.3) (at_set_other g.handler p q (set acted.0 s a) ne)))
+
+-- A handler that is entered: one signal fewer pends.
+pub pends_entered : (g g' : signal-Signals) (p s pc a q u : ℕ) (l : List ℕ) → Entered g g' p s l pc a → Pends g' q u → Pends g q u
+pends_entered g g' p s pc a q u l into pends =
+  elim (at_set g.pending p q (set into.0 s false) (subst (λ z. get_elem? z q ≡ Some pends.0) (rw (into.3) refl) pends.1)) [
+  | inr far ↦ (pends.0, far.1, pends.2)
+  | inl here ↦ elim (at_set into.0 s u false (rw (here.1) at pends.2)) [
+    | inl same ↦ absurd (grind (same.1))
+    | inr other ↦ (into.0, rw (here.0) into.1, other.1) ] ]
+
+pub decided_entered : (life : List process-Life) (g g' : signal-Signals) (p s pc a : ℕ) (l : List ℕ) → Decided life g → Entered g g' p s l pc a → Decided life g'
+decided_entered life g g' p s pc a l decided into q u alive pends =
+  let d = decided q u alive (pends_entered g g' p s pc a q u l into pends) in
+  (d.0, λ k. d.1 (lethal_same g g' q u (rw (into.3) refl) (rw (into.3) refl) k))
+
+-- Of the page, only registers are written then.
+pub delivers_beside : (mo mn : ℕ → ℕ) (f : ℕ) (g g' : signal-Signals) (p t : ℕ) → Delivers mo mn f g g' p t → (a : ℕ) → Beside f a → mn a ≡ mo a
+delivers_beside mo mn f g g' p t d a beside = elim d [
+  | inl into ↦ into.12 a (λ e. absurd (omega (e, beside))) (λ e. absurd (omega (e, beside)))
+  | inr none ↦ rw (none.1) refl ]
+
+-- So whatever is done for the thread that runs next keeps the invariant.
+pub decided_delivers : (life : List process-Life) (mo mn : ℕ → ℕ) (f : ℕ) (g g' : signal-Signals) (p t : ℕ) → Decided life g → Delivers mo mn f g g' p t → Decided life g'
+decided_delivers life mo mn f g g' p t decided d = elim d [
+  | inl into ↦ decided_entered life g g' p into.0 into.2 into.1 into.3 decided into.9
+  | inr none ↦ rw (none.0) decided ]
+
+pub decided_returns : (life : List process-Life) (g g' : signal-Signals) (p t pc pc' : ℕ) (x x' : List ℕ) → Decided life g → Returns g g' p t x x' pc pc' →
+    Decided life g'
+decided_returns life g g' p t pc pc' x x' decided back = elim back [ | inl did ↦ rw (did.3) decided | inr none ↦ rw (none.0) decided ]
+
+-- exec.
+pub decided_renewed : (life : List process-Life) (g g' : signal-Signals) (p : ℕ) → Decided life g → Renewed g g' p → Decided life g'
+decided_renewed life g g' p decided new q u alive pends = elim (same_or_not q p) [
+  | inl e ↦
+      let was = (new.2 u).0 (rw (e) at pends) in
+      ((decided p u (rw (e) at alive) was.0).0, rw (e) was.1)
+  | inr ne ↦
+      let d = decided q u alive (pends.0, rw (new.1, at_set_other g.pending p q new.0 ne) at pends.1, pends.2) in
+      (d.0, λ l. d.1 (lethal_same g g' q u (rw (new.1) refl) (rw (new.1) (at_set_other g.handler p q (replicate 32 0) ne)) l)) ]
+
+-- What a process holds back pends for it still after exec.
+pub renewed_keeps : (g g' : signal-Signals) (p j s : ℕ) → Renewed g g' p → Catchable s → Pends g j s → Held g j s → Pends g' j s × Held g' j s
+renewed_keeps g g' p j s new may pends held =
+  let mask : Held g' j s = rw (new.1) held in
+  elim (same_or_not j p) [
+  | inr ne ↦ ((pends.0, rw (new.1) (at_set_other g.pending p j new.0 ne ∙ pends.1), pends.2), mask)
+  | inl e ↦ (rw (e) ((new.2 s).1 (rw (e) at pends) (λ l. elim l.1 [ | inl nine ↦ may.2 nine | inr free ↦ free.1 (rw (e) at mask) ])), mask) ]
+
+-- The main thread of process q, whose TrapContext page is the frame f, had the registers x and the pc pc, and is at the start of the handler of a signal s
+-- instead: that is at a, and a0 is s. The kernel keeps x and pc for sigreturn.
+abbrev pub Diverts : (ℕ → ℕ) → signal-Signals → ℕ → ℕ → (ℕ → ℕ) → ℕ → Type 0
+Diverts m g f q x pc = (s a : ℕ) × (l : List ℕ) × Handles g q s l pc × ((r : ℕ) → r < 32 → get_elem? l r ≡ Some (x r)) × Calls g q s a × (a ≢ 0)
+  × (m (f * 4096 + 80) ≡ s) × (m (f * 4096 + 264) ≡ a) × ((r : ℕ) → r < 32 → r ≢ 10 → m (f * 4096 + 8 * r) ≡ x r)
+
+-- `Delivers` loses no thread's registers. Thread u of process q, whose page is the frame w, keeps what it had, or it is the one that enters a handler.
+pub delivers_regs : (mo mn : ℕ → ℕ) (f w : ℕ) (g g' : signal-Signals) (c : thread-Crew) (p q t u pc : ℕ) (x : ℕ → ℕ) → Delivers mo mn f g g' p t →
+    get_elem? c.seat p ≡ Some (Some t) → (p ≢ q → f ≢ w) → (p ≡ q → f ≡ w) → RegsAt mo c w q u x pc →
+    RegsAt mn c w q u x pc ⊎ ((p ≡ q) × (t ≡ u) × (u ≡ q) × (get_elem? c.seat q ≡ Some (Some u)) × Diverts mn g' w q x pc)
+delivers_regs mo mn f w g g' c p q t u pc x d seat apart same regs = elim d [
+  | inr none ↦ inl (rw (none.1) regs)
+  | inl into ↦ elim regs [
+    | inr filed ↦ inl (inr filed)
+    | inl seated ↦ elim (same_or_not p q) [
+      | inr ne ↦
+          let far = apart ne in
+          inl (inl ( seated.0
+                   , λ r lt. into.12 (w * 4096 + 8 * r) (λ e. absurd (far (omega (e, lt)))) (λ e. absurd (far (omega (e, lt)))) ∙ seated.1 r lt
+                   , into.12 (w * 4096 + 264) (λ e. absurd (far (omega (e)))) (λ e. absurd (far (omega (e)))) ∙ seated.2 ))
+      | inl e ↦
+          let page = same e in
+          let me : t ≡ u = grind (seat, seated.0, e) in
+          let calls : Calls g' p into.0 into.1 = rw (into.9.3) into.9.2 in
+          let some = into.6.0.3 in
+          let there : some.0 ≡ into.1 = grind (some.1.1, some.1.2, into.9.2.1, into.9.2.2) in
+          let held : (r : ℕ) → r < 32 → mo (f * 4096 + 8 * r) ≡ x r = rw (page) seated.1 in
+          let at : into.2 ≡ pc = into.8.1 ∙ rw (page) seated.2 in
+          inr ( e, me, sym me ∙ into.4 ∙ e, seated.0
+              , rw (← page, ← e, ← at)
+                  ( into.0, into.1, into.3, into.13, λ r lt. into.8.0 r lt ∙ ap Some (held r lt), calls, λ z. some.2 (there ∙ z), into.10, into.11
+                  , λ r lt ten. into.12 (f * 4096 + 8 * r) (λ q. absurd (ten (omega (q)))) (λ q. absurd (omega (q, lt))) ∙ held r lt ) ) ] ] ]
 
 -- The end of a process, or of a zombie's entry.
 pub decided_less : (life life' : List process-Life) (g : signal-Signals) → Decided life g → ((q : ℕ) → get_elem? life' q ≡ Some Alive → get_elem? life q ≡ Some Alive) →
@@ -179,12 +336,12 @@ pub decided_less : (life life' : List process-Life) (g : signal-Signals) → Dec
 decided_less life life' g decided less q u alive = decided q u (less q alive)
 
 -- A new process.
-pub decided_fresh : (life life' : List process-Life) (g g' : signal-Signals) (i m : ℕ) → Decided life g →
-    g' ≡ record g { pending = set g.pending i (replicate 32 false); mask = set g.mask i m } → life' ≡ set life i Alive → Decided life' g'
-decided_fresh life life' g g' i m decided e el q u alive pends =
-  let was = pends_fresh g g' i q u (rw (e) refl) pends in
+pub decided_fresh : (life life' : List process-Life) (g g' : signal-Signals) (i m : ℕ) (row : List ℕ) → Decided life g → g'.pending ≡ set g.pending i (replicate 32 false) →
+    g'.mask ≡ set g.mask i m → g'.handler ≡ set g.handler i row → life' ≡ set life i Alive → Decided life' g'
+decided_fresh life life' g g' i m row decided ep em eh el q u alive pends =
+  let was = pends_fresh g g' i q u ep pends in
   let d = decided q u (elim (at_set life i q Alive (rw (el) at alive)) [ | inl here ↦ absurd (was.0 here.0) | inr far ↦ far.1 ]) was.1 in
-  (d.0, λ l. d.1 (lethal_same g g' q u (rw (e) (at_set_other g.mask i q m was.0)) l))
+  (d.0, λ l. d.1 (lethal_same g g' q u (rw (em) (at_set_other g.mask i q m was.0)) (rw (eh) (at_set_other g.handler i q row was.0)) l))
 
 -- The four cases of kill exclude one another. If one of the reasons for its failure holds, none of the other three does: a pid is that of one process only.
 pub signalled_decides : (f : process-Family) (g : signal-Signals) (p s j : ℕ) → Tree f → Unsent f g p s → Target f j p →

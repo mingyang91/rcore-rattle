@@ -18,17 +18,18 @@ from std.Logic use inl, inr
 from std.Path use refl, subst
 from Rattle.fs.types use volume-Volume
 from Rattle.fs.specs.Store use Absent, Finds, content, size
-from Rattle.kernel.types use kernel-Kernel, kernel-Task, syscall-Request, Fork, Exec, Spawn, Screen
+from Rattle.kernel.types use kernel-Kernel, kernel-Task, signal-Signals, syscall-Request, Fork, Exec, Spawn, Screen
 from Rattle.kernel.specs.Console use Io, Refusal
 from Rattle.kernel.specs.Paging use entry, byte, store
-from Rattle.kernel.specs.Space use Grows, Outside, Seen, Unseen, UserAt
+from Rattle.kernel.specs.Space use Grows, OnlyBytes, Outside, Seen, Unseen, UserAt, UserChecked, UserWord
 from Rattle.kernel.specs.Isolation use Live, Untouched, Starts, StartsWith
 from Rattle.kernel.specs.Copy use Twin
 from Rattle.kernel.specs.Elf use Image, ImageTo, LoadFails, le
 from Rattle.kernel.specs.Count use free, pages, Short
 from Rattle.kernel.specs.Process use Added, Full
-from Rattle.kernel.specs.Signal use Blank, Inherits
+from Rattle.kernel.specs.Signal use Acted, Blank, Catchable, Inherits, Renewed
 from Rattle.kernel.specs.Stride use Admitted
+from Rattle.kernel.specs.Syscall use Barred
 from Rattle.kernel.specs.Thread use Alone
 
 -- The file with the name s holds the bytes d.
@@ -59,6 +60,14 @@ NoPath m r va = (s : List ℕ) → Path m r va s → ⊥
 -- The u64 w stands at user address va, and user mode can read it.
 abbrev pub ReadsWord : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
 ReadsWord m r va w = (w < 2 ^ 64) × ((k : ℕ) → k < 8 → Reads m r (va + k) (octet w k))
+
+-- sigaction (134), by process me, whose root is `root`, for the signal s. The address of the new handler, a, stands at user address a1, and that of the old
+-- one, b, goes to a2; each is 0 if there is none. a1 is read before a2 is written, so they may be the same. If the kernel does not let a process handle
+-- s, cannot read a1 or cannot write a2, nothing changes. The mask that stands behind the address in both places is neither read nor written.
+abbrev pub Acts : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → signal-Signals → signal-Signals → ℕ → ℕ → ℕ → ℕ → Type 0 → Type 0 → Type 0
+Acts mo mn root g g' me s a1 a2 Done Fails =
+  ((a b : ℕ) × Catchable s × ReadsWord mo root a1 a × Acted g g' me s a b × UserChecked mo root a2 8 2 × UserWord mn root a2 b × OnlyBytes mo mn root a2 8 × Done)
+  ⊎ ((mn ≡ mo) × (g' ≡ g) × ((Catchable s → ⊥) ⊎ (((a : ℕ) → ReadsWord mo root a1 a → ⊥) ⊎ Barred mo root a2 8 2)) × Fails)
 
 -- The strings of ss with a 0 after each take so many bytes.
 unfoldable pub room_for : List (List ℕ) → ℕ
@@ -144,25 +153,25 @@ Newborn mo ko mn kn t i t' r =
   × (kn.crew ≡ record ko.crew { seat = set ko.crew.seat i (Some i) })
 
 -- fork: the child has a copy of its parent's user memory, the same heap, and the same registers but a0,
--- which is 0. It holds back the signals that its parent does, and none pends for it.
+-- which is 0. It handles and holds back the signals that its parent does, and none pends for it.
 abbrev pub Forks : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
 Forks mo ko mn kn t r = Alone ko.crew ko.sched.home ko.sched.current × (i : ℕ) × (t' : kernel-Task) × Newborn mo ko mn kn t i t' r
   × (t'.heap_bottom ≡ t.heap_bottom) × (t'.brk ≡ t.brk) × Twin mo t.root mn t'.root (2 ^ 26)
   × ((j : ℕ) → j < 512 → j ≢ 10 → entry mn t'.trap_frame j ≡ entry mo t.trap_frame j) × (entry mn t'.trap_frame 10 ≡ 0)
   × Inherits ko.signals kn.signals ko.sched.current i
 
--- spawn: the child starts the program that its parent named, with its parent's sstatus. It holds no signal back, and none pends for it.
+-- spawn: the child starts the program that its parent named, with its parent's sstatus. It handles no signal and holds none back, and none pends for it.
 abbrev pub Spawns : volume-Volume → Io → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
 Spawns l old mo ko mn kn t r = (i : ℕ) × (t' : kernel-Task) × (d : List ℕ) × Newborn mo ko mn kn t i t' r
   × Named l old.disk.sectors mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256)) × Blank ko.signals kn.signals i
 
 -- exec: the process stays the same one, and starts the program that it named, with the arguments that its a1 leads to and the sstatus it had.
--- The answer is the number of arguments, since it goes into the a0 that the program starts with. The signals that it holds back and those that pend
--- stay as they were.
+-- The answer is the number of arguments, since it goes into the a0 that the program starts with. It handles no signal any longer.
+-- Those that it holds back and those that pend stay as they were, but for the pending ones that would end it now (`Renewed`, Signal.antt).
 abbrev pub Execs : volume-Volume → Io → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
 Execs l old mo ko mn kn t r = Alone ko.crew ko.sched.home ko.sched.current × (t' : kernel-Task) × (d : List ℕ) × (ss : List (List ℕ))
   × (r ≡ length ss) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ set ko.tasks ko.sched.current t') × (kn.crew ≡ ko.crew)
-  × (kn.signals ≡ ko.signals)
+  × Renewed ko.signals kn.signals ko.sched.current
   × Named l old.disk.sectors mo t d × Args mo t.root (saved_reg mo t.trap_frame 11) ss × RunsWith mn t' d ss (mo (t.trap_frame * 4096 + 256))
 
 -- framebuffer: the answer is the address of the screen, 0xffffffffff800000, and the caller sees all 1000 frames of it there, to read and write. No other page

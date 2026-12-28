@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the user tests and the kernel, boot it on QEMU's virt machine with the system OpenSBI, and
-# check the serial output with the reference checker's patterns for ch5, ch6 and ch8.
+# check the serial output with the reference checker's patterns for ch5, ch6, ch7 and ch8.
 #
 # Usage: scripts/run-qemu.sh WORKDIR   (WORKDIR as for scripts/build-user.sh)
 # The programs are files of an easy-fs image on the disk (scripts/build-image.sh), and the kernel loads them
@@ -10,14 +10,14 @@
 # every test of the earlier chapters nor every pattern of their files, so it then boots with each test
 # left out as the initial process, and looks for the patterns left out. ch3_trace and ch4_trace1 need the
 # system call trace, which ch5 has no more. It boots with ch8b_race_adder_atomic, which ch8 leaves out, with two tests of
-# pipes of ch7, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process, whose shell is that of ch7, and
+# pipes and three of signals of ch7, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process, whose shell is that of ch7, and
 # with the shell of ch8 and types commands into both shells (scripts/shell.py), and it types to tests/keys.rs too. For tests/input.rs scripts/input.py presses keys and moves the mouse,
 # for tests/reads.rs scripts/reads.py makes the disk slow, for tests/screen.rs scripts/screen.py compares the picture of the display with what the program drew,
 # and for tests/arp.rs scripts/net.py sends frames and compares what the machine sends.
 # The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
-# read; one of those boots finds it write-protected. The checker's ch6b, ch6, ch8b and ch8, ch6_file3, tests/writes.rs, tests/links.rs, tests/processes.rs,
+# read; one of those boots finds it write-protected. The checker's ch6b, ch6, ch7b, ch8b and ch8, ch6_file3, tests/writes.rs, tests/links.rs, tests/processes.rs,
 # tests/signals.rs and tests/reads.rs write files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound.
 # tests/stuck.rs writes over the start of a file, and nothing else may change; it boots twice more. A kernel that cannot write to its disk
 # must stop. A kernel that finds no disk, or one that fails to read, or an image that is broken (scripts/bad-images.py), must say so and
@@ -113,8 +113,8 @@ for chapter in ch5b ch5; do
   boot ${chapter}_usertest
   (cd "$work/check" && python3 "$chapter.py" < "$work/qemu-${chapter}_usertest.log" | tail -1)
 done
-# The checker's patterns for ch6b, ch6, ch8b and ch8, on a new disk and then on the one that this leaves.
-for chapter in ch6b ch6 ch8b ch8; do
+# The checker's patterns for ch6b, ch6, ch7b, ch8b and ch8, on a new disk and then on the one that this leaves.
+for chapter in ch6b ch6 ch7b ch8b ch8; do
   packed ${chapter}_usertest
   for time in first second; do
     ran ${chapter}_usertest
@@ -205,6 +205,23 @@ grep -q "race adder using atomic test passed" "$work/qemu-ch8b_race_adder_atomic
 boot ch7b_run_pipe_test
 [ "$(grep -c "pipe_large_test passed" "$work/qemu-ch7b_run_pipe_test.log")" -eq 1000 ]
 grep -q "Iter 999 OK" "$work/qemu-ch7b_run_pipe_test.log"
+# The course's tests of signals. A handler runs before the thread that it interrupted goes on.
+in_order() { # <name> <pattern>...
+  local names=$(IFS="|"; echo "${*:2}")
+  [ "$(grep -oE "$names" "$work/qemu-$1.log")" = "$(printf '%s\n' "${@:2}")" ] || { echo "$1: its lines are not <$names>, once each and in this order" >&2; exit 1; }
+}
+boot ch7b_sig_simple
+in_order ch7b_sig_simple "signal_simple: kill" "user_sig_test passed" "signal_simple: Done"
+boot ch7b_sig_simple2
+in_order ch7b_sig_simple2 "parent kill child" "user_sig_test passed" "child done" "parent Done"
+# One of its eight parts sends the signal 1 << 19, which no kernel should take (TRUST.md), and says that it failed.
+boot ch7b_sig_tests
+[ "$(grep -cE "^OK[0-9]*!" "$work/qemu-ch7b_sig_tests.log")" -eq 7 ]
+[ "$(grep -A3 "Testing kernel_sig_test_ignore" "$work/qemu-ch7b_sig_tests.log" | grep -c "^FAILED!")" -eq 1 ]
+absent ch7b_sig_tests "[Pp]anicked"
+boot handlers
+grep -q "the handlers are as they should be" "$work/qemu-handlers.log"
+absent handlers "[Pp]anicked"
 boot pipes
 grep -q "the pipes are as they should be" "$work/qemu-pipes.log"
 boot threads
