@@ -28,6 +28,7 @@ from Rattle.kernel.specs.Copy use Twin
 from Rattle.kernel.specs.Elf use Image, ImageTo, LoadFails, le
 from Rattle.kernel.specs.Count use free, pages, Short
 from Rattle.kernel.specs.Process use Added, Full
+from Rattle.kernel.specs.Signal use Blank, Inherits
 from Rattle.kernel.specs.Stride use Admitted
 from Rattle.kernel.specs.Thread use Alone
 
@@ -126,11 +127,11 @@ Others mo ko mn kn = (j : ℕ) (u : kernel-Task) → j ≢ ko.sched.current → 
   (get_elem? kn.tasks j ≡ Some u) × Live kn.sched.live j × Untouched mo ko.frames mn u.root
 
 -- The current process gets -1, and nothing else changes: not the process table, nor any task, nor any
--- byte of a live task's memory. That no frame is lost is NoLeak's part (Account.antt).
+-- byte of a live task's memory, nor what signals pend. That no frame is lost is NoLeak's part (Account.antt).
 abbrev pub Refused : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
 Refused mo ko mn kn t r =
   (r ≡ 18446744073709551615) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ ko.tasks)
-  × (kn.crew ≡ ko.crew)
+  × (kn.crew ≡ ko.crew) × (kn.signals ≡ ko.signals)
   × Untouched mo ko.frames mn t.root
 
 -- A new process in the free entry i, whose task is t'. The answer is its pid, and its parent is the
@@ -144,29 +145,32 @@ Newborn mo ko mn kn t i t' r =
   × (kn.crew ≡ record ko.crew { seat = set ko.crew.seat i (Some i) })
 
 -- fork: the child has a copy of its parent's user memory, the same heap, and the same registers but a0,
--- which is 0.
+-- which is 0. It holds back the signals that its parent does, and none pends for it.
 abbrev pub Forks : (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
 Forks mo ko mn kn t r = Alone ko.crew ko.sched.home ko.sched.current × (i : ℕ) × (t' : kernel-Task) × Newborn mo ko mn kn t i t' r
   × (t'.heap_bottom ≡ t.heap_bottom) × (t'.brk ≡ t.brk) × Twin mo t.root mn t'.root (2 ^ 26)
   × ((j : ℕ) → j < 512 → j ≢ 10 → entry mn t'.trap_frame j ≡ entry mo t.trap_frame j) × (entry mn t'.trap_frame 10 ≡ 0)
+  × Inherits ko.signals kn.signals ko.sched.current i
 
--- spawn: the child starts the program that its parent named, with its parent's sstatus.
+-- spawn: the child starts the program that its parent named, with its parent's sstatus. It holds no signal back, and none pends for it.
 abbrev pub Spawns : volume-Volume → Io → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
 Spawns l old mo ko mn kn t r = (i : ℕ) × (t' : kernel-Task) × (d : List ℕ) × Newborn mo ko mn kn t i t' r
-  × Named l (image old.disk) mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256))
+  × Named l (image old.disk) mo t d × Runs mn t' d (mo (t.trap_frame * 4096 + 256)) × Blank ko.signals kn.signals i
 
 -- exec: the process stays the same one, and starts the program that it named, with the arguments that its a1 leads to and the sstatus it had.
--- The answer is the number of arguments, since it goes into the a0 that the program starts with.
+-- The answer is the number of arguments, since it goes into the a0 that the program starts with. The signals that it holds back and those that pend
+-- stay as they were.
 abbrev pub Execs : volume-Volume → Io → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
 Execs l old mo ko mn kn t r = Alone ko.crew ko.sched.home ko.sched.current × (t' : kernel-Task) × (d : List ℕ) × (ss : List (List ℕ))
   × (r ≡ length ss) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ set ko.tasks ko.sched.current t') × (kn.crew ≡ ko.crew)
+  × (kn.signals ≡ ko.signals)
   × Named l (image old.disk) mo t d × Args mo t.root (saved_reg mo t.trap_frame 11) ss × RunsWith mn t' d ss (mo (t.trap_frame * 4096 + 256))
 
 -- framebuffer: the answer is the address of the screen, 0xffffffffff800000, and the caller sees all 1000 frames of it there, to read and write. No other page
 -- of its space changed, nor what is on any. If the screen was there already, nothing changes. The frames that the tables take are at most two.
 abbrev pub Pictures : Io → (ℕ → ℕ) → kernel-Kernel → (ℕ → ℕ) → kernel-Kernel → kernel-Task → ℕ → Type 0
 Pictures old mo ko mn kn t r =
-  (r ≡ 18446744073701163008) × (old.panel.linked ≡ true) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ ko.tasks) × (kn.crew ≡ ko.crew)
+  (r ≡ 18446744073701163008) × (old.panel.linked ≡ true) × (kn.family ≡ ko.family) × (kn.sched ≡ ko.sched) × (kn.tasks ≡ ko.tasks) × (kn.crew ≡ ko.crew) × (kn.signals ≡ ko.signals)
   × Seen mn kn.frames t.root × Outside mo mn t.root 4503599627368448 4503599627369448 × Grows mo ko.frames mn t.root
   × (free ko.frames ≤ free kn.frames + 2) × (Seen mo ko.frames t.root → (mn ≡ mo) × (kn.frames ≡ ko.frames))
 

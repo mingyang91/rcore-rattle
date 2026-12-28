@@ -17,8 +17,8 @@
 # The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14064 sectors, with the image packed anew and room for the log behind it, which must not change if the programs only
-# read; one of those boots finds it write-protected. The checker's ch6b, ch6, ch8b and ch8, ch6_file3, tests/writes.rs, tests/links.rs, tests/processes.rs
-# and tests/reads.rs write files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound.
+# read; one of those boots finds it write-protected. The checker's ch6b, ch6, ch8b and ch8, ch6_file3, tests/writes.rs, tests/links.rs, tests/processes.rs,
+# tests/signals.rs and tests/reads.rs write files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound.
 # tests/stuck.rs writes over the start of a file, and nothing else may change; it boots twice more. A kernel that cannot write to its disk
 # must stop. A kernel that finds no disk, or one that fails to read, or an image that is broken (scripts/bad-images.py), must say so and
 # stop, and must not have written to the disk. So must one whose disk has no room for a log. One whose log holds a transaction must finish it
@@ -170,6 +170,16 @@ blocks=$(used)
 for time in first second; do
   ran processes
   grep -q "the process table is as it should be" "$work/qemu-processes.log"
+  [ "$(used)" -eq "$blocks" ]
+done
+# Signals that are held back, to children that have a file open without a name when one ends them, and at last to the initial process, which ends by it.
+packed signals
+blocks=$(used)
+for time in first second; do
+  ran signals
+  grep -q "the signals are as they should be" "$work/qemu-signals.log"
+  absent signals "[Pp]anicked"
+  absent signals "did not end its process\|the initial process went on"
   [ "$(used)" -eq "$blocks" ]
 done
 packed writes

@@ -6,7 +6,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 
 - `AGENTS.md`: working rules, toolchain setup, verification and the budget.
 - `TRUST.md`: the trust boundary, the glue register, the transcription list and every axiom.
-- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, pipes, `kill`, external interrupts and the console's input, reads of files that wait for the disk, `key_pressed`, `event_get` for the keyboard and the mouse, `framebuffer` and `framebuffer_flush` for the screen, answers to ARP requests on the network, `exec` with arguments, `dup`, `close`, `openat`, `read`, `write`, `linkat`, `unlinkat` and `fstat`, with programs loaded from the disk, as a Rattle crate with `src/`, `specs/` and `proofs/`.
+- `kernel/`: the kernel, ch5 with `sleep`, threads, mutexes, semaphores, condition variables, the search for deadlocks, pipes, `kill`, `sigprocmask`, external interrupts and the console's input, reads of files that wait for the disk, `key_pressed`, `event_get` for the keyboard and the mouse, `framebuffer` and `framebuffer_flush` for the screen, answers to ARP requests on the network, `exec` with arguments, `dup`, `close`, `openat`, `read`, `write`, `linkat`, `unlinkat` and `fstat`, with programs loaded from the disk, as a Rattle crate with `src/`, `specs/` and `proofs/`.
 - `fs/`: the file system, a crate of its own: the block cache, the check of a whole easy-fs image when it is mounted, and
   finding, reading, making, writing, emptying, linking and deleting files.
 - `log/`: the write-ahead log, a crate of its own: every call that changes the disk is a transaction in the last 64 blocks of the disk (a `write` is one
@@ -34,6 +34,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/args-report.md`: `exec` with arguments.
 - `docs/pipes-report.md`: pipes, and who waits for one and who is woken.
 - `docs/kill-report.md`: `kill`, and the exit codes of a fault.
+- `docs/signal-report.md`: signals that are held back and those that pend.
 - `docs/irq-report.md`: external interrupts, and the bytes that come from the console.
 - `docs/input-report.md`: the keyboard and the mouse.
 - `docs/screen-report.md`: the screen.

@@ -22,6 +22,7 @@ from Rattle.log.types use Journal
 from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal, on, only_read_trans, read_image, user_byte
 from Rattle.kernel.specs.Files use At, Closes, Dups, Free, Fresh, Least, NamedBefore, Names, Reads, Recounted, Shaped, Tabled, Vacant, Writes, reads_one, writes_one, holder_of, named_or_not, names_one, open_on, opened, opened_by, opened_less, opened_same, opener, recounted_back
 from Rattle.kernel.specs.Perform use NoPath, Path
+from Rattle.kernel.specs.Signal use Signalling
 from Rattle.kernel.specs.Space use OnlyBytes, Space, UserByte, UserChecked, UserWrites, byte_stays, only_more, writes_more
 from Rattle.kernel.specs.Syscall use Barred, Failed, OnFiles, Past
 
@@ -214,7 +215,7 @@ Stats l mo mn root t old new p fd va r =
 
 -- What call id does to the table (t to t'), and to memory and the disk as far as files are concerned, for process p with the root
 -- `root`: a0 to a3 are its arguments, and r is what it leaves in a0. read of standard input is in `Takes` and write to standard output in `Shows`
--- (Console.antt). exit and kill are not here: `Vacated` and `Leaves` say what they do. The directory's descriptor, the mode of openat and the
+-- (Console.antt). exit, kill and sigprocmask are not here: `Vacated` and `Leaves` say what they do. The directory's descriptor, the mode of openat and the
 -- flags of unlinkat and linkat are not looked at.
 abbrev pub Filing : volume-Volume → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → files-Table → files-Table → Io → Io → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
 Filing l mo mn root t t' old new p id a0 a1 a2 a3 r =
@@ -231,8 +232,8 @@ Filing l mo mn root t t' old new p id a0 a1 a2 a3 r =
   × (id ≡ 80 → Stats l mo mn root t old new p a0 a1 r)
   -- Every other call leaves the table and the disk alone, and so do a read and a write of what is no file. What pipe does to the table
   -- is in `Piping` (Pipe.antt).
-  × (id ≢ 24 → id ≢ 56 → id ≢ 57 → id ≢ 59 → id ≢ 93 → id ≢ 129 → (id ≡ 63 → FromFile t p a0 → ⊥) → (id ≡ 64 → ToFile t p a0 → ⊥) → t' ≡ t)
-  × (id ≢ 35 → id ≢ 37 → id ≢ 56 → id ≢ 57 → id ≢ 80 → id ≢ 93 → id ≢ 129 → (id ≡ 63 → FromFile t p a0 → ⊥) → (id ≡ 64 → ToFile t p a0 → ⊥) → new.disk ≡ old.disk)
+  × (id ≢ 24 → id ≢ 56 → id ≢ 57 → id ≢ 59 → id ≢ 93 → (Signalling id → ⊥) → (id ≡ 63 → FromFile t p a0 → ⊥) → (id ≡ 64 → ToFile t p a0 → ⊥) → t' ≡ t)
+  × (id ≢ 35 → id ≢ 37 → id ≢ 56 → id ≢ 57 → id ≢ 80 → id ≢ 93 → (Signalling id → ⊥) → (id ≡ 63 → FromFile t p a0 → ⊥) → (id ≡ 64 → ToFile t p a0 → ⊥) → new.disk ≡ old.disk)
 
 -- The invariant while the calls do their work.
 
@@ -625,8 +626,8 @@ Alters t p id a0 a2 = ((id ≡ 64) × ToFile t p a0) ⊎ (((id ≡ 56) × (empti
 
 -- A call that asks for no change and closes nothing leaves every sector alone.
 pub filing_quiet : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' : files-Table) (old new : Io) (p id a0 a1 a2 a3 r : ℕ) →
-    Filing l mo mn root t t' old new p id a0 a1 a2 a3 r → id ≢ 56 → id ≢ 57 → id ≢ 35 → id ≢ 37 → id ≢ 93 → id ≢ 129 → (id ≡ 64 → ToFile t p a0 → ⊥) →
-    (image new.disk) ≡ image old.disk
+    Filing l mo mn root t t' old new p id a0 a1 a2 a3 r → id ≢ 56 → id ≢ 57 → id ≢ 35 → id ≢ 37 → id ≢ 93 → (Signalling id → ⊥) → (id ≡ 64 → ToFile t p a0 → ⊥) →
+    (image new.disk) ≡ (image old.disk)
 filing_quiet l mo mn root t t' old new p id a0 a1 a2 a3 r filing a b c d running spares unwritten =
   elim (same_or_not id 80) [
   | inl e ↦ read_image old new (filing.7 e).0
@@ -638,10 +639,10 @@ filing_quiet l mo mn root t t' old new p id a0 a1 a2 a3 r filing a b c d running
         | inr none ↦ still (λ _ f. none f)
         | inl f ↦ read_image old new (filing.3 e f.1.0 f.1.1 f.0 f.1.2 f.1.3 f.1.4).2.0 ] ] ]
 
--- Every other call but exit and kill leaves every sector alone, if every file has a name or is open afterwards.
+-- Every other call but exit and those that signal leaves every sector alone, if every file has a name or is open afterwards.
 pub filing_still : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' : files-Table) (old new : Io) (p id a0 a1 a2 a3 r : ℕ) →
-    Filing l mo mn root t t' old new p id a0 a1 a2 a3 r → id ≢ 93 → id ≢ 129 → (Alters t p id a0 a2 → ⊥) → ((f : ℕ) → LiveFile l (image old.disk) f → f ≢ 0 → Stays l (image new.disk) t' f) →
-    (image new.disk) ≡ image old.disk
+    Filing l mo mn root t t' old new p id a0 a1 a2 a3 r → id ≢ 93 → (Signalling id → ⊥) → (Alters t p id a0 a2 → ⊥) → ((f : ℕ) → LiveFile l (image old.disk) f → f ≢ 0 → Stays l (image new.disk) t' f) →
+    (image new.disk) ≡ (image old.disk)
 filing_still l mo mn root t t' old new p id a0 a1 a2 a3 r filing running spares calm stay =
   elim (same_or_not id 56) [
   | inl e ↦ elim (bool_split (empties (a2 % 2 ^ 32))) [ | inl clears ↦ absurd (calm (inr (inl (e, clears)))) | inr quiet ↦ (filing.2 e).4 quiet ]
@@ -652,7 +653,7 @@ filing_still l mo mn root t t' old new p id a0 a1 a2 a3 r filing running spares 
 
 -- No system call loses a name that it does not remove or changes a file that it does not touch, whatever it is.
 pub filing_spares : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' : files-Table) (old new : Io) (p id a0 a1 a2 a3 r : ℕ) →
-    Filing l mo mn root t t' old new p id a0 a1 a2 a3 r → id ≢ 93 → id ≢ 129 →
+    Filing l mo mn root t t' old new p id a0 a1 a2 a3 r → id ≢ 93 → (Signalling id → ⊥) →
     Spares l (image old.disk) (image new.disk) t' (Removes mo root id a1) (Touches l (image old.disk) mo root t p id a0 a1 a2)
 filing_spares l mo mn root t t' old new p id a0 a1 a2 a3 r filing running spares =
   let v = image old.disk in let w = image new.disk in
