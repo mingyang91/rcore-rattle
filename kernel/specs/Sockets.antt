@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, 
 from std.List use append-nil, append_assoc, map, ◌++◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, sym, ◌∙◌
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, at_take, same_or_not
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, at_take, same_or_not
 from Rattle.kernel.types use Asks, Brings, Broken, Carries, Connection, Datagrams, Drops, Fails, Finished, Listener, Moved, Parks, Talking, packet-Datagram, packet-Segment, packet-Sorted, pipe-Flow, socket-Kind, socket-Socket, socket-Syn
 from Rattle.kernel.specs.Connection use Sock, advance, advanced, ahead, asked, flagged, line, lines, met, queued, segments
 from Rattle.kernel.specs.Net use Host, arp_frame, behind as past_first, everyone, sort, udp_frame
@@ -171,7 +171,7 @@ unfolding total
 total_first [] n at = absurd (grind (at))
 total_first (m ∷ ns) n at = let e : m ≡ n = grind (at) in rw (e) refl
 
-cut_length : (ns xs : List ℕ) → length (cut ns xs) ≡ length ns
+pub cut_length : (ns xs : List ℕ) → length (cut ns xs) ≡ length ns
 unfolding cut
 cut_length [] xs = refl
 cut_length (n ∷ ns) xs = ap suc (cut_length ns (drop n xs))
@@ -280,16 +280,16 @@ delivered_first (x ∷ ss) d bytes = elim (bool_split (hears x d)) [
     behind (Some r) = refl
 
 -- A frame changes one socket at most, and only one that it is for: a datagram the one that hears it, and a segment its connection or the listener of its port.
-abbrev pub Meets : Host → Sock → List ℕ → packet-Sorted → Sock → Type 0
-Meets me s f sorted s' = elim sorted [
+abbrev pub Meets : Host → List Sock → Sock → List ℕ → packet-Sorted → Sock → Type 0
+Meets me ss s f sorted s' = elim sorted [
   | Asks q ↦ ⊥
   | Carries d ↦ (hears s d ≡ true) × (s' ≡ given s d (take d.len (drop d.at f)))
-  | Brings g ↦ ((joins s g ≡ true) × (s' ≡ (advance me s g (take g.len (drop g.at f))).0)) ⊎ ((heeds s g ≡ true) × (s' ≡ queued s g))
+  | Brings g ↦ ((joins s g ≡ true) × (s' ≡ (advance me s g (take g.len (drop g.at f))).0)) ⊎ ((heeds s g ≡ true) × (s' ≡ queued s g) × ((i : ℕ) (t : Sock) → get_elem? ss i ≡ Some t → joins t g ≡ false))
   | Drops why ↦ ⊥ ]
 
 one_meets : (me : Host) (ss : List Sock) (f : List ℕ) (sorted : packet-Sorted) → let new : List Sock × List (List ℕ) = elim sorted [
       | Asks q ↦ (ss, arp_frame me q ∷ []) | Carries d ↦ (delivered ss d (take d.len (drop d.at f)), []) | Brings g ↦ segment me ss g (take g.len (drop g.at f)) | Drops why ↦ (ss, []) ] in
-    (new.0 ≡ ss) ⊎ ((q : ℕ) × (s : Sock) × (s' : Sock) × (get_elem? ss q ≡ Some s) × (new.0 ≡ set ss q s') × Meets me s f sorted s')
+    (new.0 ≡ ss) ⊎ ((q : ℕ) × (s : Sock) × (s' : Sock) × (get_elem? ss q ≡ Some s) × (new.0 ≡ set ss q s') × Meets me ss s f sorted s')
 one_meets me ss f (Asks a) = inl refl
 one_meets me ss f (Drops why) = inl refl
 one_meets me ss f (Carries d) = let bytes = take d.len (drop d.at f) in
@@ -300,11 +300,11 @@ one_meets me ss f (Brings g) = let text = take g.len (drop g.at f) in
   elim (first_one (λ s. joins s g) (λ s. advance me s g text) ss) [
   | inr (q, s, at, yes_, one) ↦ rw (one) (inr (q, s, (advance me s g text).0, at, refl, inl (yes_, refl)))
   | inl none ↦ rw (none.0) (elim (first_one (λ s. heeds s g) (λ s. (queued s g, [])) ss) [
-    | inr (q, s, at, yes_, one) ↦ rw (one) (inr (q, s, queued s g, at, refl, inr (yes_, refl)))
+    | inr (q, s, at, yes_, one) ↦ rw (one) (inr (q, s, queued s g, at, refl, inr (yes_, refl, none.1)))
     | inl none ↦ rw (none.0) (inl refl) ]) ]
 
 pub one_only : (me : Host) (ss : List Sock) (f : List ℕ) →
-    ((admit me ss f).0 ≡ ss) ⊎ ((q : ℕ) × (s : Sock) × (s' : Sock) × (get_elem? ss q ≡ Some s) × ((admit me ss f).0 ≡ set ss q s') × Meets me s f (sort me f) s')
+    ((admit me ss f).0 ≡ ss) ⊎ ((q : ℕ) × (s : Sock) × (s' : Sock) × (get_elem? ss q ≡ Some s) × ((admit me ss f).0 ≡ set ss q s') × Meets me ss s f (sort me f) s')
 one_only me ss f = one_meets me ss f (sort me f)
 
 pub heard_own : (s : Sock) (d : packet-Datagram) → hears s d ≡ true → Same s d.from d.dport d.sport
@@ -353,12 +353,12 @@ advance_steady me s g text = elim (advanced me s g text) [
   | inr (inl broken) ↦ rw (broken) (refl, refl, refl, refl, refl)
   | inr (inr r) ↦ rw (r.0) (refl, refl, refl, refl, refl) ]
 
-meets_steady : (me : Host) (s : Sock) (f : List ℕ) (sorted : packet-Sorted) (s' : Sock) → Meets me s f sorted s' → Steady s s'
-meets_steady me s f (Asks q) s' m = elim m [ ]
-meets_steady me s f (Drops why) s' m = elim m [ ]
-meets_steady me s f (Carries d) s' m = rw (m.1) (given_steady s d (take d.len (drop d.at f)))
-meets_steady me s f (Brings g) s' (inl m) = rw (m.1) (advance_steady me s g (take g.len (drop g.at f)))
-meets_steady me s f (Brings g) s' (inr m) = rw (m.1) (elim (bool_split (asked s.asks g || not (ltb (length s.asks) 4))) [
+meets_steady : (me : Host) (ss : List Sock) (s : Sock) (f : List ℕ) (sorted : packet-Sorted) (s' : Sock) → Meets me ss s f sorted s' → Steady s s'
+meets_steady me ss s f (Asks q) s' m = elim m [ ]
+meets_steady me ss s f (Drops why) s' m = elim m [ ]
+meets_steady me ss s f (Carries d) s' m = rw (m.1) (given_steady s d (take d.len (drop d.at f)))
+meets_steady me ss s f (Brings g) s' (inl m) = rw (m.1) (advance_steady me s g (take g.len (drop g.at f)))
+meets_steady me ss s f (Brings g) s' (inr m) = rw (m.1) (elim (bool_split (asked s.asks g || not (ltb (length s.asks) 4))) [
   | inl yes_ ↦ rw (yes_) (refl, refl, refl, refl, refl) | inr no_ ↦ rw (no_) (refl, refl, refl, refl, refl) ])
 
 admit_steady : (me : Host) (ss : List Sock) (f : List ℕ) (q : ℕ) (s' : Sock) → get_elem? (admit me ss f).0 q ≡ Some s' → (s : Sock) × (get_elem? ss q ≡ Some s) × Steady s s'
@@ -367,7 +367,7 @@ admit_steady me ss f q s' at = elim (one_only me ss f) [
   | inr (i, s, new, here, is, meets) ↦ elim (same_or_not q i) [
       | inl e ↦
           let mine : new ≡ s' = grind (at, is, e, at_set_same ss i new (at_bound ss i here)) in
-          (s, rw (e) here, rw (← mine) (meets_steady me s f (sort me f) new meets))
+          (s, rw (e) here, rw (← mine) (meets_steady me ss s f (sort me f) new meets))
       | inr ne ↦ (s', sym (at_set_other ss i q new ne) ∙ (rw (is) at at), (refl, refl, refl, refl, refl)) ] ]
 
 pub admitted : (me : Host) (ss : List Sock) (fs : List (List ℕ)) (q : ℕ) (s' : Sock) → get_elem? (admit_all me ss fs).0 q ≡ Some s' → (s : Sock) × (get_elem? ss q ≡ Some s) × Steady s s'
@@ -377,6 +377,79 @@ admitted me ss (f ∷ fs) q s' at =
   let r = admitted me (admit me ss f).0 fs q s' at in
   let b = admit_steady me ss f q r.0 r.1 in
   (b.0, b.1, (r.2.0 ∙ b.2.0, r.2.1 ∙ b.2.1, r.2.2 ∙ b.2.2, r.2.3 ∙ b.2.3, r.2.4 ∙ b.2.4))
+
+-- And a SYN still waits at a listener only once, and only as long as there is no connection for it: the second part of Apart, for a list of what programs know.
+abbrev pub Once : List Sock → Type 0
+Once ss = (i a : ℕ) (l : Sock) (y : socket-Syn) → get_elem? ss i ≡ Some l → l.on ≡ true → l.kind ≡ Listener → get_elem? l.asks a ≡ Some y →
+  ((j : ℕ) (s : Sock) → get_elem? ss j ≡ Some s → Rivals s (met l.port y 0) → ⊥)
+  × ((b : ℕ) (z : socket-Syn) → get_elem? l.asks b ≡ Some z → z.peer ≡ y.peer → z.far ≡ y.far → a ≡ b)
+
+pub rivals_flip : (s t : Sock) → Rivals s t → Rivals t s
+rivals_flip s t r = (r.1, r.0, sym r.2, sym r.3, λ ne. let b = r.4 (λ e. ne (sym r.2 ∙ e)) in (sym b.0, sym b.1))
+
+pub steady_rivals : (s s' v : Sock) → Steady s s' → Rivals s' v → Rivals s v
+steady_rivals s s' v e r = (sym e.0 ∙ r.0, r.1, sym e.4 ∙ r.2, sym e.1 ∙ r.3, λ ne. let h = r.4 (λ k. ne (sym e.4 ∙ k)) in (sym e.2 ∙ h.0, sym e.3 ∙ h.1))
+
+-- A SYN that the socket s gets behind those that it has, if there is no connection for it and s has none of the same sender.
+abbrev pub New : List Sock → Sock → ℕ → socket-Syn → Type 0
+New ss s a y = (a ≡ length s.asks) × ((j : ℕ) (t : Sock) → get_elem? ss j ≡ Some t → Rivals t (met s.port y 0) → ⊥)
+  × ((b : ℕ) (z : socket-Syn) → get_elem? s.asks b ≡ Some z → z.peer ≡ y.peer → z.far ≡ y.far → ⊥)
+
+once_set : (ss : List Sock) (q : ℕ) (s s' : Sock) → get_elem? ss q ≡ Some s → Steady s s' →
+    ((a : ℕ) (y : socket-Syn) → get_elem? s'.asks a ≡ Some y → (get_elem? s.asks a ≡ Some y) ⊎ New ss s a y) → Once ss → Once (set ss q s')
+once_set ss q s s' at steady asks_ once i a l y ati on kind asked = elim (at_set ss q i s' ati) [
+  | inr far ↦ let o = once i a l y far.1 on kind asked in (λ j t e r. let b = back j t e in o.0 j b.0 b.1 (steady_rivals b.0 t (met l.port y 0) b.2 r), o.1)
+  | inl here ↦ mine l here.1 on kind asked ]
+  where
+    back : (j : ℕ) (t : Sock) → get_elem? (set ss q s') j ≡ Some t → (t0 : Sock) × (get_elem? ss j ≡ Some t0) × Steady t0 t
+    back j t e = elim (at_set ss q j s' e) [ | inl here ↦ rw (here.0, here.1) (s, at, steady) | inr far ↦ (t, far.1, (refl, refl, refl, refl, refl)) ]
+    apart : ((j : ℕ) (t : Sock) → get_elem? ss j ≡ Some t → Rivals t (met s.port y 0) → ⊥) → (j : ℕ) (t : Sock) → get_elem? (set ss q s') j ≡ Some t → Rivals t (met s'.port y 0) → ⊥
+    apart none j t e r = let b = back j t e in none j b.0 b.1 (steady_rivals b.0 t (met s.port y 0) b.2 (rw (steady.1) at r))
+    mine : (l : Sock) → l ≡ s' → l.on ≡ true → l.kind ≡ Listener → get_elem? l.asks a ≡ Some y →
+      ((j : ℕ) (t : Sock) → get_elem? (set ss q s') j ≡ Some t → Rivals t (met l.port y 0) → ⊥)
+      × ((b : ℕ) (z : socket-Syn) → get_elem? l.asks b ≡ Some z → z.peer ≡ y.peer → z.far ≡ y.far → a ≡ b)
+    mine l is = rw (is) (λ on kind asked. elim (asks_ a y asked) [
+      | inl old ↦ let o = once q a s y at (sym steady.0 ∙ on) (sym steady.4 ∙ kind) old in
+          (apart o.0, λ b z e p f. elim (asks_ b z e) [ | inl old' ↦ o.1 b z old' p f | inr new ↦ absurd (new.2 a y old (sym p) (sym f)) ])
+      | inr new ↦ (apart new.1, λ b z e p f. elim (asks_ b z e) [ | inl old ↦ absurd (new.2 b z old p f) | inr other ↦ new.0 ∙ sym other.0 ]) ])
+
+asked_not : (ys : List socket-Syn) (g : packet-Segment) → asked ys g ≡ false → (b : ℕ) (z : socket-Syn) → get_elem? ys b ≡ Some z → z.peer ≡ g.from → z.far ≡ g.sport → ⊥
+unfolding asked
+asked_not [] g none b z e p f = absurd (grind (e))
+asked_not (y ∷ ys) g none zero z e p f = let same : y ≡ z = grind (e) in absurd (grind (rw (same, p, f) at none))
+asked_not (y ∷ ys) g none (suc b) z e p f = asked_not ys g (grind (none)) b z e p f
+
+meets_asks : (me : Host) (ss : List Sock) (s : Sock) (f : List ℕ) (sorted : packet-Sorted) (s' : Sock) → Meets me ss s f sorted s' →
+    (a : ℕ) (y : socket-Syn) → get_elem? s'.asks a ≡ Some y → (get_elem? s.asks a ≡ Some y) ⊎ New ss s a y
+meets_asks me ss s f (Asks q) s' m a y e = elim m [ ]
+meets_asks me ss s f (Drops why) s' m a y e = elim m [ ]
+meets_asks me ss s f (Carries d) s' m a y e = inl (elim (bool_split (fits s (length (take d.len (drop d.at f))))) [ | inl y ↦ rw (m.1, y) at e | inr n ↦ rw (m.1, n) at e ])
+meets_asks me ss s f (Brings g) s' (inl m) a y e = let r = advanced me s g (take g.len (drop g.at f)) in
+  inl (elim r [ | inl same ↦ rw (m.1, same) at e | inr (inl broken) ↦ rw (m.1, broken) at e | inr (inr more) ↦ rw (m.1, more.0) at e ])
+meets_asks me ss s f (Brings g) s' (inr m) a y e = elim (bool_split (asked s.asks g || not (ltb (length s.asks) 4))) [
+  | inl yes_ ↦ inl (rw (m.1, yes_) at e)
+  | inr no_ ↦ behind (rw (m.1, no_) at e) (grind (no_)) ]
+  where
+    came : socket-Syn
+    came = record { mac = g.mac; peer = g.from; far = g.sport; seq = g.seq }
+    last : (ys : List socket-Syn) (a : ℕ) → get_elem? (ys ++ (came ∷ [])) a ≡ Some y → (get_elem? ys a ≡ Some y) ⊎ ((a ≡ length ys) × (y ≡ came))
+    last [] zero e = inr (refl, grind (e))
+    last [] (suc a) e = absurd (grind (e))
+    last (x ∷ ys) zero e = inl e
+    last (x ∷ ys) (suc a) e = elim (last ys a e) [ | inl old ↦ inl old | inr new ↦ inr (ap suc new.0, new.1) ]
+    heeded : (s : Sock) (g : packet-Segment) → heeds s g ≡ true → s.port ≡ g.dport
+    heeded s g h = grind (h)
+    behind : get_elem? (s.asks ++ (came ∷ [])) a ≡ Some y → asked s.asks g ≡ false → (get_elem? s.asks a ≡ Some y) ⊎ New ss s a y
+    behind e none = elim (last s.asks a e) [
+      | inl old ↦ inl old
+      | inr new ↦ inr (new.0, λ j t at r. absurd (grind (m.2 j t at, rw (new.1) at r, heeded s g m.0)), λ b z at p f. asked_not s.asks g none b z at (p ∙ ap (λ z. z.peer) new.1) (f ∙ ap (λ z. z.far) new.1)) ]
+
+pub once_admitted : (me : Host) (ss : List Sock) (fs : List (List ℕ)) → Once ss → Once (admit_all me ss fs).0
+unfolding admit_all
+once_admitted me ss [] once = once
+once_admitted me ss (f ∷ fs) once = once_admitted me (admit me ss f).0 fs (elim (one_only me ss f) [
+  | inl same ↦ rw (same) once
+  | inr (q, s, s', at, is, meets) ↦ rw (is) (once_set ss q s s' at (meets_steady me ss s f (sort me f) s' meets) (meets_asks me ss s f (sort me f) s' meets) once) ])
 
 -- What one socket that is no listener makes of a frame, and of a list of them, the first first: `offered` is the socket afterwards, `kept` are the datagrams that it kept, and
 -- `poured` the bytes that its stream got. It keeps every datagram that is for it, as long as there is room when it comes.
