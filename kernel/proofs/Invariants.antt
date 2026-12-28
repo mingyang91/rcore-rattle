@@ -3,11 +3,13 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.kernel.crate.given use blocks-impl-BlockDevice-for-Device-a-H-read_block-given, blocks-impl-BlockDevice-for-Device-a-H-write_block-given, disk-claimed-given, disk-transfer-given
 from Rattle.kernel.crate.given use net-answer-given, net-collect-given, net-send-given, net-start-given, net-word-given, packet-join-given, packet-sum-given
-from Rattle.kernel.crate.given use socket-deliver-given, socket-keep-given, socket-take-given, socket-vacant-given
-from Rattle.kernel.specs.Sockets use Same, Whole, admit_all, hears as sock_hears, view as sock_view
+from Rattle.kernel.crate.given use
+    socket-answer-given, socket-ask-given, socket-connection-given, socket-deliver-given, socket-keep-given, socket-knock-given, socket-read-given, socket-rival-given,
+    socket-spare-given, socket-take-given, socket-take_in-given
+from Rattle.kernel.specs.Connection use asked
+from Rattle.kernel.specs.Sockets use Rivals, Whole, admit_all, heeds, hears as sock_hears, joins, view as sock_view
 from Rattle.kernel.types use socket-Socket
 from Rattle.kernel.specs.Card use Answers, Back, Quiet, came as frame_in, gone, slots, us
-from Rattle.kernel.specs.Net use all_replies
 from std.List use map
 from Rattle.kernel.specs.Console use byte_in, wired
 from Rattle.kernel.specs.Paging use byte
@@ -740,15 +742,69 @@ socket-deliver = record {
   loop-q-measure = λ now. 16 - now.q;
 }
 
--- vacant: `free` is one of the sockets before q that are nobody's, if there is one, and none of them is for these datagrams.
-abbrev pub socket-vacant {𝓁} : socket-vacant-given {𝓁, _}
-socket-vacant = record {
-  loop-q = λ now.
-    (now.q ≤ 16)
-    × ((q : ℕ) → now.free ≡ Some q → (s : socket-Socket) × (get_elem? now.socks.now q ≡ Some s) × (s.open ≡ false))
-    × (now.free ≡ None → (i : ℕ) (s : socket-Socket) → i < now.q → get_elem? now.socks.now i ≡ Some s → s.open ≡ true)
-    × ((i : ℕ) (s : socket-Socket) → i < now.q → get_elem? now.socks.now i ≡ Some s → Same (sock_view s) now.peer now.port now.far → ⊥);
+-- connection, knock, rival and spare: none of the sockets before q is what they look for.
+abbrev pub socket-connection {𝓁} : socket-connection-given {𝓁, _}
+socket-connection = record {
+  loop-q = λ now. (now.q ≤ 16) × ((i : ℕ) (s : socket-Socket) → i < now.q → get_elem? now.args.socks.now i ≡ Some s → joins (sock_view s) now.args.g ≡ false);
   loop-q-measure = λ now. 16 - now.q;
+}
+
+abbrev pub socket-knock {𝓁} : socket-knock-given {𝓁, _}
+socket-knock = record {
+  loop-q = λ now.
+    (now.q ≤ 16) × (now.socks.old ≡ now.args.socks.old)
+    × ((i : ℕ) (s : socket-Socket) → i < now.q → get_elem? now.args.socks.old i ≡ Some s → heeds (sock_view s) now.args.g ≡ false);
+  loop-q-measure = λ now. 16 - now.q;
+}
+
+abbrev pub socket-rival {𝓁} : socket-rival-given {𝓁, _}
+socket-rival = record {
+  loop-q = λ now.
+    (now.q ≤ 16) × ((i : ℕ) (s : socket-Socket) → i < now.q → get_elem? now.args.socks.now i ≡ Some s → Rivals (sock_view s) (sock_view now.args.new.now) → ⊥);
+  loop-q-measure = λ now. 16 - now.q;
+}
+
+abbrev pub socket-spare {𝓁} : socket-spare-given {𝓁, _}
+socket-spare = record {
+  loop-q = λ now. (now.q ≤ 16) × ((i : ℕ) (s : socket-Socket) → i < now.q → get_elem? now.args.socks.now i ≡ Some s → s.open ≡ true);
+  loop-q-measure = λ now. 16 - now.q;
+}
+
+-- ask: none of the first i SYNs is from the same sender.
+abbrev pub socket-ask {𝓁} : socket-ask-given {𝓁, _}
+socket-ask = record {
+  loop-i = λ now. (now.i ≤ now.args.s.old.waiting) × (now.s.old ≡ now.args.s.old) × (asked (take now.i now.args.s.old.asks) now.args.g ≡ false);
+  loop-i-measure = λ now. now.s.waiting - now.i;
+}
+
+-- answer: the first j SYNs are one place further on.
+abbrev pub socket-answer {𝓁} : socket-answer-given {𝓁, _}
+socket-answer = record {
+  loop-j = λ now.
+    let old = now.args.s.old in
+    (now.j + 1 ≤ old.waiting) × (now.s.old ≡ record old { waiting = old.waiting - 1; asks = now.s.old.asks }) × (length now.s.old.asks ≡ 4)
+    × ((i : ℕ) → i < now.j → get_elem? now.s.old.asks i ≡ get_elem? old.asks (i + 1))
+    × ((i : ℕ) → now.j ≤ i → get_elem? now.s.old.asks i ≡ get_elem? old.asks i);
+  loop-j-measure = λ now. now.s.waiting - now.j;
+}
+
+-- take_in: the first i bytes of the segment are in the ring, behind what was there.
+abbrev pub socket-take_in {𝓁} : socket-take_in-given {𝓁, _}
+socket-take_in = record {
+  loop-i = λ now.
+    let old = now.args.s.old in
+    (now.i ≤ now.g.len) × (now.s.old ≡ record old { bytes = now.s.old.bytes }) × Fits now.s.old.bytes
+    × (pipe-held now.s.old.bytes ≡ pipe-held old.bytes ++ take now.i (drop now.g.at now.f.now));
+  loop-i-measure = λ now. now.g.len - now.i;
+}
+
+-- read: the first i bytes of the stream are out of the ring.
+abbrev pub socket-read {𝓁} : (generics : _) → socket-read-given {𝓁, _} generics
+socket-read gen = record {
+  loop-i = λ now.
+    let old = now.args.s.old in
+    (now.i ≤ now.n) × (now.s.old ≡ record old { bytes = now.s.old.bytes }) × Fits now.s.old.bytes
+    × (now.s.old.bytes.len + now.i ≡ old.bytes.len) × (pipe-held old.bytes ≡ take now.i now.bytes ++ pipe-held now.s.old.bytes);
 }
 
 -- take: the first i bytes of the datagram are out of the ring; and then the first j lengths are one place further on.
@@ -794,7 +850,7 @@ store-vacate gen = record {
     × ((row : List (Option ℕ)) × Became now.args.s.old.table now.s.old.table now.p row × ((i : ℕ) → i < now.fd → get_elem? row i ≡ Some None))
     × Leaves now.args.s.old.volume now.s.old.table old.disk.sectors io.disk.sectors × (now.s.old.pipes ≡ now.args.s.old.pipes)
     × (now.s.old.keys ≡ now.args.s.old.keys)
-    × (now.s.old.queues ≡ now.args.s.old.queues) × Hangs now.s.old.table now.args.s.old.net now.s.old.net
+    × (now.s.old.queues ≡ now.args.s.old.queues) × Hangs now.s.old.table now.args.s.old.net now.s.old.net old.net io.net
     × Socketed now.s.old.net.live now.s.old.net.socks now.s.old.table;
 }
 
@@ -1029,8 +1085,8 @@ net-collect gen = record {
     × (now.n.old ≡ record now.args.n.old { sent = now.n.old.sent; socks = now.n.old.socks }) × Quiet now.n.old d
     × (d.rx.popped ≡ now.first + now.count) × (d.rx.queued ≡ now.first + 16) × Back now.back 0 now.count d.rx.out
     × ((fs : List (ℕ × (ℕ → ℕ))) × (ws : List (ℕ × ℕ × (ℕ → ℕ))) × (length fs ≡ now.count) × (d.looks ≡ old.net.looks ++ map Some fs)
-       × (d.went ≡ old.net.went ++ ws) × (map gone ws ≡ all_replies (us now.args.n.old) (map frame_in fs))
-       × (map sock_view now.n.old.socks ≡ admit_all (us now.args.n.old) (map sock_view now.args.n.old.socks) (map frame_in fs)))
+       × (d.went ≡ old.net.went ++ ws)
+       × ((map sock_view now.n.old.socks, map gone ws) ≡ admit_all (us now.args.n.old) (map sock_view now.args.n.old.socks) (map frame_in fs)))
     × Whole now.n.old.socks;
   loop-i = λ now.
     let old = gen.H-Hal.dev now.args.h.old in let d = (gen.H-Hal.dev now.h.old).net in
