@@ -1,6 +1,6 @@
 # 网络报告之二：套接字和 UDP
 
-日期 2026-12-28。程序现在可以用 `connect` 建一个 UDP 套接字，再用 `read` 和 `write` 收发数据报。读的线程没有数据报可取时睡着，由网卡的中断叫醒。网卡、收包和 ARP 应答见 `docs/net-report.md`；收下的 TCP 段仍然不做别的，留给后面的 PR。
+日期 2026-12-28。程序现在可以用 `connect` 建一个 UDP 套接字，再用 `read` 和 `write` 收发数据报。读的线程没有数据报可取时睡着，由网卡的中断叫醒。网卡、收包和 ARP 应答见 `docs/net-report.md`；TCP 见 `docs/tcp-report.md`。
 
 ## 做了什么
 
