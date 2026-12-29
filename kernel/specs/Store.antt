@@ -5,24 +5,25 @@ from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, 
 from native.List use get_elem?, set
 from std.List use ◌++◌
 from std.Logic use inl, inr
-from std.Path use refl, sym, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, same_elements, same_or_not
 from Rattle.fs.types use cache-Cache, device-Got, Refused, volume-Volume
-from Rattle.fs.specs use Clean, Inside, bit, bool_split, half, octet
-from Rattle.fs.specs.Write use BadName, Cleared, Created, Full as DiskFull, Linked, NameGone, NoEntry, NoInode, OtherFiles, Purged, Put, SameFile, SameMarks, SameNames, SameStore, Stretched, same_file_refl, same_file_trans, same_names_trans, same_store
-from Rattle.fs.specs.Store use Absent, Anchored, Finds, Live as LiveFile, Reports, Sound, Super, byte as file_byte, denied, links, size
+from Rattle.fs.specs use Clean, Each, Groups, Inside, each_both, each_to, groups_both, bit, bool_split, half, octet
+from Rattle.fs.specs.Write use Partly, last_of, ones_partly, BadName, Cleared, Created, Full as DiskFull, Linked, NameGone, NoEntry, NoInode, OneByOne, OtherFiles, Purged, Put, SameFile, SameMarks, SameNames, SameStore, Stretched, same_file_refl, same_file_trans, same_names_trans, same_store
+from Rattle.fs.specs.Store use Absent, Anchored, Finds, Image, Live as LiveFile, Reports, Sound, Super, byte as file_byte, denied, kind, links, size
 from Rattle.kernel.types use net-Net, queue-Queues
 from Rattle.kernel.types use disk-Driver, keys-Keys, process-Life, files-Object, files-Open, files-Table, store-Store, File, Reader, Socket, Stdin, Stdout, Writer, frame-Frames
 from Rattle.fs.specs.Volume use Needs
 from Rattle.kernel.specs.Blocks use Comes, Driven, resting
 from Rattle.kernel.specs.Virtio use Disk, Faithful, image, model, room
-from Rattle.log.specs use Agree, Model, live, pending, recover, stable, view
-from Rattle.log.specs.Kept use Kept, Table, files, files_shown, same_part, seen, shown, shown_after
+from Rattle.log.specs use Agree, Crash, Model, Op, keep, live, pending, recover, stable, view
+from Rattle.log.specs.Kept use Kept, Table, files, part, kept_by_settle, files_shown, same_part, seen, shown, shown_after
+from Rattle.log.specs.Power use Lawful, LetGo, Whole, groups_lawful, lawful_then, lost, run, run_both
 from Rattle.log.types use Journal
 from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal, on, only_read_trans, read_image, user_byte
 from Rattle.kernel.specs.Files use At, Closes, Dups, Free, Fresh, Least, NamedBefore, Names, Reads, Recounted, Shaped, Tabled, Vacant, Writes, holder_of, named_or_not, names_one, open_on, opened, opened_by, opened_less, opened_same, opener, recounted_back
 from Rattle.kernel.specs.Perform use NoPath, Path
-from Rattle.kernel.specs.Signal use Signalling
+from Rattle.kernel.specs.Signal use Signalling, signalling_or_not
 from Rattle.kernel.specs.Space use OnlyBytes, Space, UserByte, UserChecked, UserWrites, byte_stays, only_more, writes_more
 from Rattle.kernel.specs.Syscall use Barred, Failed, OnFiles, Past
 
@@ -82,6 +83,22 @@ pub record Stored (s : store-Store) (life : List process-Life) (io : Io) : Type 
 abbrev pub Moved : files-Table → files-Table → ℕ → files-Open → ℕ → Type 0
 Moved t t' j e at = (t'.slots ≡ t.slots) × (t'.opens ≡ set t.opens j (record e { offset = at }))
 
+-- What a call does to the disk, as a loss of power sees it: from old to new the kernel made these whole transactions and no other step, and fs has
+-- the file system's part of the disk after each (`Whole`, Power.antt of log).
+unfoldable pub Through : Disk → List (ℕ → ℕ → ℕ) → Disk → Type 0
+Through old fs new = Groups (Whole (room old)) (model old) fs (model new) × (new.capacity ≡ old.capacity)
+
+-- It made one, or none.
+abbrev pub Brief : List (ℕ → ℕ → ℕ) → Disk → Type 0
+Brief fs new = (fs ≡ []) ⊎ (fs ≡ image new ∷ [])
+
+abbrev pub AtOnce : Disk → Disk → Type 0
+AtOnce old new = (fs : List (ℕ → ℕ → ℕ)) × Through old fs new × Brief fs new
+
+-- It has done nothing to the disk yet: what the file system wrote waits in the log in memory.
+abbrev pub Unwritten : Disk → Disk → Type 0
+Unwritten old new = (new.capacity ≡ old.capacity) × (model new ≡ model old)
+
 -- The n bytes of file k from `at` on, on the disk v, are at user address va, and no other byte of memory changed.
 abbrev pub Placed : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
 Placed l v k at mo mn root va n =
@@ -132,6 +149,21 @@ WritesFile l m root t t' old new j e k va len got =
         × (((Past va len ⊎ Barred m root va len 1) × (w ≡ v))
            ⊎ ((1 ≤ len) × UserChecked m root va len 1 × Crammed l w k e.offset × (size l v k ≤ size l w k) × ((i : ℕ) → i < size l v k → file_byte l w k i ≡ file_byte l v k i)
               × ((i : ℕ) → size l v k ≤ i → i < size l w k → file_byte l w k i ≡ 0) × OtherFiles l v w k × SameNames l v w))))
+
+-- File k grew towards `to` bytes, and in f it has got to m, by zeros: to 8 KiB, if it was shorter, and then by 8 KiB at a time, or to the end.
+abbrev pub Growing : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ → ℕ) → Type 0
+Growing l v k to f =
+  (m : ℕ) × (m ≤ max (size l v k) to) × (((c : ℕ) × (m ≡ max (size l v k) 8192 + 8192 * c)) ⊎ (m ≡ max (size l v k) to)) × Stretched l v f k m m
+
+-- Where a write of len bytes at user address va to file k, from byte `at` on, may stand before it is done: user mode may read the buffer, and the file has only got
+-- longer so far, up to `at`; or it has the first n bytes too, and n is a multiple of 8 KiB.
+abbrev pub Midway : volume-Volume → (ℕ → ℕ) → ℕ → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → (ℕ → ℕ → ℕ) → Type 0
+Midway l m root v k at va len f =
+  UserChecked m root va len 1 × (Growing l v k at f
+  ⊎ ((n : ℕ) × (1 ≤ n) × (n < len) × (n % 8192 ≡ 0)
+     × (size l f k ≡ max (size l v k) (at + n)) × ((i : ℕ) → i < n → file_byte l f k (at + i) ≡ user_byte m root (va + i))
+     × ((i : ℕ) → i < size l v k → (i < at) ⊎ (at + n ≤ i) → file_byte l f k i ≡ file_byte l v k i)
+     × ((i : ℕ) → size l v k ≤ i → i < at → file_byte l f k i ≡ 0) × (bit f 1 k ≡ bit v 1 k) × (kind l f k ≡ kind l v k) × OtherFiles l v f k × SameNames l v f))
 
 -- The flags of openat: 1 to write only, 2 to read and write, neither to read only; 2^9 makes the file if there is none, and both
 -- 2^9 and 2^10 empty one that there is, as in the reference kernel. No others are allowed, nor 1 and 2 together.
@@ -234,6 +266,34 @@ Filing l mo mn root t t' old new p id a0 a1 a2 a3 r =
   -- is in `Piping` (Pipe.antt), and what connect, listen and accept do in `Networking` (Datagrams.antt).
   × (id ≢ 24 → id ≢ 29 → id ≢ 30 → id ≢ 31 → id ≢ 56 → id ≢ 57 → id ≢ 59 → id ≢ 93 → (Signalling id → ⊥) → (id ≡ 63 → FromFile t p a0 → ⊥) → (id ≡ 64 → ToFile t p a0 → ⊥) → t' ≡ t)
   × (id ≢ 35 → id ≢ 37 → id ≢ 56 → id ≢ 57 → id ≢ 80 → id ≢ 93 → (Signalling id → ⊥) → (id ≡ 63 → FromFile t p a0 → ⊥) → (id ≡ 64 → ToFile t p a0 → ⊥) → new.disk ≡ old.disk)
+
+-- The transactions of call id, by process p with the descriptors t: fs has the disk after each, v is it before the call, and w after it. A write to a file
+-- makes several, and any that is not the last leaves the write `Midway`, on an image that a boot mounts. A call that ends a process frees a file at a time. Of the other calls,
+-- openat, close, linkat and unlinkat make one or none, and the rest none.
+abbrev pub Paced : volume-Volume → (ℕ → ℕ) → ℕ → files-Table → Disk → Disk → ℕ → ℕ → ℕ → ℕ → ℕ → List (ℕ → ℕ → ℕ) → Type 0
+Paced l m root t old new p id a0 a1 a2 fs =
+  ((id ≡ 35) ⊎ ((id ≡ 37) ⊎ ((id ≡ 56) ⊎ (id ≡ 57))) → Brief fs new)
+  × (id ≡ 64 → (j : ℕ) (e : files-Open) (k : ℕ) → Names t p a0 j e → e.object ≡ File k → e.write ≡ true →
+       Each (λ f. Image l f (room old) × ((f ≡ image new) ⊎ Midway l m root (image old) k e.offset a1 a2 f)) fs)
+  × ((id ≡ 93) ⊎ Signalling id → OneByOne l (image old) fs)
+  × (id ≢ 35 → id ≢ 37 → id ≢ 56 → id ≢ 57 → id ≢ 93 → (Signalling id → ⊥) → (id ≡ 64 → ToFile t p a0 → ⊥) → fs ≡ [])
+
+-- A call that writes nothing.
+pub paced_none : (l : volume-Volume) (m : ℕ → ℕ) (root : ℕ) (t : files-Table) (old new : Disk) (p id a0 a1 a2 : ℕ) → Paced l m root t old new p id a0 a1 a2 []
+paced_none l m root t old new p id a0 a1 a2 = (λ _. inl refl, λ _ _ _ _ _ _ _. tt, λ _. refl, λ _ _ _ _ _ _ _. refl)
+
+-- One that makes one transaction at most.
+pub paced_brief : (l : volume-Volume) (m : ℕ → ℕ) (root : ℕ) (t : files-Table) (old new : Disk) (p id a0 a1 a2 : ℕ) (fs : List (ℕ → ℕ → ℕ)) →
+    (id ≡ 35) ⊎ ((id ≡ 37) ⊎ ((id ≡ 56) ⊎ (id ≡ 57))) → Brief fs new → Paced l m root t old new p id a0 a1 a2 fs
+paced_brief l m root t old new p id a0 a1 a2 fs is brief =
+  (λ _. brief, λ e. absurd (omega (e, is)), λ e. absurd (omega (e, is)), λ a b c d _ _ _. absurd (omega (a, b, c, d, is)))
+
+-- What a call may leave between what was and what is to be: a write one of the stops of `Midway`, and the end of a process some of the files that go.
+abbrev pub Amid : volume-Volume → (ℕ → ℕ) → ℕ → files-Table → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → (ℕ → ℕ → ℕ) → Type 0
+Amid l m root t v w p id a0 a1 a2 f =
+  ((id ≡ 64) × ((j : ℕ) × (e : files-Open) × (k : ℕ) × Names t p a0 j e × (e.object ≡ File k) × (e.write ≡ true) × Midway l m root v k e.offset a1 a2 f))
+  ⊎ (((id ≡ 93) ⊎ Signalling id) × Partly l v w f)
+
 
 -- The invariant while the calls do their work.
 
@@ -418,28 +478,162 @@ pub mounted_again : (v v' : disk-Driver) (c : cache-Cache) (j : Journal) (l : vo
     new.disk.capacity ≡ old.disk.capacity → image new.disk ≡ draft j old.disk → Mounted v' c l new
 mounted_again v v' c j l old new was driven now cap same = (driven, rw (same, cap) was.1, rw (same) was.2, rw (cap) was.3, rw (same, cap) was.4, now)
 
+-- What the log says of a commit, or of a boot's `recover`, and what the kernel says of it.
+pub at_once : (old new : Disk) → new.capacity ≡ old.capacity → Faithful new → new.pending ≡ [] →
+    (model new ≡ model old) ⊎ Whole (room old) (model old) (files old.capacity new.stable) (model new) → AtOnce old new
+unfolding Through files
+at_once old new cap faithful none made = elim made [
+  | inl same ↦ ([], (same, cap), inl refl)
+  | inr one ↦
+      let e : files old.capacity new.stable ≡ image new = rw (cap) (same_part (room old) new.stable new.sectors (λ n j _ lt. sym (rw (none) at faithful n j lt))) in
+      (image new ∷ [], ((model new, subst (λ f. Whole (room old) (model old) f (model new)) e one, refl), cap), inr refl) ]
+
+pub no_step : (old new : Disk) → Unwritten old new → Through old [] new
+unfolding Through
+no_step old new same = (same.1, same.0)
+
+pub nothing_new : (old new : Disk) → Through old [] new → Unwritten old new
+unfolding Through
+nothing_new old new none = (none.1, none.0)
+
+pub nothing_done : (old new : Disk) → Unwritten old new → AtOnce old new
+nothing_done old new same = ([], no_step old new same, inl refl)
+
+pub only_waits : (a b : Io) → OnlyRead a b → Unwritten a.disk b.disk
+only_waits a b x = (x.3, x.2)
+
+pub through_from : (old mid new : Disk) (fs : List (ℕ → ℕ → ℕ)) → Unwritten old mid → Through mid fs new → Through old fs new
+unfolding Through
+through_from old mid new fs w y = rw (← w.0, ← w.1) y
+
+pub through_to : (old mid new : Disk) (fs : List (ℕ → ℕ → ℕ)) → Through old fs mid → Unwritten mid new → Through old fs new
+unfolding Through
+through_to old mid new fs y w = rw (w.0, w.1) y
+
+pub through_both : (old mid new : Disk) (fs gs : List (ℕ → ℕ → ℕ)) → Through old fs mid → Through mid gs new → Through old (fs ++ gs) new
+unfolding Through
+through_both old mid new fs gs a b = (groups_both (Whole (room old)) (model old) (model mid) (model new) fs gs a.0 (rw (a.1) at b.0), b.1 ∙ a.1)
+
+pub through_room : (old new : Disk) (fs : List (ℕ → ℕ → ℕ)) → Through old fs new → new.capacity ≡ old.capacity
+unfolding Through
+through_room old new fs a = a.1
+
+-- What the file system does before the commit leaves the disk alone, so the transaction is the whole call's.
+pub at_once_from : (old mid new : Disk) → Unwritten old mid → AtOnce mid new → AtOnce old new
+at_once_from old mid new w y = (y.0, through_from old mid new y.0 w y.1, y.2)
+
+-- One more transaction, or none, after others.
+pub more_steps : (l : volume-Volume) (P : (ℕ → ℕ → ℕ) → Type 0) (old mid new : Disk) (fs : List (ℕ → ℕ → ℕ)) → Through old fs mid → Each (λ f. Image l f (room old) × P f) fs →
+    AtOnce mid new → Image l (image new) (room new) → P (image new) → (gs : List (ℕ → ℕ → ℕ)) × Through old gs new × Each (λ f. Image l f (room old) × P f) gs
+more_steps l P old mid new fs a each y sound here =
+  let all = through_both old mid new fs y.0 a y.1 in
+  let last : Image l (image new) (room old) × P (image new) = (rw (← through_room old new (fs ++ y.0) all) sound, here) in
+  (fs ++ y.0, all, each_both fs y.0 each (elim y.2 [ | inl none ↦ rw (none) tt | inr one ↦ rw (one) (last, tt) ]))
+
+pub mounted_image : (v : disk-Driver) (c : cache-Cache) (l : volume-Volume) (io : Io) → Mounted v c l io → Image l (image io.disk) (room io.disk)
+unfolding Stated
+mounted_image v c l io was = (was.4, was.2)
+
+-- Between two calls the files are what is on the disk for good. So if the disk's history is the same, they are.
+pub image_stable : (d : Disk) → Synced d → image d ≡ files d.capacity d.stable
+unfolding Flushed files
+image_stable d s = same_part (room d) d.sectors d.stable (λ n j _ lt. s.2 n j lt ∙ (rw (s.3) refl))
+
+pub image_still : (a b : Disk) → Synced a → Synced b → Unwritten a b → image b ≡ image a
+image_still a b x y w = image_stable b y ∙ (rw (w.0, ap (λ m. stable m) w.1) refl ∙ sym (image_stable a x))
+
+-- The power goes at some point of a change, when the steps p of the disk's are done and q are not. The next boot finds what a boot before the change would have found, or
+-- what one of the transactions left.
+pub power_lost : (P : (ℕ → ℕ → ℕ) → Type 0) (old new d : Disk) (fs : List (ℕ → ℕ → ℕ)) → old.pending ≡ [] → Through old fs new → Each P fs → (p q : List Op) →
+    new.trace ≡ old.trace ++ (p ++ q) → d.capacity ≡ old.capacity → Crash (run (room old) (model old) p).0 (run (room old) (model old) p).1 d.stable →
+    (booted d ≡ booted old) ⊎ P (booted d)
+unfolding Through files
+power_lost P old new d fs none y each p q steps cap crash = rw (cap) (lost P (room old) fs (model old) (model new) none y.0 each p q steps d.stable crash)
+
+-- Between two calls the log is empty, so a boot finds the image as it is.
+pub booted_image : (d : Disk) → Synced d → booted d ≡ image d
+unfolding Flushed files
+booted_image d s = same_part (room d) (recover (room d) d.stable) d.stable (keep (room d) d.stable d.stable s.4 (λ _ _ _ _. refl)) ∙ sym (image_stable d s)
+
+pub none_pending : (d : Disk) → Synced d → d.pending ≡ []
+unfolding Flushed
+none_pending d s = s.3
+
+last_group : (h : ℕ) (v f : ℕ → ℕ → ℕ) (fs : List (ℕ → ℕ → ℕ)) (m n : Model) → Groups (Whole h) m (f ∷ fs) n → last_of v (f ∷ fs) ≡ part h (stable n)
+unfolding Whole
+last_group h v f [] m n y = y.1.3 ∙ (rw (y.2) refl)
+last_group h v f (g ∷ fs) m n y = last_group h f g fs y.0 n y.2
+
+through_last : (old new : Disk) (v f : ℕ → ℕ → ℕ) (fs : List (ℕ → ℕ → ℕ)) → Through old (f ∷ fs) new → Synced new → last_of v (f ∷ fs) ≡ image new
+unfolding Through files
+through_last old new v f fs y s = last_group (room old) v f fs (model old) (model new) y.0 ∙ (rw (← y.1) (sym (image_stable new s)))
+
+-- When files go one at a time, each stop is an image that a boot mounts, with some of them gone.
+pub ones_stop : (l : volume-Volume) (old new : Disk) (v : ℕ → ℕ → ℕ) (fs : List (ℕ → ℕ → ℕ)) → Image l v (room old) → Through old fs new → Synced new → OneByOne l v fs →
+    Each (λ f. Image l f (room old) × Partly l v (image new) f) fs
+unfolding Stated
+ones_stop l old new v [] was y s one = tt
+ones_stop l old new v (f ∷ fs) was y s one =
+  let all = rw (through_last old new v f fs y s) at (ones_partly l v (f ∷ fs) one) in
+  each_to (f ∷ fs) (λ g x. ((stated_kept l v g (room old) (room old) was.0 x.1 refl, x.0), x.2)) all
+
+-- What the steps of the disk's from old to new were: a list of steps that the HAL lets the kernel make, and that lead there.
+abbrev pub Leads : Disk → Disk → Type 0
+Leads old new = (new.capacity ≡ old.capacity) × (l : List Op) × Lawful (room old) (model old) l × (model new ≡ run (room old) (model old) l)
+
+pub leads_waits : (old new : Disk) → Unwritten old new → Leads old new
+leads_waits old new w = (w.0, [], refl, w.1)
+
+pub leads_through : (old new : Disk) (fs : List (ℕ → ℕ → ℕ)) → Through old fs new → Leads old new
+unfolding Through
+leads_through old new fs y = let l = groups_lawful (room old) fs (model old) (model new) y.0 in (y.1, l.0, l.1, l.2)
+
+pub leads_then : (old mid new : Disk) → Leads old mid → Leads mid new → Leads old new
+leads_then old mid new a b =
+  let c = rw (a.0, a.3) at b.2 in let e = rw (a.0, a.3) at b.3 in
+  (b.0 ∙ a.0, a.1 ++ b.1, lawful_then (room old) a.1 (model old) a.2 c, e ∙ sym (run_both (room old) a.1 b.1 (model old)))
+
+whole_files : (c : ℕ) (m n : Model) (f : ℕ → ℕ → ℕ) → Whole (c - 64) m f n → f ≡ files c (stable n)
+unfolding Whole files
+whole_files c m n f one = one.3
+
+-- What `settle` of the log's device let go, one time after the other: the times when there was something, each in one transaction.
+pub whole_ones : {R : Type 0} (l : volume-Volume) (a b : R × ℕ × Journal × Model) (v : ℕ → ℕ → ℕ) (fs : List (ℕ → ℕ → ℕ)) → Groups LetGo a fs b → v ≡ files a.1 (stable a.3) → OneByOne l v fs →
+    (gs : List (ℕ → ℕ → ℕ)) × Groups (Whole (a.1 - 64)) a.3 gs b.3 × OneByOne l v gs
+whole_ones l a b v [] g from one = ([], ap (λ z. z.3) g, refl)
+whole_ones l a b v (f ∷ fs) g from one =
+  let c = g.0 in let cap : c.1 ≡ a.1 = (kept_by_settle c a g.1.0).1 in
+  elim g.1.1 [
+  | inl none ↦
+      let same : f ≡ v = none.1 ∙ sym from in
+      let r = whole_ones l c b f fs g.2 (none.1 ∙ (rw (cap, none.0) refl)) one.3 in
+      (r.0, subst (λ z. Groups (Whole (a.1 - 64)) z r.0 b.3) none.0 (subst (λ z. Groups (Whole (z - 64)) c.3 r.0 b.3) cap r.1), subst (λ z. OneByOne l z r.0) same r.2)
+  | inr made ↦
+      let r = whole_ones l c b f fs g.2 (whole_files a.1 a.3 c.3 f made ∙ (rw (cap) refl)) one.3 in
+      (f ∷ r.0, (c.3, made, subst (λ z. Groups (Whole (z - 64)) c.3 r.0 b.3) cap r.1), (one.0, one.1, one.2, r.2)) ]
+
 -- The first n bytes from `at` on are f's, and nothing else changed: so far, while a write goes on block by block.
 abbrev pub Filled : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → (ℕ → ℕ) → Type 0
 Filled l v w k at n f =
   (size l w k ≡ size l v k) × ((i : ℕ) → i < n → file_byte l w k (at + i) ≡ f i)
-  × ((i : ℕ) → i < size l v k → (i < at) ⊎ (at + n ≤ i) → file_byte l w k i ≡ file_byte l v k i) × (bit w 1 k ≡ bit v 1 k)
+  × ((i : ℕ) → i < size l v k → (i < at) ⊎ (at + n ≤ i) → file_byte l w k i ≡ file_byte l v k i) × (bit w 1 k ≡ bit v 1 k) × (kind l w k ≡ kind l v k)
   × OtherFiles l v w k × SameNames l v w × SameMarks l v w
 
 -- One transaction of a write, or several: the same, but the file is as long as it has to be now, and other blocks may be taken.
 abbrev pub Written : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → (ℕ → ℕ) → Type 0
 Written l v w k at n f =
   (size l w k ≡ max (size l v k) (at + n)) × ((i : ℕ) → i < n → file_byte l w k (at + i) ≡ f i)
-  × ((i : ℕ) → i < size l v k → (i < at) ⊎ (at + n ≤ i) → file_byte l w k i ≡ file_byte l v k i) × (bit w 1 k ≡ bit v 1 k)
+  × ((i : ℕ) → i < size l v k → (i < at) ⊎ (at + n ≤ i) → file_byte l w k i ≡ file_byte l v k i) × (bit w 1 k ≡ bit v 1 k) × (kind l w k ≡ kind l v k)
   × OtherFiles l v w k × SameNames l v w
 
 pub filled_first : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k at : ℕ) (f : ℕ → ℕ) → Filled l v v k at 0 f
-filled_first l v k at f = (refl, λ i lt. absurd (omega (lt)), λ _ _ _. refl, refl, λ j _ _ _. same_file_refl l v j, (same_store l v).1, λ _ _. refl)
+filled_first l v k at f = (refl, λ i lt. absurd (omega (lt)), λ _ _ _. refl, refl, refl, λ j _ _ _. same_file_refl l v j, (same_store l v).1, λ _ _. refl)
 
 pub others_trans : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (k : ℕ) → OtherFiles l v w k → OtherFiles l w z k → OtherFiles l v z k
 others_trans l v w z k a b = λ j jc ne nz. same_file_trans l v w z j (a j jc ne nz) (b j jc ne nz)
 
 pub written_first : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k at : ℕ) (f : ℕ → ℕ) → at ≤ size l v k → Written l v v k at 0 f
-written_first l v k at f fits = (omega (fits), λ i lt. absurd (omega (lt)), λ _ _ _. refl, refl, λ j _ _ _. same_file_refl l v j, (same_store l v).1)
+written_first l v k at f fits = (omega (fits), λ i lt. absurd (omega (lt)), λ _ _ _. refl, refl, refl, λ j _ _ _. same_file_refl l v j, (same_store l v).1)
 
 pub written_more : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (k at n m : ℕ) (f : ℕ → ℕ) → Written l v w k at n f → Written l w z k (at + n) m (λ i. f (n + i)) → Written l v z k at (n + m) f
 written_more l v w z k at n m f a b =
@@ -451,10 +645,39 @@ written_more l v w z k at n m f a b =
           let e' : n + (i - n) ≡ i = omega (new) in
           rw (e, e') at (b.1 (i - n) (omega (lt, new))) ]
   , λ i lt out. b.2 i (omega (lt, a.0)) (elim out [ | inl y ↦ inl (omega (y)) | inr y ↦ inr (omega (y)) ]) ∙ a.2 i lt (elim out [ | inl y ↦ inl y | inr y ↦ inr (omega (y)) ])
-  , b.3 ∙ a.3, others_trans l v w z k a.4 b.4, same_names_trans l v w z a.5 b.5 )
+  , b.3 ∙ a.3, b.4 ∙ a.4, others_trans l v w z k a.5 b.5, same_names_trans l v w z a.6 b.6 )
   where
     inside : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
     inside a b = omega
+
+-- Between two of its transactions a write stands midway.
+pub stands : (l : volume-Volume) (m : ℕ → ℕ) (root : ℕ) (v w z : ℕ → ℕ → ℕ) (k va at len got n : ℕ) → UserChecked m root va len 1 → Stretched l v w k (max (size l v k) at) got → at ≤ got →
+    Written l w z k at n (λ i. user_byte m root (va + i)) → n < len → n % 8192 ≡ 0 → Midway l m root v k at va len z
+stands l m root v w z k va at len got n checked st more f lt eight =
+  let others = others_trans l v w z k st.8 f.5 in let names = same_names_trans l v w z st.9 f.6 in
+  let old : (i : ℕ) → i < size l v k → (i < at) ⊎ (at + n ≤ i) → file_byte l z k i ≡ file_byte l v k i = λ i lt out. f.2 i (rw (st.0) (omega (lt, st.1))) out ∙ st.4 i lt in
+  let zeros : (i : ℕ) → size l v k ≤ i → i < at → file_byte l z k i ≡ 0 = λ i lo hi. f.2 i (rw (st.0) (omega (hi, more))) (inl hi) ∙ st.5 i lo (omega (hi, more)) in
+  ( checked
+  , elim (none_or_some n) [
+    | inl none ↦
+        let all = max (size l v k) at in
+        inl ( all, omega, inr refl
+            , ( omega (f.0, st.0, st.1, st.2, more, none), omega, omega, inl refl, λ i lt. old i lt (omega (none)), λ i lo hi. zeros i lo (omega (lo, hi))
+              , f.3 ∙ st.6, f.4 ∙ st.7, others, names ) )
+    | inr some ↦ inr (n, some, lt, eight, omega (f.0, st.0, st.1, st.2, more), f.1, old, zeros, f.3 ∙ st.6, f.4 ∙ st.7, others, names) ] )
+  where
+    none_or_some : (n : ℕ) → (n ≡ 0) ⊎ (1 ≤ n)
+    none_or_some n = omega
+
+-- And then it makes one more.
+pub one_more_part : (l : volume-Volume) (m : ℕ → ℕ) (root : ℕ) (old mid new : Disk) (w : ℕ → ℕ → ℕ) (k va at len got n : ℕ) (fs : List (ℕ → ℕ → ℕ)) → UserChecked m root va len 1 →
+    Stretched l (image old) w k (max (size l (image old) k) at) got → at ≤ got → Written l w (image mid) k at n (λ i. user_byte m root (va + i)) → n < len → n % 8192 ≡ 0 → Through old fs mid →
+    Each (λ f. Image l f (room old) × ((f ≡ image mid) ⊎ Midway l m root (image old) k at va len f)) fs → AtOnce mid new → Image l (image new) (room new) →
+    (gs : List (ℕ → ℕ → ℕ)) × Through old gs new × Each (λ f. Image l f (room old) × ((f ≡ image new) ⊎ Midway l m root (image old) k at va len f)) gs
+one_more_part l m root old mid new w k va at len got n fs checked st more f lt eight made each y sound =
+  let here = stands l m root (image old) w (image mid) k va at len got n checked st more f lt eight in
+  more_steps l (λ g. (g ≡ image new) ⊎ Midway l m root (image old) k at va len g) old mid new fs made
+    (each_to fs (λ g is. (is.0, inr (elim is.1 [ | inl e ↦ rw (e) here | inr y ↦ y ]))) each) y sound (inl refl)
 
 -- A file that grew, and then grew again.
 pub stretched_more : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (k n a b c m : ℕ) → Stretched l v w k a n → Stretched l w z k b m → m ≤ c → (m ≡ c) ⊎ ((m % 512 ≡ 0) × DiskFull l z k) →
@@ -479,7 +702,7 @@ filled_more l v w z k at n f xs a b marks fits is =
           let e' : n + (i - n) ≡ i = omega (new) in
           rw (e, e') at (b.1 (i - n) (f (n + (i - n))) (is (i - n) (omega (lt, new)))) ]
   , λ i lt out. b.2 i (rw (a.0) lt) (elim out [ | inl y ↦ inl (omega (y)) | inr y ↦ inr (omega (y)) ]) ∙ a.2 i lt (elim out [ | inl y ↦ inl y | inr y ↦ inr (omega (y)) ])
-  , b.3 ∙ a.3, others_trans l v w z k a.4 b.5, same_names_trans l v w z a.5 b.6, λ i lt. marks i lt ∙ a.6 i lt )
+  , b.3 ∙ a.3, b.4 ∙ a.4, others_trans l v w z k a.5 b.5, same_names_trans l v w z a.6 b.6, λ i lt. marks i lt ∙ a.7 i lt )
   where
     inside : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
     inside a b = omega
@@ -612,6 +835,27 @@ to_file_or_not t p fd = elim (named_or_not t p fd) [
     | inl file ↦ elim (bool_split y.1.write) [
       | inl may ↦ inl (file.0, (y.0, y.1, y.2, file.1, may))
       | inr shut ↦ inr (λ f. absurd (grind only (shut, f.1.4, (names_one t p fd y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1))) ] ] ]
+
+-- Each stop of a call is an image that a boot mounts, and what `Paced` lets it leave.
+pub paced_stops : (l : volume-Volume) (m : ℕ → ℕ) (root : ℕ) (t : files-Table) (old new : Disk) (p id a0 a1 a2 : ℕ) (fs : List (ℕ → ℕ → ℕ)) →
+    Image l (image old) (room old) → Image l (image new) (room old) → Through old fs new → Synced new → Paced l m root t old new p id a0 a1 a2 fs →
+    Each (λ f. Image l f (room old) × ((f ≡ image new) ⊎ Amid l m root t (image old) (image new) p id a0 a1 a2 f)) fs
+paced_stops l m root t old new p id a0 a1 a2 fs was is y s paced =
+  let P : (ℕ → ℕ → ℕ) → Type 0 = λ f. Image l f (room old) × ((f ≡ image new) ⊎ Amid l m root t (image old) (image new) p id a0 a1 a2 f) in
+  let once : (id ≡ 35) ⊎ ((id ≡ 37) ⊎ ((id ≡ 56) ⊎ (id ≡ 57))) → Each P fs = λ which. elim (paced.0 which) [ | inl none ↦ rw (none) tt | inr one ↦ rw (one) ((is, inl refl), tt) ] in
+  let ends : (id ≡ 93) ⊎ Signalling id → Each P fs = λ which. each_to fs (λ f x. (x.0, inr (inr (which, x.1)))) (ones_stop l old new (image old) fs was y s (paced.2 which)) in
+  elim (same_or_not id 35) [ | inl e ↦ once (inl e) | inr a ↦
+  elim (same_or_not id 37) [ | inl e ↦ once (inr (inl e)) | inr b ↦
+  elim (same_or_not id 56) [ | inl e ↦ once (inr (inr (inl e))) | inr c ↦
+  elim (same_or_not id 57) [ | inl e ↦ once (inr (inr (inr e))) | inr d ↦
+  elim (same_or_not id 93) [ | inl e ↦ ends (inl e) | inr g ↦
+  elim (signalling_or_not id) [ | inl e ↦ ends (inr e) | inr h ↦
+  elim (same_or_not id 64) [
+  | inr n ↦ rw (paced.3 a b c d g h (λ e _. n e)) tt
+  | inl e ↦ elim (to_file_or_not t p a0) [
+    | inr other ↦ rw (paced.3 a b c d g h (λ _ to. other to)) tt
+    | inl to ↦ each_to fs (λ f x. (x.0, elim x.1 [ | inl last ↦ inl last | inr mid ↦ inr (inl (e, (to.1.0, to.1.1, to.0, to.1.2, to.1.3, to.1.4, mid))) ]))
+        (paced.1 e to.1.0 to.1.1 to.0 to.1.2 to.1.3 to.1.4) ] ] ] ] ] ] ] ]
 
 -- What a call asks of the disk: a write to a file, an openat that makes or empties one, or a name more or less.
 abbrev pub Alters : files-Table → ℕ → ℕ → ℕ → ℕ → Type 0
