@@ -13,7 +13,7 @@
 # pipes and three of signals of ch7, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process, whose shell is that of ch7, and
 # with the shell of ch8 and types commands into both shells (scripts/shell.py), and it types to tests/keys.rs too. For tests/input.rs scripts/input.py presses keys and moves the mouse,
 # for tests/reads.rs scripts/reads.py makes the disk slow, for tests/screen.rs scripts/screen.py compares the picture of the display with what the program drew,
-# and for tests/arp.rs scripts/net.py sends frames and compares what the machine sends.
+# and for tests/arp.rs and tests/datagrams.rs scripts/net.py sends frames and compares what the machine sends. It answers the reference program udp too.
 # The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
@@ -267,6 +267,15 @@ for card in card none other; do
   python3 -I scripts/net.py $card "$work/qemu-net-$card.log" "${machine[@]}" "${disk[@]}"
   unchanged "net-$card"
 done
+# UDP sockets: whose datagram it is, how many a socket keeps, what waits, and who has it; without a network device; and the reference program, which talks to a host.
+packed datagrams
+python3 -I scripts/net.py datagrams "$work/qemu-net-datagrams.log" "${machine[@]}" "${disk[@]}"
+unchanged net-datagrams
+boot datagrams
+grep -q "there is no network" "$work/qemu-datagrams.log"
+packed udp
+python3 -I scripts/net.py echo "$work/qemu-net-echo.log" "${machine[@]}" "${disk[@]}"
+unchanged net-echo
 # Two processes read each other's empty pipes. A third one sleeps, and until it ends the kernel must not give up.
 packed crossed
 run crossed
