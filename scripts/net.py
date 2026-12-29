@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Send frames to a machine that runs tests/arp.rs or tests/datagrams.rs, and check every byte of what it sends; or answer the reference program udp.
+"""Send frames to a machine that runs tests/arp.rs, tests/datagrams.rs or tests/connections.rs, and check every byte of what it sends; answer the reference program udp;
+or be the client of tests/server.rs and of the reference program tcp_simplehttp.
 
 Usage: python3 -I scripts/net.py TEST LOG QEMU [ARGUMENT]...
 
-TEST is `card`, `none` or `other` for tests/arp.rs: whether the machine has a network device, or in its slot a device that is none; `datagrams` for that program;
-or `echo` for udp. QEMU with its arguments boots a kernel whose initial process is the program. The other end of the device's cable is a socket of this script, and
+TEST is `card`, `none` or `other` for tests/arp.rs: whether the machine has a network device, or in its slot a device that is none; `datagrams` or `connections` for
+those programs; `echo` for udp; `server` for that program; or `http` for tcp_simplehttp, and then the first argument is its source file, which has the pages. QEMU with its arguments boots a kernel whose initial process is the program. The other end of the device's cable is a socket of this script, and
 each datagram on it is a frame. The kernel answers frames in their order, and only requests for its address. So a request that is sent after a frame that must
 have no answer also shows that the kernel took that frame and still works: its answer has to be the next frame that comes. For `echo` the device is on QEMU's
-own network instead, and this script sends each datagram that comes to its port 26099 back. The serial output goes to LOG.
+own network instead, and this script sends each datagram that comes to its port 26099 back; for `server` and `http` too, and a port of this host leads to port 80 of the
+machine. The serial output goes to LOG.
 """
 
 import pathlib
 import random
+import re
 import socket
 import struct
 import sys
@@ -73,10 +76,17 @@ def datagram(data: bytes, mac: bytes = HOST, source: bytes = HOST_IP, sport: int
 def sent(data: bytes, mac: bytes = HOST, to: bytes = HOST_IP, sport: int = 2001, dport: int = 4000) -> bytes:
     """What the kernel sends for a write to such a socket: with DF, since the identification is always 0 (RFC 6864). A checksum that comes out as 0 is sent as 65535:
     in UDP 0 says that there is none (RFC 768)."""
-    head = struct.pack(">BBHHHBBH", 0x45, 0, 28 + len(data), 0, 0x4000, 64, 17, 0) + GUEST_IP + to
     body = struct.pack(">HHHH", sport, dport, 8 + len(data), 0) + data
-    check = checksum(GUEST_IP + to + struct.pack(">HH", 17, len(body)) + body) or 0xFFFF
-    return mac + GUEST + b"\x08\0" + head[:10] + struct.pack(">H", checksum(head) or 0xFFFF) + head[12:] + body[:6] + struct.pack(">H", check) + data
+    return from_kernel(17, body[:6] + struct.pack(">H", checksum_to(to, 17, body) or 0xFFFF) + data, mac, to)
+
+
+def checksum_to(to: bytes, protocol: int, body: bytes) -> int:
+    return checksum(GUEST_IP + to + struct.pack(">HH", protocol, len(body)) + body)
+
+
+def from_kernel(protocol: int, body: bytes, mac: bytes, to: bytes) -> bytes:
+    head = struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(body), 0, 0x4000, 64, protocol, 0) + GUEST_IP + to
+    return mac + GUEST + b"\x08\0" + head[:10] + struct.pack(">H", checksum(head) or 0xFFFF) + head[12:] + body
 
 
 def tcp(data: bytes = b"hello", offset: int = 5, flip: int = 0) -> bytes:
@@ -133,6 +143,7 @@ SILENT = {
     "UDP that is sound, with padding": ethernet(IPV4, ip(17, udp()) + bytes(9)),
     "as much UDP as a frame has": ethernet(IPV4, ip(17, udp(bytes(range(256)) * 5 + bytes(192)))),
     "TCP without a header": ethernet(IPV4, ip(6, b"")),
+    "TCP that ends inside its header": ethernet(IPV4, ip(6, bytes(12))),
     "TCP with a header of 16 bytes": ethernet(IPV4, ip(6, tcp(offset=4))),
     "TCP with a header past its end": ethernet(IPV4, ip(6, tcp(offset=15))),
     "TCP with a checksum that is wrong": ethernet(IPV4, ip(6, tcp(flip=0x100))),
@@ -147,7 +158,7 @@ SILENT = {
 
 class Wire(Machine):
     def __init__(self, arguments: list[str], socket_of_script: socket.socket, socket_of_card: str) -> None:
-        self.cable, self.card, self.asked = socket_of_script, socket_of_card, 0
+        self.cable, self.card, self.asked, self.first = socket_of_script, socket_of_card, 0, 0
         super().__init__(arguments)
 
     def send(self, frame: bytes) -> None:
@@ -160,6 +171,15 @@ class Wire(Machine):
             self.fail(f"{what}: no frame came")
         if got != expected:
             self.fail(f"{what}: expected {expected.hex()}, got {got.hex()}")
+
+    def begins(self, name: str) -> None:
+        """The program waits for a line, in this step."""
+        self.expect(f"step {name}".encode())
+
+    def goes(self, name: str) -> None:
+        """The line, once the kernel has taken all frames before it."""
+        self.request(name, 0)
+        self.type("\n")
 
     def request(self, what: str, *padding: int) -> None:
         """Asks for the address of the kernel, once for each length of the padding, each time as another station, and only then looks for the answers."""
@@ -209,12 +229,10 @@ def datagrams(machine: Wire) -> None:
     """The steps of tests/datagrams.rs."""
 
     def step(name: str, *frames: bytes) -> None:
-        """The program waits for a line. The kernel has taken the frames before it comes."""
-        machine.expect(f"step {name}".encode())
+        machine.begins(name)
         for frame in frames:
             machine.send(frame)
-        machine.request(name, 0)
-        machine.type("\n")
+        machine.goes(name)
 
     far_host, second = bytes([10, 0, 2, 3]), bytes.fromhex("0200a1b2c3d5")
     machine.comes("a write before anything came", sent(b"to all", ALL))
@@ -283,6 +301,331 @@ def datagrams(machine: Wire) -> None:
     machine.expect(b"the sockets are as they should be")
 
 
+FIN, SYN, RST, PSH, ACK = 1, 2, 4, 8, 16
+SIZE, ROOM = 1460, 4096
+
+
+class Peer:
+    """The other end of one connection. It knows what the kernel must have taken, and so every byte of what it must send, but for its first number."""
+
+    def __init__(self, machine: Wire, port: int, first: int = 1000, dport: int = 80, mac: bytes = HOST, host: bytes = HOST_IP) -> None:
+        self.machine, self.port, self.dport, self.mac, self.host = machine, port, dport, mac, host
+        self.next, self.theirs, self.room = first, 0, ROOM
+
+    def frame(self, data: bytes = b"", flags: int = ACK, ahead: int = 0, ack: int = 0, flip: int = 0, options: bytes = b"") -> bytes:
+        """A segment that starts so many bytes past the next one, and acknowledges so many past what came."""
+        numbers = (self.next + ahead) % 2**32, (self.theirs + ack) % 2**32
+        head = struct.pack(">HHIIBBHHH", self.port, self.dport, *numbers, 5 + len(options) // 4 << 4, flags, 65535, 0, 0)
+        body = segment(6, head + options + data, 16, flip, self.host)
+        return ethernet(IPV4, ip(6, body, source=self.host), source=self.mac)
+
+    def send(self, *what: bytes | int, **how: bytes | int) -> None:
+        self.machine.send(self.frame(*what, **how))
+
+    def comes(self, what: str, flags: int = ACK, data: bytes = b"") -> None:
+        head = struct.pack(">HHIIBBHHH", self.dport, self.port, self.theirs, self.next, 0x50, flags, self.room, 0, 0)
+        check = struct.pack(">H", checksum_to(self.host, 6, head + data))
+        self.machine.comes(f"port {self.port}, {what}", from_kernel(6, head[:16] + check + head[18:] + data, self.mac, self.host))
+        self.theirs = (self.theirs + len(data) + (flags & FIN)) % 2**32
+
+    def asks(self) -> None:
+        self.send(flags=SYN, options=bytes([2, 4, 5, 180]))
+
+    def opens(self) -> None:
+        """The answer to the SYN. The kernel chooses its first number, and that is taken from the frame."""
+        frame = self.machine.cable.recv(65536, socket.MSG_PEEK)
+        self.theirs, self.next = int.from_bytes(frame[38:42]), (self.next + 1) % 2**32
+        # It goes up with the time (RFC 9293, 3.4.1).
+        if not 0 < (self.theirs - self.machine.first) % 2**32 < 2**31:
+            self.machine.fail(f"port {self.port}: the first number is {self.theirs}, after {self.machine.first}")
+        self.machine.first = self.theirs
+        self.comes("the answer to the SYN", SYN | ACK)
+        self.theirs = (self.theirs + 1) % 2**32
+        self.send()
+
+    def gives(self, data: bytes, flags: int = ACK | PSH, ack: int = 0, options: bytes = b"") -> None:
+        """The next bytes of the stream, or its end, which the kernel takes and acknowledges."""
+        self.send(data, flags, ack=ack, options=options)
+        self.next, self.room = (self.next + len(data) + (flags & FIN)) % 2**32, self.room - len(data)
+        self.comes(f"the answer to {data[:20]!r}")
+
+    def gets(self, data: bytes) -> None:
+        """What one write of the program sends."""
+        self.room = ROOM
+        for at in range(0, len(data), SIZE):
+            self.comes(f"byte {at} of {len(data)}", ACK | PSH, data[at : at + SIZE])
+
+    def ends(self) -> None:
+        """The program has read all, and closes the connection."""
+        self.room = ROOM
+        self.comes("the end", ACK | FIN)
+
+
+def connections(machine: Wire) -> None:
+    """The steps of tests/connections.rs."""
+
+    def opened(port: int, first: int = 1000) -> Peer:
+        peer = Peer(machine, port, first)
+        peer.asks()
+        peer.opens()
+        return peer
+
+    pattern = bytes(i * 7 % 251 for i in range(5000))
+    machine.begins("listening")
+    for flags in SYN | ACK, ACK, RST, FIN, SYN | FIN, 0:
+        Peer(machine, 4999).send(b"no SYN", flags)
+    Peer(machine, 4999).send(flags=SYN, flip=1)
+    Peer(machine, 4999, dport=82).asks()
+    peer = Peer(machine, 5000)
+    peer.asks()
+    machine.goes("a SYN before accept")
+    peer.opens()
+    machine.begins("accepted")
+    peer.gives(b"hello")
+    machine.goes("one segment")
+    peer.ends()
+    machine.begins("closed")
+    peer.send(b"nobody has this")
+    peer.send(flags=ACK | FIN)
+    machine.goes("segments after close")
+
+    peer = opened(5001)
+    machine.begins("stream")
+    peer.gives(b"abc")
+    peer.send(b"abc", ahead=-3)
+    peer.comes("bytes that came before")
+    peer.send(b"cdef", ahead=-1)
+    peer.comes("bytes of which one came before")
+    peer.send(b"ghi", ahead=3)
+    peer.comes("bytes too early")
+    peer.send(b"def", flip=1)
+    peer.send(b"def", flags=PSH)
+    machine.request("a wrong checksum, and no ACK", 0)
+    elsewhere = Peer(machine, 5001, peer.next, 82)
+    elsewhere.theirs = peer.theirs
+    elsewhere.send(b"def")
+    machine.request("a segment for another port", 0)
+    peer.send(b"def", ack=1)
+    peer.comes("an ACK of what was not sent")
+    for flags in SYN, SYN | ACK:
+        peer.send(flags=flags)
+        peer.comes("a SYN in the middle")
+    peer.send(flags=RST, ahead=1)
+    peer.comes("a reset with a number in the window")
+    peer.send(flags=RST, ahead=ROOM)
+    peer.send(flags=RST, ahead=-1)
+    peer.send()
+    machine.request("resets outside of the window, and an ACK alone", 0)
+    peer.gives(b"def", ack=-1)
+    peer.gives(b"ghi", options=b"\1\1\1\0")
+    machine.goes("a stream")
+    peer.room = ROOM
+    machine.begins("pieces")
+    peer.gives(b"0123456789")
+    machine.goes("one segment for two reads")
+    peer.ends()
+
+    # The numbers start again from 0 in the first segment.
+    peer = opened(5002, 2**32 - 100)
+    machine.begins("full")
+    peer.send(flags=RST, ahead=200)
+    peer.comes("a reset with a number in the window, past the largest")
+    for at in 0, 1460, 2920:
+        peer.gives(pattern[at : min(at + SIZE, ROOM)])
+    peer.send(pattern[ROOM : ROOM + 1])
+    peer.comes("a byte that has no room")
+    machine.goes("4096 bytes")
+    machine.begins("room again")
+    peer.room = 100
+    peer.send(pattern[ROOM : ROOM + 101])
+    peer.comes("a byte too many")
+    peer.gives(pattern[ROOM : ROOM + 100])
+    machine.goes("100 bytes more")
+    peer.ends()
+
+    peer = opened(5003)
+    for size in 0, 1, 1460, 1461, 2920, 5000:
+        peer.gets(pattern[:size])
+    machine.begins("written")
+    peer.send()
+    machine.goes("an ACK of all")
+    peer.ends()
+
+    one, other = Peer(machine, 5004), Peer(machine, 5005, 7)
+    far = Peer(machine, 5004, 2**31, mac=bytes.fromhex("0200a1b2c3d5"), host=bytes([10, 0, 2, 3]))
+    for peer in one, other, far:
+        peer.asks()
+    for peer in one, other, far:
+        peer.opens()
+    machine.begins("three")
+    for peer, data in (one, b"the "), (other, b"the "), (far, b"another "), (one, b"one"), (other, b"other"), (far, b"host"):
+        peer.gives(data)
+    machine.goes("three streams")
+    for peer, data in (far, b"3"), (one, b"1"), (other, b"2"):
+        peer.gets(data)
+    for peer in other, one, far:
+        peer.ends()
+
+    machine.expect(b"waits for a connection")
+    time.sleep(0.2)
+    peer = opened(5006)
+    machine.expect(b"waits for bytes")
+    time.sleep(0.2)
+    peer.gives(b"bytes")
+    machine.expect(b"waits for the end")
+    time.sleep(0.2)
+    peer.room = ROOM
+    peer.gives(b"", ACK | FIN)
+    peer.gets(b"still here")
+    machine.begins("half closed")
+    peer.send(b"after the end")
+    machine.request("bytes after the end", 0)
+    peer.send(flags=ACK | FIN, ahead=-1)
+    peer.comes("the end again")
+    machine.goes("half closed")
+    peer.ends()
+    peer = opened(5007)
+    machine.begins("bytes and the end")
+    peer.gives(b"last", ACK | FIN)
+    machine.goes("bytes and the end")
+    peer.ends()
+    machine.expect(b"all wait")
+    # Long enough for the kernel to look for a thread that can run, again and again.
+    time.sleep(0.5)
+    peer = opened(5008)
+    peer.gives(b"at last")
+    peer.ends()
+
+    peer = opened(5009)
+    machine.expect(b"waits for a reset")
+    peer.send(flags=RST)
+    machine.begins("broken")
+    peer.send(b"too late")
+    Peer(machine, 5009, 5).asks()
+    machine.goes("segments for a broken connection")
+    machine.begins("closed again")
+    peer = Peer(machine, 5009, 9)
+    peer.asks()
+    machine.goes("a connection between the same ports")
+    peer.opens()
+    machine.begins("bytes and a reset")
+    peer.gives(b"rest")
+    peer.send(flags=RST | ACK)
+    machine.goes("bytes and a reset")
+    opened(5010).ends()
+
+    machine.begins("five")
+    peers = [Peer(machine, 6000 + i, 100 * i) for i in range(5)]
+    for peer in peers[0], peers[1], peers[0], Peer(machine, 6000, 77), *peers[2:]:
+        peer.asks()
+    machine.goes("more SYNs than a listener keeps")
+    for peer in peers[:4]:
+        peer.opens()
+    machine.expect(b"waits for the fifth")
+    peers[4].asks()
+    peers[4].opens()
+    machine.begins("five accepted")
+    for i in 3, 0, 4, 2, 1:
+        peers[i].gives(b"%d" % i)
+    machine.goes("five streams")
+    for peer in peers:
+        peer.ends()
+    machine.begins("nobody accepts")
+    Peer(machine, 6005, dport=81).asks()
+    machine.goes("a SYN that nobody accepts")
+    machine.expect(b"listens again")
+    peer = Peer(machine, 6006, dport=81)
+    peer.asks()
+    peer.opens()
+    peer.ends()
+
+    machine.begins("no room")
+    peer = Peer(machine, 6007)
+    peer.asks()
+    machine.goes("a SYN for which there is no room")
+    peer.opens()
+    peer.ends()
+
+    peer = opened(6008)
+    peer.gets(b"from the child")
+    machine.begins("one process")
+    machine.goes("one of two processes has ended")
+    peer.gets(b"from the parent")
+    peer.ends()
+    machine.begins("nobody")
+    machine.goes("both have closed it")
+    peers = [opened(6009), opened(6010)]
+    for peer in peers:
+        peer.ends()
+
+    peer = opened(6011)
+    machine.begins("checksum")
+    # Two segments that differ in the 2 bytes of the checksum of TCP, and nowhere else.
+    wrong, right = (peer.frame(b"checked", ACK | PSH, flip=flip) for flip in (1, 0))
+    if [i for i, (a, b) in enumerate(zip(wrong, right, strict=True)) if a != b] != [51]:
+        machine.fail("the two segments differ elsewhere")
+    machine.send(wrong)
+    machine.request("a segment with a wrong checksum", 0)
+    machine.send(right)
+    peer.next, peer.room = peer.next + 7, ROOM - 7
+    peer.comes("the answer to the same segment with the right checksum")
+    machine.goes("one of two segments")
+    machine.begins("the child has it")
+    machine.goes("the parent has closed it")
+    peer.ends()
+    machine.begins("killed")
+    machine.goes("a signal has ended the last process that had it")
+    peer.send()
+    machine.begins("end")
+    machine.goes("nothing more")
+    machine.expect(b"the connections are as they should be")
+
+
+def client(card: str, log: str, command: list[str]) -> None:
+    """A client on this host, by the way of QEMU's own network."""
+    if card == "http":
+        closed, page = re.findall(r'let content = r#"(.*?)"#;', pathlib.Path(command[0]).read_text(), re.DOTALL)
+        command = command[1:]
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    forward = f"user,id=net,hostfwd=tcp:127.0.0.1:{port}-:80"
+    machine = Machine([*command, "-netdev", forward, "-device", "virtio-net-device,netdev=net,bus=virtio-mmio-bus.3"])
+
+    def fetch(path: str, expected: str) -> None:
+        with socket.create_connection(("127.0.0.1", port), 60) as connection:
+            connection.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+            answer = connection.makefile("rb")
+            status = answer.readline()
+            fields = dict(line.rstrip().split(b": ") for line in iter(answer.readline, b"\r\n"))
+            body = answer.read(int(fields[b"Content-Length"]))
+        if not status.startswith(b"HTTP/1.1 200 ") or body != expected.encode():
+            machine.fail(f"{path}: {status!r} {body!r}")
+
+    try:
+        if card == "server":
+            machine.expect(b"listening")
+            request = random.Random(80).randbytes(6000)
+            with socket.create_connection(("127.0.0.1", port), 60) as connection:
+                connection.sendall(request)
+                connection.shutdown(socket.SHUT_WR)
+                answer = connection.makefile("rb").read()
+            if answer != request[::-1]:
+                machine.fail(f"{len(answer)} bytes came back, which are not the request backwards")
+            machine.expect(b"served 6000 bytes")
+        else:
+            machine.expect(b"This is a very simple http server")
+            for path, expected in ("/", page), ("/index.html", page), ("/close", closed):
+                fetch(path, expected)
+            machine.expect(b"finish tcp test")
+        machine.expect(b"the initial process exited")
+        machine.qemu.wait(60)
+    finally:
+        machine.end(log)
+    if b"anicked" in machine.seen:
+        machine.fail("something panicked")
+    print("the server answered its client" if card == "server" else "the reference server sent its pages")
+
+
 def echo(log: str, command: list[str]) -> None:
     """udp sends a line to port 26099 of 10.0.2.2, which is this host, and prints what comes back."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as port:
@@ -308,10 +651,16 @@ def echo(log: str, command: list[str]) -> None:
     print("the reference program got its reply")
 
 
+STEPS = {"datagrams": datagrams, "connections": connections}
+
+
 def main() -> None:
     card, log, command = sys.argv[1], sys.argv[2], sys.argv[3:]
     if card == "echo":
         echo(log, command)
+        return
+    if card in ("server", "http"):
+        client(card, log, command)
         return
     with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as cable:
         ours, theirs = f"{directory}/script", f"{directory}/card"
@@ -320,11 +669,11 @@ def main() -> None:
         slot = "bus=virtio-mmio-bus.3"
         plug = ["-netdev", f"dgram,id=net,local.type=unix,local.path={theirs},remote.type=unix,remote.path={ours}",
                 "-device", f"virtio-net-device,netdev=net,mac={GUEST.hex(':')},{slot}"]  # fmt: skip
-        devices = {"card": plug, "datagrams": plug, "none": [], "other": ["-device", f"virtio-rng-device,{slot}"]}
+        devices = {"card": plug, "datagrams": plug, "connections": plug, "none": [], "other": ["-device", f"virtio-rng-device,{slot}"]}
         machine = Wire(command + devices[card], cable, theirs)
         try:
-            if card == "datagrams":
-                datagrams(machine)
+            if card in STEPS:
+                STEPS[card](machine)
             else:
                 machine.expect(b"ready for frames")
                 if card == "card":
@@ -341,7 +690,11 @@ def main() -> None:
             machine.end(log)
         if b"anicked" in machine.seen:
             machine.fail("something panicked")
-    says = {"card": "the kernel answered what it should", "datagrams": "the datagrams went where they should"}
+    says = {
+        "card": "the kernel answered what it should",
+        "datagrams": "the datagrams went where they should",
+        "connections": "the connections carried what they should",
+    }
     print(says.get(card, f"the kernel ran as it should without a network device ({card})"))
 
 

@@ -13,7 +13,8 @@
 # pipes and three of signals of ch7, and with this repository's own tests, tests/*.rs, too. Before all of these it boots with the real initial process, whose shell is that of ch7, and
 # with the shell of ch8 and types commands into both shells (scripts/shell.py), and it types to tests/keys.rs too. For tests/input.rs scripts/input.py presses keys and moves the mouse,
 # for tests/reads.rs scripts/reads.py makes the disk slow, for tests/screen.rs scripts/screen.py compares the picture of the display with what the program drew,
-# and for tests/arp.rs and tests/datagrams.rs scripts/net.py sends frames and compares what the machine sends. It answers the reference program udp too.
+# and for tests/arp.rs, tests/datagrams.rs and tests/connections.rs scripts/net.py sends frames and compares what the machine sends. It answers the reference program udp too,
+# and is the client of the reference program tcp_simplehttp and of tests/server.rs.
 # The serial output is left in WORKDIR/qemu-NAME.log.
 #
 # Every boot that runs programs gets a disk of 14064 sectors, with the image packed anew and room for the log behind it, which must not change if the programs only
@@ -320,6 +321,17 @@ grep -q "there is no network" "$work/qemu-datagrams.log"
 packed udp
 python3 -I scripts/net.py echo "$work/qemu-net-echo.log" "${machine[@]}" "${disk[@]}"
 unchanged net-echo
+# TCP: which segments a connection takes, what the kernel answers and sends, and who may accept, read and write; and a server that a client on this host talks to, the
+# reference program's too.
+packed connections
+python3 -I scripts/net.py connections "$work/qemu-net-connections.log" "${machine[@]}" "${disk[@]}"
+unchanged net-connections
+packed server
+python3 -I scripts/net.py server "$work/qemu-net-server.log" "${machine[@]}" "${disk[@]}"
+unchanged net-server
+packed tcp_simplehttp
+python3 -I scripts/net.py http "$work/qemu-net-http.log" "$work/build/src/bin/tcp_simplehttp.rs" "${machine[@]}" "${disk[@]}"
+unchanged net-http
 # Two processes read each other's empty pipes. A third one sleeps, and until it ends the kernel must not give up.
 packed crossed
 run crossed

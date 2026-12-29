@@ -1,63 +1,120 @@
--- What the calls connect, read and write do with a UDP socket, and what the kernel keeps of the sockets between two calls. Sockets.antt has what a socket is.
+-- What the calls connect, listen, accept, read, write and close do with a socket, and what the kernel keeps of the sockets between two calls. Sockets.antt has what comes for them.
 
-from Prim.Native.Nat use suc
+from Prim.Native.Nat use suc, zero
 from native.List use get_elem?, length-set, length-take, set, take
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
-from RattleGenerated.Prelude use length, min, Bool, List, None, Option, Some, [], false, true, ℕ, ◌∷◌, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from std.List use map, ◌++◌
-from std.Path use ap, refl, sym, ◌∙◌
+from RattleGenerated.Prelude use length, Bool, List, None, Option, Some, [], false, true, ℕ, ◌∷◌, ◌%◌, ◌/◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.List use append-nil, append_assoc, map, map-append, ◌++◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
 from std.Logic use inl, inr
-from Rattle.kernel.types use Arrival, Block, Fails, File, Moved, Reader, Resume, Socket, Stdin, Stdout, Writer, files-Object, files-Open, files-Table, net-Net, pipe-Flow, process-Life, sched-Outcome, socket-Socket, store-Store, sync-Wait
-from Rattle.kernel.specs.Card use at_map, from_map, gone, us
+from Rattle.kernel.types use Arrival, Block, Fails, Connection, Datagrams, File, Listener, Talking, Moved, Parks, Reader, Resume, Socket, Stdin, Stdout, Writer, files-Object, files-Open, files-Table, net-Net, pipe-Flow, process-Life, sched-Outcome, socket-Kind, socket-Socket, socket-Syn, store-Store, sync-Wait
+from Rattle.kernel.specs.Card use Act, Parts, at_map, from_map, gone, spoken, spoken_append, us
+from Rattle.kernel.specs.Connection use Sock, door, greeting, met, parting
 from Rattle.kernel.specs.Console use Io, user_span, wired
 from Rattle.kernel.specs.Files use Closes, Free, Fresh, Least, Reads, Shaped, Standing, Tabled, Vacant, Writes, named_or_not, names_one
-from Rattle.kernel.specs.Net use Host
-from Rattle.kernel.specs.Pipe use NoNewEnd, Ripe, Settles, Sizes, held, reads_stand, settles_as, settles_goes
+from Rattle.kernel.specs.Net use Host, behind
+from Rattle.kernel.specs.Pipe use Due, NoNewEnd, Ripe, Settles, Sizes, arrival_sized, held, reads_stand, ring_length, settles_as, settles_goes
 from Rattle.kernel.specs.Store use answer
-from Rattle.kernel.specs.Sockets use Apart, ReadsSocket, Same, Sound, Steady, Whole, admit_all, admitted, cut, cut_length, fresh, sends, view
+from Rattle.kernel.specs.Wire use Nic
+from Rattle.kernel.specs.Sockets use Apart, Mute, Once, ReadsDatagram, ReadsSocket, ReadsStream, Rivals, Sound, Steady, Whole, admit_all, admitted, once_admitted, cut_length, rivals_flip, steady_rivals, fresh, sends, view
 from Rattle.kernel.specs.Signal use Signalling
 from Rattle.kernel.specs.Space use UserChecked, bool_split
 from Rattle.kernel.specs.Syscall use Barred, Past
 from Rattle.kernel.specs.Waiting use Repeats
 
 -- What holds of the sockets between two calls: a socket is somebody's exactly if a descriptor names it, and a descriptor names only one that there is; no two are for the same
--- datagrams; and without the device there is none.
+-- frames; and without the device there is none.
 abbrev pub Socketed : Bool → List socket-Socket → files-Table → Type 0
 Socketed live socks t =
   ((q : ℕ) (s : socket-Socket) → get_elem? socks q ≡ Some s →
      Sound s × (s.open ≡ true → Standing t (Socket q)) × (Standing t (Socket q) → s.open ≡ true) × (s.open ≡ true → live ≡ true))
   × ((q : ℕ) → Standing t (Socket q) → q < 16) × Apart socks
 
--- connect, by process p. It takes a socket that is nobody's, whatever it had before, and the least descriptor of p that is free. If it fails, nothing has changed, and
--- there is a reason: there is no device; p has no free descriptor; the table has no free entry; every socket is somebody's; or one is for the same datagrams.
-abbrev pub Connects : net-Net → net-Net → files-Table → files-Table → ℕ → ℕ → ℕ → ℕ → Option ℕ → Type 0
-Connects n n' t t' p peer port far (Some fd) =
-  (q : ℕ) × (j : ℕ) × (s : socket-Socket) × (get_elem? n.socks q ≡ Some s) × (s.open ≡ false)
-  × ((i : ℕ) (x : socket-Socket) → get_elem? n.socks i ≡ Some x → Same (view x) peer port far → ⊥)
-  × (n' ≡ record n { socks = n'.socks }) × (map view n'.socks ≡ set (map view n.socks) q (fresh peer port far))
-  × Least t p fd × Fresh t t' p fd j (record { object = Socket q; refs = 1; offset = 0; read = true; write = true })
-Connects n n' t t' p peer port far None =
-  (n' ≡ n) × (t' ≡ t)
-  × ((n.live ≡ false)
-     ⊎ (((fd : ℕ) → fd < 16 → Vacant t p fd → ⊥)
-     ⊎ (((j : ℕ) → j < 128 → Free t j → ⊥)
-     ⊎ (((i : ℕ) (x : socket-Socket) → get_elem? n.socks i ≡ Some x → x.open ≡ true)
-     ⊎ ((i : ℕ) × (x : socket-Socket) × (get_elem? n.socks i ≡ Some x) × Same (view x) peer port far)))))
+-- The entry of a socket that was just made.
+abbrev pub named : ℕ → files-Open
+named q = record { object = Socket q; refs = 1; offset = 0; read = true; write = true }
 
--- write, of len bytes from user address va, to socket q. The device sent the frames that they make (`sends`), and nothing else; the sockets are what they were. If it fails,
--- nothing was sent and nothing has changed, and there is a reason: a datagram has no room for so many bytes, or user mode may not read all of them.
+-- Why there is no room for another: process p has no free descriptor, the table no free entry, or every socket is somebody's.
+abbrev pub Full : net-Net → files-Table → ℕ → Type 0
+Full n t p =
+  ((fd : ℕ) → fd < 16 → Vacant t p fd → ⊥) ⊎ (((j : ℕ) → j < 128 → Free t j → ⊥) ⊎ ((i : ℕ) (x : socket-Socket) → get_elem? n.socks i ≡ Some x → x.open ≡ true))
+
+-- A socket that is nobody's becomes `new`, whatever it had before, and the least descriptor of process p that is free names it. If it fails, nothing has changed, and there is
+-- a reason: there is no device; p has no free descriptor; the table has no free entry; every socket is somebody's; or one is for the same frames.
+abbrev pub Makes : net-Net → net-Net → files-Table → files-Table → ℕ → Sock → Option ℕ → Type 0
+Makes n n' t t' p new (Some fd) =
+  (q : ℕ) × (j : ℕ) × (s : socket-Socket) × (get_elem? n.socks q ≡ Some s) × (s.open ≡ false)
+  × ((i : ℕ) (x : socket-Socket) → get_elem? n.socks i ≡ Some x → Rivals (view x) new → ⊥)
+  × (n' ≡ record n { socks = n'.socks }) × (map view n'.socks ≡ set (map view n.socks) q new) × Least t p fd × Fresh t t' p fd j (named q)
+Makes n n' t t' p new None =
+  (n' ≡ n) × (t' ≡ t)
+  × ((n.live ≡ false) ⊎ (Full n t p ⊎ ((i : ℕ) × (x : socket-Socket) × (get_elem? n.socks i ≡ Some x) × Rivals (view x) new)))
+
+-- connect and listen, by process p.
+abbrev pub Connects : net-Net → net-Net → files-Table → files-Table → ℕ → ℕ → ℕ → ℕ → Option ℕ → Type 0
+Connects n n' t t' p peer port far got = Makes n n' t t' p (fresh peer port far) got
+
+abbrev pub Listens : net-Net → net-Net → files-Table → files-Table → ℕ → ℕ → Option ℕ → Type 0
+Listens n n' t t' p port got = Makes n n' t t' p (door port) got
+
+-- The device sent the frames of ws, and did nothing else.
+abbrev pub Sent : Nic → Nic → List (ℕ × ℕ × (ℕ → ℕ)) → Type 0
+Sent d d' ws = d' ≡ record d { ram = d'.ram; tx = d'.tx; went = d.went ++ ws }
+
+-- Descriptor fd of p names socket q, and it is the listener l.
+abbrev pub AtDoor : net-Net → files-Table → ℕ → ℕ → ℕ → socket-Socket → Type 0
+AtDoor n t p fd q l =
+  Reads t p fd (Socket q) × (get_elem? n.socks q ≡ Some l) × (l.kind ≡ Listener)
+
+-- accept, by process p, of the listener that descriptor fd names. It takes the oldest SYN there; a socket that is nobody's is the connection that it asks for from here on, and
+-- the least free descriptor of p names it; and the SYN of our side, whose number is `iss`, went out, with its ACK, and nothing else. If no SYN waits, the caller does (w), and
+-- nothing has changed. If it fails, nothing has changed either, and the SYN waits on: fd names no listener, or there is a SYN, but no room for a connection.
+abbrev pub Accepts : net-Net → net-Net → files-Table → files-Table → Io → Io → ℕ → ℕ → ℕ → pipe-Flow → sync-Wait → Type 0
+Accepts n n' t t' old new iss p fd got w =
+  ((q : ℕ) × (l : socket-Socket) × (y : socket-Syn) × (rest : List socket-Syn) × (c : ℕ) × (j : ℕ) × (s : socket-Socket) × (fd' : ℕ) × (ws : List (ℕ × ℕ × (ℕ → ℕ)))
+     × AtDoor n t p fd q l × ((view l).asks ≡ y ∷ rest) × (get_elem? n.socks c ≡ Some s) × (s.open ≡ false)
+     × (got ≡ Moved fd') × (n' ≡ record n { sent = n'.sent; socks = n'.socks })
+     × (map view n'.socks ≡ set (set (map view n.socks) q (record (view l) { asks = rest })) c (met l.port y iss))
+     × Least t p fd' × Fresh t t' p fd' j (named c)
+     × (new ≡ wired old new.net) × Sent old.net new.net ws × (map gone ws ≡ greeting (us n) (met l.port y iss)))
+  ⊎ ((n' ≡ n) × (t' ≡ t) × (new ≡ old)
+     × (((got ≡ Parks) × ((q : ℕ) × (l : socket-Socket) × AtDoor n t p fd q l × ((view l).asks ≡ []) × (w ≡ Arrival q)))
+        ⊎ ((got ≡ Fails) × (((q : ℕ) (l : socket-Socket) → AtDoor n t p fd q l → ⊥)
+             ⊎ (((q : ℕ) × (l : socket-Socket) × AtDoor n t p fd q l × ((view l).asks ≢ [])) × Full n t p)))))
+
+-- write, of len bytes from user address va, to socket q. The device sent the frames that they make (`sends`), all of them, and nothing else. A connection is as many bytes
+-- further, and nothing else has changed. If it fails, nothing was sent and nothing has changed, and there is a reason: the socket cannot send so many bytes (`Mute`), or user
+-- mode may not read all of them.
 abbrev pub WritesSocket : net-Net → net-Net → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → pipe-Flow → Type 0
 WritesSocket n n' mo root old new q va len got =
-  ((s : socket-Socket) × (ws : List (ℕ × ℕ × (ℕ → ℕ))) × (get_elem? n.socks q ≡ Some s) × (got ≡ Moved len) × (n' ≡ record n { sent = n'.sent })
-     × (new ≡ wired old (record old.net { ram = new.net.ram; tx = new.net.tx; went = old.net.went ++ ws })) × (map gone ws ≡ sends (us n) (view s) (user_span mo root va len))
-     × (len ≤ 1472) × UserChecked mo root va len 1)
-  ⊎ ((got ≡ Fails) × (n' ≡ n) × (new ≡ old) × ((1472 < len) ⊎ (Past va len ⊎ Barred mo root va len 1)))
+  ((s : socket-Socket) × (ws : List (ℕ × ℕ × (ℕ → ℕ))) × (get_elem? n.socks q ≡ Some s) × (got ≡ Moved len)
+     × (n' ≡ record n { sent = n'.sent; socks = set n.socks q (record s { next = elim s.kind [ | Connection ↦ (s.next + len) % 4294967296 | _ ↦ s.next ] }) })
+     × (new ≡ wired old new.net) × Sent old.net new.net ws × (map gone ws ≡ sends (us n) (view s) (user_span mo root va len))
+     × (Mute (view s) len → ⊥) × UserChecked mo root va len 1)
+  ⊎ ((got ≡ Fails) × (n' ≡ n) × (new ≡ old)
+     × (((s : socket-Socket) × (get_elem? n.socks q ≡ Some s) × Mute (view s) len) ⊎ (Past va len ⊎ Barred mo root va len 1)))
 
--- What closing descriptors does to the sockets, if t is the table afterwards: one that no descriptor names any more is nobody's, and nothing else changes.
-abbrev pub Hangs : files-Table → net-Net → net-Net → Type 0
-Hangs t n n' = (n' ≡ record n { socks = n'.socks }) × (length n'.socks ≡ length n.socks)
+-- The sockets that were somebody's in socks and are nobody's in socks', each once.
+abbrev pub Shed : List socket-Socket → List socket-Socket → List ℕ → Type 0
+Shed socks socks' qs =
+  ((i j q : ℕ) → get_elem? qs i ≡ Some q → get_elem? qs j ≡ Some q → i ≡ j)
+  × ((q : ℕ) (s s' : socket-Socket) → get_elem? socks q ≡ Some s → get_elem? socks' q ≡ Some s' → s.open ≡ true →
+       (((i : ℕ) × (get_elem? qs i ≡ Some q)) → s'.open ≡ false) × (s'.open ≡ false → (i : ℕ) × (get_elem? qs i ≡ Some q)))
+  × ((i q : ℕ) → get_elem? qs i ≡ Some q → (s : socket-Socket) × (get_elem? socks q ≡ Some s) × (s.open ≡ true))
+
+-- What each of them does then.
+unfoldable pub leaving : List Sock → List ℕ → List Act
+leaving ss [] = []
+leaving ss (q ∷ qs) = elim (get_elem? ss q) [ | Some s ↦ Parts s ∷ leaving ss qs | None ↦ leaving ss qs ]
+
+-- What closing descriptors does to the sockets, if t is the table afterwards: one that no descriptor names any more is nobody's, and nothing else changes. For each of those
+-- that was a connection the device sent one FIN (`parting`, Connection.antt), and nothing else; if there was none, it did nothing.
+abbrev pub Hangs : files-Table → net-Net → net-Net → Nic → Nic → Type 0
+Hangs t n n' d d' = (n' ≡ record n { sent = n'.sent; socks = n'.socks }) × (length n'.socks ≡ length n.socks)
   × ((q : ℕ) (s : socket-Socket) → get_elem? n.socks q ≡ Some s →
        ((get_elem? n'.socks q ≡ Some s) × (s.open ≡ true → Standing t (Socket q))) ⊎ ((get_elem? n'.socks q ≡ Some (record s { «open» = false })) × (Standing t (Socket q) → ⊥)))
+  × ((qs : List ℕ) × (ws : List (ℕ × ℕ × (ℕ → ℕ))) × Shed n.socks n'.socks qs × Sent d d' ws
+     × (map gone ws ≡ spoken (us n) (leaving (map view n.socks) qs)) × (ws ≡ [] → (n'.sent ≡ n.sent) × (d' ≡ d)))
 
 -- Descriptor fd of p names a socket that p may read, or write.
 abbrev pub FromSocket : files-Table → ℕ → ℕ → Type 0
@@ -66,19 +123,22 @@ FromSocket t p fd = (q : ℕ) × Reads t p fd (Socket q)
 abbrev pub ToSocket : files-Table → ℕ → ℕ → Type 0
 ToSocket t p fd = (q : ℕ) × Writes t p fd (Socket q)
 
--- What system call id does to the sockets, n to n', and to the network device, made by p with the arguments a0 to a2; what the trap makes of a read or a write is as for a
--- pipe (`Settles`, Pipe.antt), but it waits for a datagram. Every other call leaves the device alone, and only closes sockets: close, exit, kill, sigaction and sigprocmask may, and no other call.
-abbrev pub Networking : (sched-Outcome → Type 0) → (sync-Wait → Type 0) → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → files-Table → files-Table → net-Net → net-Net →
+-- What system call id does to the sockets, n to n', and to the network device, made by p with the arguments a0 to a2, when the clock says `clock`; what the trap makes of an
+-- accept, a read or a write is as for a pipe (`Settles`, Pipe.antt), but it waits for something to come. Our first number of a connection is the clock's, in steps of 4 microseconds
+-- (RFC 9293, 3.4.1). Every other call only closes sockets: close, exit, kill, sigaction and sigprocmask may, and no other call; and those leave the device alone.
+abbrev pub Networking : (sched-Outcome → Type 0) → (sync-Wait → Type 0) → ℕ → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → files-Table → files-Table → net-Net → net-Net →
     Io → Io → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
-Networking Goes Stops mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc' =
+Networking Goes Stops clock mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc' =
   (id ≡ 29 → (got : Option ℕ) × Connects n n' t t' p (a0 % 2 ^ 32) (a1 % 2 ^ 16) (a2 % 2 ^ 16) got × (new.net ≡ old.net) × Goes Resume × (x' ≡ set x 10 (answer got)) × (pc' ≡ pc + 4))
   × (id ≡ 63 → (q : ℕ) → Reads t p a0 (Socket q) →
        (s : socket-Socket) × (s' : socket-Socket) × (got : pipe-Flow) × (get_elem? n.socks q ≡ Some s) × (n' ≡ record n { socks = set n.socks q s' }) × (new ≡ old)
        × ReadsSocket (view s) (view s') mo mn root a1 a2 got × Settles Goes Stops (Arrival q) got x x' pc pc')
   × (id ≡ 64 → (q : ℕ) → Writes t p a0 (Socket q) →
        (got : pipe-Flow) × WritesSocket n n' mo root old new q a1 a2 got × Settles Goes Stops (Arrival q) got x x' pc pc')
-  × (id ≢ 29 → (id ≡ 63 → FromSocket t p a0 → ⊥) → (id ≡ 64 → ToSocket t p a0 → ⊥) →
-       (new.net ≡ old.net) × Hangs t' n n' × (id ≢ 57 → id ≢ 93 → (Signalling id → ⊥) → n' ≡ n))
+  × (id ≢ 29 → id ≢ 30 → id ≢ 31 → (id ≡ 63 → FromSocket t p a0 → ⊥) → (id ≡ 64 → ToSocket t p a0 → ⊥) →
+       Hangs t' n n' old.net new.net × (id ≢ 57 → id ≢ 93 → (Signalling id → ⊥) → (n' ≡ n) × (new.net ≡ old.net)))
+  × (id ≡ 30 → (got : Option ℕ) × Listens n n' t t' p (a0 % 2 ^ 16) got × (new.net ≡ old.net) × Goes Resume × (x' ≡ set x 10 (answer got)) × (pc' ≡ pc + 4))
+  × (id ≡ 31 → (got : pipe-Flow) × (w : sync-Wait) × Accepts n n' t t' old new (clock / 40 % 2 ^ 32) p a0 got w × Settles Goes Stops w got x x' pc pc')
 
 -- The same sockets have descriptors.
 abbrev pub Stays : files-Table → files-Table → Type 0
@@ -88,26 +148,55 @@ Stays t t' = (q : ℕ) → (Standing t (Socket q) → Standing t' (Socket q)) ×
 
 -- What came changes nothing of whose a socket is.
 pub socketed_admitted : (live : Bool) (socks socks' : List socket-Socket) (t : files-Table) (me : Host) (fs : List (List ℕ)) →
-    map view socks' ≡ admit_all me (map view socks) fs → Whole socks' → Socketed live socks t → Socketed live socks' t
+    map view socks' ≡ (admit_all me (map view socks) fs).0 → Whole socks' → Socketed live socks t → Socketed live socks' t
 socketed_admitted live socks socks' t me fs new whole was =
   ( λ q s' at. let b = before q s' at in let w = was.0 q b.0 b.1 in
       (whole q s' at, λ on. w.1 (sym b.2.0 ∙ on), λ stands. b.2.0 ∙ w.2 stands, λ on. w.3 (sym b.2.0 ∙ on))
   , was.1
-  , λ i j s' t' ati atj ne on same.
-      let s = before i s' ati in let u = before j t' atj in
-      was.2 i j s.0 u.0 s.1 u.1 ne (sym s.2.0 ∙ on)
-        (sym u.2.0 ∙ same.0, sym u.2.2 ∙ (same.1 ∙ s.2.2), sym u.2.1 ∙ (same.2 ∙ s.2.1), sym u.2.3 ∙ (same.3 ∙ s.2.3)) )
+  , ( λ i j s' t' ati atj ne r.
+        let s = before i s' ati in let u = before j t' atj in
+        was.2.0 i j s.0 u.0 s.1 u.1 ne (steady_rivals (view s.0) (view s') (view u.0) s.2 (rivals_flip (view u.0) (view s') (steady_rivals (view u.0) (view t') (view s') u.2 (rivals_flip (view s') (view t') r))))
+    , λ i a l y at on kind asked.
+        let o = once i a (view l) y (at_map view socks' i l at) on kind asked in (λ j s' at' r. o.0 j (view s') (at_map view socks' j s' at') r, o.1) ) )
   where
     before : (q : ℕ) (s' : socket-Socket) → get_elem? socks' q ≡ Some s' → (s : socket-Socket) × (get_elem? socks q ≡ Some s) × Steady (view s) (view s')
     before q s' at =
       let r = admitted me (map view socks) fs q (view s') (rw (new) at (at_map view socks' q s' at)) in
       let o = from_map view socks q r.0 r.1 in
       (o.0, o.1, rw (o.2) r.2)
+    once : Once (map view socks')
+    once = rw (new) (once_admitted me (map view socks) fs (λ i a l y at on kind asked.
+      let m = from_map view socks i l at in
+      let w = was.2.1 i a m.0 y m.1 (rw (← m.2) at on) (rw (← m.2) at kind) (rw (← m.2) at asked) in
+      rw (← m.2) (λ j s e r. let n = from_map view socks j s e in w.0 j n.0 n.1 (rw (← n.2) at r), w.1)))
 
 -- Nor does what happens to the descriptors, while the same sockets have some.
 pub socketed_kept : (live : Bool) (socks : List socket-Socket) (t t' : files-Table) → Stays t t' → Socketed live socks t → Socketed live socks t'
 socketed_kept live socks t t' stays was =
   (λ q s at. let w = was.0 q s at in (w.0, λ on. (stays q).0 (w.1 on), λ stands. w.2 ((stays q).1 stands), w.3), λ q stands. was.1 q ((stays q).1 stands), was.2)
+
+-- Nor does what happens to one socket, if it stays sound, is for the same frames, and has the SYNs that it had, but for the first k.
+pub socketed_set : (live : Bool) (socks : List socket-Socket) (t : files-Table) (q k : ℕ) (s s' : socket-Socket) → get_elem? socks q ≡ Some s → Steady (view s) (view s') →
+    ((a : ℕ) → get_elem? (view s').asks a ≡ get_elem? (view s).asks (k + a)) → Sound s' → Socketed live socks t → Socketed live (set socks q s') t
+socketed_set live socks t q k s s' there steady asks sound w =
+  ( λ i x at. elim (at_set socks q i s' at) [
+      | inl here ↦ let o = w.0 q s there in let on = steady.0 in
+          rw (here.1, here.0) (sound, λ up. o.1 (sym on ∙ up), λ st. on ∙ o.2 st, λ up. o.3 (sym on ∙ up))
+      | inr far ↦ w.0 i x far.1 ]
+  , w.1
+  , ( λ i j a b ei ej ne r. let u = back i a ei in let v = back j b ej in
+        w.2.0 i j u.0 v.0 u.2 v.2 ne (steady_rivals (view u.0) (view a) (view v.0) u.3 (rivals_flip (view v.0) (view a) (steady_rivals (view v.0) (view b) (view a) v.3 (rivals_flip (view a) (view b) r))))
+    , λ i a m z at open_ kind asked. let u = back i m at in
+        let o = w.2.1 i (u.1 + a) u.0 z u.2 (sym u.3.0 ∙ open_) (sym u.3.4 ∙ kind) (sym (u.4 a) ∙ asked) in
+        ( λ j b ej r. let v = back j b ej in
+            o.0 j v.0 v.2 (subst (λ p. Rivals (view v.0) (met p z 0)) u.3.1 (steady_rivals (view v.0) (view b) (met m.port z 0) v.3 r))
+        , λ b x e p f. omega (o.1 (u.1 + b) x (sym (u.4 b) ∙ e) p f) ) ) )
+  where
+    back : (i : ℕ) (x : socket-Socket) → get_elem? (set socks q s') i ≡ Some x →
+      (x0 : socket-Socket) × (n : ℕ) × (get_elem? socks i ≡ Some x0) × Steady (view x0) (view x) × ((a : ℕ) → get_elem? (view x).asks a ≡ get_elem? (view x0).asks (n + a))
+    back i x at = elim (at_set socks q i s' at) [
+      | inl here ↦ rw (here.1, here.0) (s, k, there, steady, asks)
+      | inr far ↦ (x, 0, far.1, (refl, refl, refl, refl, refl), λ a. let e : 0 + a ≡ a = omega in rw (e) refl) ]
 
 pub stays_born : (t t' : files-Table) → NoNewEnd t t' → NoNewEnd t' t → Stays t t'
 stays_born t t' none all q = (all (Socket q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))), none (Socket q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))))
@@ -116,12 +205,26 @@ stays_born t t' none all q = (all (Socket q) (λ e. absurd (grind (e))) (λ e. a
 pub stays_by : (t t' : files-Table) → NoNewEnd t t' → ((q : ℕ) → Standing t (Socket q) → Standing t' (Socket q)) → Stays t t'
 stays_by t t' none still q = (still q, none (Socket q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))))
 
-pub hangs_same : (live : Bool) (n n' : net-Net) (t : files-Table) → n' ≡ n → Socketed live n.socks t → Hangs t n n'
-hangs_same live n n' t same was = rw (same) (refl, refl, λ q s at. inl (at, (was.0 q s at).1))
+-- Nothing is closed, if whatever socket is somebody's has a descriptor.
+hangs_none : (n : net-Net) (t : files-Table) (d : Nic) → ((q : ℕ) (s : socket-Socket) → get_elem? n.socks q ≡ Some s → s.open ≡ true → Standing t (Socket q)) → Hangs t n n d d
+unfolding leaving spoken
+hangs_none n t d all =
+  ( refl, refl, λ q s at. inl (at, all q s at)
+  , ( [], []
+    , ( λ i j q ati atj. absurd (grind (ati))
+      , λ q s s' at at' on. (λ x. absurd (grind (x.1)), λ off. absurd (grind only (at, at', on, off)))
+      , λ i q at. absurd (grind (at)) )
+    , rw (append-nil d.went) refl, refl, λ _. (refl, refl) ) )
+
+pub hangs_same : (live : Bool) (n n' : net-Net) (t : files-Table) (d : Nic) → n' ≡ n → Socketed live n.socks t → Hangs t n n' d d
+hangs_same live n n' t d same was = rw (same) (hangs_none n t d (λ q s at. (was.0 q s at).1))
 
 -- If the descriptors are as they were, nothing is closed.
-pub hangs_still : (live : Bool) (n n' : net-Net) (t : files-Table) → Hangs t n n' → Socketed live n.socks t → n' ≡ n
-hangs_still live n n' t hangs was = hangs.0 ∙ (rw (alike n'.socks n.socks hangs.1 each) refl)
+pub hangs_still : (live : Bool) (n n' : net-Net) (t : files-Table) (d d' : Nic) → Hangs t n n' d d' → Socketed live n.socks t → (n' ≡ n) × (d' ≡ d)
+unfolding leaving spoken
+hangs_still live n n' t d d' hangs was =
+  let r = hangs.3 in let quiet = r.5 (unsent r.1 (r.4 ∙ rw (nobody r.0 r.2) refl)) in
+  (hangs.0 ∙ (rw (quiet.0, alike n'.socks n.socks hangs.1 each) refl), quiet.1)
   where
     alike : (xs ys : List socket-Socket) → length xs ≡ length ys → ((q : ℕ) (s : socket-Socket) → get_elem? ys q ≡ Some s → get_elem? xs q ≡ Some s) → xs ≡ ys
     alike [] [] _ _ = refl
@@ -134,35 +237,115 @@ hangs_still live n n' t hangs was = hangs.0 ∙ (rw (alike n'.socks n.socks hang
       | inr shut ↦ elim (bool_split s.open) [
         | inl up ↦ absurd (shut.1 ((was.0 q s at).1 up))
         | inr down ↦ shut.0 ∙ ap (λ b. Some (record s { «open» = b })) (sym down) ] ]
+    nobody : (qs : List ℕ) → Shed n.socks n'.socks qs → qs ≡ []
+    nobody [] _ = refl
+    nobody (q ∷ qs) shed = let s = shed.2 0 q refl in absurd (grind only (s.2, (shed.1 q s.0 s.0 s.1 (each q s.0 s.1) s.2).0 (0, refl)))
+    unsent : (ws : List (ℕ × ℕ × (ℕ → ℕ))) → map gone ws ≡ [] → ws ≡ []
+    unsent [] _ = refl
+    unsent (w ∷ ws) e = absurd (grind (e))
+
+pub at_joined : {A : Type 0} (xs ys : List A) (i : ℕ) (x : A) → get_elem? (xs ++ ys) i ≡ Some x → (get_elem? xs i ≡ Some x) ⊎ ((j : ℕ) × (i ≡ length xs + j) × (get_elem? ys j ≡ Some x))
+at_joined [] ys i x at = inr (i, omega, at)
+at_joined (y ∷ xs) ys zero x at = inl at
+at_joined (y ∷ xs) ys (suc i) x at = elim (at_joined xs ys i x at) [ | inl a ↦ inl a | inr b ↦ inr (b.0, omega (b.1), b.2) ]
+
+pub at_front : {A : Type 0} (xs ys : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → get_elem? (xs ++ ys) i ≡ Some x
+at_front [] ys i x at = absurd (grind (at))
+at_front (y ∷ xs) ys zero x at = at
+at_front (y ∷ xs) ys (suc i) x at = at_front xs ys i x at
+
+leaving_append : (ss : List Sock) (qs ps : List ℕ) → leaving ss (qs ++ ps) ≡ leaving ss qs ++ leaving ss ps
+unfolding leaving
+leaving_append ss [] ps = refl
+leaving_append ss (q ∷ qs) ps = by_at (get_elem? ss q) (leaving ss (qs ++ ps)) (leaving ss qs) (leaving_append ss qs ps)
+  where
+    by_at : (o : Option Sock) (l k : List Act) → l ≡ k ++ leaving ss ps →
+      (elim o [ | Some s ↦ Parts s ∷ l | None ↦ l ]) ≡ (elim o [ | Some s ↦ Parts s ∷ k | None ↦ k ]) ++ leaving ss ps
+    by_at (Some s) l k e = ap (λ z. Parts s ∷ z) e
+    by_at None l k e = e
+
+leaving_as : (ss ss' : List Sock) (qs : List ℕ) → ((i q : ℕ) → get_elem? qs i ≡ Some q → get_elem? ss' q ≡ get_elem? ss q) → leaving ss' qs ≡ leaving ss qs
+unfolding leaving
+leaving_as ss ss' [] same = refl
+leaving_as ss ss' (q ∷ qs) same = rw (same 0 q refl, leaving_as ss ss' qs (λ i. same (suc i))) refl
 
 -- One descriptor after the other.
-pub hangs_more : (t t' : files-Table) (a b c : net-Net) → ((q : ℕ) → Standing t' (Socket q) → Standing t (Socket q)) → Hangs t a b → Hangs t' b c → Hangs t' a c
-hangs_more t t' a b c less first then =
+pub hangs_more : (t t' : files-Table) (a b c : net-Net) (d e f : Nic) → ((q : ℕ) → Standing t' (Socket q) → Standing t (Socket q)) → Hangs t a b d e → Hangs t' b c e f → Hangs t' a c d f
+hangs_more t t' a b c d e f less first then =
   ( then.0 ∙ (rw (first.0) refl), then.1 ∙ first.1
   , λ q s at. elim (first.2 q s at) [
       | inl stay ↦ then.2 q s stay.0
-      | inr shut ↦ inr (elim (then.2 q (record s { «open» = false }) shut.0) [ | inl e ↦ e.0 | inr e ↦ e.0 ], λ up. shut.1 (less q up)) ] )
+      | inr shut ↦ inr (elim (then.2 q (record s { «open» = false }) shut.0) [ | inl e ↦ e.0 | inr e ↦ e.0 ], λ up. shut.1 (less q up)) ]
+  , ( first.3.0 ++ then.3.0, first.3.1 ++ then.3.1, (once, (λ q s s' at at' on. (gone_by q s s' at at' on, goes q s s' at at' on)), there)
+    , then.3.3 ∙ (rw (first.3.3) (ap (λ z. record d { ram = f.ram; tx = f.tx; went = z }) (append_assoc d.went first.3.1 then.3.1)))
+    , map-append gone first.3.1 then.3.1 ∙ (rw (first.3.4, then.3.4 ∙ ap (λ z. spoken z (leaving (map view b.socks) then.3.0)) host, leaving_as (map view a.socks) (map view b.socks) then.3.0 as_before)
+        (rw (leaving_append (map view a.socks) first.3.0 then.3.0) (sym (spoken_append (us a) (leaving (map view a.socks) first.3.0) (leaving (map view a.socks) then.3.0)))))
+    , λ none. let n = none_both first.3.1 then.3.1 none in let p = first.3.5 n.0 in let r = then.3.5 n.1 in (r.0 ∙ p.0, r.1 ∙ p.1) ) )
+  where
+    host : us b ≡ us a
+    host = rw (first.0) refl
+    none_both : (us vs : List (ℕ × ℕ × (ℕ → ℕ))) → us ++ vs ≡ [] → (us ≡ []) × (vs ≡ [])
+    none_both [] vs e = (refl, e)
+    none_both (u ∷ us) vs e = absurd (grind (e))
+    -- The sockets at place q, in between.
+    amid : (q : ℕ) (s : socket-Socket) → get_elem? a.socks q ≡ Some s → (m : socket-Socket) × (get_elem? b.socks q ≡ Some m) × ((m ≡ s) ⊎ (m.open ≡ false))
+    amid q s at = elim (first.2 q s at) [ | inl stay ↦ (s, stay.0, inl refl) | inr shut ↦ (record s { «open» = false }, shut.0, inr refl) ]
+    -- One that the second step closed is as it was before the first.
+    late : (i q : ℕ) → get_elem? then.3.0 i ≡ Some q → (s : socket-Socket) × (get_elem? a.socks q ≡ Some s) × (get_elem? b.socks q ≡ Some s) × (s.open ≡ true)
+    late i q at =
+      let m = then.3.2.2 i q at in let s = has_some a.socks q (omega (at_bound b.socks q m.1, first.1)) in let z = amid q s.0 s.1 in
+      elim z.2 [
+      | inl is ↦ (s.0, s.1, z.1 ∙ ap (λ v. Some v) is, grind only (z.1, m.1, is, m.2))
+      | inr off ↦ absurd (grind only (z.1, m.1, off, m.2)) ]
+    early : (i q : ℕ) → get_elem? first.3.0 i ≡ Some q → (s : socket-Socket) → get_elem? b.socks q ≡ Some s → s.open ≡ true → ⊥
+    early i q at s in_b on = let m = first.3.2.2 i q at in absurd (grind only ((first.3.2.1 q m.0 s m.1 in_b m.2).0 (i, at), on))
+    as_before : (i q : ℕ) → get_elem? then.3.0 i ≡ Some q → get_elem? (map view b.socks) q ≡ get_elem? (map view a.socks) q
+    as_before i q at = let s = late i q at in at_map view b.socks q s.0 s.2 ∙ sym (at_map view a.socks q s.0 s.1)
+    once : (i j q : ℕ) → get_elem? (first.3.0 ++ then.3.0) i ≡ Some q → get_elem? (first.3.0 ++ then.3.0) j ≡ Some q → i ≡ j
+    once i j q ati atj = elim (at_joined first.3.0 then.3.0 i q ati) [
+      | inl ai ↦ elim (at_joined first.3.0 then.3.0 j q atj) [
+        | inl aj ↦ first.3.2.0 i j q ai aj
+        | inr bj ↦ let l = late bj.0 q bj.2 in absurd (early i q ai l.0 l.2 l.3) ]
+      | inr bi ↦ elim (at_joined first.3.0 then.3.0 j q atj) [
+        | inl aj ↦ let l = late bi.0 q bi.2 in absurd (early j q aj l.0 l.2 l.3)
+        | inr bj ↦ omega (bi.1, bj.1, then.3.2.0 bi.0 bj.0 q bi.2 bj.2) ] ]
+    gone_by : (q : ℕ) (s s' : socket-Socket) → get_elem? a.socks q ≡ Some s → get_elem? c.socks q ≡ Some s' → s.open ≡ true → ((i : ℕ) × (get_elem? (first.3.0 ++ then.3.0) i ≡ Some q)) → s'.open ≡ false
+    gone_by q s s' at at' on w = elim (at_joined first.3.0 then.3.0 w.0 q w.1) [
+      | inr l ↦ let m = late l.0 q l.2 in (then.3.2.1 q m.0 s' m.2 at' m.3).0 (l.0, l.2)
+      | inl e ↦
+          let m = amid q s at in let off : m.0.open ≡ false = (first.3.2.1 q s m.0 at m.1 on).0 (w.0, e) in
+          elim (then.2 q m.0 m.1) [ | inl stay ↦ grind only (stay.0, at', off) | inr shut ↦ grind only (shut.0, at') ] ]
+    goes : (q : ℕ) (s s' : socket-Socket) → get_elem? a.socks q ≡ Some s → get_elem? c.socks q ≡ Some s' → s.open ≡ true → s'.open ≡ false → (i : ℕ) × (get_elem? (first.3.0 ++ then.3.0) i ≡ Some q)
+    goes q s s' at at' on off =
+      let m = amid q s at in
+      elim (bool_split m.0.open) [
+      | inl up ↦ let i = (then.3.2.1 q m.0 s' m.1 at' up).1 off in (length first.3.0 + i.0, behind first.3.0 then.3.0 i.0 ∙ i.1)
+      | inr down ↦ let i = (first.3.2.1 q s m.0 at m.1 on).1 down in (i.0, at_front first.3.0 then.3.0 i.0 q i.1) ]
+    there : (i q : ℕ) → get_elem? (first.3.0 ++ then.3.0) i ≡ Some q → (s : socket-Socket) × (get_elem? a.socks q ≡ Some s) × (s.open ≡ true)
+    there i q at = elim (at_joined first.3.0 then.3.0 i q at) [
+      | inl e ↦ first.3.2.2 i q e
+      | inr l ↦ let m = late l.0 q l.2 in (m.0, m.1, m.3) ]
 
-pub hangs_socketed : (live : Bool) (n n' : net-Net) (t t' : files-Table) → ((q : ℕ) → Standing t' (Socket q) → Standing t (Socket q)) → Hangs t' n n' → Socketed live n.socks t →
+pub hangs_socketed : (live : Bool) (n n' : net-Net) (t t' : files-Table) (d d' : Nic) → ((q : ℕ) → Standing t' (Socket q) → Standing t (Socket q)) → Hangs t' n n' d d' → Socketed live n.socks t →
     Socketed live n'.socks t'
-hangs_socketed live n n' t t' less hangs was =
+hangs_socketed live n n' t t' d d' less hangs was =
   ( λ q s' at. let b = before q s' at in let w = was.0 q b.0 b.1 in elim b.2 [
       | inl stay ↦ rw (stay.0) (w.0, stay.1, λ up. w.2 (less q up), w.3)
       | inr shut ↦ rw (shut.0) (w.0, λ on. absurd (grind (on)), λ up. absurd (shut.1 up), λ on. absurd (grind (on))) ]
   , λ q up. was.1 q (less q up)
-  , λ i j s' u' ati atj ne on same.
-      let s = before i s' ati in let u = before j u' atj in
-      elim s.2 [
-      | inr shut ↦ absurd (grind only (on, shut.0))
-      | inl si ↦ elim u.2 [
-        | inr shut ↦ absurd (grind only (same.0, shut.0))
-        | inl uj ↦ was.2 i j s.0 u.0 s.1 u.1 ne (rw (si.0) at on) (rw (si.0, uj.0) at same) ] ] )
+  , ( λ i j s' u' ati atj ne r.
+        let s = still i s' ati r.0 in let u = still j u' atj r.1 in was.2.0 i j s' u' s u ne r
+    , λ i a l y at on kind asked.
+        let o = was.2.1 i a l y (still i l at on) on kind asked in (λ j s' at' r. o.0 j s' (still j s' at' r.0) r, o.1) ) )
   where
     before : (q : ℕ) (s' : socket-Socket) → get_elem? n'.socks q ≡ Some s' → (s : socket-Socket) × (get_elem? n.socks q ≡ Some s)
         × (((s' ≡ s) × (s.open ≡ true → Standing t' (Socket q))) ⊎ ((s' ≡ record s { «open» = false }) × (Standing t' (Socket q) → ⊥)))
     before q s' at =
       let s = has_some n.socks q (omega (at_bound n'.socks q at, hangs.1)) in
       (s.0, s.1, elim (hangs.2 q s.0 s.1) [ | inl stay ↦ inl (grind only (at, stay.0), stay.1) | inr shut ↦ inr (grind only (at, shut.0), shut.1) ])
+    -- One that is somebody's still is as it was.
+    still : (q : ℕ) (s' : socket-Socket) → get_elem? n'.socks q ≡ Some s' → s'.open ≡ true → get_elem? n.socks q ≡ Some s'
+    still q s' at on = let b = before q s' at in elim b.2 [ | inl stay ↦ b.1 ∙ ap (λ z. Some z) (sym stay.0) | inr shut ↦ absurd (grind only (on, shut.0)) ]
 
 -- An entry changes, but not its object, and it is not freed.
 pub stands_set : (t t' : files-Table) (j : ℕ) (e e' : files-Open) → get_elem? t.opens j ≡ Some e → t'.opens ≡ set t.opens j e' → e'.object ≡ e.object →
@@ -186,12 +369,17 @@ stays_fresh t t' p fd j e f none q =
     free : (a b : files-Open) → 1 ≤ a.refs → b.refs ≡ 0 → a ≡ b → ⊥
     free a b some none same = omega (some, none, ap (λ z. z.refs) same)
 
--- What connect does to the kernel's part, and to the table.
-pub connected : (n n' : net-Net) (t t' : files-Table) (p peer port far : ℕ) (got : Option ℕ) → Connects n n' t t' p peer port far got →
-    (n' ≡ record n { socks = n'.socks })
-    × ((t' ≡ t) ⊎ ((fd : ℕ) × (j : ℕ) × (q : ℕ) × Fresh t t' p fd j (record { object = Socket q; refs = 1; offset = 0; read = true; write = true })))
-connected n n' t t' p peer port far (Some fd) c = (c.6, inr (fd, c.1, c.0, c.9))
-connected n n' t t' p peer port far None c = (rw (c.0) refl, inl c.1)
+-- What connect and listen do to the kernel's part, and to the table.
+pub connected : (n n' : net-Net) (t t' : files-Table) (p : ℕ) (new : Sock) (got : Option ℕ) → Makes n n' t t' p new got →
+    (n' ≡ record n { socks = n'.socks }) × ((t' ≡ t) ⊎ ((fd : ℕ) × (j : ℕ) × (q : ℕ) × Fresh t t' p fd j (named q)))
+connected n n' t t' p new (Some fd) c = (c.6, inr (fd, c.1, c.0, c.9))
+connected n n' t t' p new None c = (rw (c.0) refl, inl c.1)
+
+-- accept: at most a descriptor for a socket more; and only the network device did anything.
+pub taken_in : {n n' : net-Net} {t t' : files-Table} {old new : Io} {iss p fd : ℕ} {got : pipe-Flow} {w : sync-Wait} → Accepts n n' t t' old new iss p fd got w →
+    (new ≡ wired old new.net) × ((t' ≡ t) ⊎ ((fd' : ℕ) × (j : ℕ) × (q : ℕ) × Fresh t t' p fd' j (named q)))
+taken_in {old} {new} (inl a) = (a.18, inr (a.7, a.5, a.4, a.17))
+taken_in {old} {new} (inr a) = (a.2 ∙ ap (λ z. wired old z.net) (sym a.2), inl a.1)
 
 -- close: a socket has a descriptor still, unless this was the last of an entry for it.
 pub closes_stand : (t t' : files-Table) (p fd j : ℕ) (e : files-Open) → Closes t t' p fd j e → (q : ℕ) →
@@ -211,25 +399,44 @@ closes_stand t t' p fd j e c q =
     few n = omega
 
 -- close leaves the kernel's part as it is, unless the last descriptor of a socket went.
-pub hangs_closed : (live : Bool) (n : net-Net) (t t' : files-Table) (p fd j : ℕ) (e : files-Open) → Closes t t' p fd j e → Socketed live n.socks t →
-    ((q : ℕ) → e.refs ≤ 1 → e.object ≡ Socket q → Standing t' (Socket q)) → Hangs t' n n
-hangs_closed live n t t' p fd j e c was still =
-  (refl, refl, λ q s at. inl (at, λ on. elim ((closes_stand t t' p fd j e c q).0 ((was.0 q s at).1 on)) [ | inl up ↦ up | inr last ↦ still q last.0 last.1 ]))
+pub hangs_closed : (live : Bool) (n : net-Net) (d : Nic) (t t' : files-Table) (p fd j : ℕ) (e : files-Open) → Closes t t' p fd j e → Socketed live n.socks t →
+    ((q : ℕ) → e.refs ≤ 1 → e.object ≡ Socket q → Standing t' (Socket q)) → Hangs t' n n d d
+hangs_closed live n d t t' p fd j e c was still =
+  hangs_none n t' d (λ q s at on. elim ((closes_stand t t' p fd j e c q).0 ((was.0 q s at).1 on)) [ | inl up ↦ up | inr last ↦ still q last.0 last.1 ])
 
--- Then that socket is nobody's.
-pub hangs_left : (live : Bool) (n : net-Net) (t t' : files-Table) (p fd j q : ℕ) (e : files-Open) (s : socket-Socket) → Closes t t' p fd j e → Socketed live n.socks t →
-    e.object ≡ Socket q → get_elem? n.socks q ≡ Some s → (Standing t' (Socket q) → ⊥) → Hangs t' n (record n { socks = set n.socks q (record s { «open» = false }) })
-hangs_left live n t t' p fd j q e s c was is at none =
-  ( refl, length-set n.socks q (record s { «open» = false })
-  , λ i x ati. elim (same_or_not i q) [
-      | inl same ↦ inr (rw (same, some_same x s (sym (rw (same) at ati) ∙ at)) (at_set_same n.socks q (record s { «open» = false }) (at_bound n.socks q at)), rw (same) none)
-      | inr ne ↦ inl ( at_set_other n.socks q i (record s { «open» = false }) ne ∙ ati
-                     , λ on. elim ((closes_stand t t' p fd j e c i).0 ((was.0 i x ati).1 on)) [ | inl up ↦ up | inr last ↦ absurd (ne (socket_one (sym last.1 ∙ is))) ] ) ] )
+-- Then that socket is nobody's, and if it was a connection, its FIN goes out.
+pub hangs_left : (live : Bool) (n n' : net-Net) (d d' : Nic) (t t' : files-Table) (p fd j q : ℕ) (e : files-Open) (s : socket-Socket) (ws : List (ℕ × ℕ × (ℕ → ℕ))) →
+    Closes t t' p fd j e → Socketed live n.socks t → 1 ≤ e.refs → e.object ≡ Socket q → get_elem? n.socks q ≡ Some s → (Standing t' (Socket q) → ⊥) →
+    n' ≡ record n { sent = n'.sent; socks = set n.socks q (record s { «open» = false }) } → Sent d d' ws → map gone ws ≡ parting (us n) (view s) →
+    (ws ≡ [] → (n'.sent ≡ n.sent) × (d' ≡ d)) → Hangs t' n n' d d'
+unfolding leaving spoken
+hangs_left live n n' d d' t t' p fd j q e s ws c was some is at none new sent says quiet =
+  ( new ∙ ap (λ z. record n { sent = n'.sent; socks = z }) (sym socks), rw (socks) (length-set n.socks q off)
+  , λ i x ati. rw (socks) (elim (same_or_not i q) [
+      | inl same ↦ inr (rw (same, some_same x s (sym (rw (same) at ati) ∙ at)) here, rw (same) none)
+      | inr ne ↦ inl ( at_set_other n.socks q i off ne ∙ ati
+                     , λ on. elim ((closes_stand t t' p fd j e c i).0 ((was.0 i x ati).1 on)) [ | inl up ↦ up | inr last ↦ absurd (ne (socket_one (sym last.1 ∙ is))) ] ) ])
+  , ( q ∷ [], ws
+    , ( λ i k r ati atk. omega (first i r ati, first k r atk)
+      , λ r x x' atx atx' on. let there = rw (socks) at atx' in
+          ( λ w. let same = (first w.0 r w.1).1 in grind only (there, here, same)
+          , λ shut. elim (same_or_not r q) [ | inl same ↦ (0, rw (same) refl) | inr ne ↦ absurd (grind only (at_set_other n.socks q r off ne, there, atx, on, shut)) ] )
+      , λ i r ati. rw ((first i r ati).1) (s, at, (was.0 q s at).2 (j, e, c.2, some, is)) )
+    , sent, says ∙ (rw (at_map view n.socks q s at) (sym (append-nil (parting (us n) (view s))))), quiet ) )
   where
+    off : socket-Socket
+    off = record s { «open» = false }
+    socks : n'.socks ≡ set n.socks q off
+    socks = ap (λ z. z.socks) new
+    here : get_elem? (set n.socks q off) q ≡ Some off
+    here = at_set_same n.socks q off (at_bound n.socks q at)
     some_same : (a b : socket-Socket) → Some a ≡ Some b → a ≡ b
     some_same a b e = grind only (e)
     socket_one : {a b : ℕ} → Socket a ≡ Socket b → a ≡ b
     socket_one e = grind (e)
+    first : (i r : ℕ) → get_elem? (q ∷ []) i ≡ Some r → (i ≡ 0) × (r ≡ q)
+    first zero r e = (refl, grind (e))
+    first (suc i) r e = absurd (grind (e))
 
 socket_or_not : (x : files-Object) → ((q : ℕ) × (x ≡ Socket q)) ⊎ ((q : ℕ) → x ≡ Socket q → ⊥)
 socket_or_not Stdin = inr (λ q e. absurd (grind (e)))
@@ -257,83 +464,140 @@ to_socket_or_not t p fd = elim (named_or_not t p fd) [
       | inl may ↦ inl (is.0, (y.0, y.1, y.2, is.1, may))
       | inr shut ↦ inr (λ f. absurd (grind only (shut, f.1.4, (names_one t p fd y.0 f.1.0 y.1 f.1.1 y.2 f.1.2).1))) ] ] ]
 
-mod _ {mo mn : ℕ → ℕ} {root : ℕ} {t t' : files-Table} {n n' : net-Net} {old new : Io} {p id a0 a1 a2 : ℕ} {x x' : List ℕ} {pc pc' : ℕ} where
+-- The calls that may have to wait for something to come, and those that send or take something.
+abbrev pub Asks : ℕ → files-Table → ℕ → ℕ → Type 0
+Asks id t p a0 = (id ≡ 31) ⊎ ((id ≡ 63) × FromSocket t p a0)
+
+abbrev pub Calls : ℕ → files-Table → ℕ → ℕ → Type 0
+Calls id t p a0 = Asks id t p a0 ⊎ ((id ≡ 64) × ToSocket t p a0)
+
+-- Nothing has come to a socket that anybody could wait for.
+abbrev pub Dry : Sock → Type 0
+Dry s = elim s.kind [ | Datagrams ↦ s.inbox ≡ [] | Listener ↦ s.asks ≡ [] | Connection ↦ (s.stream ≡ []) × (s.end ≡ Talking) ]
+
+-- A read that has to wait did nothing, and nothing had come.
+pub read_dry : (s s' : Sock) (mo mn : ℕ → ℕ) (root va len : ℕ) → ReadsSocket s s' mo mn root va len Parks → (s' ≡ s) × (mn ≡ mo) × Dry s
+read_dry s s' mo mn root va len (inr f) = absurd (grind only (f.0))
+read_dry s s' mo mn root va len (inl r) = by_kind s.kind refl r
+  where
+    by_kind : (k : socket-Kind) → s.kind ≡ k → (elim k [ | Datagrams ↦ ReadsDatagram s s' mo mn root va len Parks | Listener ↦ ⊥ | Connection ↦ ReadsStream s s' mo mn root va len Parks ]) →
+      (s' ≡ s) × (mn ≡ mo) × Dry s
+    by_kind Datagrams e r = elim r [ | inl m ↦ absurd (grind only (m.4)) | inr w ↦ (w.1, w.2, rw (e) w.3) ]
+    by_kind Listener e r = absurd r
+    by_kind Connection e r = elim r [
+      | inl m ↦ absurd (grind only (m.0))
+      | inr w ↦ (w.1, w.2, rw (e) (w.4, elim w.0 [ | inl t ↦ t.1 | inr b ↦ absurd (grind only (b.0)) ])) ]
+
+-- A read leaves the socket for the same frames, and its SYNs alone.
+pub read_steady : (s s' : Sock) (mo mn : ℕ → ℕ) (root va len : ℕ) (got : pipe-Flow) → ReadsSocket s s' mo mn root va len got → Steady s s' × (s'.asks ≡ s.asks)
+read_steady s s' mo mn root va len got (inr f) = rw (f.1) ((refl, refl, refl, refl, refl), refl)
+read_steady s s' mo mn root va len got (inl r) = by_kind s.kind r
+  where
+    by_kind : (k : socket-Kind) → (elim k [ | Datagrams ↦ ReadsDatagram s s' mo mn root va len got | Listener ↦ ⊥ | Connection ↦ ReadsStream s s' mo mn root va len got ]) →
+      Steady s s' × (s'.asks ≡ s.asks)
+    by_kind Datagrams r = elim r [ | inl m ↦ rw (m.3) ((refl, refl, refl, refl, refl), refl) | inr w ↦ rw (w.1) ((refl, refl, refl, refl, refl), refl) ]
+    by_kind Listener r = absurd r
+    by_kind Connection r = elim r [ | inl m ↦ rw (m.1) ((refl, refl, refl, refl, refl), refl) | inr w ↦ rw (w.1) ((refl, refl, refl, refl, refl), refl) ]
+
+-- A write leaves it sound: our numbers are counted modulo 2 ^ 32.
+pub counted_on : (s : socket-Socket) (len : ℕ) → Sound s → Sound (record s { next = elim s.kind [ | Connection ↦ (s.next + len) % 4294967296 | _ ↦ s.next ] })
+counted_on s len w = (w.0, w.1, w.2, w.3, w.4, w.5, small s.kind, w.7)
+  where
+    small : (k : socket-Kind) → (elim k [ | Connection ↦ (s.next + len) % 4294967296 | _ ↦ s.next ]) < 4294967296
+    small Datagrams = w.6
+    small Listener = w.6
+    small Connection = omega
+
+mod _ {mo mn : ℕ → ℕ} {root : ℕ} {t t' : files-Table} {n n' : net-Net} {old new : Io} {p id a0 a1 a2 : ℕ} {x x' : List ℕ} {pc pc' clock : ℕ} where
   pub networking_as : (F G : sched-Outcome → Type 0) (S T : sync-Wait → Type 0) → ((o : sched-Outcome) → F o → G o) → ((w : sync-Wait) → F Block → S w → T w) →
-      Networking F S mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc' → Networking G T mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc'
+      Networking F S clock mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc' → Networking G T clock mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc'
   networking_as F G S T goes stops y =
     ( λ e. let z = y.0 e in (z.0, z.1, z.2, goes Resume z.3, z.4, z.5)
     , λ e q r. let z = y.1 e q r in (z.0, z.1, z.2, z.3, z.4, z.5, z.6, settles_as F G S T (Arrival q) z.2 x x' pc pc' goes (stops (Arrival q)) z.7)
     , λ e q w. let z = y.2 e q w in (z.0, z.1, settles_as F G S T (Arrival q) z.0 x x' pc pc' goes (stops (Arrival q)) z.2)
-    , y.3 )
+    , y.3
+    , λ e. let z = y.4 e in (z.0, z.1, z.2, goes Resume z.3, z.4, z.5)
+    , λ e. let z = y.5 e in (z.0, z.1, z.2, settles_as F G S T z.1 z.0 x x' pc pc' goes (stops z.1) z.3) )
 
   -- A call that is not about a socket.
-  pub networking_rest : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → id ≢ 29 → (id ≡ 63 → FromSocket t p a0 → ⊥) → (id ≡ 64 → ToSocket t p a0 → ⊥) →
-      new.net ≡ old.net → Hangs t' n n' → (id ≢ 57 → n' ≡ n) → Networking F S mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc'
-  networking_rest F S ne from to dev hangs same =
-    (λ e. absurd (ne e), λ e q r. absurd (from e (q, r)), λ e q w. absurd (to e (q, w)), λ _ _ _. (dev, hangs, λ other _ _. same other))
+  pub networking_rest : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → id ≢ 29 → id ≢ 30 → id ≢ 31 → (id ≡ 63 → FromSocket t p a0 → ⊥) → (id ≡ 64 → ToSocket t p a0 → ⊥) →
+      Hangs t' n n' old.net new.net → (id ≢ 57 → (n' ≡ n) × (new.net ≡ old.net)) → Networking F S clock mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc'
+  networking_rest F S no29 no30 no31 from to hangs same =
+    (λ e. absurd (no29 e), λ e q r. absurd (from e (q, r)), λ e q w. absurd (to e (q, w)), λ _ _ _ _ _. (hangs, λ other _ _. same other), λ e. absurd (no30 e), λ e. absurd (no31 e))
 
   -- A read of a socket goes on, or waits because nothing has come; a write never waits.
-  pub networking_goes : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Networking F S mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc' →
-      ((id ≡ 63) × FromSocket t p a0) ⊎ ((id ≡ 64) × ToSocket t p a0) →
-      F Resume ⊎ (F Block × (x' ≡ x) × (id ≡ 63) × (mn ≡ mo)
-        × ((q : ℕ) × (s : socket-Socket) × (s' : socket-Socket) × Reads t p a0 (Socket q) × S (Arrival q) × (get_elem? n.socks q ≡ Some s) × (get_elem? n'.socks q ≡ Some s')
-             × (view s' ≡ view s) × ((view s).inbox ≡ [])))
-  networking_goes F S y (inl r) =
+  pub networking_goes : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Networking F S clock mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc' →
+      Calls id t p a0 → F Resume ⊎ (F Block × (x' ≡ x) × Asks id t p a0 × (id ≡ 63 → mn ≡ mo)
+        × ((q : ℕ) × (s : socket-Socket) × (s' : socket-Socket) × S (Arrival q) × ((fd : ℕ) × Reads t p fd (Socket q)) × (get_elem? n.socks q ≡ Some s) × (get_elem? n'.socks q ≡ Some s')
+             × (view s' ≡ view s) × Dry (view s)))
+  networking_goes F S y (inl (inl accepts)) =
+    let z = y.5 accepts in
+    elim (settles_goes F S z.1 z.0 x x' pc pc' z.3) [
+    | inl on ↦ inl on
+    | inr halts ↦ elim z.2 [
+      | inl m ↦ absurd (grind only (m.13, halts.0))
+      | inr rest ↦ elim rest.3 [
+        | inr f ↦ absurd (grind only (f.0, halts.0))
+        | inl w ↦
+            let l = w.1.1 in let door = w.1.2 in
+            inr ( halts.1, halts.3, inl accepts, λ e. absurd (omega (accepts, e))
+                , (w.1.0, l, l, rw (← w.1.4) halts.2, (a0, door.0), door.1, rw (rest.0) door.1, refl, rw (door.2) w.1.3) ) ] ] ]
+  networking_goes F S y (inl (inr r)) =
     let q = r.1.0 in let z = y.1 r.0 q r.1.1 in
     elim (settles_goes F S (Arrival q) z.2 x x' pc pc' z.7) [
     | inl on ↦ inl on
     | inr halts ↦
-        let nothing : (view z.1 ≡ view z.0) × (mn ≡ mo) × ((view z.0).inbox ≡ []) = elim z.6 [
-          | inl m ↦ absurd (grind only (m.4, halts.0))
-          | inr rest ↦ elim rest [ | inl w ↦ (w.1, w.2, w.3) | inr f ↦ absurd (grind only (f.0, halts.0)) ] ] in
-        inr (halts.1, halts.3, r.0, nothing.1, (q, z.0, z.1, r.1.1, halts.2, z.3, rw (z.4) (at_set_same n.socks q z.1 (at_bound n.socks q z.3)), nothing.0, nothing.2)) ]
+        let dry = read_dry (view z.0) (view z.1) mo mn root a1 a2 (rw (halts.0) at z.6) in
+        inr (halts.1, halts.3, inr r, λ _. dry.1, (q, z.0, z.1, halts.2, (a0, r.1.1), z.3, rw (z.4) (at_set_same n.socks q z.1 (at_bound n.socks q z.3)), dry.0, dry.2)) ]
   networking_goes F S y (inr w) =
     let q = w.1.0 in let z = y.2 w.0 q w.1.1 in
     elim (settles_goes F S (Arrival q) z.0 x x' pc pc' z.2) [
     | inl on ↦ inl on
     | inr halts ↦ absurd (elim z.1 [ | inl m ↦ grind only (m.3, halts.0) | inr f ↦ grind only (f.0, halts.0) ]) ]
 
-  -- A read of a socket that does not go on has done nothing.
-  pub networking_halts : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Networking F S mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc' →
-      (id ≡ 63) × FromSocket t p a0 → pc' ≡ pc → F Block × (x' ≡ x) × (mn ≡ mo)
-  networking_halts F S y r stays =
-    let z = y.1 r.0 r.1.0 r.1.1 in
-    elim z.6 [
-    | inl m ↦ let g = rw (m.4) at z.7 in absurd (omega (g.2, stays))
-    | inr rest ↦ elim rest [
-      | inl w ↦ let g = rw (w.0) at z.7 in (g.0, g.2, w.2)
-      | inr f ↦ let g = rw (f.0) at z.7 in absurd (omega (g.2, stays)) ] ]
+  stopped : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) (w : sync-Wait) (got : pipe-Flow) → Settles F S w got x x' pc pc' → pc' ≡ pc → F Block × (x' ≡ x) × (got ≡ Parks)
+  stopped F S w (Moved k) s stays = absurd (omega (s.2, stays))
+  stopped F S w Fails s stays = absurd (omega (s.2, stays))
+  stopped F S w Parks s stays = (s.0, s.2, refl)
+
+  -- A call that has to wait has done nothing.
+  pub networking_halts : (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) → Networking F S clock mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc' →
+      Asks id t p a0 → pc' ≡ pc → F Block × (x' ≡ x) × (id ≡ 63 → mn ≡ mo)
+  networking_halts F S y (inl accepts) stays = let z = y.5 accepts in let g = stopped F S z.1 z.0 z.3 stays in (g.0, g.1, λ e. absurd (omega (accepts, e)))
+  networking_halts F S y (inr r) stays =
+    let z = y.1 r.0 r.1.0 r.1.1 in let g = stopped F S (Arrival r.1.0) z.2 z.7 stays in
+    (g.0, g.1, λ _. (read_dry (view z.0) (view z.1) mo mn root a1 a2 (rw (g.2) at z.6)).1)
 
 -- A thread that has just begun to wait for a datagram is not woken at once.
-pub arrival_dry : (s : store-Store) (q : ℕ) (x : socket-Socket) → get_elem? s.net.socks q ≡ Some x → Sound x → x.open ≡ true → (view x).inbox ≡ [] → Ripe s (Arrival q) → ⊥
-arrival_dry s q x at sound on empty ripe =
+pub arrival_dry : (s : store-Store) (q : ℕ) (x : socket-Socket) → get_elem? s.net.socks q ≡ Some x → Sound x → x.open ≡ true → Dry (view x) → Ripe s (Arrival q) → ⊥
+arrival_dry s q x at sound on dry ripe =
   let same : ripe.0 ≡ x = grind only (ripe.1, at) in
-  let few : length (cut (take x.count x.sizes) (held x.bytes)) ≡ min x.count (length x.sizes) = cut_length (take x.count x.sizes) (held x.bytes) ∙ length-take x.count x.sizes in
-  elim (rw (same) at ripe.2) [
-  | inl some ↦ omega (some, sound.1, sound.2, rw (empty) at few)
-  | inr shut ↦ absurd (grind only (shut, on)) ]
-
-arrival_sized : (q : ℕ) → q < 16 → Sizes (Arrival q)
-arrival_sized q lt = (λ i e. absurd (grind (e)), λ i n e. absurd (grind (e)), λ i e. rw (one q i e) at lt)
+  elim (rw (same) at ripe.2) [ | inl due ↦ by_kind x.kind refl due dry | inr shut ↦ absurd (grind only (shut, on)) ]
   where
-    one : (a b : ℕ) → Arrival a ≡ Arrival b → a ≡ b
-    one a b e = grind (e)
+    by_kind : (k : socket-Kind) → x.kind ≡ k → Due x → Dry (view x) → ⊥
+    by_kind Datagrams e due dry =
+      let few = cut_length (take x.count x.sizes) (held x.bytes) ∙ length-take x.count x.sizes in
+      absurd (omega (rw (e) at due, sound.1, sound.2, rw (rw (e) at dry) at few))
+    by_kind Listener e due dry = absurd (omega (rw (e) at due, sound.3, sound.4, rw (rw (e) at dry) at (length-take x.waiting x.asks)))
+    by_kind Connection e due dry =
+      let none = rw (e) at dry in
+      elim (rw (e) at due) [ | inl some ↦ absurd (omega (some, rw (none.0) at (ring_length x.bytes.bytes x.bytes.head x.bytes.len))) | inr over ↦ over none.1 ]
 
 -- So a call that waits is for a socket that it can wait for, and that has nothing for it.
-pub networking_waits : {mo mn : ℕ → ℕ} {root : ℕ} {t t' : files-Table} {n n' : net-Net} {old new : Io} {p id a0 a1 a2 : ℕ} {x x' : List ℕ} {pc pc' : ℕ} →
+pub networking_waits : {mo mn : ℕ → ℕ} {root : ℕ} {t t' : files-Table} {n n' : net-Net} {old new : Io} {p id a0 a1 a2 : ℕ} {x x' : List ℕ} {pc pc' clock : ℕ} →
     (F : sched-Outcome → Type 0) (S : sync-Wait → Type 0) (s : store-Store) (live : Bool) (life : List process-Life) → s.net ≡ n' → Whole n'.socks →
-    Socketed live n.socks t → Tabled t life → p < 128 → Shaped t → Networking F S mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc' →
-    ((id ≡ 63) × FromSocket t p a0) ⊎ ((id ≡ 64) × ToSocket t p a0) →
-    F Resume ⊎ ((F Block × (x' ≡ x) × (id ≡ 63) × (mn ≡ mo)) × ((w : sync-Wait) × S w × Repeats w × Sizes w × (Ripe s w → ⊥)))
-networking_waits {t} {n} {p} {a0} F S s live life is whole was tabled lp shape y which = elim (networking_goes F S y which) [
+    Socketed live n.socks t → Tabled t life → p < 128 → Shaped t → Networking F S clock mo mn root t t' n n' old new p id a0 a1 a2 x x' pc pc' →
+    Calls id t p a0 →
+    F Resume ⊎ ((F Block × (x' ≡ x) × Asks id t p a0 × (id ≡ 63 → mn ≡ mo)) × ((w : sync-Wait) × S w × Repeats w × Sizes w × (Ripe s w → ⊥)))
+networking_waits {t} {n} {p} F S s live life is whole was tabled lp shape y which = elim (networking_goes F S y which) [
   | inl on ↦ inl on
   | inr halts ↦
       let z = halts.4 in
-      let up = reads_stand t life p a0 (Socket z.0) tabled lp shape z.3 in
+      let up = reads_stand t life p z.4.0 (Socket z.0) tabled lp shape z.4.1 in
       let on : z.2.open ≡ true = ap (λ v. v.on) z.7 ∙ (was.0 z.0 z.1 z.5).2 up in
       inr ( (halts.0, halts.1, halts.2, halts.3)
-          , ( Arrival z.0, z.4, tt, arrival_sized z.0 (was.1 z.0 up)
-            , arrival_dry s z.0 z.2 (rw (is) z.6) (whole z.0 z.2 z.6) on (ap (λ v. v.inbox) z.7 ∙ z.8) ) ) ]
+          , ( Arrival z.0, z.3, tt, arrival_sized z.0 (was.1 z.0 up)
+            , arrival_dry s z.0 z.2 (rw (is) z.6) (whole z.0 z.2 z.6) on (rw (z.7) z.8) ) ) ]
 
 -- At the start no socket is anybody's, since the device has not been found yet; so it does not matter whether it is found.
 pub socketed_booted : (live : Bool) (socks : List socket-Socket) (t t' : files-Table) → NoNewEnd t t' → Socketed false socks t → Socketed live socks t'

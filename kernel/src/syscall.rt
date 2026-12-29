@@ -53,6 +53,8 @@ ghost { from Rattle.kernel.specs.Thread use Crewed, Threading, Threads };
 
 pub const SYSCALL_DUP: u64 = 24;
 pub const SYSCALL_CONNECT: u64 = 29;
+pub const SYSCALL_LISTEN: u64 = 30;
+pub const SYSCALL_ACCEPT: u64 = 31;
 pub const SYSCALL_UNLINKAT: u64 = 35;
 pub const SYSCALL_LINKAT: u64 = 37;
 pub const SYSCALL_OPENAT: u64 = 56;
@@ -120,8 +122,8 @@ fn status(ok: bool) -> u64
 }
 
 /// Carries out the system call in `ctx`: resumes after the `ecall`, and puts the result in a0 for the
-/// calls that return to the caller. `exit` ends the process if its main thread calls it, and else the caller alone; `yield` returns 0. A `read` or `write` that has to
-/// wait for the console, a pipe, a datagram or a block of a file leaves the registers and sepc as they are and blocks the thread, which makes the same call again when it is woken.
+/// calls that return to the caller. `exit` ends the process if its main thread calls it, and else the caller alone; `yield` returns 0. An `accept`, a `read` or a `write` that has to
+/// wait for the console, a pipe, a socket or a block of a file leaves the registers and sepc as they are and blocks the thread, which makes the same call again when it is woken.
 /// The calls that make a space, replace the task's own or map the screen only leave a request and the registers as they
 /// are: `reap` reads the arguments there and answers once the trap has returned. A call that has to wait blocks the
 /// thread, with its answer, 0, in a0 already.
@@ -162,7 +164,7 @@ pub fn dispatch<H: Hal>(
     ensures net {
         (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
-            Networking (λ o. result ≡ o) (λ w. get_elem? sync.new.wait sched.old.thread ≡ Some w) (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root
+            Networking (λ o. result ≡ o) (λ w. get_elem? sync.new.wait sched.old.thread ≡ Some w) (H-Hal.clock h.old) (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root
                 store.old.table store.new.table store.old.net store.new.net (H-Hal.dev h.old) (H-Hal.dev h.new) me id a0 a1 a2
                 ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
     }
@@ -200,7 +202,7 @@ pub fn dispatch<H: Hal>(
             (id ≡ 93 → (sched.old.thread ≡ me → result ≡ types.Exit) × (sched.old.thread ≢ me → result ≡ types.Quit))
             × (id ≡ 124 → result ≡ types.Yield × ctx.new.x ≡ set ctx.old.x 10 0)
             × (Later id → result ≡ types.Resume × ctx.new.x ≡ ctx.old.x)
-            × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 134 → id ≢ 135 → id ≢ 139 → id ≢ 63 → id ≢ 59 → (id ≡ 64 → ToPipe store.old.table me a0 → ⊥) → (id ≡ 64 → ToSocket store.old.table me a0 → ⊥) → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
+            × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 134 → id ≢ 135 → id ≢ 139 → id ≢ 31 → id ≢ 63 → id ≢ 59 → (id ≡ 64 → ToPipe store.old.table me a0 → ⊥) → (id ≡ 64 → ToSocket store.old.table me a0 → ⊥) → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
                  (r : ℕ) × Goes id a0 result × (ctx.new.x ≡ set ctx.old.x 10 r)
                  × Answer (Writes store.old.table me a0 types.Stdout) (ToFile store.old.table me a0) (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
     }
@@ -227,7 +229,7 @@ pub fn dispatch<H: Hal>(
         (id a0 a1 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1 →
             ((Syncing id → ⊥) →
                (sync.new ≡ sync.old × result ≢ types.Block)
-               ⊎ ((id ≡ 63 ⊎ id ≡ 64) × ((w : Waiting) × Repeats w × Sizes w × sync.new ≡ record sync.old { wait = set sync.old.wait sched.old.thread w } × result ≡ types.Block)))
+               ⊎ ((id ≡ 31 ⊎ (id ≡ 63 ⊎ id ≡ 64)) × ((w : Waiting) × Repeats w × Sizes w × sync.new ≡ record sync.old { wait = set sync.old.wait sched.old.thread w } × result ≡ types.Block)))
             × (Syncing id → (got : Option ℕ) × Called sync.old sync.new sched.old.thread me id a0 a1 (H-Hal.clock h.old) got
                  × elim got [
                    | Some r ↦ result ≡ types.Resume × ctx.new.x ≡ set ctx.old.x 10 r
@@ -247,7 +249,7 @@ pub fn dispatch<H: Hal>(
     ensures weighs { (p : ℕ) → result ≡ types.Weigh p → 2 ≤ p }
     ensures request { (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Asked id request.old request.new }
     ensures resume {
-        (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 63 → id ≢ 139 →
+        (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 31 → id ≢ 63 → id ≢ 139 →
             ((a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 → id ≡ 64 → ToPipe store.old.table me a0 ⊎ ToSocket store.old.table me a0 → ⊥) → ctx.new.sepc ≡ ctx.old.sepc + 4
     }
     ensures reads {
@@ -276,7 +278,7 @@ pub fn dispatch<H: Hal>(
     ensures dev {
         (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
-            Shows (Writes store.old.table me a0 types.Stdout) (ToSocket store.old.table me a0) (H-Hal.mem h.old) task.old.root (H-Hal.dev h.old) (H-Hal.dev h.new) id a1 a2 ctx.new.x
+            Shows (Writes store.old.table me a0 types.Stdout) (H-Hal.mem h.old) task.old.root (H-Hal.dev h.old) (H-Hal.dev h.new) id a1 a2 ctx.new.x
     }
     ensures hears {
         get_elem? ctx.old.x 17 ≡ Some 3000 →
@@ -304,6 +306,10 @@ pub fn dispatch<H: Hal>(
         let (flow, wait) = read(h, store, me, task, a0, a1, a2);
         return settle(sync, sched.thread, ctx, flow, wait);
     }
+    if id == SYSCALL_ACCEPT {
+        let (flow, q) = net::accept(&mut store.net, h, &mut store.table, me, a0 as usize);
+        return settle(sync, sched.thread, ctx, flow, Wait::Arrival(q));
+    }
     ctx.sepc += 4;
     let result = match id {
         SYSCALL_EXIT => return if sched.thread == me { Outcome::Exit } else { Outcome::Quit },
@@ -313,6 +319,10 @@ pub fn dispatch<H: Hal>(
         }
         SYSCALL_DUP => dup(&mut store.table, me, a0),
         SYSCALL_CONNECT => match net::connect(&mut store.net, &mut store.table, me, a0 as u32, a1 as u16, a2 as u16) {
+            Some(fd) => fd as u64,
+            None => FAIL,
+        },
+        SYSCALL_LISTEN => match net::listen(&mut store.net, &mut store.table, me, a0 as u16) {
             Some(fd) => fd as u64,
             None => FAIL,
         },
@@ -519,7 +529,7 @@ fn transfer<H: Hal>(
     }
 }
 
-/// Ends a read, or a write of a pipe or a socket, by the thread `me`: with its answer, or by making the thread wait for `wait`. Then the registers and sepc
+/// Ends an accept, a read, or a write of a pipe or a socket, by the thread `me`: with its answer, or by making the thread wait for `wait`. Then the registers and sepc
 /// stay as they are, so that the thread makes the same call again when it is woken.
 fn settle(sync: &mut Sync, me: usize, ctx: &mut TrapContext, flow: Flow, wait: Wait) -> Outcome
     requires { me < 192 }

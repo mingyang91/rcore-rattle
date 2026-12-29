@@ -1,0 +1,166 @@
+-- What a socket is, and what TCP (RFC 9293) has one do that is a connection: which segments it takes, what it answers, and what it sends for a write and when it is closed. The
+-- kernel sends nothing twice, and keeps nothing that comes out of order: the other side sends it again.
+
+from Prim.Native.Nat use suc, zero
+from native.List use drop, take
+from RattleGenerated.Prelude use Bool, List, [], ◌∷◌, cond, eqb, false, length, ltb, not, true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use refl
+from Rattle.kernel.types use Broken, Connection, Finished, Listener, Talking, packet-Segment, socket-End, socket-Kind, socket-Syn
+from Rattle.kernel.specs.Net use Host, tcp_frame
+from Rattle.kernel.specs.Space use bool_split
+
+-- A socket as a program knows it. One that is `on` is somebody's. Its kind says what it is for:
+--   Datagrams   the UDP datagrams that come from port `far` of the host `peer` to our port `port`. `inbox` has those that no read has taken, the oldest first.
+--   Listener    the hosts that want a connection to our port `port`. `asks` has their SYNs that no accept has taken, the oldest first.
+--   Connection  one TCP connection between port `far` of the host `peer` and our port `port`. `stream` has the bytes that came and that no read has taken; `expects` is the
+--               sequence number of the next one to come, and `next` that of the next one that we send. `end` is `Talking` as long as more may come, `Finished` once the
+--               other side has said that it sends no more, and `Broken` once it has said that there is no such connection.
+-- Sequence numbers are numbers modulo 2 ^ 32. `mac` is the station that frames for the peer go to: the one that its last datagram came from, or all stations as long as none
+-- came; or the one that its SYN came from.
+pub record Sock : Type 0 where
+  pub on : Bool
+  pub kind : socket-Kind
+  pub port : ℕ
+  pub peer : ℕ
+  pub far : ℕ
+  pub mac : ℕ
+  pub inbox : List (List ℕ)
+  pub asks : List socket-Syn
+  pub stream : List ℕ
+  pub expects : ℕ
+  pub next : ℕ
+  pub end : socket-End
+
+-- How far number a is behind number b, going up.
+abbrev pub past : ℕ → ℕ → ℕ
+past a b = (a + 4294967296 - b) % 4294967296
+
+-- The window: how many bytes more a connection has room for. All frames that it sends say so.
+abbrev pub room : Sock → ℕ
+room s = 4096 - length s.stream
+
+-- A segment of the connection: it starts at the number `next`, and acknowledges all that is before `expects`. The flags are FIN 1, SYN 2, RST 4, PSH 8 and ACK 16.
+abbrev pub line : Host → Sock → ℕ → List ℕ → List ℕ
+line me s flags xs = tcp_frame me s.mac s.peer s.port s.far s.next s.expects flags (room s) xs
+
+abbrev pub acks : Host → Sock → List (List ℕ)
+acks me s = line me s 16 [] ∷ []
+
+abbrev pub flagged : ℕ → ℕ → Bool
+flagged bit flags = eqb (flags / bit % 2) 1
+
+-- The bytes of a segment behind those that wait, and the end of the stream, if it says so, which has a number too (3.4).
+abbrev pub grown : Sock → packet-Segment → List ℕ → Sock
+grown s g text = record s {
+  stream = s.stream ++ text; expects = (s.expects + length text + g.flags % 2) % 4294967296; end = cond (flagged 1 g.flags) Finished s.end }
+
+-- What a connection makes of a segment that is for it, and what it sends back (3.10.7.4). The first of these that holds:
+--   it is broken                                       nothing
+--   RST, with the number that is expected              it is broken now
+--   RST, with another number                           an ACK if the number is in the window, and otherwise nothing (RFC 5961, 3.2)
+--   SYN, or another number than the expected one       an ACK, which says what is expected
+--   no ACK                                             nothing
+--   it acknowledges what we never sent                 an ACK
+--   it has neither bytes nor FIN, or came after FIN    nothing
+--   there is no room for all of its bytes              an ACK, which says how much there is
+-- and otherwise it is taken, whole, and has an ACK that says so. So of a segment that has no ACK of its own, nothing was taken. A FIN needs no room.
+abbrev pub advance : Host → Sock → packet-Segment → List ℕ → Sock × List (List ℕ)
+advance me s g text =
+  let same : Sock × List (List ℕ) = (s, acks me s) in
+  cond (elim s.end [ | Broken ↦ true | _ ↦ false ]) (s, [])
+  (cond (flagged 4 g.flags) (cond (eqb g.seq s.expects) (record s { end = Broken }, []) (cond (ltb (past g.seq s.expects) (room s)) same (s, [])))
+  (cond (flagged 2 g.flags || not (eqb g.seq s.expects)) same
+  (cond (not (flagged 16 g.flags)) (s, [])
+  (cond (ltb 0 (past g.ack s.next) && ltb (past g.ack s.next) 2147483648) same
+  (cond ((eqb (length text) 0 && not (flagged 1 g.flags)) || elim s.end [ | Finished ↦ true | _ ↦ false ]) (s, [])
+  (cond (ltb (room s) (length text)) same
+    (let s' = grown s g text in (s', acks me s'))))))))
+
+-- A listener puts a SYN behind those that wait, if its sender has none there and there are fewer than 4.
+unfoldable pub asked : List socket-Syn → packet-Segment → Bool
+asked [] g = false
+asked (y ∷ ys) g = (eqb y.peer g.from && eqb y.far g.sport) || asked ys g
+
+abbrev pub queued : Sock → packet-Segment → Sock
+queued s g =
+  cond (asked s.asks g || not (ltb (length s.asks) 4)) s (record s { asks = s.asks ++ (record { mac = g.mac; peer = g.from; far = g.sport; seq = g.seq } ∷ []) })
+
+-- A socket as listen leaves it,
+abbrev pub door : ℕ → Sock
+door port = record { on = true; kind = Listener; port = port; peer = 0; far = 0; mac = 0; inbox = []; asks = []; stream = []; expects = 0; next = 0; end = Talking }
+
+-- and as accept does, for the SYN y at our port `port`: the first byte that it expects is the one behind the SYN. `iss` is the number of our own SYN, which it has sent,
+-- with its ACK (3.10.7.2).
+abbrev pub met : ℕ → socket-Syn → ℕ → Sock
+met port y iss = record {
+  on = true; kind = Connection; port = port; peer = y.peer; far = y.far; mac = y.mac; inbox = []; asks = []; stream = [];
+  expects = (y.seq + 1) % 4294967296; next = (iss + 1) % 4294967296; end = Talking }
+
+abbrev pub greeting : Host → Sock → List (List ℕ)
+greeting me s = line me (record s { next = past s.next 1 }) 18 [] ∷ []
+
+-- The connection after n bytes were sent.
+abbrev pub ahead : Sock → ℕ → Sock
+ahead s n = record s { next = (s.next + n) % 4294967296 }
+
+-- The first k segments of a write of the bytes xs: 1460 of them in each, but in the last, and each starts where the one before it ends. They have PSH too, since nothing is
+-- kept back (3.9.1.2).
+unfoldable pub lines : ℕ → Host → Sock → List ℕ → List (List ℕ)
+lines zero me s xs = []
+lines (suc k) me s xs = line me s 24 (take 1460 xs) ∷ lines k me (ahead s (length (take 1460 xs))) (drop 1460 xs)
+
+-- So many it takes to send n bytes.
+abbrev pub segments : ℕ → ℕ
+segments n = (n + 1459) / 1460
+
+-- What a socket sends when its last descriptor is closed. A connection says that nothing more comes, unless it is broken, and with what is expected then; the other kinds
+-- have nobody to say it to.
+abbrev pub parting : Host → Sock → List (List ℕ)
+parting me s = elim s.kind [ | Connection ↦ elim s.end [ | Broken ↦ [] | _ ↦ line me s 17 [] ∷ [] ] | _ ↦ [] ]
+
+-- Lemmas.
+
+-- A segment leaves the connection as it is, or breaks it, or it is the next one, there is room for it, and it is taken.
+abbrev pub Advanced : Sock → packet-Segment → List ℕ → Sock × List (List ℕ) → Type 0
+Advanced s g text r =
+  (r.0 ≡ s) ⊎ ((r.0 ≡ record s { end = Broken }) ⊎ ((r.0 ≡ grown s g text) × (g.seq ≡ s.expects) × (s.end ≡ Talking) × (length text ≤ room s)))
+
+pub advanced : (me : Host) (s : Sock) (g : packet-Segment) (text : List ℕ) → Advanced s g text (advance me s g text)
+advanced me s g text =
+  elim (bool_split (elim s.end [ | Broken ↦ true | _ ↦ false ])) [ | inl y ↦ rw (y) (inl refl) | inr whole ↦ rw (whole) (
+  elim (bool_split (flagged 4 g.flags)) [
+  | inl y ↦ rw (y) (elim (bool_split (eqb g.seq s.expects)) [
+    | inl y ↦ rw (y) (inr (inl refl))
+    | inr n ↦ rw (n) (elim (bool_split (ltb (past g.seq s.expects) (room s))) [ | inl y ↦ rw (y) (inl refl) | inr n ↦ rw (n) (inl refl) ]) ])
+  | inr n ↦ rw (n) (
+  elim (bool_split (flagged 2 g.flags || not (eqb g.seq s.expects))) [ | inl y ↦ rw (y) (inl refl) | inr next ↦ rw (next) (
+  elim (bool_split (flagged 16 g.flags)) [ | inr n ↦ rw (n) (inl refl) | inl y ↦ rw (y) (
+  elim (bool_split (ltb 0 (past g.ack s.next) && ltb (past g.ack s.next) 2147483648)) [ | inl y ↦ rw (y) (inl refl) | inr n ↦ rw (n) (
+  elim (bool_split ((eqb (length text) 0 && not (flagged 1 g.flags)) || elim s.end [ | Finished ↦ true | _ ↦ false ])) [ | inl y ↦ rw (y) (inl refl) | inr some ↦ rw (some) (
+  elim (bool_split (ltb (room s) (length text))) [ | inl y ↦ rw (y) (inl refl) | inr fits ↦
+    rw (fits) (inr (inr (refl, grind (next), talking s.end whole some, grind (fits)))) ]) ]) ]) ]) ]) ]) ]
+  where
+    talking : (e : socket-End) → elim e [ | Broken ↦ true | _ ↦ false ] ≡ false →
+      ((eqb (length text) 0 && not (flagged 1 g.flags)) || elim e [ | Finished ↦ true | _ ↦ false ]) ≡ false → e ≡ Talking
+    talking Talking _ _ = refl
+    talking Finished _ some = absurd (grind (some))
+    talking Broken whole _ = absurd (grind (whole))
+
+-- So it goes for a segment that is none of those that are left out or answered with a plain ACK.
+pub accepted : (me : Host) (s : Sock) (g : packet-Segment) (text : List ℕ) → s.end ≡ Talking → flagged 4 g.flags ≡ false → (flagged 2 g.flags || not (eqb g.seq s.expects)) ≡ false →
+    flagged 16 g.flags ≡ true → (ltb 0 (past g.ack s.next) && ltb (past g.ack s.next) 2147483648) ≡ false → (eqb (length text) 0 && not (flagged 1 g.flags)) ≡ false →
+    advance me s g text ≡ cond (ltb (room s) (length text)) (s, acks me s) (grown s g text, acks me (grown s g text))
+accepted me s g text talks reset next ack sent some = rw (talks, reset, next, ack, sent, some) refl
+
+-- A segment adds to the stream only if it has the number that is expected, and then all of its bytes: byte i of it has the number `expects + i`. What comes twice, or too
+-- early, adds nothing.
+pub in_order : (me : Host) (s : Sock) (g : packet-Segment) (text : List ℕ) → let s' = (advance me s g text).0 in
+    ((s'.stream ≡ s.stream) × (s'.expects ≡ s.expects) × (s'.next ≡ s.next))
+    ⊎ ((g.seq ≡ s.expects) × (s.end ≡ Talking) × (length text ≤ room s) × (s'.stream ≡ s.stream ++ text)
+       × (s'.expects ≡ (s.expects + length text + g.flags % 2) % 4294967296) × (s'.next ≡ s.next))
+in_order me s g text = elim (advanced me s g text) [
+  | inl same ↦ rw (same) (inl (refl, refl, refl))
+  | inr (inl broken) ↦ rw (broken) (inl (refl, refl, refl))
+  | inr (inr r) ↦ rw (r.0) (inr (r.1, r.2, r.3, refl, refl, refl)) ]

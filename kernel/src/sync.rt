@@ -12,6 +12,7 @@ use crate::disk;
 use crate::files::{self, Object};
 use crate::pipe::SIZE;
 use crate::sched;
+use crate::socket::{End, Kind};
 use crate::store::Store;
 
 ghost { from native.List use get_elem?, set };
@@ -435,7 +436,16 @@ fn ripe(k: &Store, w: Wait) -> bool
     let (q, ready) = match w {
         Wait::Key => return k.keys.count > 0,
         Wait::Sector(b) => return !disk::arrives(&k.driver, b),
-        Wait::Arrival(q) => return k.net.socks[q].count > 0 || !k.net.socks[q].open,
+        Wait::Arrival(q) => {
+            let s = &k.net.socks[q];
+            let due = match (s.kind, s.end) {
+                (Kind::Datagrams, _) => s.count > 0,
+                (Kind::Listener, _) => s.waiting > 0,
+                (Kind::Connection, End::Talking) => s.bytes.len > 0,
+                _ => true,
+            };
+            return due || !s.open;
+        }
         Wait::Bytes(q) => (q, k.pipes[q].len > 0),
         Wait::Room(q, n) => (q, k.pipes[q].len + n <= SIZE),
         _ => return false,
@@ -444,7 +454,7 @@ fn ripe(k: &Store, w: Wait) -> bool
 }
 
 /// Wakes the threads that wait for the console, a pipe, the disk or a socket and need not any longer. The kernel calls it at the end of every trap and of every
-/// interrupt, so it does not matter what filled or emptied a pipe, closed an end of one, brought a byte, took in a sector or gave a socket a datagram.
+/// interrupt, so it does not matter what filled or emptied a pipe, closed an end of one, brought a byte, took in a sector or gave a socket something.
 #[total]
 pub fn stir(s: &mut Sync, k: &Store)
     requires { ((q : ℕ) (r : Bytes) → get_elem? k.now.pipes q ≡ Some r → Fits r) × Sized s.old.wait }

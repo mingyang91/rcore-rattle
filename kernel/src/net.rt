@@ -10,23 +10,24 @@
 
 use crate::hal::Hal;
 use crate::files::{self, Object, Table};
-use crate::packet::{self, Sorted};
+use crate::packet::{self, Mark, Sorted};
 use crate::page_table::PERM_R;
 use crate::pipe::Flow;
-use crate::socket::{self, Socket};
+use crate::socket::{self, End, Kind, Socket};
 use crate::space;
 
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, set };
 ghost { from std.List use map, ◌++◌ };
 ghost { from Rattle.fs.specs use octet };
 ghost { from Rattle.kernel.types use Alive, frame-Frames as Allocator, process-Life as Life };
 ghost { from Rattle.kernel.specs.Card use Answers, Plugged, Quiet, came, gone, slot, slots, us };
 ghost { from Rattle.kernel.specs.Console use byte_in, wired };
-ghost { from Rattle.kernel.specs.Datagrams use Connects, Socketed, WritesSocket };
+ghost { from Rattle.kernel.specs.Datagrams use Accepts, Connects, Listens, Makes, Sent, Socketed, WritesSocket };
+ghost { from Rattle.kernel.specs.Connection use parting };
 ghost { from Rattle.kernel.specs.Files use Tabled };
-ghost { from Rattle.kernel.specs.Net use replies };
+ghost { from Rattle.kernel.specs.Net use tcp_frame };
 ghost { from Rattle.kernel.specs.Queue use holds };
-ghost { from Rattle.kernel.specs.Sockets use Whole, admit, view };
+ghost { from Rattle.kernel.specs.Sockets use Rivals, Sound, Whole, admit, view };
 ghost { from Rattle.kernel.specs.Space use Lent, Space };
 ghost { from Rattle.kernel.specs.Wire use Absent, Unwired, Wired };
 
@@ -204,8 +205,29 @@ fn send<H: Hal>(n: &mut Net, h: &mut H, bytes: &[u8], len: u64)
     while h.net_done(1, turn).is_none() {}
 }
 
-/// Reads the frame in buffer `b`, which came back with the length `len`, and answers it, or gives the datagram that it is to its socket. Whatever the device says, the
-/// kernel reads no more than the buffer has.
+/// Sends a segment of the connection `q` that says `m` and has the bytes of `body`.
+fn say<H: Hal>(n: &mut Net, h: &mut H, q: usize, m: Mark, body: &[u8])
+    requires {
+        length body.now ≤ 1460 × (H-Hal.dev h.old).net.live ≡ true × Quiet n.old (H-Hal.dev h.old).net × Whole n.old.socks × q < 16
+        × ((x : ℕ) → (H-Hal.dev h.old).net.rx.out x ≡ None ⊎ (H-Hal.dev h.old).net.rx.out x ≡ slots 16 x)
+    }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (H-Hal.dev h.new).net
+    }
+    ensures quiet { Quiet n.new (H-Hal.dev h.new).net × n.new ≡ record n.old { sent = n.new.sent } }
+    ensures says {
+        (s : types.socket-Socket) → get_elem? n.old.socks q ≡ Some s →
+            (ws : List (ℕ × ℕ × (ℕ → ℕ))) × Sent (H-Hal.dev h.old).net (H-Hal.dev h.new).net ws
+            × map gone ws ≡ tcp_frame (us n.old) s.mac s.peer s.port s.far m.seq m.ack m.flags m.window body.now ∷ []
+    }
+{
+    let to = &n.socks[q];
+    let frame = packet::tcp(n.mac, ADDRESS, to.mac, to.peer, to.port, to.far, m, body);
+    send(n, h, &frame, packet::TCP + body.len() as u64);
+}
+
+/// Reads the frame in buffer `b`, which came back with the length `len`, and answers it, or gives the datagram or the segment that it is to its socket. Whatever
+/// the device says, the kernel reads no more than the buffer has.
 fn answer<H: Hal>(n: &mut Net, h: &mut H, b: u64, len: usize)
     requires {
         b < 16 × (H-Hal.dev h.old).net.live ≡ true × Quiet n.old (H-Hal.dev h.old).net × (H-Hal.dev h.old).net.rx.out b ≡ None
@@ -215,12 +237,12 @@ fn answer<H: Hal>(n: &mut Net, h: &mut H, b: u64, len: usize)
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures quiet { Quiet n.new (H-Hal.dev h.new).net × n.new ≡ record n.old { sent = n.new.sent; socks = n.new.socks } × Whole n.new.socks }
     ensures sockets {
-        map view n.new.socks ≡ admit (us n.old) (map view n.old.socks) (came (len, λ a. (H-Hal.dev h.old).net.ram (8192 + 2048 * b + a)))
+        map view n.new.socks ≡ (admit (us n.old) (map view n.old.socks) (came (len, λ a. (H-Hal.dev h.old).net.ram (8192 + 2048 * b + a)))).0
     }
     ensures dev {
         (ws : List (ℕ × ℕ × (ℕ → ℕ))) × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (record (H-Hal.dev h.old).net {
             ram = (H-Hal.dev h.new).net.ram; tx = (H-Hal.dev h.new).net.tx; went = (H-Hal.dev h.old).net.went ++ ws })
-        × map gone ws ≡ replies (us n.old) (came (len, λ a. (H-Hal.dev h.old).net.ram (8192 + 2048 * b + a)))
+        × map gone ws ≡ (admit (us n.old) (map view n.old.socks) (came (len, λ a. (H-Hal.dev h.old).net.ram (8192 + 2048 * b + a)))).1
     }
 {
     let mut bytes = [0; ROOM];
@@ -234,6 +256,16 @@ fn answer<H: Hal>(n: &mut Net, h: &mut H, b: u64, len: usize)
     match packet::sort(n.mac, ADDRESS, &bytes[..size]) {
         Sorted::Asks(query) => send(n, h, &packet::arp(n.mac, ADDRESS, query), packet::ARP),
         Sorted::Carries(d) => socket::deliver(&mut n.socks, d, &bytes[..size]),
+        Sorted::Brings(g) => {
+            let Some(q) = socket::connection(&n.socks, g) else {
+                socket::knock(&mut n.socks, g);
+                return;
+            };
+            if socket::take_in(&mut n.socks[q], g, &bytes[..size]) {
+                let m = socket::mark(&n.socks[q], socket::ACK);
+                say(n, h, q, m, &[]);
+            }
+        }
         _ => {}
     }
 }
@@ -271,43 +303,150 @@ pub fn collect<H: Hal>(n: &mut Net, h: &mut H)
     }
 }
 
-/// connect: a new descriptor of process `p` for a socket that gets the datagrams from port `far` of the host `peer` to our port `port`. It fails if there is no
-/// device, if the process or the tables have no room, or if there is a socket for the same datagrams already, and then it changes nothing.
+/// A new descriptor of process `p` for the socket `new`. It fails if there is no device, if the process or the tables have no room, or if there is a socket for the same
+/// frames already, and then it changes nothing.
+fn make(n: &mut Net, t: &mut Table, p: usize, new: &Socket) -> Option<usize>
+    requires {
+        Socketed n.old.live n.old.socks t.old × ((life : List Life) × Tabled t.old life) × p < 128
+        × Sound new.now × new.now.open ≡ true × new.now.waiting ≡ 0
+    }
+    ensures table { (life : List Life) → Tabled t.old life → get_elem? life p ≡ Some Alive → Tabled t.new life }
+    ensures sockets { new.now.kind ≢ types.Connection → Socketed n.new.live n.new.socks t.new }
+    ensures makes { Makes n.old n.new t.old t.new p (view new.now) result }
+{
+    if !n.live {
+        return None;
+    }
+    let (fd, j) = files::room(t, p)?;
+    let q = socket::spare(&n.socks)?;
+    if socket::rival(&n.socks, new) {
+        return None;
+    }
+    n.socks[q] = *new;
+    files::open(t, p, fd, j, Object::Socket(q), true, true);
+    Some(fd)
+}
+
+/// connect: a new descriptor of process `p` for a socket that gets the datagrams from port `far` of the host `peer` to our port `port`.
 pub fn connect(n: &mut Net, t: &mut Table, p: usize, peer: u32, port: u16, far: u16) -> Option<usize>
     requires { Socketed n.old.live n.old.socks t.old × ((life : List Life) × Tabled t.old life) × p < 128 }
     ensures table { (life : List Life) → Tabled t.old life → get_elem? life p ≡ Some Alive → Tabled t.new life }
     ensures sockets { Socketed n.new.live n.new.socks t.new }
     ensures connects { Connects n.old n.new t.old t.new p peer port far result }
 {
-    if !n.live {
-        return None;
-    }
-    let (fd, j) = files::room(t, p)?;
-    let q = socket::vacant(&n.socks, peer, port, far)?;
-    socket::renew(&mut n.socks[q], peer, port, far);
-    files::open(t, p, fd, j, Object::Socket(q), true, true);
-    Some(fd)
+    make(n, t, p, &socket::talk(peer, port, far))
 }
 
-/// write, of `len` bytes from user address `va`, to socket `q`: sends them to its peer as one datagram, unless they are more than one can have or user mode may
-/// not read them all. Then it sends nothing.
+/// listen: a new descriptor of process `p` for a socket that keeps the SYNs for our port `port`.
+pub fn listen(n: &mut Net, t: &mut Table, p: usize, port: u16) -> Option<usize>
+    requires { Socketed n.old.live n.old.socks t.old × ((life : List Life) × Tabled t.old life) × p < 128 }
+    ensures table { (life : List Life) → Tabled t.old life → get_elem? life p ≡ Some Alive → Tabled t.new life }
+    ensures sockets { Socketed n.new.live n.new.socks t.new }
+    ensures listens { Listens n.old n.new t.old t.new p port result }
+{
+    make(n, t, p, &socket::listener(port))
+}
+
+/// accept: a new descriptor of process `p` for the connection that the oldest SYN asks for at the listener that descriptor `fd` names, and our own SYN goes out. If none
+/// waits there, the caller does, for the socket that comes second. It fails if `fd` names no listener, or if there is no room for a connection; the SYN stays then.
+pub fn accept<H: Hal>(n: &mut Net, h: &mut H, t: &mut Table, p: usize, fd: usize) -> (Flow, usize)
+    requires {
+        Socketed n.old.live n.old.socks t.old × ((life : List Life) × Tabled t.old life) × p < 128 × Plugged n.old (H-Hal.dev h.old).net
+    }
+    ensures table { (life : List Life) → Tabled t.old life → get_elem? life p ≡ Some Alive → Tabled t.new life }
+    ensures sockets { Socketed n.new.live n.new.socks t.new }
+    ensures plugged { Plugged n.new (H-Hal.dev h.new).net }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures accepts {
+        Accepts n.old n.new t.old t.new (H-Hal.dev h.old) (H-Hal.dev h.new) (H-Hal.clock h.old / 40 % 2 ^ 32) p fd result.0 (types.Arrival result.1)
+    }
+{
+    let Some((_, Object::Socket(q))) = files::readable(t, p, fd) else {
+        return (Flow::Fails, 0);
+    };
+    match n.socks[q].kind {
+        Kind::Listener => {}
+        _ => return (Flow::Fails, 0),
+    }
+    if n.socks[q].waiting == 0 {
+        return (Flow::Parks, q);
+    }
+    let Some((new, j)) = files::room(t, p) else {
+        return (Flow::Fails, 0);
+    };
+    let Some(c) = socket::spare(&n.socks) else {
+        return (Flow::Fails, 0);
+    };
+    let syn = socket::answer(&mut n.socks[q]);
+    // The clock ticks every 100 ns, and the number goes up every 4 microseconds.
+    let iss = (h.time() / 40 % (1 << 32)) as u32;
+    n.socks[c] = socket::meet(n.socks[q].port, syn, iss);
+    files::open(t, p, new, j, Object::Socket(c), true, true);
+    let m = Mark { seq: iss, ..socket::mark(&n.socks[c], socket::SYN + socket::ACK) };
+    say(n, h, c, m, &[]);
+    (Flow::Moved(new as u64), q)
+}
+
+/// Socket `q`, which no descriptor names any longer, is nobody's. If it was a connection that is not broken, its FIN goes out.
+pub fn hang<H: Hal>(n: &mut Net, h: &mut H, q: usize)
+    requires { Plugged n.old (H-Hal.dev h.old).net × n.old.live ≡ true × Whole n.old.socks × q < 16 }
+    ensures plugged { Plugged n.new (H-Hal.dev h.new).net }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (H-Hal.dev h.new).net
+    }
+    ensures hangs {
+        (s : types.socket-Socket) → get_elem? n.old.socks q ≡ Some s →
+            n.new ≡ record n.old { sent = n.new.sent; socks = set n.old.socks q (record s { «open» = false }) }
+            × ((ws : List (ℕ × ℕ × (ℕ → ℕ))) × Sent (H-Hal.dev h.old).net (H-Hal.dev h.new).net ws × map gone ws ≡ parting (us n.old) (view s)
+                 × (ws ≡ [] → n.new.sent ≡ n.old.sent × (H-Hal.dev h.new).net ≡ (H-Hal.dev h.old).net))
+    }
+{
+    match (n.socks[q].kind, n.socks[q].end) {
+        (Kind::Connection, End::Talking) | (Kind::Connection, End::Finished) => {
+            let m = socket::mark(&n.socks[q], socket::FIN + socket::ACK);
+            say(n, h, q, m, &[]);
+        }
+        _ => {}
+    }
+    n.socks[q].open = false;
+}
+
+/// write, of `len` bytes from user address `va`, to socket `q`: sends them to its peer, as one datagram, or as many segments as it takes. It fails, and sends nothing, if
+/// they are more than one datagram can have, if the socket is a listener or a connection that is broken, or if user mode may not read them all.
 pub fn write<H: Hal>(n: &mut Net, h: &mut H, q: usize, root: u64, va: u64, len: u64) -> Flow
     requires {
-        Plugged n.old (H-Hal.dev h.old).net × n.old.live ≡ true × q < 16
+        Plugged n.old (H-Hal.dev h.old).net × n.old.live ≡ true × q < 16 × Whole n.old.socks
         × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
     }
     ensures plugged { Plugged n.new (H-Hal.dev h.new).net }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures writes { WritesSocket n.old n.new (H-Hal.mem h.old) root (H-Hal.dev h.old) (H-Hal.dev h.new) q va len result }
 {
-    if len > packet::DATA as u64 || !space::check_user(h, root, va, len, PERM_R) {
+    let mute = match (n.socks[q].kind, n.socks[q].end) {
+        (Kind::Listener, _) | (Kind::Connection, End::Broken) => true,
+        (Kind::Datagrams, _) => len > packet::DATA as u64,
+        _ => false,
+    };
+    if mute || !space::check_user(h, root, va, len, PERM_R) {
         return Flow::Fails;
     }
-    let size = len as usize;
     let mut body = [0; packet::DATA];
-    space::read_user(h, root, va, &mut body, size);
-    let to = &n.socks[q];
-    let frame = packet::udp(n.mac, ADDRESS, to.mac, to.peer, to.port, to.far, &body[..size]);
-    send(n, h, &frame, packet::UDP + len);
+    if let Kind::Datagrams = n.socks[q].kind {
+        let size = len as usize;
+        space::read_user(h, root, va, &mut body, size);
+        let to = &n.socks[q];
+        let frame = packet::udp(n.mac, ADDRESS, to.mac, to.peer, to.port, to.far, &body[..size]);
+        send(n, h, &frame, packet::UDP + len);
+        return Flow::Moved(len);
+    }
+    let mut done = 0;
+    while done < len {
+        let size = (len - done).min(packet::PART as u64) as usize;
+        space::read_user(h, root, va + done, &mut body, size);
+        let m = socket::mark(&n.socks[q], socket::PSH + socket::ACK);
+        say(n, h, q, m, &body[..size]);
+        socket::sent(&mut n.socks[q], size);
+        done += size as u64;
+    }
     Flow::Moved(len)
 }

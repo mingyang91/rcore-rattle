@@ -1,8 +1,9 @@
-//! UDP sockets (specs/Sockets.antt). A socket is one of 16 entries, and is somebody's as long as a descriptor names it. It keeps the datagrams that nobody has read
-//! yet, 8 at most, and no more than 4096 bytes in all; one for which there is no room is dropped.
+//! Sockets (specs/Sockets.antt, specs/Connection.antt). A socket is one of 16 entries, and is somebody's as long as a descriptor names it. One for UDP keeps the datagrams
+//! that nobody has read yet, 8 at most, and no more than 4096 bytes in all; one for which there is no room is dropped. A listener keeps 4 SYNs, and a TCP connection 4096
+//! bytes. What a connection does with a segment follows RFC 9293, but that nothing is sent twice and nothing is kept that comes out of order.
 
 use crate::hal::Hal;
-use crate::packet::Datagram;
+use crate::packet::{Datagram, Mark, Segment};
 use crate::page_table::PERM_W;
 use crate::pipe::{self, Flow, Ring};
 use crate::space;
@@ -10,48 +11,276 @@ use crate::space;
 ghost { from native.List use drop, get_elem?, set, take as leading };
 ghost { from std.List use map, ◌++◌ };
 ghost { from Rattle.kernel.types use frame-Frames as Allocator };
+ghost { from Rattle.kernel.specs.Connection use Sock, advance, ahead, asked as asked_by, door, grown, line, met, past, queued, room as window };
+ghost { from Rattle.kernel.specs.Net use Host, tcp_frame };
 ghost { from Rattle.kernel.specs.Pipe use Fits, held };
-ghost { from Rattle.kernel.specs.Sockets use ReadsSocket, Same, Sound, Whole, delivered, fresh, hears as heard, view };
+ghost { from Rattle.kernel.specs.Sockets use ReadsSocket, Rivals, Sound, Whole, delivered, first as foremost, fresh, heeds as heeded, hears as heard, joins as joined, view };
 ghost { from Rattle.kernel.specs.Space use Lent, Space, Step };
 
-/// How many sockets there are, and how many datagrams one keeps.
+/// How many sockets there are, how many datagrams one keeps, and how many SYNs.
 pub const SOCKETS: usize = 16;
 const KEPT: usize = 8;
+const ASKS: usize = 4;
 /// All stations.
 const EVERYONE: u64 = 0xffff_ffff_ffff;
 
-/// Datagrams from port `far` of the host `peer` to our port `port`.
+/// The flags of a segment.
+pub const FIN: u8 = 1;
+pub const SYN: u8 = 2;
+const RST: u8 = 4;
+pub const PSH: u8 = 8;
+pub const ACK: u8 = 16;
+
+/// What a socket is for: the datagrams from port `far` of the host `peer` to our port `port`; those who want a connection to our port `port`; or a TCP connection between
+/// port `far` of the host `peer` and our port `port`.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Datagrams,
+    Listener,
+    Connection,
+}
+
+/// Whether more may come from the other side of a connection: yes; no, since it has said so; or no, since it has said that there is no such connection.
+#[derive(Clone, Copy)]
+pub enum End {
+    Talking,
+    Finished,
+    Broken,
+}
+
+/// A SYN that came from port `far` of the host `peer` at the station `mac`, and its sequence number.
+#[derive(Clone, Copy)]
+pub struct Syn {
+    pub mac: u64,
+    pub peer: u32,
+    pub far: u16,
+    pub seq: u32,
+}
+
 #[derive(Clone, Copy)]
 pub struct Socket {
     /// Whether a descriptor names it.
     pub open: bool,
+    pub kind: Kind,
     pub port: u16,
     pub peer: u32,
     pub far: u16,
-    /// The station that frames for the peer go to: the one that its last datagram came from, or all stations as long as none came.
+    /// The station that frames for the peer go to: the one that its last datagram or its SYN came from, or all stations as long as none came.
     pub mac: u64,
-    /// The bytes of the datagrams that wait, one behind the other, and how many each has, the oldest first.
+    /// The bytes of the datagrams that wait, one behind the other, and how many each has, the oldest first; or the bytes of the connection that wait.
     pub bytes: Ring,
     pub sizes: [usize; 8],
     pub count: usize,
+    /// The SYNs that wait, the oldest first.
+    pub asks: [Syn; 4],
+    pub waiting: usize,
+    /// The sequence number of the next byte that comes, and that of the next that we send.
+    pub expects: u32,
+    pub next: u32,
+    pub end: End,
 }
 
+const NONE: Syn = Syn { mac: 0, peer: 0, far: 0, seq: 0 };
+
 /// Nobody's.
-pub const EMPTY: Socket =
-    Socket { open: false, port: 0, peer: 0, far: 0, mac: 0, bytes: Ring { bytes: [0; 4096], head: 0, len: 0 }, sizes: [0; 8], count: 0 };
+pub const EMPTY: Socket = Socket {
+    open: false,
+    kind: Kind::Datagrams,
+    port: 0,
+    peer: 0,
+    far: 0,
+    mac: 0,
+    bytes: Ring { bytes: [0; 4096], head: 0, len: 0 },
+    sizes: [0; 8],
+    count: 0,
+    asks: [NONE; 4],
+    waiting: 0,
+    expects: 0,
+    next: 0,
+    end: End::Talking,
+};
 
 /// Whether the datagram `d` is for the socket.
 #[total]
 fn hears(s: &Socket, d: Datagram) -> bool
     ensures { result ≡ heard (view s.now) d }
 {
-    s.open && s.port == d.dport && s.peer == d.from && s.far == d.sport
+    let kind = match s.kind {
+        Kind::Datagrams => true,
+        _ => false,
+    };
+    s.open && kind && s.port == d.dport && s.peer == d.from && s.far == d.sport
+}
+
+/// Whether the segment `g` is of the connection that the socket is.
+#[total]
+fn joins(s: &Socket, g: Segment) -> bool
+    ensures { result ≡ joined (view s.now) g }
+{
+    let kind = match s.kind {
+        Kind::Connection => true,
+        _ => false,
+    };
+    s.open && kind && s.port == g.dport && s.peer == g.from && s.far == g.sport
+}
+
+/// Whether the socket is the listener for the segment `g`, which is a SYN and nothing else.
+#[total]
+fn heeds(s: &Socket, g: Segment) -> bool
+    ensures { result ≡ heeded (view s.now) g }
+{
+    let kind = match s.kind {
+        Kind::Listener => true,
+        _ => false,
+    };
+    s.open && kind && s.port == g.dport && g.flags % 32 == SYN
+}
+
+/// The connection that the segment `g` is of, if there is one.
+#[total]
+pub fn connection(socks: &[Socket; 16], g: Segment) -> Option<usize>
+    ensures some {
+        (q : ℕ) → result ≡ Some q → ((s : types.socket-Socket) × get_elem? socks.now q ≡ Some s × joined (view s) g ≡ true)
+            × ((i : ℕ) (s : types.socket-Socket) → i < q → get_elem? socks.now i ≡ Some s → joined (view s) g ≡ false)
+    }
+    ensures none { result ≡ None → (i : ℕ) (s : types.socket-Socket) → get_elem? socks.now i ≡ Some s → joined (view s) g ≡ false }
+{
+    let mut q: usize = 0;
+    while q < SOCKETS {
+        if joins(&socks[q], g) {
+            return Some(q);
+        }
+        q += 1;
+    }
+    None
+}
+
+/// Puts the SYN `g` behind those that wait at the listener for its port, if there is one, it has room, and none from the same sender waits there.
+#[total]
+pub fn knock(socks: &mut [Socket; 16], g: Segment)
+    requires { Whole socks.old }
+    ensures {
+        map view socks.new ≡ elim (foremost (λ s. heeded s g) (λ s. (queued s g, [])) (map view socks.old)) [ | Some r ↦ r.0 | None ↦ map view socks.old ]
+    }
+    ensures sound { Whole socks.new }
+{
+    let mut q: usize = 0;
+    while q < SOCKETS {
+        if heeds(&socks[q], g) {
+            ask(&mut socks[q], g);
+            return;
+        }
+        q += 1;
+    }
+}
+
+#[total]
+fn ask(s: &mut Socket, g: Segment)
+    requires { Sound s.old }
+    ensures { view s.new ≡ queued (view s.old) g × Sound s.new }
+{
+    let mut i: usize = 0;
+    while i < s.waiting {
+        if s.asks[i].peer == g.from && s.asks[i].far == g.sport {
+            return;
+        }
+        i += 1;
+    }
+    if s.waiting < ASKS {
+        s.asks[s.waiting] = Syn { mac: g.mac, peer: g.from, far: g.sport, seq: g.seq };
+        s.waiting += 1;
+    }
+}
+
+/// How far number `a` is behind number `b`, going up.
+#[total]
+fn behind(a: u32, b: u32) -> u32
+    ensures { result ≡ past a b }
+{
+    ((a as u64 + (1 << 32) - b as u64) % (1 << 32)) as u32
+}
+
+/// How many bytes more there is room for.
+#[total]
+fn room(s: &Socket) -> usize
+    requires { Sound s.now × s.now.kind ≡ types.Connection }
+    ensures { result ≡ window (view s.now) }
+{
+    pipe::SIZE - s.bytes.len
+}
+
+/// What the connection makes of the segment `g` of the frame `f`, which is for it; and whether it sends an ACK then.
+#[total]
+pub fn take_in(s: &mut Socket, g: Segment, f: &[u8]) -> bool
+    requires { Sound s.old × s.old.kind ≡ types.Connection × g.at + g.len ≤ length f.now }
+    ensures {
+        (me : Host) → (view s.new, elim result [ | true ↦ line me (view s.new) 16 [] ∷ [] | false ↦ [] ]) ≡ advance me (view s.old) g (leading g.len (drop g.at f.now))
+    }
+    ensures sound { Sound s.new × s.new.kind ≡ types.Connection }
+{
+    if let End::Broken = s.end {
+        return false;
+    }
+    if g.flags / RST % 2 == 1 {
+        if g.seq == s.expects {
+            s.end = End::Broken;
+            return false;
+        }
+        return (behind(g.seq, s.expects) as usize) < room(s);
+    }
+    if g.flags / SYN % 2 == 1 || g.seq != s.expects {
+        return true;
+    }
+    if g.flags / ACK % 2 == 0 {
+        return false;
+    }
+    let unsent = behind(g.ack, s.next);
+    if unsent > 0 && unsent < 1 << 31 {
+        return true;
+    }
+    let last = g.flags / FIN % 2 == 1;
+    if let End::Finished = s.end {
+        return false;
+    }
+    if g.len == 0 && !last {
+        return false;
+    }
+    if g.len <= room(s) {
+        let mut i: usize = 0;
+        while i < g.len {
+            pipe::put(&mut s.bytes, f[g.at + i]);
+            i += 1;
+        }
+        s.expects = ((s.expects as u64 + g.len as u64 + last as u64) % (1 << 32)) as u32;
+        if last {
+            s.end = End::Finished;
+        }
+    }
+    true
+}
+
+/// What a segment of the connection says that has these flags.
+#[total]
+pub fn mark(s: &Socket, flags: u8) -> Mark
+    requires { Sound s.now × s.now.kind ≡ types.Connection }
+    ensures { result ≡ record { seq = s.now.next; ack = s.now.expects; flags = flags; window = window (view s.now) } }
+{
+    Mark { seq: s.next, ack: s.expects, flags, window: room(s) as u16 }
+}
+
+/// The connection sent `n` bytes.
+#[total]
+pub fn sent(s: &mut Socket, n: usize)
+    requires { n ≤ 1460 }
+    ensures { s.new ≡ record s.old { next = (s.old.next + n) % 4294967296 } }
+{
+    s.next = ((s.next as u64 + n as u64) % (1 << 32)) as u32;
 }
 
 /// Puts the datagram `d` of the frame `f` behind those that wait at the socket, which has room for it.
 #[total]
 fn keep(s: &mut Socket, d: Datagram, f: &[u8])
-    requires { Sound s.old × s.old.count < 8 × s.old.bytes.len + d.len ≤ 4096 × d.at + d.len ≤ length f.now }
+    requires { Sound s.old × s.old.kind ≡ types.Datagrams × s.old.count < 8 × s.old.bytes.len + d.len ≤ 4096 × d.at + d.len ≤ length f.now }
     ensures {
         view s.new ≡ record (view s.old) { inbox = (view s.old).inbox ++ (leading d.len (drop d.at f.now) ∷ []); mac = d.mac } × Sound s.new
     }
@@ -85,52 +314,108 @@ pub fn deliver(socks: &mut [Socket; 16], d: Datagram, f: &[u8])
     }
 }
 
-/// A socket that is nobody's, unless there is one for the same datagrams already.
+/// A socket that is nobody's.
 #[total]
-pub fn vacant(socks: &[Socket; 16], peer: u32, port: u16, far: u16) -> Option<usize>
-    ensures some {
-        (q : ℕ) → result ≡ Some q →
-            ((s : types.socket-Socket) × get_elem? socks.now q ≡ Some s × s.open ≡ false)
-            × ((i : ℕ) (s : types.socket-Socket) → get_elem? socks.now i ≡ Some s → Same (view s) peer port far → ⊥)
-    }
-    ensures none {
-        result ≡ None →
-            ((q : ℕ) (s : types.socket-Socket) → get_elem? socks.now q ≡ Some s → s.open ≡ true)
-            ⊎ ((q : ℕ) × (s : types.socket-Socket) × get_elem? socks.now q ≡ Some s × Same (view s) peer port far)
-    }
+pub fn spare(socks: &[Socket; 16]) -> Option<usize>
+    ensures some { (q : ℕ) → result ≡ Some q → (s : types.socket-Socket) × get_elem? socks.now q ≡ Some s × s.open ≡ false }
+    ensures none { result ≡ None → (q : ℕ) (s : types.socket-Socket) → get_elem? socks.now q ≡ Some s → s.open ≡ true }
 {
-    let mut free: Option<usize> = None;
     let mut q: usize = 0;
     while q < SOCKETS {
         if !socks[q].open {
-            free = Some(q);
-        } else if socks[q].peer == peer && socks[q].port == port && socks[q].far == far {
-            return None;
+            return Some(q);
         }
         q += 1;
     }
-    free
+    None
 }
 
-/// The socket is for datagrams from port `far` of the host `peer` to our port `port` from here on. Whatever it had is gone.
+/// Whether there is a socket for the same frames as `new`.
 #[total]
-pub fn renew(s: &mut Socket, peer: u32, port: u16, far: u16)
-    requires { Sound s.old }
-    ensures { view s.new ≡ fresh peer port far × Sound s.new × s.new.open ≡ true }
+pub fn rival(socks: &[Socket; 16], new: &Socket) -> bool
+    requires { new.now.open ≡ true }
+    ensures yes { result ≡ true → (q : ℕ) × (s : types.socket-Socket) × get_elem? socks.now q ≡ Some s × Rivals (view s) (view new.now) }
+    ensures no { result ≡ false → (q : ℕ) (s : types.socket-Socket) → get_elem? socks.now q ≡ Some s → Rivals (view s) (view new.now) → ⊥ }
 {
+    let mut q: usize = 0;
+    while q < SOCKETS {
+        let s = &socks[q];
+        let same = match (s.kind, new.kind) {
+            (Kind::Listener, Kind::Listener) => true,
+            (Kind::Datagrams, Kind::Datagrams) | (Kind::Connection, Kind::Connection) => s.peer == new.peer && s.far == new.far,
+            _ => false,
+        };
+        if s.open && same && s.port == new.port {
+            return true;
+        }
+        q += 1;
+    }
+    false
+}
+
+/// A socket for datagrams from port `far` of the host `peer` to our port `port`.
+#[total]
+pub fn talk(peer: u32, port: u16, far: u16) -> Socket
+    ensures { view result ≡ fresh peer port far × Sound result × result.open ≡ true }
+{
+    let mut s = EMPTY;
     s.open = true;
     s.port = port;
     s.peer = peer;
     s.far = far;
     s.mac = EVERYONE;
-    s.bytes.len = 0;
-    s.count = 0;
+    s
+}
+
+/// A listener for our port `port`.
+#[total]
+pub fn listener(port: u16) -> Socket
+    ensures { view result ≡ door port × Sound result × result.open ≡ true }
+{
+    let mut s = EMPTY;
+    s.open = true;
+    s.kind = Kind::Listener;
+    s.port = port;
+    s
+}
+
+/// The connection that the SYN `y` asks for at our port `port`, if our own SYN has the number `iss`.
+#[total]
+pub fn meet(port: u16, y: Syn, iss: u32) -> Socket
+    ensures { view result ≡ met port y iss × Sound result × result.open ≡ true × result.kind ≡ types.Connection }
+{
+    let mut s = EMPTY;
+    s.open = true;
+    s.kind = Kind::Connection;
+    s.port = port;
+    s.peer = y.peer;
+    s.far = y.far;
+    s.mac = y.mac;
+    s.expects = ((y.seq as u64 + 1) % (1 << 32)) as u32;
+    s.next = ((iss as u64 + 1) % (1 << 32)) as u32;
+    s
+}
+
+/// Takes the oldest SYN, which there is.
+#[total]
+pub fn answer(s: &mut Socket) -> Syn
+    requires { Sound s.old × 1 ≤ s.old.waiting }
+    ensures { (view s.old).asks ≡ result ∷ (view s.new).asks × view s.new ≡ record (view s.old) { asks = (view s.new).asks } × Sound s.new }
+{
+    let first = s.asks[0];
+    s.waiting -= 1;
+    let mut j: usize = 0;
+    while j < s.waiting {
+        s.asks[j] = s.asks[j + 1];
+        j += 1;
+    }
+    first
 }
 
 /// Takes the oldest datagram, which there is, into `bytes`, and returns how long it is.
 #[total]
 fn take(s: &mut Socket, bytes: &mut [u8; 4096]) -> usize
-    requires { Sound s.old × 1 ≤ s.old.count }
+    requires { Sound s.old × s.old.kind ≡ types.Datagrams × 1 ≤ s.old.count }
     ensures {
         result ≤ 4096 × (view s.old).inbox ≡ leading result bytes.new ∷ (view s.new).inbox × view s.new ≡ record (view s.old) { inbox = (view s.new).inbox } × Sound s.new
     }
@@ -152,8 +437,8 @@ fn take(s: &mut Socket, bytes: &mut [u8; 4096]) -> usize
     size
 }
 
-/// read, of `len` bytes to user address `va`: the oldest datagram, or as much of it as `len` allows; the rest of it is dropped. If there is none, the caller waits.
-/// It makes sure first that user mode may write all of the buffer.
+/// read, of `len` bytes to user address `va`: the oldest datagram, or as much of it as `len` allows, and the rest of it is dropped; or the first bytes of the connection, as
+/// many as there are and `len` allows. If there is nothing, the caller waits, unless no more will come. It makes sure first that user mode may write all of the buffer.
 pub fn read<H: Hal>(s: &mut Socket, h: &mut H, root: u64, va: u64, len: u64) -> Flow
     requires {
         Sound s.old × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
@@ -169,12 +454,35 @@ pub fn read<H: Hal>(s: &mut Socket, h: &mut H, root: u64, va: u64, len: u64) -> 
     if !space::check_user(h, root, va, len, PERM_W) {
         return Flow::Fails;
     }
-    if s.count == 0 {
-        return Flow::Parks;
-    }
     let mut bytes = [0u8; 4096];
-    let size = take(s, &mut bytes);
-    let n = if len < size as u64 { len as usize } else { size };
+    let n = match s.kind {
+        Kind::Listener => return Flow::Fails,
+        Kind::Datagrams => {
+            if s.count == 0 {
+                return Flow::Parks;
+            }
+            let size = take(s, &mut bytes);
+            if len < size as u64 { len as usize } else { size }
+        }
+        Kind::Connection => {
+            if len > 0 && s.bytes.len == 0 {
+                match s.end {
+                    End::Talking => return Flow::Parks,
+                    End::Broken => return Flow::Fails,
+                    End::Finished => {}
+                }
+            }
+            let n = if len < s.bytes.len as u64 { len as usize } else { s.bytes.len };
+            let mut i: usize = 0;
+            while i < n {
+                if let Some(byte) = pipe::take(&mut s.bytes) {
+                    bytes[i] = byte;
+                }
+                i += 1;
+            }
+            n
+        }
+    };
     space::write_user(h, root, va, &bytes[..n]);
     Flow::Moved(n as u64)
 }
