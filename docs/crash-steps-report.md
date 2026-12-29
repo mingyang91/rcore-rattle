@@ -188,6 +188,6 @@ sed -i '/^syscall-dispatch-returns-in_221-clause-paced gen known =/,/^$/s/known.
 
 1,654 条反例全部实际运行，每一条都在写明的目标上失败，其中 25 条是这里新加的。全表分八批，每批开始时用没有改动的 `fs`、`log` 和 `kernel` 各做一次同样的检查，24 次都通过。
 
-`scripts/run-qemu.sh` 在这次通过之前有一次停在 `tests/connections.rs`：内核发出的一个 TCP 复位帧校验和是 `0xffff`，`scripts/net.py` 算出的是 `0x0000`。这两个值在反码求和里相等，接收方都接受。它只在其余部分的和恰好是 `0xffff` 时出现，取决于随时间变化的初始序号；内核的这段代码和检查器都与 main 相同。
+`scripts/run-qemu.sh` 在这次通过之前有一次停在 `tests/connections.rs`：内核发出的一个 TCP 复位帧校验和是 `0xffff`，`scripts/net.py` 算出的是 `0x0000`。检查器是对的，错在当时 main 的 TCP 发送代码和它的规格：两者都用 `tick` 算校验和，算出 0 时改写成 `0xffff`。这是 UDP 的规则（RFC 768，0 表示没有校验和），TCP 没有这条，应当发出 `0x0000`。两个值在反码求和里相等，所以接收方仍能验过，但发出的值不对。它只在其余部分的和是 65,535 的倍数时出现，取决于随时间变化的初始序号。这个错与断电的证明无关，后来已单独修复：`packet::tcp` 和 `Net.antt` 的 `tcp_head` 在算出 0 时写 `0x0000`，`tools/frames` 用固定的输入核对，见 `docs/tcp-report.md`。
 
 用 main 和这里的源码各擦除一遍，生成的文件逐字节相同，编译出的内核映像也相同。`os/`、`tools/`、`scripts/`、`tests/` 和 `sail/` 没有改动。
