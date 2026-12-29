@@ -58,7 +58,10 @@ def main() -> None:
     def too_long(image: bytearray) -> None:  # a size that reaches past the blocks of the file
         struct.pack_into("<I", image, inode(first), word(inode(first)) + BLOCK)
 
-    for break_it in (unmarked, lost, lost_and_nameless, shared, same_name, too_long):
+    def without_log(image: bytearray) -> None:  # the disk ends with the image, so the log would lie on its last blocks
+        del image[-64 * BLOCK :]
+
+    for break_it in (unmarked, lost, lost_and_nameless, shared, same_name, too_long, without_log):
         image = bytearray(good)
         break_it(image)
         path = pathlib.Path(sys.argv[2]) / f"{break_it.__name__}.img"

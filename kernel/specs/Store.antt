@@ -9,40 +9,74 @@ from std.Path use refl, sym, ◌∙◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, same_elements, same_or_not
 from Rattle.fs.types use cache-Cache, device-Got, Refused, volume-Volume
 from Rattle.fs.specs use Clean, Inside, bit, bool_split, half, octet
-from Rattle.fs.specs.Write use BadName, Cleared, Created, Full as DiskFull, Linked, NameGone, NoEntry, NoInode, OtherFiles, Purged, Put, SameFile, SameMarks, SameNames, SameStore, same_file_refl, same_file_trans, same_names_trans, same_store
+from Rattle.fs.specs.Write use BadName, Cleared, Created, Full as DiskFull, Linked, NameGone, NoEntry, NoInode, OtherFiles, Purged, Put, SameFile, SameMarks, SameNames, SameStore, Stretched, same_file_refl, same_file_trans, same_names_trans, same_store
 from Rattle.fs.specs.Store use Absent, Anchored, Finds, Live as LiveFile, Reports, Sound, Super, byte as file_byte, denied, links, size
 from Rattle.kernel.types use net-Net, queue-Queues
 from Rattle.kernel.types use disk-Driver, keys-Keys, process-Life, files-Object, files-Open, files-Table, store-Store, File, Reader, Socket, Stdin, Stdout, Writer, frame-Frames
 from Rattle.fs.specs.Volume use Needs
 from Rattle.kernel.specs.Blocks use Comes, Driven, resting
-from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal, on, only_read_trans, user_byte
+from Rattle.kernel.specs.Virtio use Disk, Faithful, image, model, room
+from Rattle.log.specs use Agree, Model, live, pending, recover, stable, view
+from Rattle.log.specs.Kept use Kept, Table, files, files_shown, same_part, seen, shown, shown_after
+from Rattle.log.types use Journal
+from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal, on, only_read_trans, read_image, user_byte
 from Rattle.kernel.specs.Files use At, Closes, Dups, Free, Fresh, Least, NamedBefore, Names, Reads, Recounted, Shaped, Tabled, Vacant, Writes, holder_of, named_or_not, names_one, open_on, opened, opened_by, opened_less, opened_same, opener, recounted_back
 from Rattle.kernel.specs.Perform use NoPath, Path
 from Rattle.kernel.specs.Signal use Signalling
 from Rattle.kernel.specs.Space use OnlyBytes, Space, UserByte, UserChecked, UserWrites, byte_stays, only_more, writes_more
 from Rattle.kernel.specs.Syscall use Barred, Failed, OnFiles, Past
 
--- Before the disk is started: no request is on its way, and the cache holds nothing.
+-- Before the disk is started: no request is on its way, and the cache and the log hold nothing.
 abbrev pub Unmounted : store-Store → Type 0
-Unmounted s = (s.driver ≡ resting) × ((i : ℕ) → get_elem? s.cache.used i ≢ Some true)
+Unmounted s = (s.driver ≡ resting) × ((i : ℕ) → get_elem? s.cache.used i ≢ Some true) × (s.journal.count ≡ 0)
 
 -- l is where the superblock says that the parts are (`Super`, Store.antt of fs). It has a name of its own so that its equations
 -- do not open up in every proof that carries `Mounted`.
 unfoldable pub Stated : volume-Volume → (ℕ → ℕ → ℕ) → ℕ → Type 0
 Stated l v cap = Super l v cap
 
+-- Between two calls nothing that was written is still on its way to the disk, and the log on the disk holds no transaction. So the disk of c blocks, which
+-- holds v for the kernel, is the same after a loss of power. It has room for the log, and a u32 numbers its blocks.
+unfoldable pub Flushed : ℕ → (ℕ → ℕ → ℕ) → Model → Type 0
+Flushed c v m = (64 ≤ c) × (c < 2 ^ 32) × ((n j : ℕ) → j < 64 → v n j ≡ view (stable m) (pending m) n j) × (pending m ≡ []) × (live (c - 64) (stable m) ≡ false)
+
+abbrev pub Synced : Disk → Type 0
+Synced d = Flushed d.capacity d.sectors (model d)
+
+-- And the log in memory is empty. The log on the disk begins where the kernel keeps it to.
+abbrev pub Blank : Journal → Disk → Type 0
+Blank j d = (j.count ≡ 0) × (j.head + 64 ≡ d.capacity)
+
 -- The image on the disk is sound and l says where its parts are, the cache has nothing that the disk lacks, and no request is on
 -- its way.
 abbrev pub Mounted : disk-Driver → cache-Cache → volume-Volume → Io → Type 0
 Mounted v c l io =
-  Driven v io.disk × Clean c io.disk.sectors io.disk.capacity × Sound l io.disk.sectors × (l.data + l.blocks ≤ io.disk.capacity) × Stated l io.disk.sectors io.disk.capacity
+  Driven v io.disk × Clean c (image io.disk) (room io.disk) × Sound l (image io.disk) × (l.data + l.blocks ≤ room io.disk) × Stated l (image io.disk) (room io.disk)
+  × Synced io.disk
+
+-- While a transaction is open, the file system finds what it wrote in the log j, and the disk stays as it was. The driver and the log are then in the
+-- state that `commit` needs.
+abbrev pub draft : Journal → Disk → ℕ → ℕ → ℕ
+draft j d = shown j d.capacity d.stable
+
+abbrev pub Open : disk-Driver → Journal → Disk → Type 0
+Open v j d = (Driven v d × Faithful d × (1 ≤ d.capacity)) × Kept j d.capacity (model d)
+
+abbrev pub Drafted : disk-Driver → cache-Cache → Journal → volume-Volume → Io → Type 0
+Drafted v c j l io =
+  Open v j io.disk × Clean c (draft j io.disk) (room io.disk) × Sound l (draft j io.disk) × (l.data + l.blocks ≤ room io.disk) × Stated l (draft j io.disk) (room io.disk)
+
+-- The image that a boot finds once it has finished what the log on the disk holds, if that committed.
+abbrev pub booted : Disk → ℕ → ℕ → ℕ
+booted d = files d.capacity (recover (d.capacity - 64) d.stable)
 
 -- What holds of the kernel's files between two calls. A file that is open is one of the disk's, and not the directory; and every
 -- file has a name or is open, so none is lost (`Anchored`, Store.antt of fs).
 pub record Stored (s : store-Store) (life : List process-Life) (io : Io) : Type 0 where
   pub table : Tabled s.table life
   pub ready : Mounted s.driver s.cache s.volume io
-  pub anchored : Anchored s.volume io.disk.sectors (opened s.table)
+  pub blank : Blank s.journal io.disk
+  pub anchored : Anchored s.volume (image io.disk) (opened s.table)
 
 -- Only the place in entry j, which is e, moved.
 abbrev pub Moved : files-Table → files-Table → ℕ → files-Open → ℕ → Type 0
@@ -59,9 +93,9 @@ Placed l v k at mo mn root va n =
 abbrev pub ReadsFile : volume-Volume → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → files-Table → files-Table → Io → Io → ℕ → files-Open → ℕ → ℕ → ℕ → Option ℕ → Type 0
 ReadsFile l mo mn root t t' old new j e k va len got =
   OnlyRead old new
-  × (((n : ℕ) × (got ≡ Some n) × (n ≤ len) × (n ≤ size l old.disk.sectors k - e.offset)
-        × ((n ≡ min len (size l old.disk.sectors k - e.offset)) ⊎ ((1 ≤ n) × Refusal old new))
-        × ((i : ℕ) → i < n → UserByte mn root (va + i) (file_byte l old.disk.sectors k (e.offset + i)))
+  × (((n : ℕ) × (got ≡ Some n) × (n ≤ len) × (n ≤ size l (image old.disk) k - e.offset)
+        × ((n ≡ min len (size l (image old.disk) k - e.offset)) ⊎ ((1 ≤ n) × Refusal old new))
+        × ((i : ℕ) → i < n → UserByte mn root (va + i) (file_byte l (image old.disk) k (e.offset + i)))
         × OnlyBytes mo mn root va n × Moved t t' j e (e.offset + n) × UserChecked mo root va len 2)
      ⊎ ((got ≡ None) × (mn ≡ mo) × (t' ≡ t) × (Past va len ⊎ (Barred mo root va len 2 ⊎ Refusal old new))))
 
@@ -70,7 +104,7 @@ ReadsFile l mo mn root t t' old new j e k va len got =
 abbrev pub Fetching : store-Store → store-Store → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
 Fetching s s' mo mn root old new k at va len b =
   (mn ≡ mo) × (s' ≡ record s { cache = s'.cache; driver = s'.driver }) × OnlyRead old new × (new.disk.refused 0 ≡ old.disk.refused 0)
-  × (1 ≤ len) × UserChecked mo root va len 2 × Needs s.volume old.disk.sectors k at b × (Inside s'.cache b → ⊥) × Comes s'.driver b
+  × (1 ≤ len) × UserChecked mo root va len 2 × Needs s.volume (image old.disk) k at b × (Inside s'.cache b → ⊥) × Comes s'.driver b
 
 -- Descriptor fd of p is the file from which such a read is.
 abbrev pub Fetches : store-Store → store-Store → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
@@ -86,7 +120,7 @@ Crammed l w k at = (size l w k ≤ at) × (size l w k % 512 ≡ 0) × DiskFull l
 
 abbrev pub WritesFile : volume-Volume → (ℕ → ℕ) → ℕ → files-Table → files-Table → Io → Io → ℕ → files-Open → ℕ → ℕ → ℕ → Option ℕ → Type 0
 WritesFile l m root t t' old new j e k va len got =
-  let v = old.disk.sectors in let w = new.disk.sectors in
+  let v = image old.disk in let w = image new.disk in
   (new ≡ on old new.disk)
   × (((n : ℕ) × (got ≡ Some n) × (n ≤ len) × ((n ≡ len) ⊎ ((1 ≤ n) × Crammed l w k (e.offset + n))) × UserChecked m root va len 1
         × (size l w k ≡ max (size l v k) (cond (eqb n 0) 0 (e.offset + n)))
@@ -118,7 +152,7 @@ entry_for k f = record { object = File k; refs = 1; offset = 0; read = eqb (f % 
 
 abbrev pub Opens : volume-Volume → (ℕ → ℕ) → ℕ → files-Table → files-Table → Io → Io → ℕ → ℕ → ℕ → Option ℕ → Type 0
 Opens l m root t t' old new p va f got =
-  let v = old.disk.sectors in let w = new.disk.sectors in
+  let v = image old.disk in let w = image new.disk in
   ((s : List ℕ) × (k : ℕ) × (fd : ℕ) × (j : ℕ) × (got ≡ Some fd) × GoodFlags f × Path m root va s × Least t p fd × Fresh t t' p fd j (entry_for k f)
      × ((Finds l v s k × (empties f ≡ true → Cleared l v w k) × (empties f ≡ false → w ≡ v)) ⊎ ((has f (2 ^ 9) ≡ true) × Created l v w s k)))
   ⊎ ((got ≡ None) × (t' ≡ t) × SameStore l v w
@@ -150,7 +184,7 @@ Close l t t' v w p fd r =
 -- linkat: the file whose name stands at user address va gets the name at vb too. A name that a file has already is refused.
 abbrev pub Links : volume-Volume → (ℕ → ℕ) → ℕ → Io → Io → ℕ → ℕ → ℕ → Type 0
 Links l m root old new va vb r =
-  let v = old.disk.sectors in let w = new.disk.sectors in
+  let v = image old.disk in let w = image new.disk in
   ((s : List ℕ) × (s' : List ℕ) × (k : ℕ) × (r ≡ 0) × Path m root va s × Path m root vb s' × Finds l v s k × Linked l v w s' k)
   ⊎ (Failed r × SameStore l v w
      × (NoPath m root va ⊎ (NoPath m root vb
@@ -175,7 +209,7 @@ abbrev pub Stats : volume-Volume → (ℕ → ℕ) → (ℕ → ℕ) → ℕ →
 Stats l mo mn root t old new p fd va r =
   OnlyRead old new
   × (((j : ℕ) × (e : files-Open) × (k : ℕ) × (r ≡ 0) × Names t p fd j e × (e.object ≡ File k) × UserChecked mo root va 80 2 × OnlyBytes mo mn root va 80
-        × ((i : ℕ) → i < 80 → UserByte mn root (va + i) (stat_byte k (links l old.disk.sectors k) i)))
+        × ((i : ℕ) → i < 80 → UserByte mn root (va + i) (stat_byte k (links l (image old.disk) k) i)))
      ⊎ (Failed r × (mn ≡ mo)
         × (((j : ℕ) (e : files-Open) (k : ℕ) → Names t p fd j e → e.object ≡ File k → ⊥) ⊎ (Barred mo root va 80 2 ⊎ Refusal old new))))
 
@@ -186,14 +220,14 @@ Stats l mo mn root t old new p fd va r =
 abbrev pub Filing : volume-Volume → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → files-Table → files-Table → Io → Io → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
 Filing l mo mn root t t' old new p id a0 a1 a2 a3 r =
   (id ≡ 24 → Dups t t' p a0 r)
-  × (id ≡ 57 → Close l t t' old.disk.sectors new.disk.sectors p a0 r)
+  × (id ≡ 57 → Close l t t' (image old.disk) (image new.disk) p a0 r)
   × (id ≡ 56 → (got : Option ℕ) × (r ≡ answer got) × Opens l mo root t t' old new p a1 (a2 % 2 ^ 32) got
-       × (new ≡ on old new.disk) × (empties (a2 % 2 ^ 32) ≡ false → new.disk.sectors ≡ old.disk.sectors))
+       × (new ≡ on old new.disk) × (empties (a2 % 2 ^ 32) ≡ false → image new.disk ≡ image old.disk))
   × (id ≡ 63 → (j : ℕ) (e : files-Open) (k : ℕ) → Names t p a0 j e → e.object ≡ File k → e.read ≡ true →
        (got : Option ℕ) × (r ≡ answer got) × ReadsFile l mo mn root t t' old new j e k a1 a2 got)
   × (id ≡ 64 → (j : ℕ) (e : files-Open) (k : ℕ) → Names t p a0 j e → e.object ≡ File k → e.write ≡ true →
        (got : Option ℕ) × (r ≡ answer got) × WritesFile l mo root t t' old new j e k a1 a2 got)
-  × (id ≡ 35 → Unlinks l mo root t old.disk.sectors new.disk.sectors a1 r)
+  × (id ≡ 35 → Unlinks l mo root t (image old.disk) (image new.disk) a1 r)
   × (id ≡ 37 → Links l mo root old new a1 a3 r)
   × (id ≡ 80 → Stats l mo mn root t old new p a0 a1 r)
   -- Every other call leaves the table and the disk alone, and so do a read and a write of what is no file. What pipe does to the table
@@ -253,11 +287,11 @@ filing_same l mo mn root t t' old new p id a0 a1 a2 a3 r which same disk =
 -- A read of a file is what it would have been if the blocks that came into the cache just before had been there already.
 pub reads_from : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' : files-Table) (old mid new : Io) (j : ℕ) (e : files-Open) (k va len : ℕ) (got : Option ℕ) →
     OnlyRead old mid → mid.disk.refused 0 ≡ old.disk.refused 0 → ReadsFile l mo mn root t t' mid new j e k va len got → ReadsFile l mo mn root t t' old new j e k va len got
-reads_from l mo mn root t t' old mid new j e k va len got first same y = (only_read_trans old mid new first y.0, rw (first.1, same) at y.1)
+reads_from l mo mn root t t' old mid new j e k va len got first same y = (only_read_trans old mid new first y.0, rw (read_image old mid first, same) at y.1)
 
 -- A file that a descriptor names is one of the disk's.
 pub stored_held : (s : store-Store) (life : List process-Life) (io : Io) → Stored s life io → length s.table.opens ≡ 128 → (j : ℕ) (e : files-Open) (k : ℕ) →
-    get_elem? s.table.opens j ≡ Some e → 1 ≤ e.refs → e.object ≡ File k → LiveFile s.volume io.disk.sectors k × (k ≢ 0)
+    get_elem? s.table.opens j ≡ Some e → 1 ≤ e.refs → e.object ≡ File k → LiveFile s.volume (image io.disk) k × (k ≢ 0)
 stored_held s life io was len j e k at some is =
   was.anchored.held k (opened_by s.table j k e (rw (len) at (at_bound s.table.opens j at)) at some is)
 
@@ -276,21 +310,21 @@ anchored_same l v w o a bits more = record {
 
 -- The table changed, and the files that are open are those of before.
 pub stored_table : (s s' : store-Store) (life life' : List process-Life) (io : Io) → Stored s life io → Tabled s'.table life' →
-    (s'.driver ≡ s.driver) × (s'.cache ≡ s.cache) × (s'.volume ≡ s.volume) → Shaped s.table → Shaped s'.table →
+    (s'.driver ≡ s.driver) × (s'.cache ≡ s.cache) × (s'.volume ≡ s.volume) × (s'.journal ≡ s.journal) → Shaped s.table → Shaped s'.table →
     Recounted s.table s'.table → NamedBefore s.table s'.table → NamedBefore s'.table s.table → Stored s' life' io
 stored_table s s' life life' io was table rest shape shape' same before after = record {
   table = table;
-  ready = rw (rest.0, rest.1, rest.2) was.ready;
-  anchored = rw (rest.2) (anchored_as s.volume io.disk.sectors (opened s.table) (opened s'.table) was.anchored
+  ready = rw (rest.0, rest.1, rest.2) was.ready; blank = rw (rest.3) was.blank;
+  anchored = rw (rest.2) (anchored_as s.volume (image io.disk) (opened s.table) (opened s'.table) was.anchored
     (opened_less s.table s'.table life life' was.table table shape same before)
     (opened_less s'.table s.table life' life table was.table shape' (recounted_back s.table s'.table (shape'.2 ∙ sym shape.2) same) after)) }
 
 -- At the start nobody has a descriptor, so no file is open, and every one has a name.
 pub stored_first : (s : store-Store) (life : List process-Life) (io : Io) → Tabled s.table life → ((p fd j : ℕ) → At s.table p fd j → ⊥) →
-    Mounted s.driver s.cache s.volume io → Anchored s.volume io.disk.sectors (λ _. false) → Stored s life io
-stored_first s life io table none ready named = record {
-  table = table; ready = ready;
-  anchored = anchored_as s.volume io.disk.sectors (λ _. false) (opened s.table) named (λ k on. absurd (closed k (opener s.table k on))) (λ k on. absurd (grind only (on))) }
+    Mounted s.driver s.cache s.volume io → Blank s.journal io.disk → Anchored s.volume (image io.disk) (λ _. false) → Stored s life io
+stored_first s life io table none ready blank named = record {
+  table = table; ready = ready; blank = blank;
+  anchored = anchored_as s.volume (image io.disk) (λ _. false) (opened s.table) named (λ k on. absurd (closed k (opener s.table k on))) (λ k on. absurd (grind only (on))) }
   where
     closed : (k : ℕ) → (j : ℕ) × (e : files-Open) × (j < 128) × (get_elem? s.table.opens j ≡ Some e) × (1 ≤ e.refs) × (e.object ≡ File k) → ⊥
     closed k o = elim (first o.0) [
@@ -303,9 +337,9 @@ stored_first s life io table none ready named = record {
         first j = omega
 
 -- The disk changed.
-pub stored_disk : (s s' : store-Store) (life : List process-Life) (old new : Io) → Stored s life old → Mounted s'.driver s'.cache s'.volume new →
-    (s'.table ≡ s.table) × (s'.volume ≡ s.volume) → Anchored s.volume new.disk.sectors (opened s.table) → Stored s' life new
-stored_disk s s' life old new was ready same anchored = record { table = rw (same.0) was.table; ready = ready; anchored = rw (same.0, same.1) anchored }
+pub stored_disk : (s s' : store-Store) (life : List process-Life) (old new : Io) → Stored s life old → Mounted s'.driver s'.cache s'.volume new → Blank s'.journal new.disk →
+    (s'.table ≡ s.table) × (s'.volume ≡ s.volume) → Anchored s.volume (image new.disk) (opened s.table) → Stored s' life new
+stored_disk s s' life old new was ready blank same anchored = record { table = rw (same.0) was.table; ready = ready; blank = blank; anchored = rw (same.0, same.1) anchored }
 
 -- One more file is open.
 pub anchored_more : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (o o' : ℕ → Bool) (k : ℕ) → Anchored l v o → LiveFile l v k → k ≢ 0 →
@@ -339,11 +373,50 @@ stated_kept l v w c c' is same cap =
   let half : (i : ℕ) → i < 6 → half w 0 i ≡ half v 0 i = λ i lt. rw (same (i / 2) (omega (lt))) refl in
   rw (cap, half 0 omega, half 1 omega, half 2 omega, half 3 omega, half 4 omega, half 5 omega) is
 
--- So a call of the file system leaves what it needs for the next one.
-pub mounted_next : (v v' : disk-Driver) (c c' : cache-Cache) (l : volume-Volume) (old new : Io) → Mounted v c l old → Driven v' new.disk → Clean c' new.disk.sectors new.disk.capacity →
-    Sound l new.disk.sectors → new.disk.capacity ≡ old.disk.capacity → ((x : ℕ) → x < 64 → new.disk.sectors 0 x ≡ old.disk.sectors 0 x) → Mounted v' c' l new
-mounted_next v v' c c' l old new was driven clean sound cap super =
-  (driven, clean, sound, rw (cap) was.3, stated_kept l old.disk.sectors new.disk.sectors old.disk.capacity new.disk.capacity was.4 super cap)
+-- A transaction opens with what the disk holds.
+pub opens : (v : disk-Driver) (j : Journal) (d : Disk) → Driven v d → Synced d → Blank j d → Open v j d × (draft j d ≡ image d)
+unfolding Flushed
+opens v j d driven f blank =
+  let head : d.capacity - 64 ≡ j.head = omega (blank.1) in
+  ( ( (driven, λ n i lt. f.2 n i lt, omega (f.0))
+    , (f.0, f.1, blank.1, omega (blank.0), λ i lt. absurd (omega (lt, blank.0)), λ i k lt _ _. absurd (omega (lt, blank.0)), f.3, rw (head) at f.4) )
+  , sym (files_shown j d.capacity d.sectors d.stable blank.0 (λ s i lt. f.2 s i lt ∙ (rw (f.3) refl))) )
+
+pub opens_blank : (v : disk-Driver) (c : cache-Cache) (j : Journal) (l : volume-Volume) (io : Io) → Mounted v c l io → Blank j io.disk → Drafted v c j l io × (draft j io.disk ≡ image io.disk)
+opens_blank v c j l io was blank =
+  let o = opens v j io.disk was.0 was.5 blank in
+  ((o.0, rw (o.1) was.1, rw (o.1) was.2, was.3, rw (o.1) was.4), o.1)
+
+-- What recover leaves is the image that the log on the disk gave.
+pub recovered : (old new : Disk) → Faithful new → 64 ≤ old.capacity → old.capacity < 2 ^ 32 → new.capacity ≡ old.capacity → pending (model new) ≡ [] → live (room old) new.stable ≡ false →
+    Agree (room old) new.stable (recover (room old) old.stable) → Synced new × (image new ≡ booted old)
+unfolding Flushed files
+recovered old new faithful low high cap none dead done =
+  ( rw (cap) (low, high, faithful, none, dead)
+  , rw (cap) (same_part (room old) new.sectors (recover (room old) old.stable) (λ s i ls li. faithful s i li ∙ ((rw (none) refl) ∙ done s i ls li))) )
+
+-- Each step of the file system leaves what the next one needs.
+pub drafted_next : (v v' : disk-Driver) (c c' : cache-Cache) (j j' : Journal) (l : volume-Volume) (old new : Io) → Drafted v c j l old → Open v' j' new.disk →
+    Clean c' (draft j' new.disk) (room new.disk) → Sound l (draft j' new.disk) → new.disk.capacity ≡ old.disk.capacity → ((x : ℕ) → x < 64 → draft j' new.disk 0 x ≡ draft j old.disk 0 x) →
+    Drafted v' c' j' l new
+drafted_next v v' c c' j j' l old new was opened clean sound cap super =
+  (opened, clean, sound, rw (cap) was.3, stated_kept l (draft j old.disk) (draft j' new.disk) (room old.disk) (room new.disk) was.4 super (rw (cap) refl))
+
+-- The commit makes that the disk's.
+pub committed : (j j' : Journal) (old new : Disk) → Kept j old.capacity (model old) → Faithful new → Kept j' new.capacity (model new) → j'.count ≡ 0 → new.capacity ≡ old.capacity →
+    Agree j.head new.stable (seen (Table j) old.stable) → Synced new × Blank j' new × (image new ≡ draft j old)
+unfolding Flushed
+committed j j' old new was faithful now none cap done =
+  let head : new.capacity - 64 ≡ j'.head = omega (now.2) in
+  let head0 : new.capacity - 64 ≡ j.head = rw (cap) (omega (was.2)) in
+  ( (now.0, now.1, faithful, now.6, rw (head) now.7), (none, now.2)
+  , files_shown j' new.capacity new.sectors new.stable none (λ s i lt. faithful s i lt ∙ (rw (now.6) refl))
+      ∙ (shown_after j j' new.capacity old.stable new.stable none (rw (head0) done) ∙ (rw (cap) refl)) )
+
+-- So the kernel has the disk again as it was between two calls.
+pub mounted_again : (v v' : disk-Driver) (c : cache-Cache) (j : Journal) (l : volume-Volume) (old new : Io) → Drafted v c j l old → Driven v' new.disk → Synced new.disk →
+    new.disk.capacity ≡ old.disk.capacity → image new.disk ≡ draft j old.disk → Mounted v' c l new
+mounted_again v v' c j l old new was driven now cap same = (driven, rw (same, cap) was.1, rw (same) was.2, rw (cap) was.3, rw (same, cap) was.4, now)
 
 -- The first n bytes from `at` on are f's, and nothing else changed: so far, while a write goes on block by block.
 abbrev pub Filled : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → (ℕ → ℕ) → Type 0
@@ -352,11 +425,48 @@ Filled l v w k at n f =
   × ((i : ℕ) → i < size l v k → (i < at) ⊎ (at + n ≤ i) → file_byte l w k i ≡ file_byte l v k i) × (bit w 1 k ≡ bit v 1 k)
   × OtherFiles l v w k × SameNames l v w × SameMarks l v w
 
+-- One transaction of a write, or several: the same, but the file is as long as it has to be now, and other blocks may be taken.
+abbrev pub Written : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ → (ℕ → ℕ) → Type 0
+Written l v w k at n f =
+  (size l w k ≡ max (size l v k) (at + n)) × ((i : ℕ) → i < n → file_byte l w k (at + i) ≡ f i)
+  × ((i : ℕ) → i < size l v k → (i < at) ⊎ (at + n ≤ i) → file_byte l w k i ≡ file_byte l v k i) × (bit w 1 k ≡ bit v 1 k)
+  × OtherFiles l v w k × SameNames l v w
+
 pub filled_first : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k at : ℕ) (f : ℕ → ℕ) → Filled l v v k at 0 f
 filled_first l v k at f = (refl, λ i lt. absurd (omega (lt)), λ _ _ _. refl, refl, λ j _ _ _. same_file_refl l v j, (same_store l v).1, λ _ _. refl)
 
 pub others_trans : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (k : ℕ) → OtherFiles l v w k → OtherFiles l w z k → OtherFiles l v z k
 others_trans l v w z k a b = λ j jc ne nz. same_file_trans l v w z j (a j jc ne nz) (b j jc ne nz)
+
+pub written_first : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (k at : ℕ) (f : ℕ → ℕ) → at ≤ size l v k → Written l v v k at 0 f
+written_first l v k at f fits = (omega (fits), λ i lt. absurd (omega (lt)), λ _ _ _. refl, refl, λ j _ _ _. same_file_refl l v j, (same_store l v).1)
+
+pub written_more : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (k at n m : ℕ) (f : ℕ → ℕ) → Written l v w k at n f → Written l w z k (at + n) m (λ i. f (n + i)) → Written l v z k at (n + m) f
+written_more l v w z k at n m f a b =
+  ( omega (a.0, b.0)
+  , λ i lt. elim (inside i n) [
+      | inl old ↦ b.2 (at + i) (omega (old, a.0)) (inl (omega (old))) ∙ a.1 i old
+      | inr new ↦
+          let e : at + n + (i - n) ≡ at + i = omega (new) in
+          let e' : n + (i - n) ≡ i = omega (new) in
+          rw (e, e') at (b.1 (i - n) (omega (lt, new))) ]
+  , λ i lt out. b.2 i (omega (lt, a.0)) (elim out [ | inl y ↦ inl (omega (y)) | inr y ↦ inr (omega (y)) ]) ∙ a.2 i lt (elim out [ | inl y ↦ inl y | inr y ↦ inr (omega (y)) ])
+  , b.3 ∙ a.3, others_trans l v w z k a.4 b.4, same_names_trans l v w z a.5 b.5 )
+  where
+    inside : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    inside a b = omega
+
+-- A file that grew, and then grew again.
+pub stretched_more : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (k n a b c m : ℕ) → Stretched l v w k a n → Stretched l w z k b m → m ≤ c → (m ≡ c) ⊎ ((m % 512 ≡ 0) × DiskFull l z k) →
+    Stretched l v z k c m
+stretched_more l v w z k n a b c m x y most why =
+  ( y.0, omega (x.0, x.1, y.1), most, why
+  , λ i lt. y.4 i (rw (x.0) (omega (lt, x.1))) ∙ x.4 i lt
+  , λ i lo lt. elim (inside i n) [ | inl old ↦ y.4 i (rw (x.0) old) ∙ x.5 i lo old | inr new ↦ y.5 i (rw (x.0) new) lt ]
+  , y.6 ∙ x.6, y.7 ∙ x.7, others_trans l v w z k x.8 y.8, same_names_trans l v w z x.9 y.9 )
+  where
+    inside : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    inside a b = omega
 
 pub filled_more : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) (k at n : ℕ) (f : ℕ → ℕ) (xs : List ℕ) → Filled l v w k at n f → Put l w z k (at + n) xs → SameMarks l w z →
     at + n + length xs ≤ size l v k → ((i : ℕ) → i < length xs → get_elem? xs i ≡ Some (f (n + i))) → Filled l v z k at (n + length xs) f
@@ -386,28 +496,31 @@ flags_high f lt =
 
 -- The disk was read.
 pub stored_read : (s s' : store-Store) (life : List process-Life) (old new : Io) → Stored s life old → Mounted s'.driver s'.cache s'.volume new →
-    (s'.table ≡ s.table) × (s'.volume ≡ s.volume) → new.disk.sectors ≡ old.disk.sectors → Stored s' life new
-stored_read s s' life old new was ready same sectors = stored_disk s s' life old new was ready same (rw (sectors) was.anchored)
+    (s'.table ≡ s.table) × (s'.volume ≡ s.volume) × (s'.journal ≡ s.journal) → OnlyRead old new → Stored s' life new
+stored_read s s' life old new was ready same only =
+  stored_disk s s' life old new was ready (rw (same.2, only.3) was.blank) (same.0, same.1) (rw (read_image old new only) was.anchored)
 
 -- Nothing but the disk matters of the devices.
 pub stored_on : (s : store-Store) (life : List process-Life) (old new : Io) → Stored s life old → new.disk ≡ old.disk → Stored s life new
-stored_on s life old new was same = record { table = was.table; ready = rw (same) was.ready; anchored = rw (same) was.anchored }
+stored_on s life old new was same = record { table = was.table; ready = rw (same) was.ready; blank = rw (same) was.blank; anchored = rw (same) was.anchored }
 
 -- The bytes from the console are no part of it.
 -- After an interrupt: the kernel may have other bytes from the console, and sectors may have come, but the files and the cache are the same.
 pub served_stored : (s s' : store-Store) (life : List process-Life) (old new : Io) → Stored s life old → s' ≡ record s { keys = s'.keys; driver = s'.driver; net = s'.net } →
-    new.disk.sectors ≡ old.disk.sectors → new.disk.capacity ≡ old.disk.capacity → Driven s'.driver new.disk → Stored s' life new
-served_stored s s' life old new was rest sectors capacity driven = record {
+    new.disk.sectors ≡ old.disk.sectors → model new.disk ≡ model old.disk → new.disk.capacity ≡ old.disk.capacity → Driven s'.driver new.disk → Stored s' life new
+served_stored s s' life old new was rest sectors state capacity driven = record {
   table = rw (rest) was.table;
-  ready = (driven, rw (rest, sectors, capacity) was.ready.1, rw (rest, sectors) was.ready.2, rw (rest, capacity) was.ready.3, rw (rest, sectors, capacity) was.ready.4);
-  anchored = rw (rest, sectors) was.anchored }
+  ready = ( driven, rw (rest, sectors, capacity) was.ready.1, rw (rest, sectors, capacity) was.ready.2, rw (rest, capacity) was.ready.3, rw (rest, sectors, capacity) was.ready.4
+          , rw (sectors, state, capacity) was.ready.5 );
+  blank = rw (rest, capacity) was.blank;
+  anchored = rw (rest, sectors, capacity) was.anchored }
 
 pub stored_keys : (s : store-Store) (k : keys-Keys) (life : List process-Life) (io : Io) → Stored s life io → Stored (record s { keys = k }) life io
-stored_keys s k life io was = record { table = was.table; ready = was.ready; anchored = was.anchored }
+stored_keys s k life io was = record { table = was.table; ready = was.ready; blank = was.blank; anchored = was.anchored }
 
 -- The keyboard, the mouse and the network device have nothing to do with it.
 pub queues_stored : (s : store-Store) (q : queue-Queues) (n : net-Net) (life : List process-Life) (old new : Io) → Stored s life old → new.disk ≡ old.disk → Stored (record s { queues = q; net = n }) life new
-queues_stored s q n life old new was same = record { table = was.table; ready = rw (same) was.ready; anchored = rw (same) was.anchored }
+queues_stored s q n life old new was same = record { table = was.table; ready = rw (same) was.ready; blank = rw (same) was.blank; anchored = rw (same) was.anchored }
 
 pub moved_none : (t : files-Table) (j : ℕ) (e : files-Open) → get_elem? t.opens j ≡ Some e → Moved t t j e (e.offset + 0)
 moved_none t j e at =
@@ -418,7 +531,7 @@ moved_none t j e at =
 
 -- The place of an entry moved.
 pub stored_moved : (s s' : store-Store) (life : List process-Life) (io : Io) (j at : ℕ) (e : files-Open) → Stored s life io → get_elem? s.table.opens j ≡ Some e →
-    Moved s.table s'.table j e at → (s'.driver ≡ s.driver) × (s'.cache ≡ s.cache) × (s'.volume ≡ s.volume) → Stored s' life io
+    Moved s.table s'.table j e at → (s'.driver ≡ s.driver) × (s'.cache ≡ s.cache) × (s'.volume ≡ s.volume) × (s'.journal ≡ s.journal) → Stored s' life io
 stored_moved s s' life io j at e was is moved rest = record {
   table = record {
     counted = λ i e' now. let y = entry i e' now in rw (moved.0) (let c = was.table.counted i y.0 y.1 in grind only (y.2, c));
@@ -426,8 +539,8 @@ stored_moved s s' life io j at e was is moved rest = record {
     stdin = λ e' now. let y = entry 0 e' now in let c = was.table.stdin y.0 y.1 in grind only (y.2, c);
     stdout = λ e' now. let y = entry 1 e' now in let c = was.table.stdout y.0 y.1 in grind only (y.2, c);
     living = rw (moved.0) was.table.living };
-  ready = rw (rest.0, rest.1, rest.2) was.ready;
-  anchored = rw (rest.2) (anchored_as s.volume io.disk.sectors (opened s.table) (opened s'.table) was.anchored
+  ready = rw (rest.0, rest.1, rest.2) was.ready; blank = rw (rest.3) was.blank;
+  anchored = rw (rest.2) (anchored_as s.volume (image io.disk) (opened s.table) (opened s'.table) was.anchored
     (λ k on. sym (same k) ∙ on) (λ k on. same k ∙ on)) }
   where
     entry : (i : ℕ) (e' : files-Open) → get_elem? s'.table.opens i ≡ Some e' →
@@ -507,36 +620,36 @@ Alters t p id a0 a2 = ((id ≡ 64) × ToFile t p a0) ⊎ (((id ≡ 56) × (empti
 -- A call that asks for no change and closes nothing leaves every sector alone.
 pub filing_quiet : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' : files-Table) (old new : Io) (p id a0 a1 a2 a3 r : ℕ) →
     Filing l mo mn root t t' old new p id a0 a1 a2 a3 r → id ≢ 56 → id ≢ 57 → id ≢ 35 → id ≢ 37 → id ≢ 93 → (Signalling id → ⊥) → (id ≡ 64 → ToFile t p a0 → ⊥) →
-    new.disk.sectors ≡ old.disk.sectors
+    (image new.disk) ≡ (image old.disk)
 filing_quiet l mo mn root t t' old new p id a0 a1 a2 a3 r filing a b c d running spares unwritten =
   elim (same_or_not id 80) [
-  | inl e ↦ (filing.7 e).0.1
+  | inl e ↦ read_image old new (filing.7 e).0
   | inr g ↦
-      let still : (id ≡ 63 → FromFile t p a0 → ⊥) → new.disk.sectors ≡ old.disk.sectors = λ none. rw (filing.9 c d a b g running spares none unwritten) refl in
+      let still : (id ≡ 63 → FromFile t p a0 → ⊥) → image new.disk ≡ image old.disk = λ none. rw (filing.9 c d a b g running spares none unwritten) refl in
       elim (same_or_not id 63) [
       | inr h ↦ still (λ q. absurd (h q))
       | inl e ↦ elim (from_file_or_not t p a0) [
         | inr none ↦ still (λ _ f. none f)
-        | inl f ↦ (filing.3 e f.1.0 f.1.1 f.0 f.1.2 f.1.3 f.1.4).2.0.1 ] ] ]
+        | inl f ↦ read_image old new (filing.3 e f.1.0 f.1.1 f.0 f.1.2 f.1.3 f.1.4).2.0 ] ] ]
 
 -- Every other call but exit and those that signal leaves every sector alone, if every file has a name or is open afterwards.
 pub filing_still : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' : files-Table) (old new : Io) (p id a0 a1 a2 a3 r : ℕ) →
-    Filing l mo mn root t t' old new p id a0 a1 a2 a3 r → id ≢ 93 → (Signalling id → ⊥) → (Alters t p id a0 a2 → ⊥) → ((f : ℕ) → LiveFile l old.disk.sectors f → f ≢ 0 → Stays l new.disk.sectors t' f) →
-    new.disk.sectors ≡ old.disk.sectors
+    Filing l mo mn root t t' old new p id a0 a1 a2 a3 r → id ≢ 93 → (Signalling id → ⊥) → (Alters t p id a0 a2 → ⊥) → ((f : ℕ) → LiveFile l (image old.disk) f → f ≢ 0 → Stays l (image new.disk) t' f) →
+    (image new.disk) ≡ (image old.disk)
 filing_still l mo mn root t t' old new p id a0 a1 a2 a3 r filing running spares calm stay =
   elim (same_or_not id 56) [
   | inl e ↦ elim (bool_split (empties (a2 % 2 ^ 32))) [ | inl clears ↦ absurd (calm (inr (inl (e, clears)))) | inr quiet ↦ (filing.2 e).4 quiet ]
   | inr a ↦ elim (same_or_not id 57) [
-  | inl e ↦ elim (filing.1 e) [ | inl c ↦ leaves_still l old.disk.sectors new.disk.sectors t' c.2 stay | inr c ↦ c.2 ]
+  | inl e ↦ elim (filing.1 e) [ | inl c ↦ leaves_still l (image old.disk) (image new.disk) t' c.2 stay | inr c ↦ c.2 ]
   | inr b ↦
       filing_quiet l mo mn root t t' old new p id a0 a1 a2 a3 r filing a b (λ e. calm (inr (inr (inl e)))) (λ e. calm (inr (inr (inr e)))) running spares (λ e f. calm (inl (e, f))) ] ]
 
 -- No system call loses a name that it does not remove or changes a file that it does not touch, whatever it is.
 pub filing_spares : (l : volume-Volume) (mo mn : ℕ → ℕ) (root : ℕ) (t t' : files-Table) (old new : Io) (p id a0 a1 a2 a3 r : ℕ) →
     Filing l mo mn root t t' old new p id a0 a1 a2 a3 r → id ≢ 93 → (Signalling id → ⊥) →
-    Spares l old.disk.sectors new.disk.sectors t' (Removes mo root id a1) (Touches l old.disk.sectors mo root t p id a0 a1 a2)
+    Spares l (image old.disk) (image new.disk) t' (Removes mo root id a1) (Touches l (image old.disk) mo root t p id a0 a1 a2)
 filing_spares l mo mn root t t' old new p id a0 a1 a2 a3 r filing running spares =
-  let v = old.disk.sectors in let w = new.disk.sectors in
+  let v = image old.disk in let w = image new.disk in
   let R = Removes mo root id a1 in
   let T = Touches l v mo root t p id a0 a1 a2 in
   let still : w ≡ v → Spares l v w t' R T = spares_same l v w t' R T in

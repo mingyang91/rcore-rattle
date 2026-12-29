@@ -1,5 +1,6 @@
 //! What the kernel keeps for files, and what its calls do with the files on the disk. The fs crate reads the disk through
-//! `blocks::Device`, which borrows the driver and the platform for one call.
+//! `blocks::Device`, which borrows the driver and the platform for one call. A call that changes files is one transaction of the log, which
+//! `finish` ends; only a long write is several.
 
 use crate::blocks::{self, Device};
 use crate::disk::{self, Driver, Found};
@@ -18,16 +19,19 @@ use fs::device::Got;
 use fs::store;
 use fs::volume::Volume;
 use fs::write::{self, Named};
+use log::{Journal, Logged};
 
 ghost { from native.List use get_elem?, take };
 ghost { from Rattle.fs.types use Here, Refused };
 ghost { from Rattle.fs.specs.Store use Absent, Anchored, Finds, Image, Live, Reports, byte as byte_of, links, size };
 ghost { from Rattle.kernel.types use files-Open as Entry, frame-Frames as Allocator };
 ghost { from Rattle.kernel.specs.Console use Io, OnlyRead, Refusal, on };
+ghost { from Rattle.kernel.specs.Virtio use Faithful, image, room };
+ghost { from Rattle.kernel.specs.Blocks use Driven };
 ghost { from Rattle.kernel.specs.Perform use FileAt };
 ghost { from Rattle.kernel.specs.Space use Lent, OnlyBytes, Space, Step, UserChecked };
 ghost { from Rattle.fs.specs.Write use BadName, Cleared, Created, Freed, Linked, NoEntry, NoInode, Purged, Put, SameMarks, SameStore, Stretched, Unlinked };
-ghost { from Rattle.kernel.specs.Store use Fetching, Leaves, Links, Mounted, Opens, Placed, ReadsFile, Stats, Stored, Unlinks, Unmounted, WritesFile, empties, stat_byte };
+ghost { from Rattle.kernel.specs.Store use Fetching, Leaves, Links, Mounted, Open, Opens, Placed, ReadsFile, Synced, Written, booted, draft, Drafted, Blank, Crammed, Stats, Stored, Unlinks, Unmounted, WritesFile, empties, stat_byte };
 ghost { from Rattle.kernel.specs.Files use At, Closes, Vacated, opened };
 ghost { from Rattle.kernel.specs.Datagrams use Hangs, Socketed };
 
@@ -44,6 +48,8 @@ pub struct Store {
     pub volume: Volume,
     pub cache: Cache,
     pub driver: Driver,
+    /// What the file system wrote since the last transaction: nothing, between two calls.
+    pub journal: Journal,
     /// The keyboard and the mouse.
     pub queues: Queues,
     pub net: Net,
@@ -54,6 +60,7 @@ pub struct Store {
 /// Named here, so that proofs/Rounds.antt can speak of its value.
 const NO_BYTES: Ring = Ring { bytes: [0; 4096], head: 0, len: 0 };
 const NO_BLOCKS: Cache = Cache::EMPTY;
+const NO_ENTRIES: Journal = Journal::EMPTY;
 
 impl Store {
     /// Before the disk is started.
@@ -65,34 +72,70 @@ impl Store {
             volume: Volume::NONE,
             cache: NO_BLOCKS,
             driver: Driver::RESTING,
+            journal: NO_ENTRIES,
             queues: Queues::EMPTY,
             net: Net::EMPTY,
             program: [0; 131072],
         };
 }
 
-/// Starts the disk and checks the image on it, and returns how many sectors the disk has. A file without a name is freed. The kernel
-/// stops if there is no disk that it can use, or no image that is sound.
+/// Starts the disk, finishes the transaction that a loss of power cut short, if it had committed, checks the image, and returns how many
+/// sectors the disk has. A file without a name is freed. The kernel stops if there is no disk that it can use, or no image that is sound.
 pub fn start<H: Hal + Drop>(s: &mut Store, h: &mut H) -> u64
     requires { specs.virtio.Untried (H-Hal.dev h.old).disk × Unmounted s.old }
     ensures { result ≡ (H-Hal.dev h.old).disk.capacity }
     ensures mounted { Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures dev { H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk }
+    ensures blank { Blank s.new.journal (H-Hal.dev h.new).disk }
     ensures purged {
-        Image s.new.volume (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.old).disk.capacity
-        × Purged s.new.volume (λ _. false) (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors
-        × Anchored s.new.volume (H-Hal.dev h.new).disk.sectors (λ _. false)
+        Image s.new.volume (booted (H-Hal.dev h.old).disk) (room (H-Hal.dev h.old).disk)
+        × Purged s.new.volume (λ _. false) (booted (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk)
+        × Anchored s.new.volume (image (H-Hal.dev h.new).disk) (λ _. false)
     }
     ensures queues { s.new.queues ≡ s.old.queues × s.new.net ≡ s.old.net }
 {
     let sectors = blocks::start(h);
-    let mut d = Device { h, v: &mut s.driver };
-    match check::mount(&mut d, &mut s.cache, sectors, &mut s.program) {
+    let head = sectors as u32 - 64;
+    recover(&mut s.driver, &mut s.journal, h, head);
+    let mut d = Logged { d: Device { h, v: &mut s.driver }, j: &mut s.journal };
+    match check::mount(&mut d, &mut s.cache, head as u64, &mut s.program) {
         Some(volume) => s.volume = volume,
         None => panic!("the disk has no easy-fs image that is sound"),
     }
     sectors
+}
+
+/// Finishes what the log on the disk holds, if it committed. The log begins at block `head`.
+fn recover<H: Hal + Drop>(v: &mut Driver, j: &mut Journal, h: &mut H, head: u32)
+    requires {
+        Driven v.old (H-Hal.dev h.old).disk × Faithful (H-Hal.dev h.old).disk × (H-Hal.dev h.old).disk.pending ≡ []
+        × 64 ≤ (H-Hal.dev h.old).disk.capacity × (H-Hal.dev h.old).disk.capacity < 2 ^ 32 × head ≡ room (H-Hal.dev h.old).disk × j.old.count ≡ 0
+    }
+    ensures opened { Driven v.new (H-Hal.dev h.new).disk × Synced (H-Hal.dev h.new).disk × Blank j.new (H-Hal.dev h.new).disk }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+        × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity
+    }
+    ensures done { image (H-Hal.dev h.new).disk ≡ booted (H-Hal.dev h.old).disk }
+{
+    let mut d = Device { h, v };
+    log::recover(&mut d, head);
+    j.head = head;
+}
+
+/// Ends a transaction: what the file system wrote is the disk's now, all of it or, if the power goes before, none.
+fn finish<H: Hal + Drop>(v: &mut Driver, j: &mut Journal, h: &mut H)
+    requires { Open v.old j.old (H-Hal.dev h.old).disk }
+    ensures opened { Driven v.new (H-Hal.dev h.new).disk × Synced (H-Hal.dev h.new).disk × Blank j.new (H-Hal.dev h.new).disk }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+        × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity
+    }
+    ensures done { image (H-Hal.dev h.new).disk ≡ draft j.old (H-Hal.dev h.old).disk }
+{
+    let mut d = Device { h, v };
+    log::commit(&mut d, j);
 }
 
 /// The file with this name.
@@ -100,8 +143,8 @@ fn find<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, nam
     requires { Mounted v.old c.old l.now (H-Hal.dev h.old) }
     ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
-    ensures found { (k : ℕ) → result ≡ Here (Some k) → Finds l.now (H-Hal.dev h.old).disk.sectors name.now k }
-    ensures none { result ≡ Here None → Absent l.now (H-Hal.dev h.old).disk.sectors name.now }
+    ensures found { (k : ℕ) → result ≡ Here (Some k) → Finds l.now (image (H-Hal.dev h.old).disk) name.now k }
+    ensures none { result ≡ Here None → Absent l.now (image (H-Hal.dev h.old).disk) name.now }
     ensures refused { Reports result ((H-Hal.dev h.old).disk.refused 0) ((H-Hal.dev h.new).disk.refused 0) }
 {
     let mut d = Device { h, v };
@@ -110,10 +153,10 @@ fn find<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, nam
 
 /// How many bytes file `k` has.
 fn length_of<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32) -> Got<u32>
-    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k }
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (image (H-Hal.dev h.old).disk) k }
     ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
-    ensures size { (n : ℕ) → result ≡ Here n → n ≡ size l.now (H-Hal.dev h.old).disk.sectors k }
+    ensures size { (n : ℕ) → result ≡ Here n → n ≡ size l.now (image (H-Hal.dev h.old).disk) k }
     ensures refused { Reports result ((H-Hal.dev h.old).disk.refused 0) ((H-Hal.dev h.new).disk.refused 0) }
 {
     let mut d = Device { h, v };
@@ -122,14 +165,14 @@ fn length_of<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H
 
 /// Reads bytes of file `k` from `at` on, as `fs::store::read` does: up to the end of a block, of the file or of the buffer.
 fn fetch<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, at: u32, buffer: &mut [u8]) -> Got<usize>
-    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k }
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (image (H-Hal.dev h.old).disk) k }
     ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
     ensures count {
-        (n : ℕ) → result ≡ Here n → n ≡ min (min (length buffer.old) (size l.now (H-Hal.dev h.old).disk.sectors k - at)) (512 - at % 512)
+        (n : ℕ) → result ≡ Here n → n ≡ min (min (length buffer.old) (size l.now (image (H-Hal.dev h.old).disk) k - at)) (512 - at % 512)
     }
     ensures bytes {
-        (n : ℕ) → result ≡ Here n → (i : ℕ) → i < n → get_elem? buffer.new i ≡ Some (byte_of l.now (H-Hal.dev h.old).disk.sectors k (at + i))
+        (n : ℕ) → result ≡ Here n → (i : ℕ) → i < n → get_elem? buffer.new i ≡ Some (byte_of l.now (image (H-Hal.dev h.old).disk) k (at + i))
     }
     ensures refused { Reports result ((H-Hal.dev h.old).disk.refused 0) ((H-Hal.dev h.new).disk.refused 0) }
 {
@@ -138,65 +181,68 @@ fn fetch<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k:
 }
 
 /// Makes file `k` as long as `to`, or as long as the disk has room for, and returns its length.
-fn stretch<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, to: u32) -> u32
-    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k × k ≢ 0 }
-    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+fn stretch<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volume, h: &mut H, k: u32, to: u32) -> u32
+    requires { Drafted v.old c.old j.old l.now (H-Hal.dev h.old) × Live l.now (draft j.old (H-Hal.dev h.old).disk) k × k ≢ 0 }
+    ensures drafted { Drafted v.new c.new j.new l.now (H-Hal.dev h.new) }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
-    ensures stretched { Stretched l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors k (max (size l.now (H-Hal.dev h.old).disk.sectors k) to) result }
+    ensures stretched { Stretched l.now (draft j.old (H-Hal.dev h.old).disk) (draft j.new (H-Hal.dev h.new).disk) k (max (size l.now (draft j.old (H-Hal.dev h.old).disk) k) to) result }
 {
-    let mut d = Device { h, v };
+    let mut d = Logged { d: Device { h, v }, j };
     write::stretch(&mut d, c, l, k, to)
 }
 
 /// Writes `data` to file `k` from `at` on, inside the file and inside one block.
-fn put<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, at: u32, data: &[u8])
+fn put<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volume, h: &mut H, k: u32, at: u32, data: &[u8])
     requires {
-        Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k × k ≢ 0
-        × at + length data.now ≤ size l.now (H-Hal.dev h.old).disk.sectors k × at % 512 + length data.now ≤ 512
+        Drafted v.old c.old j.old l.now (H-Hal.dev h.old) × Live l.now (draft j.old (H-Hal.dev h.old).disk) k × k ≢ 0
+        × at + length data.now ≤ size l.now (draft j.old (H-Hal.dev h.old).disk) k × at % 512 + length data.now ≤ 512
     }
-    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+    ensures drafted { Drafted v.new c.new j.new l.now (H-Hal.dev h.new) }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
-    ensures put { Put l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors k at data.now }
-    ensures marks { SameMarks l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors }
+    ensures put { Put l.now (draft j.old (H-Hal.dev h.old).disk) (draft j.new (H-Hal.dev h.new).disk) k at data.now }
+    ensures marks { SameMarks l.now (draft j.old (H-Hal.dev h.old).disk) (draft j.new (H-Hal.dev h.new).disk) }
 {
-    let mut d = Device { h, v };
+    let mut d = Logged { d: Device { h, v }, j };
     write::write(&mut d, c, l, k, at, data);
 }
 
 /// Takes every byte from file `k`.
-fn clear<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32)
-    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k × k ≢ 0 }
-    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+fn clear<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volume, h: &mut H, k: u32)
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Blank j.old (H-Hal.dev h.old).disk × Live l.now (image (H-Hal.dev h.old).disk) k × k ≢ 0 }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) × Blank j.new (H-Hal.dev h.new).disk }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
-    ensures cleared { Cleared l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors k }
+    ensures cleared { Cleared l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) k }
 {
-    let mut d = Device { h, v };
+    let mut d = Logged { d: Device { h, v }, j };
     write::clear(&mut d, c, l, k);
+    finish(v, j, h);
 }
 
 /// Makes an empty file with this name, which no file has.
-fn create<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, name: &[u8]) -> Option<u32>
-    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Absent l.now (H-Hal.dev h.old).disk.sectors name.now }
-    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+fn create<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volume, h: &mut H, name: &[u8]) -> Option<u32>
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Blank j.old (H-Hal.dev h.old).disk × Absent l.now (image (H-Hal.dev h.old).disk) name.now }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) × Blank j.new (H-Hal.dev h.new).disk }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
-    ensures some { (k : ℕ) → result ≡ Some k → Created l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors name.now k }
+    ensures some { (k : ℕ) → result ≡ Some k → Created l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) name.now k }
     ensures none {
-        result ≡ None → (BadName name.now ⊎ (NoInode l.now (H-Hal.dev h.old).disk.sectors ⊎ NoEntry l.now (H-Hal.dev h.old).disk.sectors)) × SameStore l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors
+        result ≡ None → (BadName name.now ⊎ (NoInode l.now (image (H-Hal.dev h.old).disk) ⊎ NoEntry l.now (image (H-Hal.dev h.old).disk))) × SameStore l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk)
     }
 {
-    let mut d = Device { h, v };
-    match write::create(&mut d, c, l, name) {
+    let mut d = Logged { d: Device { h, v }, j };
+    let made = match write::create(&mut d, c, l, name) {
         Named::Done(k) => Some(k),
         _ => None,
-    }
+    };
+    finish(v, j, h);
+    made
 }
 
 /// How many names file `k` has.
@@ -204,7 +250,7 @@ fn names_of<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H,
     requires { Mounted v.old c.old l.now (H-Hal.dev h.old) }
     ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
-    ensures links { (n : ℕ) → result ≡ Here n → n ≡ links l.now (H-Hal.dev h.old).disk.sectors k }
+    ensures links { (n : ℕ) → result ≡ Here n → n ≡ links l.now (image (H-Hal.dev h.old).disk) k }
     ensures refused { Reports result ((H-Hal.dev h.old).disk.refused 0) ((H-Hal.dev h.new).disk.refused 0) }
 {
     let mut d = Device { h, v };
@@ -212,53 +258,55 @@ fn names_of<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H,
 }
 
 /// Gives file `k` this name too, and returns whether it could.
-fn add_name<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, name: &[u8], k: u32) -> bool
-    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k × k ≢ 0 }
-    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+fn add_name<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volume, h: &mut H, name: &[u8], k: u32) -> bool
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Blank j.old (H-Hal.dev h.old).disk × Live l.now (image (H-Hal.dev h.old).disk) k × k ≢ 0 }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) × Blank j.new (H-Hal.dev h.new).disk }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
-    ensures yes { result ≡ true → Linked l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors name.now k }
+    ensures yes { result ≡ true → Linked l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) name.now k }
     ensures no {
-        result ≡ false → SameStore l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors
-            × ((BadName name.now ⊎ ((j : ℕ) × Finds l.now (H-Hal.dev h.old).disk.sectors name.now j)) ⊎ NoEntry l.now (H-Hal.dev h.old).disk.sectors)
+        result ≡ false → SameStore l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk)
+            × ((BadName name.now ⊎ ((j : ℕ) × Finds l.now (image (H-Hal.dev h.old).disk) name.now j)) ⊎ NoEntry l.now (image (H-Hal.dev h.old).disk))
     }
 {
-    let mut d = Device { h, v };
-    match write::link(&mut d, c, l, name, k) {
+    let mut d = Logged { d: Device { h, v }, j };
+    let made = match write::link(&mut d, c, l, name, k) {
         Named::Done(_) => true,
         _ => false,
-    }
+    };
+    finish(v, j, h);
+    made
 }
 
 /// Takes this name away, and returns whose it was. The file stays.
-fn drop_name<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, name: &[u8]) -> Option<u32>
-    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) }
-    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+fn drop_name<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volume, h: &mut H, name: &[u8]) -> Option<u32>
+    requires { Drafted v.old c.old j.old l.now (H-Hal.dev h.old) }
+    ensures drafted { Drafted v.new c.new j.new l.now (H-Hal.dev h.new) }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
-    ensures some { (k : ℕ) → result ≡ Some k → Unlinked l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors name.now k }
+    ensures some { (k : ℕ) → result ≡ Some k → Unlinked l.now (draft j.old (H-Hal.dev h.old).disk) (draft j.new (H-Hal.dev h.new).disk) name.now k }
     ensures none {
-        result ≡ None → Absent l.now (H-Hal.dev h.old).disk.sectors name.now × (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors
+        result ≡ None → Absent l.now (draft j.old (H-Hal.dev h.old).disk) name.now × draft j.new (H-Hal.dev h.new).disk ≡ draft j.old (H-Hal.dev h.old).disk
     }
 {
-    let mut d = Device { h, v };
+    let mut d = Logged { d: Device { h, v }, j };
     write::unlink(&mut d, c, l, name)
 }
 
 /// Frees file `k`, which nobody has open, if it has no name.
-fn free<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32)
-    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k × k ≢ 0 }
-    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) }
+fn free<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volume, h: &mut H, k: u32)
+    requires { Drafted v.old c.old j.old l.now (H-Hal.dev h.old) × Live l.now (draft j.old (H-Hal.dev h.old).disk) k × k ≢ 0 }
+    ensures drafted { Drafted v.new c.new j.new l.now (H-Hal.dev h.new) }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
-    ensures named { 1 ≤ links l.now (H-Hal.dev h.old).disk.sectors k → (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors }
-    ensures freed { links l.now (H-Hal.dev h.old).disk.sectors k ≡ 0 → Freed l.now (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors k }
-    ensures superblock { (x : ℕ) → x < 64 → (H-Hal.dev h.new).disk.sectors 0 x ≡ (H-Hal.dev h.old).disk.sectors 0 x }
+    ensures named { 1 ≤ links l.now (draft j.old (H-Hal.dev h.old).disk) k → draft j.new (H-Hal.dev h.new).disk ≡ draft j.old (H-Hal.dev h.old).disk }
+    ensures freed { links l.now (draft j.old (H-Hal.dev h.old).disk) k ≡ 0 → Freed l.now (draft j.old (H-Hal.dev h.old).disk) (draft j.new (H-Hal.dev h.new).disk) k }
+    ensures superblock { (x : ℕ) → x < 64 → draft j.new (H-Hal.dev h.new).disk 0 x ≡ draft j.old (H-Hal.dev h.old).disk 0 x }
 {
-    let mut d = Device { h, v };
+    let mut d = Logged { d: Device { h, v }, j };
     write::close(&mut d, c, l, k);
 }
 
@@ -266,19 +314,19 @@ fn free<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: 
 /// itself, so all of them count.
 fn release<H: Hal + Drop>(s: &mut Store, h: &mut H, k: u32)
     requires {
-        Mounted s.old.driver s.old.cache s.old.volume (H-Hal.dev h.old) × Live s.old.volume (H-Hal.dev h.old).disk.sectors k × k ≢ 0
-        × ((j : ℕ) → Live s.old.volume (H-Hal.dev h.old).disk.sectors j → j ≢ 0 → j ≢ k →
-             (1 ≤ links s.old.volume (H-Hal.dev h.old).disk.sectors j) ⊎ (opened s.old.table j ≡ true))
+        Drafted s.old.driver s.old.cache s.old.journal s.old.volume (H-Hal.dev h.old) × Live s.old.volume (draft s.old.journal (H-Hal.dev h.old).disk) k × k ≢ 0
+        × ((j : ℕ) → Live s.old.volume (draft s.old.journal (H-Hal.dev h.old).disk) j → j ≢ 0 → j ≢ k →
+             (1 ≤ links s.old.volume (draft s.old.journal (H-Hal.dev h.old).disk) j) ⊎ (opened s.old.table j ≡ true))
     }
-    ensures mounted { Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys }
+    ensures drafted { Drafted s.new.driver s.new.cache s.new.journal s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
-    ensures leaves { Leaves s.old.volume s.old.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors }
+    ensures leaves { Leaves s.old.volume s.old.table (draft s.old.journal (H-Hal.dev h.old).disk) (draft s.new.journal (H-Hal.dev h.new).disk) }
     ensures queues { s.new.queues ≡ s.old.queues × s.new.net ≡ s.old.net }
 {
     if !files::opens(&s.table, k) {
-        free(&mut s.driver, &mut s.cache, &s.volume, h, k);
+        free(&mut s.driver, &mut s.cache, &mut s.journal, &s.volume, h, k);
     }
 }
 
@@ -287,15 +335,15 @@ fn release<H: Hal + Drop>(s: &mut Store, h: &mut H, k: u32)
 pub fn load<H: Hal + Drop>(s: &mut Store, h: &mut H, name: &[u8]) -> Option<usize>
     requires { Mounted s.old.driver s.old.cache s.old.volume (H-Hal.dev h.old) }
     ensures mounted {
-        Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
+        Mounted s.new.driver s.new.cache s.new.volume (H-Hal.dev h.new) × s.new.table ≡ s.old.table × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys × s.new.journal ≡ s.old.journal
     }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
     ensures some {
-        (n : ℕ) → result ≡ Some n → n ≤ 131072 × FileAt s.old.volume (H-Hal.dev h.old).disk.sectors name.now (take n s.new.program)
+        (n : ℕ) → result ≡ Some n → n ≤ 131072 × FileAt s.old.volume (image (H-Hal.dev h.old).disk) name.now (take n s.new.program)
     }
     ensures none {
-        result ≡ None → Absent s.old.volume (H-Hal.dev h.old).disk.sectors name.now
-            ⊎ (((k : ℕ) × Finds s.old.volume (H-Hal.dev h.old).disk.sectors name.now k × (131072 < size s.old.volume (H-Hal.dev h.old).disk.sectors k))
+        result ≡ None → Absent s.old.volume (image (H-Hal.dev h.old).disk) name.now
+            ⊎ (((k : ℕ) × Finds s.old.volume (image (H-Hal.dev h.old).disk) name.now k × (131072 < size s.old.volume (image (H-Hal.dev h.old).disk) k))
                ⊎ Refusal (H-Hal.dev h.old) (H-Hal.dev h.new))
     }
     ensures queues { s.new.queues ≡ s.old.queues × s.new.net ≡ s.old.net }
@@ -345,7 +393,7 @@ pub fn open<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u6
     }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
-        × (empties flags ≡ false → (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors)
+        × (empties flags ≡ false → image (H-Hal.dev h.new).disk ≡ image (H-Hal.dev h.old).disk)
     }
     ensures opens {
         Opens s.old.volume (H-Hal.mem h.old) root s.old.table s.new.table (H-Hal.dev h.old) (H-Hal.dev h.new) p va flags result
@@ -362,7 +410,7 @@ pub fn open<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u6
     let k = match find(&mut s.driver, &mut s.cache, &s.volume, h, &name[..length]) {
         Got::Here(Some(k)) => {
             if flags >= CREATE {
-                clear(&mut s.driver, &mut s.cache, &s.volume, h, k);
+                clear(&mut s.driver, &mut s.cache, &mut s.journal, &s.volume, h, k);
             }
             k
         }
@@ -370,7 +418,7 @@ pub fn open<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u6
             if flags / CREATE % 2 == 0 {
                 return None;
             }
-            create(&mut s.driver, &mut s.cache, &s.volume, h, &name[..length])?
+            create(&mut s.driver, &mut s.cache, &mut s.journal, &s.volume, h, &name[..length])?
         }
         Got::Refused(_) => return None,
     };
@@ -382,7 +430,7 @@ pub fn open<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u6
 /// no more than `room`, which is how many bytes user mode may write there.
 fn piece<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k: u32, at: u32, root: u64, va: u64, room: u64) -> Got<usize>
     requires {
-        Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (H-Hal.dev h.old).disk.sectors k
+        Mounted v.old c.old l.now (H-Hal.dev h.old) × Live l.now (image (H-Hal.dev h.old).disk) k
         × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
         × 1 ≤ room × UserChecked (H-Hal.mem h.old) root va room 2
     }
@@ -390,8 +438,8 @@ fn piece<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, l: &Volume, h: &mut H, k:
     ensures same { H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
     ensures some {
         (n : ℕ) → result ≡ Here n →
-            n ≡ min room (min (size l.now (H-Hal.dev h.old).disk.sectors k - at) (512 - at % 512))
-            × Placed l.now (H-Hal.dev h.old).disk.sectors k at (H-Hal.mem h.old) (H-Hal.mem h.new) root va n
+            n ≡ min room (min (size l.now (image (H-Hal.dev h.old).disk) k - at) (512 - at % 512))
+            × Placed l.now (image (H-Hal.dev h.old).disk) k at (H-Hal.mem h.old) (H-Hal.mem h.new) root va n
     }
     ensures refused {
         ((b : ℕ) → result ≡ Refused b → H-Hal.mem h.new ≡ H-Hal.mem h.old)
@@ -486,9 +534,68 @@ pub fn read<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u64
     Some(done)
 }
 
+/// The most that one transaction puts into a file, or makes it longer by, so that the log has room for its blocks.
+const STEP: u32 = 8192;
+
+/// Makes file `k` as long as `to`, if it is shorter, in as many transactions as that takes, and returns its length. It is less than `to`
+/// only if there is no room for more.
+fn grow<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volume, h: &mut H, k: u32, to: u32) -> u32
+    requires { Mounted v.old c.old l.now (H-Hal.dev h.old) × Blank j.old (H-Hal.dev h.old).disk × Live l.now (image (H-Hal.dev h.old).disk) k × k ≢ 0 }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) × Blank j.new (H-Hal.dev h.new).disk }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures grown { Stretched l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) k (max (size l.now (image (H-Hal.dev h.old).disk) k) to) result }
+{
+    let mut size: u32 = 0;
+    loop {
+        let next = if to - size > STEP { size + STEP } else { to };
+        let got = stretch(v, c, j, l, h, k, next);
+        finish(v, j, h);
+        if got < next || got >= to {
+            return got;
+        }
+        size = got;
+    }
+}
+
+/// One transaction of a write: puts the `len` bytes at user address `va` into file `k` from `at` on, and returns how many went in. The file
+/// gets as long as it has to be before anything goes in, so what ends it early is that there is no room.
+fn segment<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volume, h: &mut H, k: u32, at: u32, root: u64, va: u64, len: u64) -> u64
+    requires {
+        Mounted v.old c.old l.now (H-Hal.dev h.old) × Blank j.old (H-Hal.dev h.old).disk × Live l.now (image (H-Hal.dev h.old).disk) k × k ≢ 0
+        × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+        × UserChecked (H-Hal.mem h.old) root va len 1 × 1 ≤ len × len ≤ 8192 × at ≤ size l.now (image (H-Hal.dev h.old).disk) k
+    }
+    ensures mounted { Mounted v.new c.new l.now (H-Hal.dev h.new) × Blank j.new (H-Hal.dev h.new).disk }
+    ensures same {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
+    }
+    ensures count { result ≤ len × ((result ≡ len) ⊎ Crammed l.now (image (H-Hal.dev h.new).disk) k (at + result)) }
+    ensures written {
+        Written l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) k at result (λ i. specs.console.user_byte (H-Hal.mem h.old) root (va + i))
+    }
+{
+    let size = stretch(v, c, j, l, h, k, at + len as u32);
+    let room = (size - at) as u64;
+    let n = if len < room { len } else { room };
+    let mut done: u64 = 0;
+    while done < n {
+        let to = at + done as u32;
+        let left = (BLOCK - to as usize % BLOCK) as u64;
+        let m = (if n - done < left { n - done } else { left }) as usize;
+        let mut bytes = [0u8; BLOCK];
+        space::read_user(h, root, va + done, &mut bytes, m);
+        put(v, c, j, l, h, k, to, &bytes[..m]);
+        done += m as u64;
+    }
+    finish(v, j, h);
+    n
+}
+
 /// write, of `len` bytes from user address `va`, to file `k`, which the open object `j` is: None if it fails. It makes sure first
-/// that user mode may read all of the buffer. The file gets as long as it has to be before anything goes in, so what ends the
-/// call early is that there is no room.
+/// that user mode may read all of the buffer. What ends the call early is that there is no room. A loss of power may leave the first
+/// transactions of the call without the others.
 pub fn write<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u64, va: u64, len: u64) -> Option<u64>
     requires {
         ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old))
@@ -512,26 +619,23 @@ pub fn write<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u6
         return Some(0);
     }
     let start = s.table.opens[j].offset;
-    let end = start as u64 + len;
-    let to = if end > write::LIMIT as u64 { write::LIMIT } else { end as u32 };
-    let size = stretch(&mut s.driver, &mut s.cache, &s.volume, h, k, to);
-    if size <= start {
+    if grow(&mut s.driver, &mut s.cache, &mut s.journal, &s.volume, h, k, start) < start {
         return None;
     }
-    let room = (size - start) as u64;
-    let n = if len < room { len } else { room };
     let mut done: u64 = 0;
-    while done < n {
-        let at = start + done as u32;
-        let left = (BLOCK - at as usize % BLOCK) as u64;
-        let m = (if n - done < left { n - done } else { left }) as usize;
-        let mut bytes = [0u8; BLOCK];
-        space::read_user(h, root, va + done, &mut bytes, m);
-        put(&mut s.driver, &mut s.cache, &s.volume, h, k, at, &bytes[..m]);
-        done += m as u64;
+    while done < len {
+        let part = if len - done < STEP as u64 { len - done } else { STEP as u64 };
+        let n = segment(&mut s.driver, &mut s.cache, &mut s.journal, &s.volume, h, k, start + done as u32, root, va + done, part);
+        done += n;
+        if n < part {
+            break;
+        }
     }
-    s.table.opens[j].offset = start + n as u32;
-    Some(n)
+    if done == 0 {
+        return None;
+    }
+    s.table.opens[j].offset = start + done as u32;
+    Some(done)
 }
 
 /// close: takes descriptor `fd` from process `p`, and returns whether it named anything. A file that it had open, and that has neither
@@ -546,14 +650,17 @@ pub fn close<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, fd: usize) -> bo
     }
     ensures yes {
         result ≡ true → ((j : ℕ) × (e : Entry) × Closes s.old.table s.new.table p fd j e)
-            × Leaves s.old.volume s.new.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors
+            × Leaves s.old.volume s.new.table (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk)
     }
     ensures no { result ≡ false → s.new ≡ s.old × H-Hal.dev h.new ≡ H-Hal.dev h.old × ((j : ℕ) → At s.old.table p fd j → ⊥) }
     ensures queues { s.new.queues ≡ s.old.queues × Hangs s.new.table s.old.net s.new.net }
 {
     match files::close(&mut s.table, p, fd) {
         Closed::Bad => return false,
-        Closed::Last(Object::File(k)) => release(s, h, k),
+        Closed::Last(Object::File(k)) => {
+            release(s, h, k);
+            finish(&mut s.driver, &mut s.journal, h);
+        }
         Closed::Last(Object::Socket(q)) => {
             if !files::standing(&s.table, Object::Socket(q)) {
                 s.net.socks[q].open = false;
@@ -574,7 +681,7 @@ pub fn vacate<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize)
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
     ensures vacated { Vacated s.old.table s.new.table p }
-    ensures leaves { Leaves s.old.volume s.new.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors }
+    ensures leaves { Leaves s.old.volume s.new.table (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) }
     ensures queues { s.new.queues ≡ s.old.queues × Hangs s.new.table s.old.net s.new.net }
 {
     let mut fd: usize = 0;
@@ -611,7 +718,7 @@ pub fn link<H: Hal + Drop>(s: &mut Store, h: &mut H, root: u64, old: u64, new: u
     let Got::Here(Some(k)) = find(&mut s.driver, &mut s.cache, &s.volume, h, &from[..n]) else {
         return false;
     };
-    add_name(&mut s.driver, &mut s.cache, &s.volume, h, &to[..m], k)
+    add_name(&mut s.driver, &mut s.cache, &mut s.journal, &s.volume, h, &to[..m], k)
 }
 
 /// unlinkat: takes the name at user address `va` away, and returns whether there was one. Its file is freed if it has no other and
@@ -629,7 +736,7 @@ pub fn unlink<H: Hal + Drop>(s: &mut Store, h: &mut H, root: u64, va: u64) -> bo
     }
     ensures table { s.new.table ≡ s.old.table }
     ensures unlinks {
-        Unlinks s.old.volume (H-Hal.mem h.old) root s.old.table (H-Hal.dev h.old).disk.sectors (H-Hal.dev h.new).disk.sectors va
+        Unlinks s.old.volume (H-Hal.mem h.old) root s.old.table (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) va
             (elim result [ | true ↦ 0 | false ↦ 18446744073709551615 ])
     }
     ensures queues { s.new.queues ≡ s.old.queues × s.new.net ≡ s.old.net }
@@ -638,11 +745,15 @@ pub fn unlink<H: Hal + Drop>(s: &mut Store, h: &mut H, root: u64, va: u64) -> bo
     let Some(n) = space::read_name(h, root, va, &mut name) else {
         return false;
     };
-    let Some(k) = drop_name(&mut s.driver, &mut s.cache, &s.volume, h, &name[..n]) else {
-        return false;
+    let there = match drop_name(&mut s.driver, &mut s.cache, &mut s.journal, &s.volume, h, &name[..n]) {
+        Some(k) => {
+            release(s, h, k);
+            true
+        }
+        None => false,
     };
-    release(s, h, k);
-    true
+    finish(&mut s.driver, &mut s.journal, h);
+    there
 }
 
 /// What fstat says of file `k`, which has `n` names.

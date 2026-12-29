@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.kernel.crate.given use blocks-impl-BlockDevice-for-Device-a-H-read_block-given, blocks-impl-BlockDevice-for-Device-a-H-write_block-given, disk-claimed-given, disk-transfer-given
+from Rattle.kernel.crate.given use blocks-read-given, blocks-impl-Medium-for-Device-a-H-write-given, disk-claimed-given, disk-transfer-given
 from Rattle.kernel.crate.given use net-answer-given, net-collect-given, net-send-given, net-start-given, net-word-given, packet-join-given, packet-sum-given
 from Rattle.kernel.crate.given use socket-deliver-given, socket-keep-given, socket-take-given, socket-vacant-given
 from Rattle.kernel.specs.Sockets use Same, Whole, admit_all, hears as sock_hears, view as sock_view
@@ -20,8 +20,9 @@ from Rattle.kernel.specs.Signal use Awaits, Lethal, Pends, Target
 from Rattle.kernel.specs.Console use queue as at_queue
 from Rattle.kernel.specs.Input use Tracks, ears
 from Rattle.kernel.specs.Queue use Attach, Create, Flush, Scan, Transfer, Woken, holds, kind
-from Rattle.kernel.specs.Blocks use Buffer, Comes, Driven, Has, Lands, Lined, Tied, Unlined, job, on_line
-from Rattle.kernel.crate.given use store-prepare-given
+from Rattle.kernel.specs.Virtio use model
+from Rattle.kernel.specs.Blocks use asked, Buffer, Comes, Driven, Has, Lands, Lined, Tied, Unlined, job, on_line
+from Rattle.kernel.crate.given use store-grow-given, store-prepare-given, store-segment-given
 from Rattle.kernel.crate.given use disk-arrives-given, disk-collect-given, disk-forget-given, disk-room-given, disk-take-given
 from Rattle.kernel.types use Bad, Coming, Empty, Full, disk-Line, disk-State
 from Rattle.kernel.specs.Console use claiming, on, typed
@@ -46,7 +47,9 @@ from Rattle.kernel.specs.Paging use entry, index, valid, t1, t0
 from Rattle.kernel.specs.Space use IdMap, Keeps, AllTables, OnlyBytes, Grows, Zeroed, Outwith, Copied, Wrote, High, FreedOwned, TopGone, MidGone, LeavesGone, UserChecked, WriteInv, UserBytes, UserWrites, LentHigh, MapFreshInv, UnmapFreshInv, Still, UserMapped, Local, LowWrites
 from Rattle.fs.specs use octet
 from Rattle.fs.specs.Store use byte as file_byte, size as file_size
-from Rattle.kernel.specs.Store use Filled, Leaves, Mounted, Placed, Stored
+from Rattle.kernel.specs.Virtio use image
+from Rattle.fs.specs.Write use Stretched
+from Rattle.kernel.specs.Store use Blank, Drafted, Filled, Leaves, Mounted, Placed, Stored, Written, draft
 from Rattle.kernel.specs.Paging use Aside, Good, translate
 from Rattle.kernel.specs.Elf use le as specs-le, SegmentAt, Loaded, Highest, InSegment, Pages
 from Rattle.kernel.types use elf-Segment
@@ -65,7 +68,7 @@ from Rattle.kernel.specs.Count use free, free_to, pages
 from Rattle.kernel.specs.Deadlock use Closed, Finds, In, Left, size
 from Rattle.kernel.specs.Waiting use Forgot, Found, Ticked, share, Hopeful
 from Rattle.kernel.specs.Thread use Beside, Unnamed
-from RattleGenerated.Prelude use [], ◌∷◌, Bool, List, None, Option, Some, cond, false, length, ltb, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use [], ◌∷◌, Bool, List, None, Option, Some, cond, false, length, ltb, max, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_or, set
 
 -- The digits before i are written, and every byte outside them is the line's on entry.
@@ -464,7 +467,8 @@ sync-abandon = record {
 abbrev pub disk-claimed {𝓁} : disk-claimed-given {𝓁, _}
 disk-claimed = record {
   loop-s = λ now. (now.v ≡ now.args.v) × ((s : ℕ) (j : disk-Job) → s < now.s → Has now.args.v.now.jobs s j →
-    (j.buffer ≢ now.args.buffer) × (j.sector ≡ now.args.sector → (j.write ≡ false) × (now.args.write ≡ false)));
+    (j.buffer ≢ now.args.buffer) × (j.sector ≡ now.args.sector → (j.write ≡ false) × (now.args.write ≡ false))
+    × (now.args.flush ≡ true → j.write ≡ false) × (j.flush ≡ true → now.args.write ≡ false));
 }
 
 -- The request is on its way, through slot 0. The slots of the lines are as before, but for what has landed.
@@ -474,18 +478,19 @@ disk-transfer gen = record {
     let was = (gen.H-Hal.dev now.args.h.old).disk in
     let is = (gen.H-Hal.dev now.h.old).disk in
     Tied now.v.old is
-    × (get_elem? now.v.old.jobs 0 ≡ Some (job now.args.write now.args.sector 0)) × Lined now.v.old is × Lands now.args.v.old now.v.old
+    × (get_elem? now.v.old.jobs 0 ≡ Some (job now.args.write now.args.flush now.args.sector 0)) × Lined now.v.old is × Lands now.args.v.old now.v.old
     × (now.args.write ≡ true → Unlined now.args.v.old now.args.sector)
     × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × (gen.H-Hal.dev now.h.old ≡ on (gen.H-Hal.dev now.args.h.old) is)
     × (is.live ≡ true) × (is.capacity ≡ was.capacity) × (is.refused 0 ≡ was.refused 0)
     × ((n i : ℕ) → (now.args.write ≡ false) ⊎ (n ≢ now.args.sector) → is.sectors n i ≡ was.sectors n i)
-    × (now.args.write ≡ true → (i : ℕ) → i < 64 → is.ram (8192 + 8 * i) ≡ was.ram (8192 + 8 * i));
+    × (now.args.write ≡ true → (i : ℕ) → i < 64 → is.ram (8192 + 8 * i) ≡ was.ram (8192 + 8 * i))
+    × (model is ≡ asked was now.args.write now.args.sector 0);
 }
 
 -- What the reads of the lines may have done to the devices meanwhile.
 abbrev pub Landed : Io → Io → Type 0
-Landed was is = OnlyRead was is × (was.disk.asked ≤ is.disk.asked) × (is.disk.capacity ≡ was.disk.capacity) × (is.disk.refused 0 ≡ was.disk.refused 0)
+Landed was is = OnlyRead was is × (was.disk.asked ≤ is.disk.asked) × (is.disk.refused 0 ≡ was.disk.refused 0)
 
 abbrev pub disk-collect {𝓁} : (generics : _) → disk-collect-given {𝓁, _} generics
 disk-collect gen = record {
@@ -535,17 +540,16 @@ disk-forget gen = record {
 }
 
 -- blocks::Device: the words copied so far, out of buffer 0 of the DMA area or into it.
-abbrev pub blocks-impl-BlockDevice-for-Device-a-H-read_block {𝓁} : (generics : _) → blocks-impl-BlockDevice-for-Device-a-H-read_block-given {𝓁, _} generics
-blocks-impl-BlockDevice-for-Device-a-H-read_block gen = record {
+abbrev pub blocks-read {𝓁} : (generics : _) → blocks-read-given {𝓁, _} generics
+blocks-read gen = record {
   loop-i = λ now.
-    (gen.H-Hal.mem now.self.old.h.old ≡ gen.H-Hal.mem now.self-initial.old.h.old) × (gen.H-Hal.lent now.self.old.h.old ≡ gen.H-Hal.lent now.self-initial.old.h.old)
-    × (gen.H-Hal.dev now.self.old.h.old ≡ gen.H-Hal.dev now.self-initial.old.h.old) × (now.self.old.v ≡ now.self-initial.old.v)
-    × (now.self.old.h.new ≡ now.self-initial.old.h.new)
-    × ((w : ℕ) → w < now.i → get_elem? now.buffer.old w ≡ Some ((gen.H-Hal.dev now.self.old.h.old).disk.ram (8192 + 8 * w)));
+    (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.h-initial.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.h-initial.old)
+    × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev now.h-initial.old)
+    × ((w : ℕ) → w < now.i → get_elem? now.buffer.old w ≡ Some ((gen.H-Hal.dev now.h.old).disk.ram (8192 + 8 * w)));
 }
 
-abbrev pub blocks-impl-BlockDevice-for-Device-a-H-write_block {𝓁} : (generics : _) → blocks-impl-BlockDevice-for-Device-a-H-write_block-given {𝓁, _} generics
-blocks-impl-BlockDevice-for-Device-a-H-write_block gen = record {
+abbrev pub blocks-impl-Medium-for-Device-a-H-write {𝓁} : (generics : _) → blocks-impl-Medium-for-Device-a-H-write-given {𝓁, _} generics
+blocks-impl-Medium-for-Device-a-H-write gen = record {
   loop-i = λ now.
     let was = (gen.H-Hal.dev now.self-initial.old.h.old) in
     let is = (gen.H-Hal.dev now.self.old.h.old) in
@@ -792,7 +796,7 @@ store-vacate gen = record {
     ((life : List process-Life) → Stored now.args.s.old life old → Stored now.s.old life io) × (now.s.old.volume ≡ now.args.s.old.volume)
     × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (io ≡ on old io.disk)
     × ((row : List (Option ℕ)) × Became now.args.s.old.table now.s.old.table now.p row × ((i : ℕ) → i < now.fd → get_elem? row i ≡ Some None))
-    × Leaves now.args.s.old.volume now.s.old.table old.disk.sectors io.disk.sectors × (now.s.old.pipes ≡ now.args.s.old.pipes)
+    × Leaves now.args.s.old.volume now.s.old.table (image old.disk) (image io.disk) × (now.s.old.pipes ≡ now.args.s.old.pipes)
     × (now.s.old.keys ≡ now.args.s.old.keys)
     × (now.s.old.queues ≡ now.args.s.old.queues) × Hangs now.s.old.table now.args.s.old.net now.s.old.net
     × Socketed now.s.old.net.live now.s.old.net.socks now.s.old.table;
@@ -827,17 +831,17 @@ store-load gen = record {
     Mounted now.s.old.driver now.s.old.cache now.s.old.volume (gen.H-Hal.dev now.h.old)
     × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × Served (gen.H-Hal.dev now.args.h.old) (gen.H-Hal.dev now.h.old) × (now.done ≤ now.size)
-    × ((i : ℕ) → i < now.done → get_elem? now.s.old.program i ≡ Some (file_byte now.args.s.old.volume (gen.H-Hal.dev now.args.h.old).disk.sectors now.k i));
+    × ((i : ℕ) → i < now.done → get_elem? now.s.old.program i ≡ Some (file_byte now.args.s.old.volume (image (gen.H-Hal.dev now.args.h.old).disk) now.k i));
   loop-i = λ now.
     (now.i ≤ now.n) × (now.done + now.n ≤ now.size)
-    × ((i : ℕ) → i < now.done + now.i → get_elem? now.s.old.program i ≡ Some (file_byte now.args.s.old.volume (gen.H-Hal.dev now.args.h.old).disk.sectors now.k i));
+    × ((i : ℕ) → i < now.done + now.i → get_elem? now.s.old.program i ≡ Some (file_byte now.args.s.old.volume (image (gen.H-Hal.dev now.args.h.old).disk) now.k i));
 }
 
 -- read: the first `done` bytes from the entry's place on are at va.
 abbrev pub store-read {𝓁} : (generics : _) → store-read-given {𝓁, _} generics
 store-read gen = record {
   loop-done = λ now.
-    let v = (gen.H-Hal.dev now.args.h.old).disk.sectors in
+    let v = image (gen.H-Hal.dev now.args.h.old).disk in
     Mounted now.s.old.driver now.s.old.cache now.s.old.volume (gen.H-Hal.dev now.h.old)
     × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × Served (gen.H-Hal.dev now.args.h.old) (gen.H-Hal.dev now.h.old)
     × (now.done ≤ now.len) × (now.done ≤ file_size now.args.s.old.volume v now.k - now.start)
@@ -855,14 +859,39 @@ store-prepare gen = record {
     × ((gen.H-Hal.dev now.h.old).disk.refused 0 ≡ (gen.H-Hal.dev now.args.h.old).disk.refused 0);
 }
 
+-- grow: the file has as many bytes as the last transaction left it, and what it did not have before is 0.
+abbrev pub store-grow {𝓁} : (generics : _) → store-grow-given {𝓁, _} generics
+store-grow gen = record {
+  loop-got = λ now.
+    let old = gen.H-Hal.dev now.args.h.old in let io = gen.H-Hal.dev now.h.old in let k = now.args.k in
+    let v = image old.disk in let w = image io.disk in let l = now.args.l.now in
+    Mounted now.v.old now.c.old l io × Blank now.j.old io.disk
+    × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (io ≡ on old io.disk)
+    × (now.size ≤ now.args.to) × (now.size ≤ file_size l w k) × (file_size l w k ≤ max (file_size l v k) now.args.to) × Stretched l v w k (file_size l w k) (file_size l w k);
+}
+
+-- segment: the first `done` bytes are in the file, which is as long as it gets, and nothing is on the disk yet.
+abbrev pub store-segment {𝓁} : (generics : _) → store-segment-given {𝓁, _} generics
+store-segment gen = record {
+  loop-done = λ now.
+    let old = gen.H-Hal.dev now.args.h.old in let io = gen.H-Hal.dev now.h.old in
+    Drafted now.v.old now.c.old now.j.old now.args.l.now io
+    × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (io ≡ on old io.disk)
+    × (now.done ≤ now.n)
+    × Filled now.args.l.now (draft now.j-initial.old (gen.H-Hal.dev now.h-initial.old).disk) (draft now.j.old io.disk) now.args.k now.args.at now.done
+        (λ i. user_byte (gen.H-Hal.mem now.args.h.old) now.args.root (now.args.va + i));
+}
+
+-- write: the first `done` bytes are in the file on the disk, behind what `grow` left.
 abbrev pub store-write {𝓁} : (generics : _) → store-write-given {𝓁, _} generics
 store-write gen = record {
   loop-done = λ now.
     let old = gen.H-Hal.dev now.args.h.old in let io = gen.H-Hal.dev now.h.old in
-    Mounted now.s.old.driver now.s.old.cache now.s.old.volume io
+    Mounted now.s.old.driver now.s.old.cache now.s.old.volume io × Blank now.s.old.journal io.disk
     × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old) × (io ≡ on old io.disk)
-    × (now.done ≤ now.n)
-    × Filled now.args.s.old.volume (gen.H-Hal.dev now.h-initial.old).disk.sectors io.disk.sectors now.k now.start now.done (λ i. user_byte (gen.H-Hal.mem now.args.h.old) now.root (now.va + i));
+    × (now.done ≤ now.args.len)
+    × Written now.args.s.old.volume (image (gen.H-Hal.dev now.h-initial.old).disk) (image io.disk) now.args.k now.start now.done
+        (λ i. user_byte (gen.H-Hal.mem now.args.h.old) now.args.root (now.args.va + i));
 }
 
 -- The arguments of exec (specs/Args.antt says what each loop has done).

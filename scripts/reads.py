@@ -108,10 +108,10 @@ def slow(machine: Machine, file: pathlib.Path) -> None:
 
 
 def sector(image: bytes, file: int, block: int) -> int:
-    """Where a block of a file is. tests/reads.rs says what is in it."""
+    """Where a block of a file is, before the log, which may have copies. tests/reads.rs says what is in it."""
     content = struct.pack("<Q", 0x7265_6164_0000_0000 | file << 24 | block) * (BLOCK // 8)
     if image.count(content) != 1:
-        raise SystemExit(f"block {block} of file {file} is on the disk {image.count(content)} times")
+        raise SystemExit(f"block {block} of file {file} is among the files {image.count(content)} times")
     return image.index(content) // BLOCK
 
 
@@ -119,7 +119,7 @@ def main() -> None:
     kind, path, log, *command = sys.argv[1:]
     drive = f"if=none,id=disk,driver=raw,file.driver=file,file.filename={path}"
     if kind == "errors":
-        image = pathlib.Path(path).read_bytes()
+        image = pathlib.Path(path).read_bytes()[: -64 * BLOCK]
         drive = f"if=none,id=disk,driver=raw,file.driver=blkdebug,file.image.driver=file,file.image.filename={path}"
         for i, (where, once) in enumerate([(sector(image, 0, 3), "off"), (sector(image, 1, 5), "on")]):
             drive += f",file.inject-error.{i}.event=read_aio,file.inject-error.{i}.sector={where},file.inject-error.{i}.once={once}"
