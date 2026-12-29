@@ -1,10 +1,14 @@
 -- Any number of losses of power, also while a boot recovers. The steps are those of the HAL's methods, each with the premise
 -- that its contract has; a loss of power is a step too. `survives` says what the boot after the last loss leaves, and `fixed`
 -- that between two `begin`s there is one outcome besides the first.
-from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌, ℕ, ◌<◌, ◌≡◌, ◌⊎◌
+from RattleGenerated.Prelude use List, [], false, ◌++◌, ◌∷◌, ◌-◌, ℕ, ◌<◌, ◌≡◌, ◌⊎◌
 from std.Logic use inl, inr
-from std.Path use ap, refl, sym, ◌∙◌
-from Rattle.log.specs use Agree, Begin, Blocks, Crash, Flush, Inner, Lose, Model, Op, Quiet, Sure, Write, ahead, begun, recover, recover_same, safe_flushed, settled, synced, view, wrote
+from std.List use append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.fs.specs use Each, Groups
+from Rattle.log.specs use Agree, Begin, Blocks, Crash, Flush, Inner, Lose, Model, Op, Quiet, Sure, Write, ahead, begun, live, pending, recover, recover_same, safe_flushed, settled, stable, synced, trace, view, wrote
+from Rattle.log.specs.Kept use aside, files, part, same_part
+from Rattle.log.types use Journal
 from Rattle.log.specs.Steps use landed
 
 -- The disk when the power is back: nothing is pending, and a loss of power now would leave what this boot will.
@@ -31,6 +35,39 @@ run h m (op ∷ l) = run h (does h m op) l
 abbrev pub Lawful : ℕ → Model → List Op → Type 0
 Lawful h m [] = m ≡ m
 Lawful h m (op ∷ l) = May h m op × Lawful h (does h m op) l
+
+-- From m to n the kernel began one transaction, and then wrote and flushed, each time as the HAL lets it. This and `Whole` have names of their own, so
+-- that they do not open up in every proof that carries them.
+unfoldable pub Since : ℕ → Model → Model → Type 0
+Since h m n = (l : List Op) × Quiet l × Lawful h m (Begin ∷ l) × (n ≡ run h m (Begin ∷ l))
+
+pub since_begun : (h : ℕ) (m : Model) → pending m ≡ [] → Since h m (begun h m)
+unfolding Since
+since_begun h m none = ([], refl, (none, refl), refl)
+
+-- One more step of it.
+pub since_more : {h : ℕ} {m n : Model} (op : Op) → Since h m n → Inner op → May h n op → Since h m (does h n op)
+unfolding Since
+since_more {h} {m} {n} op s inner may =
+  (s.0 ++ (op ∷ []), quiet_more s.0 s.1, (s.2.0, lawful_more s.0 (begun h m) s.2.1 (rw (s.3) at may)), rw (s.3) (run_more s.0 (begun h m)))
+  where
+    quiet_more : (l : List Op) → Quiet l → Quiet (l ++ (op ∷ []))
+    quiet_more [] quiet = (inner, refl)
+    quiet_more (o ∷ l) quiet = (quiet.0, quiet_more l quiet.1)
+    run_more : (l : List Op) (a : Model) → does h (run h a l) op ≡ run h a (l ++ (op ∷ []))
+    run_more [] a = refl
+    run_more (o ∷ l) a = run_more l (does h a o)
+    lawful_more : (l : List Op) (a : Model) → Lawful h a l → May h (run h a l) op → Lawful h a (l ++ (op ∷ []))
+    lawful_more [] a law may = (may, refl)
+    lawful_more (o ∷ l) a law may = (law.0, lawful_more l (does h a o) law.1 may)
+
+-- That is a whole transaction: nothing is pending any more, the log on the disk is empty, and the file system's blocks are f.
+unfoldable pub Whole : ℕ → Model → Blocks → Model → Type 0
+Whole h m f n = Since h m n × (pending n ≡ []) × (live h (stable n) ≡ false) × (f ≡ part h (stable n))
+
+-- What `settle` of the log's device does, from one `rest` to the other: one transaction, or nothing if nothing was kept back.
+abbrev pub LetGo : {R : Type 0} → R × ℕ × Journal × Model → Blocks → R × ℕ × Journal × Model → Type 0
+LetGo a f b = (aside b ≡ aside a) × (((b.3 ≡ a.3) × (f ≡ files a.1 (stable a.3))) ⊎ Whole (a.1 - 64) a.3 f b.3)
 
 pub step : (h : ℕ) (m : Model) (op : Op) → Sure h m → May h m op → Sure h (does h m op)
 step h m (Write s v) sure may = may
@@ -82,3 +119,106 @@ atomic h l m t safe quiet law crash = elim (safe t crash) [
   | inr now ↦ elim (fixed h l m quiet law) [
     | inl first ↦ inl (λ s j lt lj. now s j lt lj ∙ first s j lt lj)
     | inr last ↦ inr (λ s j lt lj. now s j lt lj ∙ last s j lt lj) ] ]
+
+-- What is the same of a transaction from its `begin` on.
+still_before : (h : ℕ) (l : List Op) (m : Model) → Quiet l → (run h m l).2 ≡ m.2
+still_before h [] m quiet = refl
+still_before h (Write s v ∷ l) m quiet = still_before h l (wrote m s v) quiet.1
+still_before h (Flush ∷ l) m quiet = still_before h l (synced m) quiet.1
+still_before h (Begin ∷ l) m quiet = elim quiet.0 [ ]
+still_before h (Lose t ∷ l) m quiet = elim quiet.0 [ ]
+
+pub run_both : (h : ℕ) (p q : List Op) (m : Model) → run h m (p ++ q) ≡ run h (run h m p) q
+run_both h [] q m = refl
+run_both h (op ∷ p) q m = run_both h p q (does h m op)
+
+pub lawful_both : (h : ℕ) (p q : List Op) (m : Model) → Lawful h m (p ++ q) → Lawful h m p × Lawful h (run h m p) q
+lawful_both h [] q m law = (refl, law)
+lawful_both h (op ∷ p) q m law = let r = lawful_both h p q (does h m op) law.1 in ((law.0, r.0), r.1)
+
+-- The steps are what the trace gets.
+pub traced : (h : ℕ) (l : List Op) (m : Model) → trace (run h m l) ≡ trace m ++ l
+traced h [] m = sym (append-nil (trace m))
+traced h (op ∷ l) m = traced h l (does h m op) ∙ (ap (λ z. z ++ l) (one op) ∙ append_assoc (trace m) (op ∷ []) l)
+  where
+    one : (op : Op) → trace (does h m op) ≡ trace m ++ (op ∷ [])
+    one (Write s v) = refl
+    one Flush = refl
+    one Begin = refl
+    one (Lose t) = refl
+
+pub lawful_then : (h : ℕ) (p : List Op) {q : List Op} (m : Model) → Lawful h m p → Lawful h (run h m p) q → Lawful h m (p ++ q)
+lawful_then h [] m a b = b
+lawful_then h (op ∷ p) m a b = (a.0, lawful_then h p (does h m op) a.1 b)
+
+-- So whole transactions, one after the other, are steps that the HAL lets the kernel make.
+pub groups_lawful : (h : ℕ) (fs : List Blocks) (m n : Model) → Groups (Whole h) m fs n → (l : List Op) × Lawful h m l × (n ≡ run h m l)
+unfolding Whole Since
+groups_lawful h [] m n g = ([], refl, g)
+groups_lawful h (f ∷ fs) m n g =
+  let r = groups_lawful h fs g.0 n g.2 in let one = g.1.0 in
+  ( (Begin ∷ one.0) ++ r.0
+  , lawful_then h (Begin ∷ one.0) m one.2 (rw (one.3) at r.1)
+  , r.2 ∙ (ap (λ z. run h z r.0) one.3 ∙ sym (run_both h (Begin ∷ one.0) r.0 m)) )
+
+-- Two ways to cut the same list: one cut comes no later than the other.
+cut : (l r p q : List Op) → l ++ r ≡ p ++ q → ((u : List Op) × (l ≡ p ++ u)) ⊎ ((u : List Op) × (p ≡ l ++ u) × (r ≡ u ++ q))
+cut l r [] q e = inl (l, refl)
+cut [] r (x ∷ p) q e = inr (x ∷ p, refl, e)
+cut (y ∷ l) r (x ∷ p) q e =
+  let same : y ≡ x = grind only (e) in let rest : l ++ r ≡ p ++ q = grind only (e) in
+  elim (cut l r p q rest) [
+  | inl a ↦ inl (a.0, rw (same, a.1) refl)
+  | inr b ↦ inr (b.0, rw (same, b.1) refl, b.2) ]
+
+pub after_same : (a : List Op) {b c : List Op} → a ++ b ≡ a ++ c → b ≡ c
+after_same [] e = e
+after_same (x ∷ a) e = after_same a (grind only (e))
+
+-- When nothing is pending, a loss of power changes nothing.
+rests : (h : ℕ) (m : Model) → pending m ≡ [] → Sure h m
+rests h m none = λ u gone. inr (λ s j _ _. recover_same h u (view m.0 m.1) (λ s j. settled m.0 u (rw (none) at gone) s j ∙ rw (none) refl) s j)
+
+-- What `survives` says of a disk that was never written holds from any disk m on which nothing is pending. The power goes after the first steps p of a run.
+pub run_lost : (h : ℕ) (m : Model) (p q : List Op) (t : Blocks) → pending m ≡ [] → Lawful h m (p ++ q) → Crash (run h m p).0 (run h m p).1 t →
+  Agree h (recover h t) (run h m p).2 ⊎ Agree h (recover h t) (ahead h (run h m p))
+run_lost h m p q t none law crash = sure h p m (rests h m none) (lawful_both h p q m law).0 t crash
+
+-- What a loss of power leaves of the transactions from m to n. The power goes when p of their steps are done and q are not, and t is a disk that this can leave. A boot
+-- then leaves the file system's blocks as it would have left them before the first transaction, or as they were after one of them, and P holds of those.
+pub lost : (P : Blocks → Type 0) (h : ℕ) (fs : List Blocks) (m n : Model) → pending m ≡ [] → Groups (Whole h) m fs n → Each P fs →
+  (p q : List Op) → trace n ≡ trace m ++ (p ++ q) → (t : Blocks) → Crash (run h m p).0 (run h m p).1 t →
+  (part h (recover h t) ≡ part h (recover h m.0)) ⊎ P (part h (recover h t))
+unfolding Whole Since
+lost P h fs m n none groups each [] q steps t crash =
+  inl (same_part h (recover h t) (recover h m.0) (λ s j _ _. recover_same h t m.0 (settled m.0 t (rw (none) at crash)) s j))
+lost P h [] m n none groups each (op ∷ p) q steps t crash =
+  absurd (grind only (after_same (trace m) {b = []} {c = op ∷ (p ++ q)} (append-nil (trace m) ∙ (ap trace (sym groups) ∙ steps))))
+lost P h (f ∷ fs) m n none groups each (op ∷ p) q steps t crash =
+  let c = groups.0 in let whole = groups.1 in let one = whole.0 in
+  let rest = groups_lawful h fs c n groups.2 in
+  let all : (Begin ∷ one.0) ++ rest.0 ≡ (op ∷ p) ++ q =
+    after_same (trace m) (sym (append_assoc (trace m) (Begin ∷ one.0) rest.0)
+      ∙ (ap (λ z. z ++ rest.0) (sym (ap trace one.3 ∙ traced h (Begin ∷ one.0) m)) ∙ (sym (ap trace rest.2 ∙ traced h rest.0 c) ∙ steps))) in
+  let first : op ≡ Begin = grind only (all) in
+  let on : one.0 ++ rest.0 ≡ p ++ q = grind only (all) in
+  elim (cut one.0 rest.0 p q on) [
+  | inl in_it ↦
+    let mid = run h (begun h m) p in
+    let law = lawful_both h p in_it.0 (begun h m) (rw (in_it.1) at one.2.1) in
+    let quiet = quiet_both p (rw (in_it.1) at one.1) in
+    let end : c ≡ run h mid in_it.0 = one.3 ∙ (ap (λ z. run h (begun h m) z) in_it.1 ∙ run_both h p in_it.0 (begun h m)) in
+    elim (atomic h in_it.0 mid t (sure h (Begin ∷ p) m (rests h m none) (one.2.0, law.0)) quiet.1 law.1 (rw (first) at crash)) [
+    | inl old ↦ inl (same_part h (recover h t) (recover h m.0) (λ s j ls lj. old s j ls lj ∙ ap (λ b. b s j) (still_before h p (begun h m) quiet.0)))
+    | inr new ↦
+        let now : ahead h c ≡ c.0 = rw (whole.1, whole.2) refl in
+        inr (subst P (whole.3 ∙ same_part h c.0 (recover h t) (λ s j ls lj. ap (λ b. b s j) (sym now) ∙ (ap (λ z. ahead h z s j) end ∙ sym (new s j ls lj)))) each.0) ]
+  | inr past ↦
+    let there : run h m (op ∷ p) ≡ run h c past.0 = rw (first, past.1) (run_both h one.0 past.0 (begun h m) ∙ ap (λ z. run h z past.0) (sym one.3)) in
+    elim (lost P h fs c n whole.1 groups.2 each.1 past.0 q (ap trace rest.2 ∙ (traced h rest.0 c ∙ ap (λ z. trace c ++ z) past.2)) t (rw (there) at crash)) [
+    | inl at_f ↦ inr (subst P (whole.3 ∙ (rw (whole.2) refl ∙ sym at_f)) each.0)
+    | inr later ↦ inr later ] ]
+  where
+    quiet_both : (p : List Op) {q : List Op} → Quiet (p ++ q) → Quiet p × Quiet q
+    quiet_both [] quiet = (refl, quiet)
+    quiet_both (o ∷ p) quiet = let r = quiet_both p quiet.1 in ((quiet.0, r.0), r.1)

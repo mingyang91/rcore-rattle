@@ -21,6 +21,7 @@ use fs::volume::Volume;
 use fs::write::{self, Named};
 use log::{Journal, Logged};
 
+ghost { from Rattle.fs.specs use Each };
 ghost { from native.List use get_elem?, take };
 ghost { from Rattle.fs.types use Here, Refused };
 ghost { from Rattle.fs.specs.Store use Absent, Anchored, Finds, Image, Live, Reports, byte as byte_of, links, size };
@@ -30,8 +31,8 @@ ghost { from Rattle.kernel.specs.Virtio use Faithful, image, room };
 ghost { from Rattle.kernel.specs.Blocks use Driven };
 ghost { from Rattle.kernel.specs.Perform use FileAt };
 ghost { from Rattle.kernel.specs.Space use Lent, OnlyBytes, Space, Step, UserChecked };
-ghost { from Rattle.fs.specs.Write use BadName, Cleared, Created, Freed, Linked, NoEntry, NoInode, Purged, Put, SameMarks, SameStore, Stretched, Unlinked };
-ghost { from Rattle.kernel.specs.Store use Fetching, Leaves, Links, Mounted, Open, Opens, Placed, ReadsFile, Synced, Written, booted, draft, Drafted, Blank, Crammed, Stats, Stored, Unlinks, Unmounted, WritesFile, empties, stat_byte };
+ghost { from Rattle.fs.specs.Write use BadName, Cleared, Created, Freed, Linked, NoEntry, NoInode, OneByOne, Purged, Put, SameMarks, SameStore, Stretched, Unlinked, last_of };
+ghost { from Rattle.kernel.specs.Store use AtOnce, Brief, Growing, Midway, Through, Unwritten, Fetching, Leaves, Links, Mounted, Open, Opens, Placed, ReadsFile, Synced, Written, booted, draft, Drafted, Blank, Crammed, Stats, Stored, Unlinks, Unmounted, WritesFile, empties, stat_byte };
 ghost { from Rattle.kernel.specs.Files use At, Closes, Vacated, opened };
 ghost { from Rattle.kernel.specs.Card use Plugged };
 ghost { from Rattle.kernel.specs.Datagrams use Hangs, Socketed };
@@ -94,6 +95,9 @@ pub fn start<H: Hal + Drop>(s: &mut Store, h: &mut H) -> u64
         × Purged s.new.volume (λ _. false) (booted (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk)
         × Anchored s.new.volume (image (H-Hal.dev h.new).disk) (λ _. false)
     }
+    ensures frees {
+        (fs : List (ℕ → ℕ → ℕ)) × Through (H-Hal.dev h.old).disk fs (H-Hal.dev h.new).disk × OneByOne s.new.volume (booted (H-Hal.dev h.old).disk) fs
+    }
     ensures queues { s.new.queues ≡ s.old.queues × s.new.net ≡ s.old.net }
 {
     let sectors = blocks::start(h);
@@ -119,6 +123,7 @@ fn recover<H: Hal + Drop>(v: &mut Driver, j: &mut Journal, h: &mut H, head: u32)
         × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity
     }
     ensures done { image (H-Hal.dev h.new).disk ≡ booted (H-Hal.dev h.old).disk }
+    ensures once { AtOnce (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
 {
     let mut d = Device { h, v };
     log::recover(&mut d, head);
@@ -134,6 +139,7 @@ fn finish<H: Hal + Drop>(v: &mut Driver, j: &mut Journal, h: &mut H)
         × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity
     }
     ensures done { image (H-Hal.dev h.new).disk ≡ draft j.old (H-Hal.dev h.old).disk }
+    ensures once { AtOnce (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
 {
     let mut d = Device { h, v };
     log::commit(&mut d, j);
@@ -188,6 +194,7 @@ fn stretch<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Vo
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
+    ensures waits { Unwritten (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
     ensures stretched { Stretched l.now (draft j.old (H-Hal.dev h.old).disk) (draft j.new (H-Hal.dev h.new).disk) k (max (size l.now (draft j.old (H-Hal.dev h.old).disk) k) to) result }
 {
     let mut d = Logged { d: Device { h, v }, j };
@@ -204,6 +211,7 @@ fn put<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volume
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
+    ensures waits { Unwritten (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
     ensures put { Put l.now (draft j.old (H-Hal.dev h.old).disk) (draft j.new (H-Hal.dev h.new).disk) k at data.now }
     ensures marks { SameMarks l.now (draft j.old (H-Hal.dev h.old).disk) (draft j.new (H-Hal.dev h.new).disk) }
 {
@@ -219,6 +227,7 @@ fn clear<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volu
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
     ensures cleared { Cleared l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) k }
+    ensures once { AtOnce (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
 {
     let mut d = Logged { d: Device { h, v }, j };
     write::clear(&mut d, c, l, k);
@@ -232,6 +241,7 @@ fn create<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Vol
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
+    ensures once { AtOnce (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
     ensures some { (k : ℕ) → result ≡ Some k → Created l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) name.now k }
     ensures none {
         result ≡ None → (BadName name.now ⊎ (NoInode l.now (image (H-Hal.dev h.old).disk) ⊎ NoEntry l.now (image (H-Hal.dev h.old).disk))) × SameStore l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk)
@@ -265,6 +275,7 @@ fn add_name<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &V
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
+    ensures once { AtOnce (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
     ensures yes { result ≡ true → Linked l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) name.now k }
     ensures no {
         result ≡ false → SameStore l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk)
@@ -287,6 +298,7 @@ fn drop_name<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
+    ensures waits { Unwritten (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
     ensures some { (k : ℕ) → result ≡ Some k → Unlinked l.now (draft j.old (H-Hal.dev h.old).disk) (draft j.new (H-Hal.dev h.new).disk) name.now k }
     ensures none {
         result ≡ None → Absent l.now (draft j.old (H-Hal.dev h.old).disk) name.now × draft j.new (H-Hal.dev h.new).disk ≡ draft j.old (H-Hal.dev h.old).disk
@@ -303,6 +315,7 @@ fn free<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volum
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
+    ensures waits { Unwritten (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
     ensures named { 1 ≤ links l.now (draft j.old (H-Hal.dev h.old).disk) k → draft j.new (H-Hal.dev h.new).disk ≡ draft j.old (H-Hal.dev h.old).disk }
     ensures freed { links l.now (draft j.old (H-Hal.dev h.old).disk) k ≡ 0 → Freed l.now (draft j.old (H-Hal.dev h.old).disk) (draft j.new (H-Hal.dev h.new).disk) k }
     ensures superblock { (x : ℕ) → x < 64 → draft j.new (H-Hal.dev h.new).disk 0 x ≡ draft j.old (H-Hal.dev h.old).disk 0 x }
@@ -324,6 +337,8 @@ fn release<H: Hal + Drop>(s: &mut Store, h: &mut H, k: u32)
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
     ensures leaves { Leaves s.old.volume s.old.table (draft s.old.journal (H-Hal.dev h.old).disk) (draft s.new.journal (H-Hal.dev h.new).disk) }
+    ensures waits { Unwritten (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
+    ensures one { OneByOne s.old.volume (draft s.old.journal (H-Hal.dev h.old).disk) (draft s.new.journal (H-Hal.dev h.new).disk ∷ []) }
     ensures queues { s.new.queues ≡ s.old.queues × s.new.net ≡ s.old.net }
 {
     if !files::opens(&s.table, k) {
@@ -399,6 +414,7 @@ pub fn open<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, root: u64, va: u6
     ensures opens {
         Opens s.old.volume (H-Hal.mem h.old) root s.old.table s.new.table (H-Hal.dev h.old) (H-Hal.dev h.new) p va flags result
     }
+    ensures once { AtOnce (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
     ensures queues { s.new.queues ≡ s.old.queues × s.new.net ≡ s.old.net }
 {
     let mode = flags % 4;
@@ -546,6 +562,10 @@ fn grow<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Volum
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
+    ensures steps {
+        (fs : List (ℕ → ℕ → ℕ)) × Through (H-Hal.dev h.old).disk fs (H-Hal.dev h.new).disk
+        × Each (λ f. Image l.now f (room (H-Hal.dev h.old).disk) × ((f ≡ image (H-Hal.dev h.new).disk) ⊎ Growing l.now (image (H-Hal.dev h.old).disk) k to f)) fs
+    }
     ensures grown { Stretched l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) k (max (size l.now (image (H-Hal.dev h.old).disk) k) to) result }
 {
     let mut size: u32 = 0;
@@ -572,6 +592,7 @@ fn segment<H: Hal + Drop>(v: &mut Driver, c: &mut Cache, j: &mut Journal, l: &Vo
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
+    ensures once { AtOnce (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
     ensures count { result ≤ len × ((result ≡ len) ⊎ Crammed l.now (image (H-Hal.dev h.new).disk) k (at + result)) }
     ensures written {
         Written l.now (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) k at result (λ i. specs.console.user_byte (H-Hal.mem h.old) root (va + i))
@@ -611,6 +632,12 @@ pub fn write<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u6
         (e : Entry) → get_elem? s.old.table.opens j ≡ Some e →
             WritesFile s.old.volume (H-Hal.mem h.old) root s.old.table s.new.table (H-Hal.dev h.old) (H-Hal.dev h.new) j e k va len result
     }
+    ensures steps {
+        (e : Entry) → get_elem? s.old.table.opens j ≡ Some e →
+            (fs : List (ℕ → ℕ → ℕ)) × Through (H-Hal.dev h.old).disk fs (H-Hal.dev h.new).disk
+            × Each (λ f. Image s.old.volume f (room (H-Hal.dev h.old).disk)
+                × ((f ≡ image (H-Hal.dev h.new).disk) ⊎ Midway s.old.volume (H-Hal.mem h.old) root (image (H-Hal.dev h.old).disk) k e.offset va len f)) fs
+    }
     ensures queues { s.new.queues ≡ s.old.queues × s.new.net ≡ s.old.net }
 {
     if !space::check_user(h, root, va, len, PERM_R) {
@@ -649,6 +676,10 @@ pub fn close<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, fd: usize) -> bo
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ wired (on (H-Hal.dev h.old) (H-Hal.dev h.new).disk) (H-Hal.dev h.new).net
     }
+    ensures once {
+        (fs : List (ℕ → ℕ → ℕ)) × Through (H-Hal.dev h.old).disk fs (H-Hal.dev h.new).disk × Brief fs (H-Hal.dev h.new).disk
+        × OneByOne s.old.volume (image (H-Hal.dev h.old).disk) fs × last_of (image (H-Hal.dev h.old).disk) fs ≡ image (H-Hal.dev h.new).disk
+    }
     ensures yes {
         result ≡ true → ((j : ℕ) × (e : Entry) × Closes s.old.table s.new.table p fd j e)
             × Leaves s.old.volume s.new.table (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk)
@@ -683,6 +714,9 @@ pub fn vacate<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize)
     }
     ensures vacated { Vacated s.old.table s.new.table p }
     ensures leaves { Leaves s.old.volume s.new.table (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) }
+    ensures frees {
+        (fs : List (ℕ → ℕ → ℕ)) × Through (H-Hal.dev h.old).disk fs (H-Hal.dev h.new).disk × OneByOne s.old.volume (image (H-Hal.dev h.old).disk) fs
+    }
     ensures queues { s.new.queues ≡ s.old.queues × Hangs s.new.table s.old.net s.new.net (H-Hal.dev h.old).net (H-Hal.dev h.new).net × Plugged s.new.net (H-Hal.dev h.new).net }
 {
     let mut fd: usize = 0;
@@ -705,6 +739,7 @@ pub fn link<H: Hal + Drop>(s: &mut Store, h: &mut H, root: u64, old: u64, new: u
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
     ensures table { s.new.table ≡ s.old.table }
+    ensures once { AtOnce (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
     ensures links { Links s.old.volume (H-Hal.mem h.old) root (H-Hal.dev h.old) (H-Hal.dev h.new) old new (elim result [ | true ↦ 0 | false ↦ 18446744073709551615 ]) }
     ensures queues { s.new.queues ≡ s.old.queues × s.new.net ≡ s.old.net }
 {
@@ -736,6 +771,7 @@ pub fn unlink<H: Hal + Drop>(s: &mut Store, h: &mut H, root: u64, va: u64) -> bo
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
     }
     ensures table { s.new.table ≡ s.old.table }
+    ensures once { AtOnce (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
     ensures unlinks {
         Unlinks s.old.volume (H-Hal.mem h.old) root s.old.table (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) va
             (elim result [ | true ↦ 0 | false ↦ 18446744073709551615 ])
