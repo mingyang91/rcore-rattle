@@ -1,0 +1,84 @@
+-- Any number of losses of power, also while a boot recovers. The steps are those of the HAL's methods, each with the premise
+-- that its contract has; a loss of power is a step too. `survives` says what the boot after the last loss leaves, and `fixed`
+-- that between two `begin`s there is one outcome besides the first.
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌, ℕ, ◌<◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+from Rattle.log.specs use Agree, Begin, Blocks, Crash, Flush, Inner, Lose, Model, Op, Quiet, Sure, Write, ahead, begun, recover, recover_same, safe_flushed, settled, synced, view, wrote
+from Rattle.log.specs.Steps use landed
+
+-- The disk when the power is back: nothing is pending, and a loss of power now would leave what this boot will.
+abbrev pub booted : ℕ → Blocks → List Op → Model
+booted h t l = (t, [], recover h t, l)
+
+abbrev pub does : ℕ → Model → Op → Model
+does h m (Write s v) = wrote m s v
+does h m Flush = synced m
+does h m Begin = begun h m
+does h m (Lose t) = booted h t (m.3 ++ (Lose t ∷ []))
+
+-- What the contract of the HAL's method asks before the step, and what the model of the disk says a loss of power can leave.
+abbrev pub May : ℕ → Model → Op → Type 0
+May h m (Write s v) = Sure h (wrote m s v)
+May h m Flush = m ≡ m
+May h m Begin = m.1 ≡ []
+May h m (Lose t) = Crash m.0 m.1 t
+
+abbrev pub run : ℕ → Model → List Op → Model
+run h m [] = m
+run h m (op ∷ l) = run h (does h m op) l
+
+abbrev pub Lawful : ℕ → Model → List Op → Type 0
+Lawful h m [] = m ≡ m
+Lawful h m (op ∷ l) = May h m op × Lawful h (does h m op) l
+
+pub step : (h : ℕ) (m : Model) (op : Op) → Sure h m → May h m op → Sure h (does h m op)
+step h m (Write s v) sure may = may
+step h m Flush sure may = safe_flushed h m.2 (ahead h m) m.0 m.1 sure
+step h m Begin sure may = rw (may) (λ t crash. inl (λ s j lt lj. recover_same h t m.0 (settled m.0 t crash) s j))
+step h m (Lose t) sure may = λ u crash. inl (λ s j lt lj. recover_same h u t (settled t u crash) s j)
+
+pub sure : (h : ℕ) (l : List Op) (m : Model) → Sure h m → Lawful h m l → Sure h (run h m l)
+sure h [] m s law = s
+sure h (op ∷ l) m s law = sure h l (does h m op) (step h m op s law.0) law.1
+
+-- From the first time the machine is switched on with the disk t0: however often the power goes, and wherever, also in a boot,
+-- the boot after the last loss leaves the file system's blocks as they were at the last `begin` (or at the start of this run, if
+-- there was none since), or as they would be had the power stayed.
+pub survives : (h : ℕ) (t0 : Blocks) (l : List Op) (t : Blocks) → Lawful h (booted h t0 []) l →
+  Crash (run h (booted h t0 []) l).0 (run h (booted h t0 []) l).1 t →
+  Agree h (recover h t) (run h (booted h t0 []) l).2 ⊎ Agree h (recover h t) (ahead h (run h (booted h t0 []) l))
+survives h t0 l t law crash =
+  sure h l (booted h t0 []) (λ u c. inl (λ s j lt lj. recover_same h u t0 (settled t0 u c) s j)) law t crash
+
+pub fixed_step : (h : ℕ) (m : Model) (op : Op) → Inner op → May h m op →
+  (Agree h (ahead h m) m.2 ⊎ Agree h (ahead h m) (ahead h (does h m op))) × ((does h m op).2 ≡ m.2)
+fixed_step h m (Write s v) inner may = (may (view m.0 m.1) (landed m.0 m.1 ((s, v) ∷ [])), refl)
+fixed_step h m Flush inner may = (inr (λ s j lt lj. refl), refl)
+fixed_step h m Begin inner may = elim inner [ ]
+fixed_step h m (Lose t) inner may = elim inner [ ]
+
+-- Between two `begin`s the second outcome does not move: what a boot would leave with nothing lost is the first outcome until it is
+-- what it is at the end. So a function that says what the disk is when it returns, and that `begin` was called once, says what every
+-- loss of power inside it comes to.
+pub fixed : (h : ℕ) (l : List Op) (m : Model) → Quiet l → Lawful h m l →
+  Agree h (ahead h m) m.2 ⊎ Agree h (ahead h m) (ahead h (run h m l))
+fixed h [] m quiet law = inr (λ s j lt lj. refl)
+fixed h (op ∷ l) m quiet law =
+  let one = fixed_step h m op quiet.0 law.0 in
+  elim one.0 [
+  | inl first ↦ inl first
+  | inr next ↦ elim (fixed h l (does h m op) quiet.1 law.1) [
+    | inl first ↦ inl (λ s j lt lj. next s j lt lj ∙ first s j lt lj ∙ ap (λ b. b s j) one.1)
+    | inr last ↦ inr (λ s j lt lj. next s j lt lj ∙ last s j lt lj) ] ]
+
+-- All or nothing. At any point m of a transaction, with l what is still to come of it: if the power goes now, a boot leaves the file
+-- system's blocks as they were at the transaction's `begin`, or as a boot would leave them after the last step of l with nothing lost.
+-- When l ends with a flush, that is the disk at the end of the transaction.
+pub atomic : (h : ℕ) (l : List Op) (m : Model) (t : Blocks) → Sure h m → Quiet l → Lawful h m l → Crash m.0 m.1 t →
+  Agree h (recover h t) m.2 ⊎ Agree h (recover h t) (ahead h (run h m l))
+atomic h l m t safe quiet law crash = elim (safe t crash) [
+  | inl old ↦ inl old
+  | inr now ↦ elim (fixed h l m quiet law) [
+    | inl first ↦ inl (λ s j lt lj. now s j lt lj ∙ first s j lt lj)
+    | inr last ↦ inr (λ s j lt lj. now s j lt lj ∙ last s j lt lj) ] ]

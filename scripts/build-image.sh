@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pack the files of a directory into an easy-fs image of 14000 blocks, with the reference checker's packer and
+# Pack the files of a directory into an easy-fs image of 14000 blocks and an empty log of 64 blocks behind it, with the reference checker's packer and
 # the official easy-fs (branch ch6 of rCore-Tutorial-v3), both at pinned commits. The packer is another implementation of the format than the
 # kernel's, which checks the whole image when it boots.
 #
@@ -37,3 +37,4 @@ cp -r "$work/checker/vendor/fuse-vendor/." "$pack/easy-fs-fuse/vendor/"
 (cd "$pack/easy-fs-fuse" && cargo "+$TOOLCHAIN" build --quiet --release --offline)
 
 "$pack/easy-fs-fuse/target/release/easy-fs-fuse" -s "$files" -o "$image" > /dev/null
+truncate -s $(((14000 + 64) * 512)) "$image"

@@ -1,67 +1,120 @@
-//! The disk as the fs crate sees it: the block driver and the platform, borrowed together for a call of the file system.
+//! The disk as the log sees it: the block driver and the platform, borrowed together for a call of the file system.
 
 #![dialect(Rust)]
 
 use crate::disk::{self, Driver};
 use crate::hal::Hal;
 use fs::device::BlockDevice;
+use log::Medium;
 
 ghost { from Rattle.kernel.specs.Blocks use Driven };
-ghost { from Rattle.kernel.specs.Virtio use Untried };
-ghost { from Rattle.kernel.specs.Console use on };
+ghost { from Rattle.log.specs use Model };
+ghost { from Rattle.kernel.specs.Virtio use Faithful, Untried, image, model, room };
+ghost { from Rattle.kernel.specs.Console use OnlyRead, on };
+ghost { from native.List use get_elem? };
+ghost { from std.List use ◌++◌ };
 
 pub struct Device<'a, H: Hal> {
     pub h: &'a mut H,
     pub v: &'a mut Driver,
 }
 
+/// Reads a block: from its line, if it came that way, or from the disk.
+fn read<H: Hal>(v: &mut Driver, h: &mut H, block: u32, buffer: &mut [u64; 64]) -> bool
+    requires { Driven v.old (H-Hal.dev h.old).disk × block < (H-Hal.dev h.old).disk.capacity }
+    ensures driven { Driven v.new (H-Hal.dev h.new).disk }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures words { result ≡ true → (w : ℕ) → w < 64 → get_elem? buffer.new w ≡ Some ((H-Hal.dev h.old).disk.sectors block w) }
+    ensures refused {
+        (H-Hal.dev h.new).disk.refused 0 ≡ cond result ((H-Hal.dev h.old).disk.refused 0) ((H-Hal.dev h.old).disk.refused 0 ++ (block ∷ []))
+    }
+{
+    if let Some(true) = disk::take(v, h, block as u64, buffer) {
+        return true;
+    }
+    let ok = disk::transfer(v, h, false, false, block as u64);
+    if ok {
+        let mut i: usize = 0;
+        while i < 64 {
+            buffer[i] = h.dma_read(8192 + 8 * i as u64);
+            i += 1;
+        }
+    }
+    ok
+}
+
 /// `rest` has the last values of the two borrows, so what holds of the platform when the file system returns holds of the
 /// kernel's own `h` and driver when the borrow ends.
-impl<'a, H: Hal> BlockDevice for Device<'a, H> {
-    ghost disk = { λ s. (H-Hal.dev s.h.old).disk.sectors };
+impl<'a, H: Hal> Medium for Device<'a, H> {
+    ghost state = { λ s. model (H-Hal.dev s.h.old).disk };
     ghost capacity = { λ s. (H-Hal.dev s.h.old).disk.capacity };
     ghost refused = { λ s. (H-Hal.dev s.h.old).disk.refused 0 };
-    ghost ready = { λ s. Driven s.v.old (H-Hal.dev s.h.old).disk };
+    ghost ready = { λ s. Driven s.v.old (H-Hal.dev s.h.old).disk × Faithful (H-Hal.dev s.h.old).disk × 1 ≤ (H-Hal.dev s.h.old).disk.capacity };
     ghost Rest = { specs.blocks.Rest H };
     ghost rest = { λ s. specs.blocks.rest H (H-Hal.mem s.h.old) (H-Hal.lent s.h.old) (H-Hal.dev s.h.old) s.h.new s.v.new };
 
-    fn read_block(&mut self, block: u32, buffer: &mut [u64; 64]) -> bool {
-        if let Some(true) = disk::take(self.v, self.h, block as u64, buffer) {
-            return true;
-        }
-        let ok = disk::transfer(self.v, self.h, false, block as u64);
-        if ok {
-            let mut i: usize = 0;
-            while i < 64 {
-                buffer[i] = self.h.dma_read(8192 + 8 * i as u64);
-                i += 1;
-            }
-        }
-        ok
+    fn read(&mut self, block: u32, buffer: &mut [u64; 64]) -> bool {
+        read(self.v, self.h, block, buffer)
     }
-    fn write_block(&mut self, block: u32, buffer: &[u64; 64]) -> bool {
+    fn begin(&mut self) {
+        self.h.disk_begin();
+    }
+    fn write(&mut self, block: u32, buffer: &[u64; 64]) {
         disk::forget(self.v, self.h, block as u64);
         let mut i: usize = 0;
         while i < 64 {
             self.h.dma_write(8192 + 8 * i as u64, buffer[i]);
             i += 1;
         }
-        disk::transfer(self.v, self.h, true, block as u64)
+        assert!(disk::transfer(self.v, self.h, true, false, block as u64), "the disk refuses to write a block");
+    }
+    fn flush(&mut self) {
+        assert!(disk::transfer(self.v, self.h, false, true, 0), "the disk refuses to flush");
     }
 }
 
-/// Starts the disk, and returns how many sectors it has. The kernel stops if there is no disk, or one that it cannot use.
+/// The image as a call that only reads finds it, between two transactions: without a log, so that a write, for which there is no call,
+/// stops the kernel.
+impl<'a, H: Hal> BlockDevice for Device<'a, H> {
+    ghost disk = { λ s. image (H-Hal.dev s.h.old).disk };
+    ghost capacity = { λ s. room (H-Hal.dev s.h.old).disk };
+    ghost refused = { λ s. (H-Hal.dev s.h.old).disk.refused 0 };
+    ghost ready = { λ s. Driven s.v.old (H-Hal.dev s.h.old).disk };
+    ghost Rest = { specs.blocks.Rest H × Model × (ℕ → ℕ → ℕ) };
+    ghost rest = {
+        λ s. (specs.blocks.rest H (H-Hal.mem s.h.old) (H-Hal.lent s.h.old) (H-Hal.dev s.h.old) s.h.new s.v.new, model (H-Hal.dev s.h.old).disk, (H-Hal.dev s.h.old).disk.sectors)
+    };
+    ghost Base = { specs.blocks.Rest H × Model × (ℕ → ℕ → ℕ) };
+    ghost base = { λ r. r };
+    ghost settled = { λ _. ⊤ };
+
+    fn read_block(&mut self, block: u32, buffer: &mut [u64; 64]) -> bool {
+        read(self.v, self.h, block, buffer)
+    }
+    fn write_block(&mut self, _block: u32, _buffer: &[u64; 64]) -> bool {
+        panic!("a call that only reads would write");
+    }
+    fn settle(&mut self) {}
+}
+
+/// Starts the disk, and returns how many sectors it has. The kernel stops if there is no disk, or one that it cannot use, or that has
+/// no room for the log, or more sectors than a u32 can number.
 pub fn start<H: Hal>(h: &mut H) -> u64
     requires { Untried (H-Hal.dev h.old).disk }
     ensures { result ≡ (H-Hal.dev h.old).disk.capacity }
-    ensures driven { Driven specs.blocks.resting (H-Hal.dev h.new).disk }
+    ensures driven {
+        Driven specs.blocks.resting (H-Hal.dev h.new).disk × Faithful (H-Hal.dev h.new).disk × (H-Hal.dev h.new).disk.pending ≡ []
+        × 64 ≤ result × result < 2 ^ 32
+    }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures dev {
         H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (H-Hal.dev h.new).disk
-        × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity
-        × ((n i : ℕ) → (H-Hal.dev h.new).disk.sectors n i ≡ (H-Hal.dev h.old).disk.sectors n i)
+        × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity × model (H-Hal.dev h.new).disk ≡ model (H-Hal.dev h.old).disk
+        × (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors
     }
 {
     assert!(disk::start(h), "no disk that the kernel can use");
-    h.disk_capacity()
+    let sectors = h.disk_capacity();
+    assert!(sectors >= 64 && sectors < 1 << 32, "the disk is too small or too large");
+    sectors
 }

@@ -1,0 +1,251 @@
+//! The write-ahead log, which makes a loss of power all or nothing: the disk that may lose power (`Medium`), what the file system
+//! wrote since the last commit (`Journal`), and the device that the file system sees, which keeps what it writes there (`Logged`).
+//! `commit` brings the journal to the disk in one transaction, and a boot finishes one that the power cut short (`recover`).
+
+#![targets("x86_64-linux")]
+
+use fs::device::BlockDevice;
+
+ghost { from native.List use get_elem? };
+ghost { from std.List use ◌++◌ };
+ghost { from Rattle.log.specs use Agree, Model, Once, Sure, before, begun, live, pending, rep, row, stable, synced, trace, view, word, wrote };
+ghost { from Rattle.log.specs.Kept use Kept, Table, aside, seen, shown };
+ghost { from Rattle.log.types use Journal };
+
+/// The disk under the log. Of its `state`, `stable` is what a loss of power cannot take and `pending` the writes since the
+/// last flush, the oldest first. `write` requires that after it a loss of power, and then a whole run of `recover`, leaves
+/// the file system's blocks as one of two: `before`, or what they would be with nothing lost (`Sure`). Only `begin` changes
+/// `before`, to what a boot would leave now, and `trace` keeps every step. `write` and `flush` stop the
+/// kernel if the device refuses.
+pub trait Medium {
+    ghost state: { Self → Model };
+    ghost capacity: { Self → ℕ };
+    ghost refused: { Self → List ℕ };
+    ghost ready: { Self → Type 0 };
+    ghost Rest: { Type 0 };
+    ghost rest: { Self → Rest };
+
+    fn read(&mut self, block: u32, buffer: &mut [u64; 64]) -> bool
+        requires { ready self.old × block < capacity self.old }
+        ensures { ready self.new × rest self.new ≡ rest self.old × capacity self.new ≡ capacity self.old × state self.new ≡ state self.old }
+        ensures words {
+            result ≡ true → (w : ℕ) → w < 64 →
+                get_elem? buffer.new w ≡ Some (view (stable (state self.old)) (pending (state self.old)) block w)
+        }
+        ensures refused { refused self.new ≡ cond result (refused self.old) (refused self.old ++ (block ∷ [])) };
+    fn begin(&mut self)
+        requires { ready self.old × pending (state self.old) ≡ [] }
+        ensures {
+            ready self.new × rest self.new ≡ rest self.old × capacity self.new ≡ capacity self.old × refused self.new ≡ refused self.old
+            × state self.new ≡ begun (capacity self.old - 64) (state self.old)
+        };
+    fn write(&mut self, block: u32, buffer: &[u64; 64])
+        requires {
+            ready self.old × block < capacity self.old
+            × Sure (capacity self.old - 64) (wrote (state self.old) block (word buffer.now))
+        }
+        ensures {
+            ready self.new × rest self.new ≡ rest self.old × capacity self.new ≡ capacity self.old × refused self.new ≡ refused self.old
+            × state self.new ≡ wrote (state self.old) block (word buffer.now)
+        };
+    fn flush(&mut self)
+        requires { ready self.old }
+        ensures {
+            ready self.new × rest self.new ≡ rest self.old × capacity self.new ≡ capacity self.old × refused self.new ≡ refused self.old
+            × state self.new ≡ synced (state self.old)
+        };
+}
+
+/// The blocks that the file system wrote since the last commit: `data[i]` is for block `home[i]`, for i below `count`.
+/// `head` is the block where the log begins.
+#[derive(Drop)]
+pub struct Journal {
+    pub head: u32,
+    pub count: usize,
+    pub home: [u32; 63],
+    pub data: [[u64; 64]; 63],
+}
+
+impl Journal {
+    /// Before the disk is started, so nobody knows yet where the log begins.
+    pub const EMPTY: Journal = Journal { head: 0, count: 0, home: [0; 63], data: [[0; 64]; 63] };
+}
+
+/// The entry for `block`, if the log has one.
+#[total]
+pub fn find(j: &Journal, block: u32) -> Option<usize>
+    requires { j.now.count ≤ 63 }
+    ensures {
+        elim result [
+          | Some i ↦ i < j.now.count × word j.now.home i ≡ block
+          | None ↦ (i : ℕ) → i < j.now.count → word j.now.home i ≡ block → ⊥ ]
+    }
+{
+    let mut i: usize = 0;
+    while i < j.count {
+        if j.home[i] == block {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Makes the log's blocks the disk's, all of them or none whenever the power goes, and empties the log.
+pub fn commit<D: Medium>(d: &mut D, j: &mut Journal)
+    requires { D-Medium.ready d.old × Kept j.old (D-Medium.capacity d.old) (D-Medium.state d.old) }
+    ensures {
+        D-Medium.ready d.new × D-Medium.rest d.new ≡ D-Medium.rest d.old × D-Medium.capacity d.new ≡ D-Medium.capacity d.old
+        × D-Medium.refused d.new ≡ D-Medium.refused d.old
+    }
+    ensures kept { Kept j.new (D-Medium.capacity d.new) (D-Medium.state d.new) × j.new.count ≡ 0 × j.new.head ≡ j.old.head }
+    ensures done { Agree j.old.head (stable (D-Medium.state d.new)) (seen (Table j.old) (stable (D-Medium.state d.old))) }
+    ensures none { j.old.count ≡ 0 → D-Medium.state d.new ≡ D-Medium.state d.old }
+    ensures once {
+        j.old.count ≢ 0 →
+            before (D-Medium.state d.new) ≡ specs.recover j.old.head (stable (D-Medium.state d.old))
+            × Once (trace (D-Medium.state d.old)) (trace (D-Medium.state d.new))
+    }
+{
+    if j.count == 0 {
+        return;
+    }
+    apply(d, j);
+    j.count = 0;
+}
+
+/// One transaction: the log's blocks go to the slots, the head commits them, they go to their places, and the head is cleared.
+fn apply<D: Medium>(d: &mut D, j: &Journal)
+    requires { D-Medium.ready d.old × Kept j.now (D-Medium.capacity d.old) (D-Medium.state d.old) × 1 ≤ j.now.count }
+    ensures {
+        D-Medium.ready d.new × D-Medium.rest d.new ≡ D-Medium.rest d.old × D-Medium.capacity d.new ≡ D-Medium.capacity d.old
+        × D-Medium.refused d.new ≡ D-Medium.refused d.old
+    }
+    ensures kept { pending (D-Medium.state d.new) ≡ [] × live j.now.head (stable (D-Medium.state d.new)) ≡ false }
+    ensures done { Agree j.now.head (stable (D-Medium.state d.new)) (seen (Table j.now) (stable (D-Medium.state d.old))) }
+    ensures once {
+        before (D-Medium.state d.new) ≡ specs.recover (D-Medium.capacity d.old - 64) (stable (D-Medium.state d.old))
+        × Once (trace (D-Medium.state d.old)) (trace (D-Medium.state d.new))
+    }
+{
+    let n = j.count;
+    let head = j.head;
+    d.begin();
+    let mut i: usize = 0;
+    while i < n {
+        d.write(head + 1 + i as u32, &j.data[i]);
+        i += 1;
+    }
+    d.flush();
+    let mut record = [0u64; 64];
+    record[0] = n as u64;
+    let mut k: usize = 0;
+    while k < n {
+        record[k + 1] = j.home[k] as u64;
+        k += 1;
+    }
+    d.write(head, &record);
+    d.flush();
+    let mut m: usize = 0;
+    while m < n {
+        d.write(j.home[m], &j.data[m]);
+        m += 1;
+    }
+    d.flush();
+    d.write(head, &[0u64; 64]);
+    d.flush();
+}
+
+/// What a boot does before anything else: finishes the transaction that the log on the disk holds, if it committed. It stops
+/// the kernel if the disk refuses to read a block of the log.
+pub fn recover<D: Medium>(d: &mut D, head: u32)
+    requires {
+        D-Medium.ready d.old × pending (D-Medium.state d.old) ≡ [] × 64 ≤ D-Medium.capacity d.old
+        × D-Medium.capacity d.old < 2 ^ 32 × head ≡ D-Medium.capacity d.old - 64
+    }
+    ensures {
+        D-Medium.ready d.new × D-Medium.rest d.new ≡ D-Medium.rest d.old × D-Medium.capacity d.new ≡ D-Medium.capacity d.old
+    }
+    ensures kept { pending (D-Medium.state d.new) ≡ [] × live head (stable (D-Medium.state d.new)) ≡ false }
+    ensures done { Agree head (stable (D-Medium.state d.new)) (specs.recover head (stable (D-Medium.state d.old))) }
+    ensures none { live head (stable (D-Medium.state d.old)) ≡ false → D-Medium.state d.new ≡ D-Medium.state d.old }
+    ensures once {
+        live head (stable (D-Medium.state d.old)) ≡ true →
+            before (D-Medium.state d.new) ≡ specs.recover head (stable (D-Medium.state d.old))
+            × Once (trace (D-Medium.state d.old)) (trace (D-Medium.state d.new))
+    }
+{
+    let mut record = [0u64; 64];
+    assert!(d.read(head, &mut record), "the disk refuses to read the log");
+    let n = record[0];
+    if n == 0 || n > 63 {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < n as usize {
+        if record[i + 1] >= head as u64 {
+            return;
+        }
+        i += 1;
+    }
+    d.begin();
+    let mut k: usize = 0;
+    while k < n as usize {
+        let mut block = [0u64; 64];
+        assert!(d.read(head + 1 + k as u32, &mut block), "the disk refuses to read the log");
+        d.write(record[k + 1] as u32, &block);
+        k += 1;
+    }
+    d.flush();
+    d.write(head, &[0u64; 64]);
+    d.flush();
+}
+
+/// The disk as the file system sees it: the blocks of the log over those of the disk, and nothing from where the log on the disk
+/// begins.
+#[derive(Drop)]
+pub struct Logged<'a, D: Medium> {
+    pub d: D,
+    pub j: &'a mut Journal,
+}
+
+/// A write goes to the log and nowhere else, so between two commits the disk under the log does not change. The kernel
+/// stops if the log has no room.
+impl<'a, D: Medium> BlockDevice for Logged<'a, D> {
+    ghost disk = { λ s. shown s.j.old (D-Medium.capacity s.d) (stable (D-Medium.state s.d)) };
+    ghost capacity = { λ s. D-Medium.capacity s.d - 64 };
+    ghost refused = { λ s. D-Medium.refused s.d };
+    ghost ready = { λ s. D-Medium.ready s.d × Kept s.j.old (D-Medium.capacity s.d) (D-Medium.state s.d) };
+    ghost Rest = { D-Medium.Rest × ℕ × Journal × Model };
+    ghost rest = { λ s. (D-Medium.rest s.d, D-Medium.capacity s.d, s.j.new, D-Medium.state s.d) };
+    ghost Base = { D-Medium.Rest × ℕ × Journal };
+    ghost base = { aside };
+    ghost settled = { λ s. s.j.old.count ≡ 0 };
+
+    fn read_block(&mut self, block: u32, buffer: &mut [u64; 64]) -> bool {
+        match find(self.j, block) {
+            Some(i) => {
+                *buffer = self.j.data[i];
+                true
+            }
+            None => self.d.read(block, buffer),
+        }
+    }
+    fn write_block(&mut self, block: u32, buffer: &[u64; 64]) -> bool {
+        let i = match find(self.j, block) {
+            Some(i) => i,
+            None => {
+                let i = self.j.count;
+                assert!(i < 63, "the log is full");
+                self.j.home[i] = block;
+                self.j.count = i + 1;
+                i
+            }
+        };
+        self.j.data[i] = *buffer;
+        true
+    }
+    fn settle(&mut self) {
+        commit(&mut self.d, self.j);
+    }
+}

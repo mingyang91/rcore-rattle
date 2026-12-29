@@ -3,25 +3,28 @@
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    [], ◌∷◌, Bool, List, None, Option, Some, cond, eqb, false, length, true, ℕ, ◌%◌, ◌&&◌, ◌||◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌,
+    [], ◌++◌, ◌∷◌, Bool, List, None, Option, Some, cond, eqb, false, leb, length, true, ℕ, ◌%◌, ◌&&◌, ◌||◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌,
     ◌⊎◌
-from native.List use get_elem?, replicate, set
+from native.List use get_elem?, get_elem?-eq-none, replicate, set
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
 from std.Logic use inl, inr
-from std.Path use ap, refl, subst, sym, ◌∙◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
 from Rattle.kernel.types use disk-Driver, disk-Job, disk-Line, disk-State, Bad, Coming, Empty, Full
-from Rattle.kernel.specs.Console use Io, Notice
+from Rattle.kernel.specs.Console use Io, Notice, on
 from Rattle.kernel.specs.Paging use store
-from Rattle.kernel.specs.Virtio use Ask, Disk, Filled, Fills, Held, Offered, Placed, Reads, Within, lend, put
+from Rattle.kernel.specs.Virtio use Ask, Disk, Faithful, Filled, Fills, Held, Offered, Placed, Reads, Within, block, given_back, lend, model, put
 from Rattle.kernel.specs.Queue use Panel, Queue
 from Rattle.kernel.specs.Wire use Nic
+from Rattle.log.specs.Kept use aside, kept_by_settle
+from Rattle.log.types use Journal
+from Rattle.log.specs use Flush, Model, Sure, pending, stable, synced, view, view_last, word, wrote
 
-abbrev pub ask : Bool → ℕ → ℕ → ℕ → Ask
-ask w s n b = record {
-  write = w; second = 3 * s + 1; third = 3 * s + 2; header = 512 + 16 * s; place = 8192 + 512 * b; status = 4352 + 8 * s; sector = n }
+abbrev pub ask : Bool → Bool → ℕ → ℕ → ℕ → Ask
+ask w fl s n b = record {
+  write = w; flush = fl; second = 3 * s + 1; third = 3 * s + 2; header = 512 + 16 * s; place = 8192 + 512 * b; status = 4352 + 8 * s; sector = n }
 
-abbrev pub job : Bool → ℕ → ℕ → disk-Job
-job w n b = record { busy = true; write = w; sector = n; buffer = b }
+abbrev pub job : Bool → Bool → ℕ → ℕ → disk-Job
+job w fl n b = record { busy = true; write = w; flush = fl; sector = n; buffer = b }
 
 -- Slot s has the job j.
 abbrev pub Has : List disk-Job → ℕ → disk-Job → Type 0
@@ -39,8 +42,8 @@ busy (j ∷ js) = tally j.busy + busy js
 abbrev pub Tied : disk-Driver → Disk → Type 0
 Tied v d =
   (v.queued ≡ d.queued) × (v.popped ≡ d.popped) × (d.popped ≤ d.queued)
-  × ((h : ℕ) (q : Ask) → d.out h ≡ Some q → (s : ℕ) × (j : disk-Job) × (s < 5) × (h ≡ 3 * s) × Has v.jobs s j × (q ≡ ask j.write s j.sector j.buffer))
-  × ((s : ℕ) (j : disk-Job) → Has v.jobs s j → (d.out (3 * s) ≡ Some (ask j.write s j.sector j.buffer)) × (j.buffer < 16))
+  × ((h : ℕ) (q : Ask) → d.out h ≡ Some q → (s : ℕ) × (j : disk-Job) × (s < 5) × (h ≡ 3 * s) × Has v.jobs s j × (q ≡ ask j.write j.flush s j.sector j.buffer))
+  × ((s : ℕ) (j : disk-Job) → Has v.jobs s j → (d.out (3 * s) ≡ Some (ask j.write j.flush s j.sector j.buffer)) × (j.buffer < 16))
   × ((s s' : ℕ) (j j' : disk-Job) → Has v.jobs s j → Has v.jobs s' j' → j.buffer ≡ j'.buffer → s ≡ s')
   × (d.queued ≡ d.popped + busy v.jobs)
 
@@ -56,7 +59,7 @@ Idle v = (s : ℕ) (j : disk-Job) → get_elem? v.jobs s ≡ Some j → j.busy �
 
 -- The driver before its first request.
 abbrev pub resting : disk-Driver
-resting = record { jobs = replicate 5 (record { busy = false; write = false; sector = 0; buffer = 0 }); lines = replicate 4 (record { state = Empty; sector = 0 }); queued = 0; popped = 0 }
+resting = record { jobs = replicate 5 (record { busy = false; write = false; flush = false; sector = 0; buffer = 0 }); lines = replicate 4 (record { state = Empty; sector = 0 }); queued = 0; popped = 0 }
 
 -- Line i belongs to slot i + 1 and to buffer i + 1.
 abbrev pub on_line : disk-State → ℕ → disk-Line
@@ -91,7 +94,7 @@ Copied d b n = (w : ℕ) → w < 64 → d.ram (8192 + 512 * b + 8 * w) ≡ d.sec
 abbrev pub Lined : disk-Driver → Disk → Type 0
 Lined v d =
   ((i : ℕ) (j : disk-Job) → Has v.jobs (i + 1) j → get_elem? v.lines i ≡ Some (on_line Coming j.sector))
-  × ((i n : ℕ) → get_elem? v.lines i ≡ Some (on_line Coming n) → get_elem? v.jobs (i + 1) ≡ Some (job false n (i + 1)))
+  × ((i n : ℕ) → get_elem? v.lines i ≡ Some (on_line Coming n) → get_elem? v.jobs (i + 1) ≡ Some (job false false n (i + 1)))
   × ((i n : ℕ) → get_elem? v.lines i ≡ Some (on_line Full n) → Copied d (i + 1) n)
 
 -- Slot 0 is free as well, so only reads are on their way.
@@ -131,7 +134,19 @@ rest H m l io h v = record {
   mem = m; lent = l; timer = io.timer; console = io.console; input = io.input; queues = io.queues; panel = io.panel; net = io.net; capacity = io.disk.capacity; platform = h; driver = v;
   heeded = io.heeded; claimed = io.claimed; notices = io.notices }
 
+-- So a commit of the log over this disk leaves memory, the lent frame, all that is not the disk, and the size of the disk alone.
+pub settle_spares : (H : Type 0) (m m' : ℕ → ℕ) (l l' : Option ℕ) (old new : Io) (h h' : H) (v v' : disk-Driver) (c c' : ℕ) (j j' : Journal) (s s' : Model) →
+    aside (rest H m l old h v, c, j, s) ≡ aside (rest H m' l' new h' v', c', j', s') →
+    (m ≡ m') × (l ≡ l') × (new ≡ on old new.disk) × (old.disk.capacity ≡ new.disk.capacity) × (h ≡ h') × (v ≡ v')
+settle_spares H m m' l l' old new h h' v v' c c' j j' s s' e =
+  let r = (kept_by_settle (rest H m l old h v, c, j, s) (rest H m' l' new h' v', c', j', s') e).0 in
+  (ap (λ z. z.mem) r, ap (λ z. z.lent) r, grind only (r), ap (λ z. z.capacity) r, ap (λ z. z.platform) r, ap (λ z. z.driver) r)
+
 -- Lemmas.
+
+pub rest_next : (H : Type 0) (m m' : ℕ → ℕ) (l l' : Option ℕ) (old new : Io) (h : H) (v : disk-Driver) → m' ≡ m → l' ≡ l → new ≡ on old new.disk → new.disk.capacity ≡ old.disk.capacity →
+    rest H m' l' new h v ≡ rest H m l old h v
+rest_next H m m' l l' old new h v mem lent dev capacity = rw (mem, lent, dev, capacity) refl
 
 pub busy_set : (js : List disk-Job) (s : ℕ) (j x : disk-Job) → get_elem? js s ≡ Some j → busy (set js s x) + tally j.busy ≡ busy js + tally x.busy
 busy_set [] s j x at = absurd (grind (at))
@@ -145,8 +160,8 @@ busy_none (y ∷ js) idle =
   let ih = busy_none js (λ s j at. idle (suc s) j (grind (at))) in
   rw (first) (omega (ih))
 
-pub parts : (w : Bool) (s n b a : ℕ) → Reads (3 * s) (ask w s n b) a ⊎ Fills (ask w s n b) a → Mine s a ⊎ Buffer b a
-parts w s n b a p = elim p [
+pub parts : (w fl : Bool) (s n b a : ℕ) → Reads (3 * s) (ask w fl s n b) a ⊎ Fills (ask w fl s n b) a → Mine s a ⊎ Buffer b a
+parts w fl s n b a p = elim p [
   | inl r ↦ elim r [
       | inl x ↦ inl (inl (omega (x.0), omega (x.1)))
       | inr r1 ↦ elim r1 [
@@ -181,15 +196,15 @@ slots_apart s s' b b' a ls ls' ns nb p p' = elim p [
                   | inr r ↦ elim r [ | inl y ↦ omega (x.0, y.1, ls') | inr y ↦ ns (omega (x.0, x.1, y.0, y.1)) ] ] ] ] ] ]
 
 -- An idle slot and a buffer that no request reads into are not on loan.
-pub not_held : (v : disk-Driver) (d : Disk) (s b a : ℕ) (j : disk-Job) → Tied v d → s < 5 → get_elem? v.jobs s ≡ Some j → j.busy ≡ false →
+pub not_held : (v : disk-Driver) (d : Disk) (s b a : ℕ) → Tied v d → s < 5 → ((j : disk-Job) → Has v.jobs s j → ⊥) →
     ((s' : ℕ) (j' : disk-Job) → Has v.jobs s' j' → j'.buffer ≢ b) → Mine s a ⊎ Buffer b a → Held d.out a → ⊥
-not_held v d s b a j tie ls at idle free p held =
+not_held v d s b a tie ls idle free p held =
   let t = tie.3 held.0 held.1 held.2 in
-  let there : Reads (3 * t.0) (ask t.1.write t.0 t.1.sector t.1.buffer) a ⊎ Fills (ask t.1.write t.0 t.1.sector t.1.buffer) a =
-    subst (λ h. Reads h (ask t.1.write t.0 t.1.sector t.1.buffer) a ⊎ Fills (ask t.1.write t.0 t.1.sector t.1.buffer) a) t.3
+  let there : Reads (3 * t.0) (ask t.1.write t.1.flush t.0 t.1.sector t.1.buffer) a ⊎ Fills (ask t.1.write t.1.flush t.0 t.1.sector t.1.buffer) a =
+    subst (λ h. Reads h (ask t.1.write t.1.flush t.0 t.1.sector t.1.buffer) a ⊎ Fills (ask t.1.write t.1.flush t.0 t.1.sector t.1.buffer) a) t.3
       (subst (λ q. Reads held.0 q a ⊎ Fills q a) t.5 held.3) in
-  slots_apart s t.0 b t.1.buffer a ls t.2 (λ e. absurd (grind (e, at, idle, t.4.0, t.4.1))) (λ e. free t.0 t.1 t.4 (sym e)) p
-    (parts t.1.write t.0 t.1.sector t.1.buffer a there)
+  slots_apart s t.0 b t.1.buffer a ls t.2 (λ e. idle t.1 (rw (e) t.4)) (λ e. free t.0 t.1 t.4 (sym e)) p
+    (parts t.1.write t.1.flush t.0 t.1.sector t.1.buffer a there)
 
 pub resting_idle : (s : ℕ) (j : disk-Job) → get_elem? (resting.jobs) s ≡ Some j → j.busy ≡ false
 unfolding replicate
@@ -208,23 +223,23 @@ tied_resting d q p none =
   , rw (q, p, busy_none resting.jobs resting_idle) refl )
 
 -- submit: slot s gets a request.
-pub tied_lent : (v v' : disk-Driver) (d d' : Disk) (w : Bool) (s n b : ℕ) (j : disk-Job) → Tied v d → s < 5 → get_elem? v.jobs s ≡ Some j → j.busy ≡ false →
+pub tied_lent : (v v' : disk-Driver) (d d' : Disk) (w fl : Bool) (s n b : ℕ) (j : disk-Job) → Tied v d → s < 5 → get_elem? v.jobs s ≡ Some j → j.busy ≡ false →
     b < 16 → ((s' : ℕ) (j' : disk-Job) → Has v.jobs s' j' → j'.buffer ≢ b) →
-    v'.jobs ≡ set v.jobs s (job w n b) → v'.queued ≡ v.queued + 1 → v'.popped ≡ v.popped →
-    d'.queued ≡ d.queued + 1 → d'.popped ≡ d.popped → ((h : ℕ) → d'.out h ≡ put d.out (3 * s) (Some (ask w s n b)) h) → Tied v' d'
-tied_lent v v' d d' w s n b j tie ls at idle lb free ej eq ep dq dp eo =
-  let was : (s' : ℕ) (j' : disk-Job) → Has v'.jobs s' j' → ((s' ≡ s) × (j' ≡ job w n b)) ⊎ ((s' ≢ s) × Has v.jobs s' j') = λ s' j' has.
-    elim (at_set v.jobs s s' (job w n b) (rw (ej) at has.0)) [
+    v'.jobs ≡ set v.jobs s (job w fl n b) → v'.queued ≡ v.queued + 1 → v'.popped ≡ v.popped →
+    d'.queued ≡ d.queued + 1 → d'.popped ≡ d.popped → ((h : ℕ) → d'.out h ≡ put d.out (3 * s) (Some (ask w fl s n b)) h) → Tied v' d'
+tied_lent v v' d d' w fl s n b j tie ls at idle lb free ej eq ep dq dp eo =
+  let was : (s' : ℕ) (j' : disk-Job) → Has v'.jobs s' j' → ((s' ≡ s) × (j' ≡ job w fl n b)) ⊎ ((s' ≢ s) × Has v.jobs s' j') = λ s' j' has.
+    elim (at_set v.jobs s s' (job w fl n b) (rw (ej) at has.0)) [
     | inl m ↦ inl (m.0, m.1)
     | inr o ↦ inr (o.0, (o.1, has.1)) ] in
-  let new : get_elem? v'.jobs s ≡ Some (job w n b) = rw (ej) (at_set_same v.jobs s (job w n b) (at_bound v.jobs s at)) in
+  let new : get_elem? v'.jobs s ≡ Some (job w fl n b) = rw (ej) (at_set_same v.jobs s (job w fl n b) (at_bound v.jobs s at)) in
   ( grind (eq, dq, tie.0), grind (ep, dp, tie.1), omega (dq, dp, tie.2)
   , λ h q e. elim (same_or_not h (3 * s)) [
-      | inl m ↦ (s, job w n b, ls, m, (new, refl), grind (e, eo h, m))
+      | inl m ↦ (s, job w fl n b, ls, m, (new, refl), grind (e, eo h, m))
       | inr ne ↦
           let t = tie.3 h q (grind (e, eo h, ne)) in
           let away : t.0 ≢ s = λ x. ne (omega (x, t.3)) in
-          (t.0, t.1, t.2, t.3, (rw (ej) (at_set_other v.jobs s t.0 (job w n b) away ∙ t.4.0), t.4.1), t.5) ]
+          (t.0, t.1, t.2, t.3, (rw (ej) (at_set_other v.jobs s t.0 (job w fl n b) away ∙ t.4.0), t.4.1), t.5) ]
   , λ s' j' has. elim (was s' j' has) [
       | inl m ↦ (grind (eo (3 * s'), m.0, m.1), grind (m.1, lb))
       | inr o ↦
@@ -237,9 +252,9 @@ tied_lent v v' d d' w s n b j tie ls at idle lb free ej eq ep dq dp eo =
       | inr o1 ↦ elim (was s2 j2 h2) [
           | inl m2 ↦ absurd (free s1 j1 o1.1 (grind (same, m2.1)))
           | inr o2 ↦ tie.5 s1 s2 j1 j2 o1.1 o2.1 same ] ]
-  , let c = busy_set v.jobs s j (job w n b) at in
+  , let c = busy_set v.jobs s j (job w fl n b) at in
     let none : tally j.busy ≡ 0 = grind (idle) in
-    let c' : busy (set v.jobs s (job w n b)) ≡ busy v.jobs + 1 = omega (c, none) in
+    let c' : busy (set v.jobs s (job w fl n b)) ≡ busy v.jobs + 1 = omega (c, none) in
     rw (ej, dq, dp, c') (omega (tie.6)) )
 
 -- finish: slot s gives its request back.
@@ -273,22 +288,101 @@ tied_back v v' d d' s j x tie at idle ej eq ep dq dp more eo =
 abbrev pub described : Disk → (ℕ → ℕ) → ℕ → Disk
 described d ram s = record d { ram = ram; ring = store d.ring (d.queued % 16) (3 * s); fenced = true }
 
--- No job has the buffer b, nor the sector n unless it and the new request (w) both read.
-abbrev pub Unclaimed : disk-Driver → Bool → ℕ → ℕ → Type 0
-Unclaimed v w n b = (s : ℕ) (j : disk-Job) → Has v.jobs s j → (j.buffer ≢ b) × (j.sector ≡ n → (j.write ≡ false) × (w ≡ false))
+-- No job has the buffer b, nor the sector n unless it and the new request both read. The new one writes if w, and is a flush if fl, and
+-- no write is on its way together with a flush.
+abbrev pub Unclaimed : disk-Driver → Bool → Bool → ℕ → ℕ → Type 0
+Unclaimed v w fl n b = (s : ℕ) (j : disk-Job) → Has v.jobs s j →
+  (j.buffer ≢ b) × (j.sector ≡ n → (j.write ≡ false) × (w ≡ false)) × (fl ≡ true → j.write ≡ false) × (j.flush ≡ true → w ≡ false)
 
-pub offer_ok : (dma : ℕ) (v : disk-Driver) (d : Disk) (ram : ℕ → ℕ) (w : Bool) (s n b : ℕ) (j : disk-Job) → Tied v d → s < 5 → get_elem? v.jobs s ≡ Some j →
-    j.busy ≡ false → Unclaimed v w n b → n < d.capacity → Placed dma ram (3 * s) (ask w s n b) →
-    Offered dma (described d ram s) (ask w s n b)
-offer_ok dma v d ram w s n b j tie ls at idle free inside placed =
+pub offer_ok : (dma : ℕ) (v : disk-Driver) (d : Disk) (ram : ℕ → ℕ) (w fl : Bool) (s n b : ℕ) (j : disk-Job) → Tied v d → s < 5 → get_elem? v.jobs s ≡ Some j →
+    j.busy ≡ false → Unclaimed v w fl n b → n < d.capacity → Placed dma ram (3 * s) (ask w fl s n b) →
+    Offered dma (described d ram s) (ask w fl s n b)
+offer_ok dma v d ram w fl s n b j tie ls at idle free inside placed =
   let head : store d.ring (d.queued % 16) (3 * s) (d.queued % 16) ≡ 3 * s = grind in
   ( rw (head) placed, inside
-  , λ h p e same.
+  , λ h p e.
       let t = tie.3 h p e in
-      let sector : t.1.sector ≡ n = grind (t.5, same) in
-      let f = (free t.0 t.1 t.4).1 sector in
-      (grind (t.5, f.0), f.1)
-  , λ a p held. not_held v d s b a j tie ls at idle (λ s' j' has. (free s' j' has).0) (parts w s n b a (subst (λ z. Reads z (ask w s n b) a ⊎ Fills (ask w s n b) a) head p)) held )
+      let f = free t.0 t.1 t.4 in
+      ( λ same.
+          let sector : t.1.sector ≡ n = grind (t.5, same) in
+          let g = f.1 sector in
+          (grind (t.5, g.0), g.1)
+      , λ on. let g = f.2 on in grind (t.5, g)
+      , λ on. f.3 (grind (t.5, on)) )
+  , λ a p held. not_held v d s b a tie ls (λ j' has. absurd (grind (at, idle, has.0, has.1))) (λ s' j' has. (free s' j' has).0) (parts w fl s n b a (subst (λ z. Reads z (ask w fl s n b) a ⊎ Fills (ask w fl s n b) a) head p)) held )
+
+-- What the log's specs know of the disk once a request went out, and once it came back.
+abbrev pub asked : Disk → Bool → ℕ → ℕ → Model
+asked d w n b = cond w (wrote (model d) n (block d.ram (8192 + 512 * b))) (model d)
+
+abbrev pub answered : Model → Bool → Bool → Model
+answered m fl ok = cond (fl && ok) (synced m) m
+
+-- A write may go out for sector n with buffer b.
+abbrev pub Allowed : Disk → Bool → ℕ → ℕ → Type 0
+Allowed d w n b = w ≡ true → Sure (d.capacity - 64) (asked d w n b)
+
+pub lend_model : (d : Disk) (w fl : Bool) (s n b : ℕ) (sec : ℕ → ℕ → ℕ) → model (lend d (ask w fl s n b) sec) ≡ asked d w n b
+lend_model d true fl s n b sec = refl
+lend_model d false fl s n b sec = refl
+
+pub back_model : (d : Disk) (h : ℕ) (q : Ask) (ram : ℕ → ℕ) (sec : ℕ → ℕ → ℕ) → model (given_back d h q ram sec) ≡ answered (model d) q.flush (eqb (ram q.status % 256) 0)
+back_model d h q ram sec = pick (q.flush && eqb (ram q.status % 256) 0)
+  where
+    pick : (x : Bool) → (cond x (view d.stable d.pending) d.stable, cond x [] d.pending, d.before, cond x (d.trace ++ (Flush ∷ [])) d.trace) ≡ cond x (synced (model d)) (model d)
+    pick true = refl
+    pick false = refl
+
+-- The three descriptors and the header say what the request is, so a write that they could describe is the one that they do.
+pub same_write : (dma : ℕ) (ram : ℕ → ℕ) (w fl : Bool) (s n b : ℕ) (q : Ask) → Placed dma ram (3 * s) (ask w fl s n b) → Placed dma ram (3 * s) q → q.write ≡ true →
+    (w ≡ true) × (q.sector ≡ n) × (q.place ≡ 8192 + 512 * b)
+same_write dma ram w fl s n b q mine its writes =
+  let plain : q.flush ≡ false = which q.flush (λ on. grind ((its.22 on).0, writes)) in
+  let header : q.header ≡ 512 + 16 * s = omega (its.6, mine.6) in
+  let kind : ◌≡◌ {A = ℕ} (cond fl 4 (cond w 1 0)) 1 = grind (its.20, plain, writes, header, mine.20) in
+  let is = write_kind w fl kind in
+  let second : q.second ≡ 3 * s + 1 = omega (rw (plain) at its.7, rw (is.1) at mine.7) in
+  let there = (its.8 plain).0 in
+  ( is.0, grind (its.21, header, mine.21), omega (rw (second) at there, (mine.8 is.1).0) )
+  where
+    which : (x : Bool) → (x ≡ true → ⊥) → x ≡ false
+    which true f = absurd (f refl)
+    which false _ = refl
+    write_kind : (x y : Bool) → ◌≡◌ {A = ℕ} (cond y 4 (cond x 1 0)) 1 → (x ≡ true) × (y ≡ false)
+    write_kind true false _ = (refl, refl)
+    write_kind false false e = absurd (grind (e))
+    write_kind x true e = absurd (grind (e))
+
+-- The words of slot s are no buffer's.
+pub block_same : (s b : ℕ) (old ram : ℕ → ℕ) → s < 5 → ((a : ℕ) → (Mine s a → ⊥) → ram a ≡ old a) → block ram (8192 + 512 * b) ≡ block old (8192 + 512 * b)
+block_same s b old ram ls kept = fun_ext (λ j.
+  let word : ram (8192 + 512 * b + 8 * j) ≡ old (8192 + 512 * b + 8 * j) = kept _ (λ mine. elim mine [
+    | inl x ↦ omega (x.1, ls) | inr r ↦ elim r [ | inl x ↦ omega (x.1, ls) | inr x ↦ omega (x.1, ls) ] ]) in
+  ap (λ x. cond (leb (j + 1) 64) x 0) word)
+
+-- A buffer with the words of a block has the block.
+pub block_word : (l : List ℕ) (ram : ℕ → ℕ) (a : ℕ) → length l ≡ 64 → ((j : ℕ) → j < 64 → get_elem? l j ≡ Some (ram (a + 8 * j))) → block ram a ≡ word l
+block_word l ram a long at = fun_ext (λ j. elim (inside j) [
+  | inl lt ↦ let e = at j lt in rw (e) (grind (lt))
+  | inr past ↦ let e = get_elem?-eq-none l {n = j} (omega (long, past)) in rw (e) (grind (past)) ])
+  where
+    inside : (j : ℕ) → (j < 64) ⊎ (64 ≤ j)
+    inside j = omega
+
+-- submit: once the request is described, a write that may be published is the one that was asked for.
+pub allowed_lent : (dma : ℕ) (d : Disk) (ram : ℕ → ℕ) (w fl : Bool) (s n b : ℕ) (q : Ask) → s < 5 → ((a : ℕ) → (Mine s a → ⊥) → ram a ≡ d.ram a) →
+    Placed dma ram (3 * s) (ask w fl s n b) → Allowed d w n b → Offered dma (described d ram s) q → q.write ≡ true →
+    Sure (d.capacity - 64) (model (lend (described d ram s) q d.sectors))
+allowed_lent dma d ram w fl s n b q ls kept placed allowed offered writes =
+  let head : store d.ring (d.queued % 16) (3 * s) (d.queued % 16) ≡ 3 * s = grind in
+  let e = same_write dma ram w fl s n b q placed (subst (λ h. Placed dma ram h q) head offered.0) writes in
+  let words : block ram q.place ≡ block d.ram (8192 + 512 * b) = rw (e.2) (block_same s b d.ram ram ls kept) in
+  rw (writes, e.1, words) (rw (e.0) at (allowed e.0))
+
+pub sent_model : (d : Disk) (ram : ℕ → ℕ) (w fl : Bool) (s n b : ℕ) (sec : ℕ → ℕ → ℕ) → s < 5 → ((a : ℕ) → (Mine s a → ⊥) → ram a ≡ d.ram a) →
+    model (lend (described d ram s) (ask w fl s n b) sec) ≡ asked d w n b
+sent_model d ram w fl s n b sec ls kept =
+  lend_model (described d ram s) w fl s n b sec ∙ ap (λ v. cond w (wrote (model d) n v) (model d)) (block_same s b d.ram ram ls kept)
 
 pub lent_out : (d : Disk) (ram : ℕ → ℕ) (s : ℕ) (q : Ask) (sec : ℕ → ℕ → ℕ) (h : ℕ) → (lend (described d ram s) q sec).out h ≡ put d.out (3 * s) (Some q) h
 lent_out d ram s q sec h = grind
@@ -297,7 +391,7 @@ lent_out d ram s q sec h = grind
 pub sector_refused : (dma : ℕ) (v : disk-Driver) (d : Disk) (s : ℕ) (j : disk-Job) (q : Ask) → Tied v d → Has v.jobs s j → j.write ≡ true →
     q.sector ≡ j.sector → Offered dma d q → ⊥
 sector_refused dma v d s j q tie has writes e offered =
-  absurd (grind ((offered.2 (3 * s) (ask j.write s j.sector j.buffer) (tie.4 s j has).0 (sym e)).0, writes))
+  absurd (grind (((offered.2 (3 * s) (ask j.write j.flush s j.sector j.buffer) (tie.4 s j has).0).0 (sym e)).0, writes))
 
 -- What `used_elem` promises can be had, for a write: the disk may have done it.
 pub answer_exists : (d : Disk) (q : Ask) → q.write ≡ true → d.ram q.status ≡ 0 → (s : ℕ → ℕ → ℕ) × Filled d q d.ram s
@@ -305,7 +399,7 @@ answer_exists d q writes clear =
   let s : ℕ → ℕ → ℕ = λ n j. cond (eqb n q.sector) (d.ram (q.place + 8 * j)) (d.sectors n j) in
   ( s, ( λ a out. refl
   , λ n j off. elim off [ | inl r ↦ absurd (grind (r, writes)) | inr ne ↦ grind (ne) ]
-  , λ _ j lt. grind ) )
+  , λ _ _ j lt. grind ) )
 
 -- The lines, while other requests go their way.
 
@@ -388,14 +482,14 @@ lined_off v v' d i l n lined at off ej el =
 
 -- fetch: a line that is not on its way gets sector n to wait for, and its slot the request.
 pub lined_asked : (v v' : disk-Driver) (d d' : Disk) (i n : ℕ) (l : disk-Line) → Lined v d → get_elem? v.lines i ≡ Some l → i + 1 < length v.jobs →
-    v'.jobs ≡ set v.jobs (i + 1) (job false n (i + 1)) → v'.lines ≡ set v.lines i (on_line Coming n) →
+    v'.jobs ≡ set v.jobs (i + 1) (job false false n (i + 1)) → v'.lines ≡ set v.lines i (on_line Coming n) →
     ((a : ℕ) → (Mine (i + 1) a → ⊥) → d'.ram a ≡ d.ram a) → ((m w : ℕ) → d'.sectors m w ≡ d.sectors m w) → i < 4 → Lined v' d'
 lined_asked v v' d d' i n l lined at long ej el ram sec li =
   ( λ k j has. elim (at_set v.jobs (i + 1) (k + 1) _ (rw (ej) at has.0)) [
       | inl m ↦ rw (el) (grind (at_set_same v.lines i (on_line Coming n) (at_bound v.lines i at), m.0, m.1))
       | inr o ↦ rw (el) (at_set_other v.lines i k _ (λ e. o.0 (omega (e))) ∙ lined.0 k j (o.1, has.1)) ]
   , λ k m e. elim (at_set v.lines i k _ (rw (el) at e)) [
-      | inl q ↦ rw (ej) (grind (at_set_same v.jobs (i + 1) (job false n (i + 1)) long, q.0, q.1))
+      | inl q ↦ rw (ej) (grind (at_set_same v.jobs (i + 1) (job false false n (i + 1)) long, q.0, q.1))
       | inr o ↦ rw (ej) (at_set_other v.jobs (i + 1) (k + 1) _ (λ z. o.0 (omega (z))) ∙ lined.1 k m o.1) ]
   , λ k m e y lt. elim (at_set v.lines i k _ (rw (el) at e)) [
       | inl q ↦ absurd (grind (q.1))
@@ -449,9 +543,9 @@ pub lined_step : (v v1 v2 : disk-Driver) (d d' : Disk) (s : ℕ) (ok : Bool) (j 
     v1.jobs ≡ set v.jobs s (record j { busy = false }) → v1.lines ≡ v.lines →
     ((a : ℕ) → (Mine s a → ⊥) → (j.write ≡ true) ⊎ (Buffer j.buffer a → ⊥) → d'.ram a ≡ d.ram a) →
     ((n i : ℕ) → (j.write ≡ false) ⊎ (n ≢ j.sector) → d'.sectors n i ≡ d.sectors n i) →
-    (ok ≡ true → (i : ℕ) → i < 64 → d'.ram (8192 + 512 * j.buffer + 8 * i) ≡ d'.sectors j.sector i) →
+    (ok ≡ true → j.flush ≡ false → (i : ℕ) → i < 64 → d'.ram (8192 + 512 * j.buffer + 8 * i) ≡ d'.sectors j.sector i) →
     get_elem? v1.lines (s - 1) ≡ Some l → v2 ≡ record v1 { lines = set v1.lines (s - 1) (record l { state = cond ok Full Bad }) } →
-    Lined v2 d' × Lands v v2 × (j.write ≡ false) × (j.buffer ≡ s) × (get_elem? v2.jobs 0 ≡ get_elem? v.jobs 0)
+    Lined v2 d' × Lands v v2 × (j.write ≡ false) × (j.flush ≡ false) × (j.buffer ≡ s) × (get_elem? v2.jobs 0 ≡ get_elem? v.jobs 0)
 lined_step v v1 v2 d d' s ok j l lined off long has0 ej0 el ram0 sec got at e2 =
   let i = s - 1 in
   let e : s ≡ i + 1 = omega (off) in
@@ -461,27 +555,30 @@ lined_step v v1 v2 d d' s ok j l lined off long has0 ej0 el ram0 sec got at e2 =
     subst (λ z. (a : ℕ) → (Mine z a → ⊥) → (j.write ≡ true) ⊎ (Buffer j.buffer a → ⊥) → d'.ram a ≡ d.ram a) e ram0 in
   let line : get_elem? v.lines i ≡ Some (on_line Coming j.sector) = lined.0 i j has in
   let li : i < 4 = omega (at_bound v.lines i line, long) in
-  let is : j ≡ job false j.sector (i + 1) = grind (lined.1 i j.sector line, has.0) in
+  let is : j ≡ job false false j.sector (i + 1) = grind (lined.1 i j.sector line, has.0) in
   let reads : j.write ≡ false = ap (λ z. z.write) is in
+  let copies : j.flush ≡ false = ap (λ z. z.flush) is in
   let into : j.buffer ≡ i + 1 = ap (λ z. z.buffer) is in
   let was : l ≡ on_line Coming j.sector = grind (at, el, line) in
   let jobs : v2.jobs ≡ set v.jobs (i + 1) (record j { busy = false }) = rw (e2) ej in
   let lines : v2.lines ≡ set v.lines i (on_line (cond ok Full Bad) j.sector) = rw (e2, el, was) refl in
   ( lined_landed v v2 d d' i j.sector ok (record j { busy = false }) lined line refl jobs lines
-      (λ a m b. ram a m (inr (rw (into) b))) (λ m w. sec m w (inl reads)) li (λ y w lt. rw (into) at (got y w lt))
+      (λ a m b. ram a m (inr (rw (into) b))) (λ m w. sec m w (inl reads)) li (λ y w lt. rw (into) at (got y copies w lt))
   , lands_line v v2 i j.sector ok line lines
-  , reads, into ∙ sym e
+  , reads, copies, into ∙ sym e
   , rw (jobs) (at_set_other v.jobs (i + 1) 0 (record j { busy = false }) (omega)) )
 
 -- Slot b and buffer b are free for a request, unless it writes what a line waits for.
-pub flowing_unclaimed : (v : disk-Driver) (d : Disk) (w : Bool) (n b : ℕ) → Flowing v d → (w ≡ true → Unlined v n) → ((j : disk-Job) → Has v.jobs b j → ⊥) → Unclaimed v w n b
-flowing_unclaimed v d w n b flow un free zero j has = absurd (flow.1 j has)
-flowing_unclaimed v d w n b flow un free (suc i) j has0 =
+pub flowing_unclaimed : (v : disk-Driver) (d : Disk) (w fl : Bool) (n b : ℕ) → Flowing v d → (w ≡ true → Unlined v n) → ((j : disk-Job) → Has v.jobs b j → ⊥) → Unclaimed v w fl n b
+flowing_unclaimed v d w fl n b flow un free zero j has = absurd (flow.1 j has)
+flowing_unclaimed v d w fl n b flow un free (suc i) j has0 =
   let has : Has v.jobs (i + 1) j = subst (λ z. Has v.jobs z j) (omega) has0 in
   let line = flow.0.0 i j has in
-  let is : j ≡ job false j.sector (i + 1) = grind (flow.0.1 i j.sector line, has.0) in
+  let is : j ≡ job false false j.sector (i + 1) = grind (flow.0.1 i j.sector line, has.0) in
   ( λ e. free j (subst (λ z. Has v.jobs z j) (sym (ap (λ z. z.buffer) is) ∙ e) has)
-  , λ e. (ap (λ z. z.write) is, reads w (λ on. un on i _ line (λ z. absurd (grind (z))) e)) )
+  , λ e. (ap (λ z. z.write) is, reads w (λ on. un on i _ line (λ z. absurd (grind (z))) e))
+  , λ _. ap (λ z. z.write) is
+  , λ on. absurd (grind (on, ap (λ z. z.flush) is)) )
   where
     reads : (x : Bool) → (x ≡ true → ⊥) → x ≡ false
     reads true f = absurd (f refl)
@@ -538,3 +635,19 @@ lands_comes v v' b lands long on =
   let c = comes_at v'.lines b on in
   let o = lands_from v v' c.0 _ lands long c.1 in
   coming_found v.lines b c.0 o.0 o.1 (elim o.3 [ | inl same ↦ ap (λ z. z.state) (sym same) | inr came ↦ came.0 ]) o.2
+
+-- What the kernel sees of the disk goes on being the view that the writes since the last flush give.
+pub faithful_same : (old new : Disk) → Faithful old → model new ≡ model old → ((n j : ℕ) → new.sectors n j ≡ old.sectors n j) → Faithful new
+faithful_same old new was same sectors n j lt = sectors n j ∙ (was n j lt ∙ sym (ap (λ m. view (stable m) (pending m) n j) same))
+
+pub faithful_wrote : (old new : Disk) (b : ℕ) (x : ℕ → ℕ) → Faithful old → model new ≡ wrote (model old) b x → ((n j : ℕ) → n ≢ b → new.sectors n j ≡ old.sectors n j) →
+    ((j : ℕ) → j < 64 → new.sectors b j ≡ x j) → Faithful new
+faithful_wrote old new b x was now others here n j lt =
+  let seen = ap (λ m. view (stable m) (pending m) n j) now ∙ view_last old.pending old.stable (b, x) n j in
+  elim (same_or_not n b) [
+  | inl e ↦ rw (seen, e) (let y = here j lt in grind (y))
+  | inr ne ↦ rw (seen) (let y = others n j ne ∙ was n j lt in grind (y, ne)) ]
+
+-- A write is as allowed for the disk that the driver has by then as for the one that the log speaks of.
+pub sure_as : (c c' n : ℕ) (m m' : Model) (x y : ℕ → ℕ) → c ≡ c' → m ≡ m' → x ≡ y → Sure (c' - 64) (wrote m' n y) → Sure (c - 64) (wrote m n x)
+sure_as c c' n m m' x y size state words sure = rw (size, state, words) sure

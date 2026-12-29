@@ -17,12 +17,13 @@
 # and is the client of the reference program tcp_simplehttp and of tests/server.rs.
 # The serial output is left in WORKDIR/qemu-NAME.log.
 #
-# Every boot that runs programs gets a disk of 14000 sectors with the image packed anew, which must not change if the programs only
+# Every boot that runs programs gets a disk of 14064 sectors, with the image packed anew and room for the log behind it, which must not change if the programs only
 # read; one of those boots finds it write-protected. The checker's ch6b, ch6, ch7b, ch8b and ch8, ch6_file3, tests/writes.rs, tests/links.rs, tests/processes.rs,
 # tests/signals.rs and tests/reads.rs write files. They boot a second time on the disk that the first run left, which the kernel accepts only if the whole image is still sound.
 # tests/stuck.rs writes over the start of a file, and nothing else may change; it boots twice more. A kernel that cannot write to its disk
 # must stop. A kernel that finds no disk, or one that fails to read, or an image that is broken (scripts/bad-images.py), must say so and
-# stop, and must not have written to the disk.
+# stop, and must not have written to the disk. So must one whose disk has no room for a log. One whose log holds a transaction must finish it
+# (scripts/log-images.py). A machine that ends in the middle of a write leaves a disk that the next boot accepts (scripts/cut.py).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # As scripts/build-kernel.sh does, but before scripts/build-user.sh may fail.
@@ -44,6 +45,13 @@ pack() { # the files of WORKDIR/elf into the image
 }
 unchanged() { # <name of the boot> [<image>]
   [ "$(sha256sum "${2:-$image}")" = "$before" ] || { echo "$1: the kernel wrote to the disk" >&2; exit 1; }
+}
+same_files() { # <an image> <another>: the blocks of the file system are the same, and neither log holds a transaction. Its other blocks may differ.
+  cmp -n $((14001 * 512)) "$1" "$2"
+  empty_log "$1"
+}
+empty_log() { # <an image>: the log holds no transaction.
+  cmp -n 512 -i $((14000 * 512)):0 "$1" /dev/zero
 }
 
 scripts/build-kernel.sh
@@ -83,9 +91,17 @@ stops() { # <name> <what the kernel says> [<argument of QEMU>...]
 }
 pack
 stops no-disk "no disk that the kernel can use"
-stops bad-disk "the disk refuses to read a block" -blockdev "driver=raw,node-name=disk,file.driver=blkdebug,\
-file.image.driver=file,file.image.filename=$image,file.inject-error.0.event=read_aio" "${slot[@]}"
-unchanged bad-disk
+refuses() { # <name> <the sector that the disk does not read> <what the kernel says>
+  stops "$1" "$3" -blockdev "driver=raw,node-name=disk,file.driver=blkdebug,\
+file.image.driver=file,file.image.filename=$image,file.inject-error.0.event=read_aio,file.inject-error.0.sector=$2" "${slot[@]}"
+  unchanged "$1"
+}
+refuses bad-log 14000 "the disk refuses to read the log"
+refuses bad-disk 0 "the disk refuses to read a block"
+truncate -s $((63 * 512)) "$work/small.img"
+before=$(sha256sum "$work/small.img")
+stops small-disk "the disk is too small or too large" -drive "file=$work/small.img,if=none,format=raw,id=disk" "${slot[@]}"
+unchanged small-disk "$work/small.img"
 mkdir -p "$work/bad"
 broken=$(python3 -I scripts/bad-images.py "$image" "$work/bad")
 for bad in $broken; do
@@ -102,7 +118,7 @@ run() { # <name of the program that is the initial process> [<argument of QEMU>.
 ran() { # <the same> [<argument of QEMU>...]
   run "$@"
   grep -q "the initial process exited" "$work/qemu-$1.log"
-  grep -q "Sectors of the disk: 0x00000000000036b0" "$work/qemu-$1.log"
+  grep -q "Sectors of the disk: 0x00000000000036f0" "$work/qemu-$1.log"
 }
 boot() { # <the same> [<argument of QEMU>...]
   packed "$1"
@@ -161,6 +177,7 @@ for time in first second; do
   [ "$(used)" -eq "$blocks" ]
 done
 # Signals that are held back, to children that have a file open without a name when one ends them, and at last to the initial process, which ends by it.
+# The file is freed in a transaction, which is over when the machine goes off.
 packed signals
 blocks=$(used)
 for time in first second; do
@@ -169,6 +186,7 @@ for time in first second; do
   absent signals "[Pp]anicked"
   absent signals "did not end its process\|the initial process went on"
   [ "$(used)" -eq "$blocks" ]
+  empty_log "$image"
 done
 packed writes
 ran writes
@@ -179,6 +197,32 @@ packed writes
 timeout 60 "${machine[@]}" "${disk[@]}" -set drive.disk.readonly=on > "$work/qemu-read-only.log"
 grep "the disk refuses to write a block" "$work/qemu-read-only.log"
 unchanged read-only
+# The machine ends while the program writes. What it finds the next time is not what it left or expects, but the disk is sound.
+for writes in 300 4000 16000; do
+  packed writes
+  timeout 180 python3 -I scripts/cut.py "Hello, world" $writes "$work/qemu-cut-$writes.log" "${machine[@]}" "${disk[@]}"
+  ran writes
+done
+# The machine ends while a file grows up to where a write starts.
+packed grows
+timeout 180 python3 -I scripts/cut.py "the next write starts at" 100 "$work/qemu-cut-grows.log" "${machine[@]}" "${disk[@]}" -set drive.disk.throttling.iops-write=200
+ran grows
+grep -q "zeros and nothing else" "$work/qemu-grows.log"
+# A log that holds a transaction is finished when the kernel starts, and one whose head is damaged holds none.
+packed args
+cp "$image" "$work/good.img"
+python3 -I scripts/log-images.py "$work/good.img" "$work"
+for log in redone too-many outside; do
+  cp "$work/log-$log.img" "$image"
+  [ $log = redone ] || before=$(sha256sum "$image")
+  ran args
+  if [ $log = redone ]; then
+    same_files "$image" "$work/good.img"
+    before=$(sha256sum "$image")
+    ran args
+  fi
+  unchanged "log-$log"
+done
 # From the checker's ch4.py: ch4_mmap1 and ch4_mmap2 go past what they may reach.
 absent ch5_usertest "Should cause error"
 for name in ch2b_bad_address ch2b_bad_instructions ch2b_bad_register; do
@@ -314,12 +358,12 @@ for block, new in (file[:512], b"w" * 512), (file[512:1024], b"w" * 88 + file[60
     disk = disk.replace(block, new)
 open(sys.argv[3], "wb").write(disk)' "$image" "$work/elf/filea" "$work/stuck.img"
 waits_for_ever
-cmp "$work/stuck.img" "$image"
+same_files "$image" "$work/stuck.img"
 # From the second boot on the threads also have a file of 5000 bytes open that has no name, so ten blocks more are in use. The third boot
 # frees them before it makes such a file again, in the same place.
 waits_for_ever
 [ "$(used)" -eq $((blocks + 10)) ]
 cp "$image" "$work/stuck.img"
 waits_for_ever
-cmp "$work/stuck.img" "$image"
+same_files "$image" "$work/stuck.img"
 echo "every boot passed"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Erase the crates fs and kernel into target/gen, check that each generated file has exactly its .rt
+# Erase the crates fs, log and kernel into target/gen, check that each generated file has exactly its .rt
 # file's tokens without the annotations, and compile the crates as libraries for the kernel's
 # target into target/riscv. Then run the driver of the network device on the host (tools/frames).
 set -euo pipefail
@@ -11,8 +11,9 @@ rt2rs=tools/rt2rs/target/release/rt2rs
 
 rm -rf target/gen
 mkdir -p target/riscv
-# The kernel uses fs.
-for crate in fs kernel; do
+# Each crate uses those before it.
+uses=()
+for crate in fs log kernel; do
   for source in $(cd "$crate/src" && find . -name '*.rt' | sort); do
     out="target/gen/$crate/${source%.rt}.rs"
     mkdir -p "$(dirname "$out")"
@@ -21,12 +22,11 @@ for crate in fs kernel; do
     "$rt2rs" erase "${flag[@]}" "$crate/src/$source" "$out"
     "$rt2rs" check "${flag[@]}" "$crate/src/$source" "$out"
   done
-  uses=()
-  [ "$crate" = kernel ] && uses=(--extern fs=target/riscv/libfs.rlib)
   # A panic must stop the kernel where Rattle's Rust dialect panics, so overflow checks stay on.
   rustc --edition 2024 --crate-type lib --crate-name "$crate" --target riscv64gc-unknown-none-elf \
     -O -C overflow-checks=on -C panic=abort -D warnings \
     "${uses[@]}" --out-dir target/riscv "target/gen/$crate/lib.rs"
+  uses+=(--extern "$crate=target/riscv/lib$crate.rlib")
   echo "erased, checked and compiled: $crate"
 done
 
