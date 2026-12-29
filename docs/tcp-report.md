@@ -243,6 +243,8 @@
 
 “之前”是有 UDP 套接字和写前日志的版本，即 `main` 的 `4da527d`。代码读数多 66,561，设计的估计是 35,000，偏高值 50,000。其中规格约 19,000，函数的证明约 24,800，跨多次陷入的定理约 14,400，内核代码和合约约 5,600，测例约 2,700。
 
+后来的一步让 TCP 的校验和算出 0 时写 0x0000：在 `main` 的 `d92928d` 上，代码读数从 1,183,022 变为 1,183,355，其他读数从 119,618 变为 119,675。
+
 内核栈的上界是 64 KiB。最深的 9,392 字节出现在有网卡的 `tests/connections.rs`、`tests/datagrams.rs` 和参考测例 `udp` 的启动里，路径是 `dispatch` 调用 `connect` 或 `listen`。从映像的反汇编看，编译器把读套接字的 4,096 字节缓冲区并进了 `dispatch` 的栈帧，这一帧因此是 4,528 字节，每个系统调用都带着它；`connect` 和 `listen` 建新套接字，另有约 4,400 字节的一帧。没有写前日志时编译器没有这样合并，TCP 的最深处是 4,880 字节。
 
 `dispatch` 多了 30 号和 31 号两支，证明用时没有可见的变化。下表是在同一台机器上单线程量的秒数，各次都含固定的准备时间，它与最小的函数 `sched::stride_of` 的用时相近；机器上还有别的任务，所以各次相差较大：
@@ -255,7 +257,7 @@
 
 这些秒数量于加入信号跨多次陷入的定理和写前日志之前。那些定理不改内核代码和合约，它们的陈述在加入 TCP 之后逐字不变。`self_signal` 的证明多用了一个事实：`kill` 的编号不是 31，因为 `trap` 的 `resume` 现在除去可能等待的 `accept`。
 
-反例全表共 1,630 条，每一条都确认能套用在现在的源码上。这里跑了 477 条，取自 TCP 与写前日志交汇的地方：`crash.tsv` 的全部 54 条；改 `store.rt`、`blocks.rt` 和 `log` 的；目标在 `store.rt` 的函数、`end_process`、`trap`、`exec` 和 `reap` 上的；目标是 `Rounds.antt` 的定理的；`tcp.tsv` 和 `sockets.tsv` 里改 `socket.rt` 和 `packet.rt` 以外文件的；以及目标是 `dispatch` 关于文件、套接字、应答和等待的子句的。它们都在写明的目标上失败。全表由 GitHub 的 `mutants` 工作流在这个分支上跑。
+反例全表现在共 1,655 条，每一条都确认能套用在现在的源码上：TCP 这一步完成时是 1,629 条，`docs/crash-steps-report.md` 的那一步加了 25 条，校验和算出 0 的情形加了 1 条。TCP 这一步跑了 477 条，取自 TCP 与写前日志交汇的地方：`crash.tsv` 的全部 54 条；改 `store.rt`、`blocks.rt` 和 `log` 的；目标在 `store.rt` 的函数、`end_process`、`trap`、`exec` 和 `reap` 上的；目标是 `Rounds.antt` 的定理的；`tcp.tsv` 和 `sockets.tsv` 里改 `socket.rt` 和 `packet.rt` 以外文件的；以及目标是 `dispatch` 关于文件、套接字、应答和等待的子句的。它们都在写明的目标上失败。全表由 GitHub 的 `mutants` 工作流在这个分支上跑。
 
 `sail/` 的两层随改过的内核重新证过，它的 8 条反例都被发现。`scripts/run-qemu.sh` 的全部启动通过，新的三次是 `tests/connections.rs`、`tests/server.rs` 和 `tcp_simplehttp`。
 
