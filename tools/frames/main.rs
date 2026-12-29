@@ -1,5 +1,6 @@
 //! Runs the erased kernel/src/net.rt and what it uses on the host, against a network device that does what QEMU's never does: it says that a frame is shorter than
-//! the device's own header or longer than its buffer, and it always has another frame for a buffer. scripts/rt2rs-check.sh compiles and runs it.
+//! the device's own header or longer than its buffer, and it always has another frame for a buffer. Then the numbers
+//! that a test on QEMU meets only by chance: our own that start again, and a checksum of 0. scripts/rt2rs-check.sh compiles and runs it.
 
 #![allow(dead_code)]
 
@@ -153,7 +154,28 @@ impl hal::Hal for Card {
     }
 }
 
+/// A checksum that comes out as 0 is sent as 0 in TCP (RFC 9293, 3.1), and as all ones in UDP, where 0 says that there is none (RFC 768). In the second case
+/// the other words add up to a multiple of 65535, in the first to one less, and in the third to one more.
+fn checksums() {
+    let (mac, ip, there, to) = (0x5254_00c0_ffee, 0x0a00_020f, 0x0200_a1b2_c3d4, 0x0a00_0202);
+    for (i, tcp, udp) in [(0, 1, 1), (1, 0, 0xffff), (2, 0xfffe, 0xfffe)] {
+        let m = packet::Mark { seq: 0x0123_7328 + i as u32, ack: 0xffff_ff9d, flags: 16, window: 4096 };
+        let segment = packet::tcp(mac, ip, there, to, 80, 5002, m, &[]);
+        let datagram = packet::udp(mac, ip, there, to, 2001, 4000, &[0xd0, 0x57 + i]);
+        for (what, mut frame, at, end, check) in [("TCP", segment, 60, 64, tcp), ("UDP", datagram, 50, 54, udp)] {
+            assert_eq!(u16::from_be_bytes([frame[at], frame[at + 1]]), check, "the checksum of {what}, case {i}");
+            // The receiver takes no other checksum, but all ones are as good as 0 to it (RFC 1071), and in UDP it may be left out.
+            for field in 0..=u16::MAX {
+                frame[at..at + 2].copy_from_slice(&field.to_be_bytes());
+                let taken = !matches!(packet::sort(there, to, &frame[HEADER..end]), packet::Sorted::Drops(_));
+                assert_eq!(taken, field % 65535 == check % 65535 || what == "UDP" && field == 0, "{what} with the checksum {field:#06x}, case {i}");
+            }
+        }
+    }
+}
+
 fn main() {
+    checksums();
     let mut card = Card { area: vec![0; 40960], lent: vec![], length: 0, frames: 0, given: 0, sent: vec![] };
     let mut net = net::Net::EMPTY;
     net::start(&mut net, &mut card);
@@ -185,5 +207,5 @@ fn main() {
         let g = packet::Segment { mac: 0, from: 0, sport: 0, dport: 80, seq: 1, ack, flags: 16, window: 0, at: 0, len: 1 };
         assert_eq!((socket::take_in(&mut s, g, &[7]), s.bytes.len), (true, taken), "a byte that comes with an ACK of {ack} after {bytes} bytes");
     }
-    println!("frames: lengths that QEMU does not give, and more frames than buffers, and numbers that start again");
+    println!("frames: lengths that QEMU does not give, more frames than buffers, numbers that start again, and checksums of 0");
 }

@@ -119,6 +119,8 @@
 
 定理的范围是：等式不成立的段不改变任何连接，也没有应答。等式成立而内容已经改变的段会被收下，这是这种校验和本身的限度，例如交换两个 16 位的字，或把一个字从 0x0000 变成 0xFFFF，和不变。规格的等式与 RFC 9293 的 3.1 是否一致靠审阅，以及 `scripts/net.py` 独立计算的校验和。
 
+发出的段按 RFC 9293 的 3.1 计算校验和，算出 0 时照写 0x0000。UDP 有另一条规则：RFC 768 用 0x0000 表示没有校验和，所以算出 0 时写 0xffff。`Net.antt` 的 `tcp_head` 和 `udp_head` 各写着自己的规则，`packet::tcp` 和 `packet::udp` 的合约说代码与它们相同。校验和算出 0，是指其余各字的和为 65,535 的倍数；初始序号取自时钟，QEMU 上碰到这种情形要靠机会，所以由 `tools/frames` 用固定的输入核对：两种协议各取三个相邻的输入，应写的值依次是 0x0001、0（UDP 为 0xffff）和 0xfffe。对这六帧，它再把校验和字段的 65,536 个值逐一交给 `packet::sort`：TCP 只收正确的值，其中 0x0000 和 0xffff 等价（RFC 1071）；UDP 另外收表示没有校验和的 0x0000。
+
 `tests/connections.rs` 的“checksum”一步核对一对段。脚本先确认两帧只有第 51 个字节不同（从 0 数起，TCP 校验和的低字节），再依次发出：校验和错的一段没有应答，程序也没有读到它；紧接着的另一段序号、确认号、标志和数据都相同，得到确认，程序恰好读到一次它的 7 个字节。
 
 ## 改动的合约
@@ -196,13 +198,14 @@
 
 ## 反例
 
-`mutants/tcp.tsv` 有 85 条，都在写明的目标上失败。前 70 条改代码，每条弄坏一条连接该做的一件事，没有改动的内核和代码在同样的运行里通过：
+`mutants/tcp.tsv` 有 86 条，都在写明的目标上失败。前 71 条改代码，每条弄坏一条连接该做的一件事，没有改动的内核和代码在同样的运行里通过：
 
 | 怎样发现 | 条数 |
 | --- | --- |
 | 在 QEMU 上启动 `tests/connections.rs`，脚本或测例报告不符 | 64 |
 | 在 QEMU 上启动 `tests/arp.rs`，脚本发来在头里就断掉的段 | 1 |
 | 在宿主机上运行 `tools/frames`，确认号的核对不符 | 5 |
+| 在宿主机上运行 `tools/frames`，校验和算出 0 时写了 0xffff | 1 |
 
 它们包括：
 
@@ -252,7 +255,7 @@
 
 这些秒数量于加入信号跨多次陷入的定理和写前日志之前。那些定理不改内核代码和合约，它们的陈述在加入 TCP 之后逐字不变。`self_signal` 的证明多用了一个事实：`kill` 的编号不是 31，因为 `trap` 的 `resume` 现在除去可能等待的 `accept`。
 
-反例全表共 1,629 条，每一条都确认能套用在现在的源码上。这里跑了 477 条，取自 TCP 与写前日志交汇的地方：`crash.tsv` 的全部 54 条；改 `store.rt`、`blocks.rt` 和 `log` 的；目标在 `store.rt` 的函数、`end_process`、`trap`、`exec` 和 `reap` 上的；目标是 `Rounds.antt` 的定理的；`tcp.tsv` 和 `sockets.tsv` 里改 `socket.rt` 和 `packet.rt` 以外文件的；以及目标是 `dispatch` 关于文件、套接字、应答和等待的子句的。它们都在写明的目标上失败。全表由 GitHub 的 `mutants` 工作流在这个分支上跑。
+反例全表共 1,630 条，每一条都确认能套用在现在的源码上。这里跑了 477 条，取自 TCP 与写前日志交汇的地方：`crash.tsv` 的全部 54 条；改 `store.rt`、`blocks.rt` 和 `log` 的；目标在 `store.rt` 的函数、`end_process`、`trap`、`exec` 和 `reap` 上的；目标是 `Rounds.antt` 的定理的；`tcp.tsv` 和 `sockets.tsv` 里改 `socket.rt` 和 `packet.rt` 以外文件的；以及目标是 `dispatch` 关于文件、套接字、应答和等待的子句的。它们都在写明的目标上失败。全表由 GitHub 的 `mutants` 工作流在这个分支上跑。
 
 `sail/` 的两层随改过的内核重新证过，它的 8 条反例都被发现。`scripts/run-qemu.sh` 的全部启动通过，新的三次是 `tests/connections.rs`、`tests/server.rs` 和 `tcp_simplehttp`。
 
