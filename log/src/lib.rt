@@ -8,8 +8,9 @@ use fs::device::BlockDevice;
 
 ghost { from native.List use get_elem? };
 ghost { from std.List use ◌++◌ };
-ghost { from Rattle.log.specs use Agree, Model, Once, Sure, before, begun, live, pending, rep, row, stable, synced, trace, view, word, wrote };
-ghost { from Rattle.log.specs.Kept use Kept, Table, aside, seen, shown };
+ghost { from Rattle.log.specs use Agree, Model, Sure, before, begun, live, pending, rep, row, stable, synced, view, word, wrote };
+ghost { from Rattle.log.specs.Kept use Kept, Table, aside, files, seen, shown };
+ghost { from Rattle.log.specs.Power use LetGo, Since, Whole };
 ghost { from Rattle.log.types use Journal };
 
 /// The disk under the log. Of its `state`, `stable` is what a loss of power cannot take and `pending` the writes since the
@@ -47,7 +48,8 @@ pub trait Medium {
         ensures {
             ready self.new × rest self.new ≡ rest self.old × capacity self.new ≡ capacity self.old × refused self.new ≡ refused self.old
             × state self.new ≡ wrote (state self.old) block (word buffer.now)
-        };
+        }
+        ensures sure { Sure (capacity self.old - 64) (state self.new) };
     fn flush(&mut self)
         requires { ready self.old }
         ensures {
@@ -102,9 +104,7 @@ pub fn commit<D: Medium>(d: &mut D, j: &mut Journal)
     ensures done { Agree j.old.head (stable (D-Medium.state d.new)) (seen (Table j.old) (stable (D-Medium.state d.old))) }
     ensures none { j.old.count ≡ 0 → D-Medium.state d.new ≡ D-Medium.state d.old }
     ensures once {
-        j.old.count ≢ 0 →
-            before (D-Medium.state d.new) ≡ specs.recover j.old.head (stable (D-Medium.state d.old))
-            × Once (trace (D-Medium.state d.old)) (trace (D-Medium.state d.new))
+        j.old.count ≢ 0 → Whole (D-Medium.capacity d.old - 64) (D-Medium.state d.old) (files (D-Medium.capacity d.old) (stable (D-Medium.state d.new))) (D-Medium.state d.new)
     }
 {
     if j.count == 0 {
@@ -123,10 +123,7 @@ fn apply<D: Medium>(d: &mut D, j: &Journal)
     }
     ensures kept { pending (D-Medium.state d.new) ≡ [] × live j.now.head (stable (D-Medium.state d.new)) ≡ false }
     ensures done { Agree j.now.head (stable (D-Medium.state d.new)) (seen (Table j.now) (stable (D-Medium.state d.old))) }
-    ensures once {
-        before (D-Medium.state d.new) ≡ specs.recover (D-Medium.capacity d.old - 64) (stable (D-Medium.state d.old))
-        × Once (trace (D-Medium.state d.old)) (trace (D-Medium.state d.new))
-    }
+    ensures once { Since (D-Medium.capacity d.old - 64) (D-Medium.state d.old) (D-Medium.state d.new) }
 {
     let n = j.count;
     let head = j.head;
@@ -171,8 +168,7 @@ pub fn recover<D: Medium>(d: &mut D, head: u32)
     ensures none { live head (stable (D-Medium.state d.old)) ≡ false → D-Medium.state d.new ≡ D-Medium.state d.old }
     ensures once {
         live head (stable (D-Medium.state d.old)) ≡ true →
-            before (D-Medium.state d.new) ≡ specs.recover head (stable (D-Medium.state d.old))
-            × Once (trace (D-Medium.state d.old)) (trace (D-Medium.state d.new))
+            Whole (D-Medium.capacity d.old - 64) (D-Medium.state d.old) (files (D-Medium.capacity d.old) (stable (D-Medium.state d.new))) (D-Medium.state d.new)
     }
 {
     let mut record = [0u64; 64];
@@ -220,6 +216,7 @@ impl<'a, D: Medium> BlockDevice for Logged<'a, D> {
     ghost rest = { λ s. (D-Medium.rest s.d, D-Medium.capacity s.d, s.j.new, D-Medium.state s.d) };
     ghost Base = { D-Medium.Rest × ℕ × Journal };
     ghost base = { aside };
+    ghost group = { LetGo };
     ghost settled = { λ s. s.j.old.count ≡ 0 };
 
     fn read_block(&mut self, block: u32, buffer: &mut [u64; 64]) -> bool {

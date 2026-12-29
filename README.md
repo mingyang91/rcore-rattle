@@ -11,7 +11,8 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
   finding, reading, making, writing, emptying, linking and deleting files.
 - `log/`: the write-ahead log, a crate of its own: what a call changes on the disk goes through the last 64 blocks of the disk in transactions, and a boot
   finishes or drops what a loss of power left there. A call is one transaction, and a `write` is one for each 8 KiB, also of the zeros that it puts in when it
-  starts behind the end of the file; that comes from reading the code, and a theorem about it is the next step (`docs/crash-report.md`).
+  starts behind the end of the file; so a loss of power in the middle of a call leaves
+  the files as they were before it or as they are after it, or a `write` after some of its pieces, or the end of a process after some of the files it frees.
 - `os/src/`: the hand-written platform glue (assembly, linker script, SBI, HAL, trap path).
 - `sail/`: the trampoline on Sail's RISC-V model. `sail/step` proves that a step of the kernel's CPU model is a step of
   Sail's, as far as the two tables use that model, and `sail/whole` that the two tables run on Sail's model from end
@@ -45,9 +46,10 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/udp-report.md`: UDP sockets: `connect`, and `read` and `write` on them.
 - `docs/tcp-report.md`: TCP connections: `listen` and `accept`, what a connection does with a segment, and what is missing from RFC 9293.
 - `docs/adisk-report.md`: reads of files that wait for the disk's interrupt.
+- `docs/crash-report.md`: the log, and what a loss of power may leave of one transaction.
+- `docs/crash-steps-report.md`: what it may leave in the middle of a system call.
 - `docs/processes-report.md`: room for 128 processes.
 - `docs/links-report.md`: links, unlinking and `fstat`.
 - `docs/rwfs-report.md`: making, writing and emptying files.
-- `docs/crash-report.md`: the write-ahead log, and what a loss of power leaves on the disk.
 - `docs/rofs-report.md`: the read-only file system, and programs loaded from it.
 - `docs/mutants-report.md`: how the table of mutants became faster, and what each of its eleven jobs answers for.

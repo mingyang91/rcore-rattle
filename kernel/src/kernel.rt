@@ -58,9 +58,9 @@ ghost { from Rattle.kernel.types use sync-Sync as SyncState, sync-Wait as Waitin
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Later, Quiet, Waits };
 ghost { from Rattle.kernel.specs.Process use Unused };
 ghost { from Rattle.kernel.specs.Files use At, Follows, Reads, Standard, Tabled, Vacated, Writes };
-ghost { from Rattle.kernel.specs.Store use Fetches, Filing, FromFile, Leaves, Mounted, Stored, ToFile, Unmounted, booted };
+ghost { from Rattle.kernel.specs.Store use Fetches, Filing, FromFile, Leaves, Mounted, Paced, Stored, Through, ToFile, Unmounted, Unwritten, booted };
 ghost { from Rattle.fs.specs.Store use Image as DiskImage };
-ghost { from Rattle.fs.specs.Write use Purged };
+ghost { from Rattle.fs.specs.Write use OneByOne, Purged };
 
 /// A task's memory.
 #[derive(Clone, Copy)]
@@ -197,6 +197,9 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures disk {
         DiskImage k.new.store.volume (booted (H-Hal.dev h.old).disk) (room (H-Hal.dev h.old).disk)
         × Purged k.new.store.volume (λ _. false) (booted (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk)
+    }
+    ensures frees {
+        (fs : List (ℕ → ℕ → ℕ)) × Through (H-Hal.dev h.old).disk fs (H-Hal.dev h.new).disk × OneByOne k.new.store.volume (booted (H-Hal.dev h.old).disk) fs
     }
     ensures isolated { Inv (H-Hal.mem h.new) k.new × H-Hal.lent h.new ≡ None × k.new.machine ≡ m }
     ensures entry { Initial (H-Hal.mem h.new) k.new × Entry (H-Hal.mem h.new) k.new }
@@ -429,6 +432,9 @@ fn end_process<H: Hal>(h: &mut H, store: &mut Store, family: &mut Family, crew: 
         Vacated store.old.table store.new.table p
         × Leaves store.old.volume store.new.table (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk)
     }
+    ensures frees {
+        (fs : List (ℕ → ℕ → ℕ)) × Through (H-Hal.dev h.old).disk fs (H-Hal.dev h.new).disk × OneByOne store.old.volume (image (H-Hal.dev h.old).disk) fs
+    }
     ensures left { Left family.old family.new p code × Tree family.new }
     ensures threads { Disbanded crew.old crew.new home.now p × Ended 192 sync.old sync.new p home.now }
     ensures queues { store.new.queues ≡ store.old.queues × Hangs store.new.table store.old.net store.new.net (H-Hal.dev h.old).net (H-Hal.dev h.new).net × Plugged store.new.net (H-Hal.dev h.new).net }
@@ -502,6 +508,14 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
                          k.old.sched.current a0 a1 a2 b))))
     }
     ensures disk { cause ≡ types.Timer → (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
+    ensures paced {
+        (fs : List (ℕ → ℕ → ℕ)) × Through (H-Hal.dev h.old).disk fs (H-Hal.dev h.new).disk
+        × (cause ≡ types.Timer → fs ≡ [])
+        × (cause ≢ types.Timer → cause ≢ types.UserEcall → OneByOne k.old.store.volume (image (H-Hal.dev h.old).disk) fs)
+        × (cause ≡ types.UserEcall → (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
+             (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+             Paced k.old.store.volume (H-Hal.mem h.old) t.root k.old.store.table (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk k.old.sched.current id a0 a1 a2 fs)
+    }
     ensures dev {
         (cause ≡ types.Timer → H-Hal.dev h.new ≡ specs.console.due (H-Hal.dev h.old) (H-Hal.clock h.old + 100000))
         × (cause ≢ types.Timer → cause ≢ types.UserEcall → LogsBeside (H-Hal.dev h.old) (H-Hal.dev h.new))
@@ -924,7 +938,7 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures keys { k.new.store.keys ≡ k.old.store.keys }
     ensures served { Attends k.new.store.keys (H-Hal.dev h.new) × (k.old.request ≡ types.Nothing → k.new.store ≡ k.old.store) }
     ensures files { Follows k.old.request k.old.family k.new.family k.old.store.table k.new.store.table k.old.sched.current }
-    ensures disk { image (H-Hal.dev h.new).disk ≡ image (H-Hal.dev h.old).disk }
+    ensures disk { image (H-Hal.dev h.new).disk ≡ image (H-Hal.dev h.old).disk × Unwritten (H-Hal.dev h.old).disk (H-Hal.dev h.new).disk }
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     ensures memory {
         k.old.request ≡ types.Nothing → k.new.family ≡ k.old.family × Reaped k.old.sched k.new.sched

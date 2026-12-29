@@ -1,12 +1,13 @@
 -- What the calls that change the disk do to the files and names: v is the disk before, w after.
-from RattleGenerated.Prelude use Bool, List, Some, cond, eqb, false, length, true, ◌||◌, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, Some, [], ◌∷◌, cond, eqb, false, length, true, ◌||◌, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
 from Prim.Native.Nat use suc
+from std.List use ◌++◌
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym, ◌∙◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some, same_or_not
 from Rattle.fs.types use volume-Volume, write-Named, Done, BadName as BadName', Taken, Full as NoRoom
-from Rattle.fs.specs use bit, bool_split, flip, flip_clear, flip_set, four_bytes, half, is_clear, octet, octet_first, octet_push, put_half, put_word
+from Rattle.fs.specs use Each, bit, bool_split, each_to, flip, flip_clear, flip_set, four_bytes, half, is_clear, octet, octet_first, octet_push, put_half, put_word
 from Rattle.fs.specs.Count use count, count_drop, count_next, count_same, count_zero
 from Rattle.fs.specs.Check use called_one
 from Rattle.fs.specs.Store use Absent, Anchored, Called, Entry, Filed, Finds, Live, Sound, blocks_for, byte, in_use, kind, links, names_it, number, size
@@ -111,6 +112,22 @@ Purged l opened v w =
        (SameFile l v w k × (Live l v k → (1 ≤ links l v k) ⊎ (opened k ≡ true)))
        ⊎ (Live l v k × (links l v k ≡ 0) × (opened k ≡ false) × (bit w 1 k ≢ 1) × (size l w k ≡ 0)))
   × (((k : ℕ) → Live l v k → k ≢ 0 → (1 ≤ links l v k) ⊎ (opened k ≡ true)) → w ≡ v)
+
+-- Each of these disks is the one before it, the first of them v, or that one without a file that had no name; and it is sound, with the same superblock, so that a
+-- boot mounts it (`Image`, Store.antt).
+abbrev pub OneByOne : volume-Volume → (ℕ → ℕ → ℕ) → List (ℕ → ℕ → ℕ) → Type 0
+OneByOne l v [] = v ≡ v
+OneByOne l v (f ∷ fs) = Sound l f × ((x : ℕ) → x < 64 → f 0 x ≡ v 0 x) × ((f ≡ v) ⊎ ((k : ℕ) × Live l v k × (k ≢ 0) × (links l v k ≡ 0) × Freed l v f k)) × OneByOne l f fs
+
+-- The last of them.
+abbrev pub last_of : (ℕ → ℕ → ℕ) → List (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+last_of v [] = v
+last_of v (f ∷ fs) = last_of f fs
+
+pub freed_both : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (fs gs : List (ℕ → ℕ → ℕ)) → OneByOne l v fs → OneByOne l (last_of v fs) gs →
+    OneByOne l v (fs ++ gs) × (last_of v (fs ++ gs) ≡ last_of (last_of v fs) gs)
+freed_both l v [] gs a b = (b, refl)
+freed_both l v (f ∷ fs) gs a b = let r = freed_both l f fs gs a.3 b in ((a.0, a.1, a.2, r.0), r.1)
 
 -- Why there is none: no file can have the name; or every inode is in use; or the directory has no free entry, and cannot get a
 -- block for more.
@@ -750,6 +767,35 @@ same_links_trans l v w z a b = (λ s k. (λ f. (b.0 s k).0 ((a.0 s k).0 f), λ f
 
 pub same_names_trans : (l : volume-Volume) (v w z : ℕ → ℕ → ℕ) → SameNames l v w → SameNames l w z → SameNames l v z
 same_names_trans l v w z a b = (same_links_trans l v w z a.0 b.0, b.1 ∙ a.1)
+
+-- When files go one after the other, one that is gone does not come back.
+stays_gone : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (fs : List (ℕ → ℕ → ℕ)) (j : ℕ) → j < l.count → j ≢ 0 → OneByOne l v fs → bit v 1 j ≢ 1 → bit (last_of v fs) 1 j ≢ 1
+stays_gone l v [] j jc nz one gone = gone
+stays_gone l v (f ∷ fs) j jc nz one gone = stays_gone l f fs j jc nz one.3 (elim one.2 [
+  | inl same ↦ rw (same) gone
+  | inr y ↦ elim (same_or_not j y.0) [ | inl is ↦ rw (is) y.4.0 | inr ne ↦ let b = (y.4.2 j jc ne nz).0 in rw (b) gone ] ])
+
+-- Some of the files without a name that are gone in w are gone in f too, and every other file and every name is as in v.
+abbrev pub Partly : volume-Volume → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → Type 0
+Partly l v w f = SameNames l v f × ((j : ℕ) → j < l.count → j ≢ 0 → SameFile l v f j ⊎ ((links l v j ≡ 0) × (bit f 1 j ≢ 1) × (bit w 1 j ≢ 1)))
+
+-- That is so after each of them, and w is the disk after the last.
+pub ones_partly : (l : volume-Volume) (v : ℕ → ℕ → ℕ) (fs : List (ℕ → ℕ → ℕ)) → OneByOne l v fs →
+    Each (λ f. Sound l f × ((x : ℕ) → x < 64 → f 0 x ≡ v 0 x) × Partly l v (last_of v fs) f) fs
+ones_partly l v [] one = tt
+ones_partly l v (f ∷ fs) one =
+  let w = last_of f fs in
+  let first : Partly l v w f = elim one.2 [
+    | inl same ↦ rw (same) ((same_store l v).1, λ j _ _. inl (same_file_refl l v j))
+    | inr y ↦ (y.4.3, λ j jc nz. elim (same_or_not j y.0) [
+        | inl is ↦ inr (rw (is) (y.3, y.4.0, stays_gone l f fs y.0 y.1.0 y.2 one.3 y.4.0))
+        | inr ne ↦ inl (y.4.2 j jc ne nz) ]) ] in
+  ( (one.0, one.1, first)
+  , each_to fs (λ g x. (x.0, λ i lt. x.1 i lt ∙ one.1 i lt, (same_names_trans l v f g first.0 x.2.0, λ j jc nz. elim (x.2.1 j jc nz) [
+      | inr gone ↦ inr (sym (first.0.0.1 j) ∙ gone.0, gone.1, gone.2)
+      | inl kept ↦ elim (first.1 j jc nz) [
+        | inl same ↦ inl (same_file_trans l v f g j same kept)
+        | inr gone ↦ inr (gone.0, rw (kept.0) gone.1, gone.2) ] ]))) (ones_partly l f fs one.3) )
 
 -- A name is added between two changes that leave the names alone.
 pub added_between : (l : volume-Volume) (u v w z : ℕ → ℕ → ℕ) (s : List ℕ) (k : ℕ) → SameLinks l u v → NameAdded l v w s k → SameLinks l w z → NameAdded l u z s k
