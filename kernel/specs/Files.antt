@@ -8,7 +8,7 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other
 from std.Logic use inl, inr
 from std.Path use refl, sym, ◌∙◌
 from Prim.Native.Nat use suc, zero
-from Rattle.kernel.types use process-Life, process-Family, syscall-Request, Fork, Spawn, Alive, files-Open, files-Object, files-Table, File, Reader, Stdin, Stdout, Writer
+from Rattle.kernel.types use process-Life, process-Family, syscall-Request, Fork, Spawn, Alive, files-Open, files-Object, files-Table, File, Reader, Socket, Stdin, Stdout, Writer
 from Rattle.fs.specs.Count use count, count_drop, count_none, count_same, count_some, count_zero
 from Rattle.kernel.specs.Process use Added, Reclaimed
 from Rattle.kernel.specs.Space use bool_split
@@ -67,6 +67,7 @@ is_file k Stdout = false
 is_file k (File i) = eqb i k
 is_file k (Reader q) = false
 is_file k (Writer q) = false
+is_file k (Socket q) = false
 
 abbrev pub open_on : ℕ → Option files-Open → Bool
 open_on k None = false
@@ -422,6 +423,7 @@ opener t k on =
     object (File i) e = let same : i ≡ k = grind (e) in rw (same) refl
     object (Reader q) e = absurd (grind (e))
     object (Writer q) e = absurd (grind (e))
+    object (Socket q) e = absurd (grind (e))
     which : {j : ℕ} (o : Option files-Open) → get_elem? t.opens j ≡ o → open_on k o ≡ true → (e : files-Open) × (get_elem? t.opens j ≡ Some e) × (1 ≤ e.refs) × (e.object ≡ File k)
     which None e o = absurd (grind (o))
     which (Some e) at o = (e, at, grind (o), object e.object (both (leb 1 e.refs) (is_file k e.object) o))
@@ -576,6 +578,7 @@ is_stdout Stdin = inr (λ e. absurd (grind (e)))
 is_stdout (File k) = inr (λ e. absurd (grind (e)))
 is_stdout (Reader q) = inr (λ e. absurd (grind (e)))
 is_stdout (Writer q) = inr (λ e. absurd (grind (e)))
+is_stdout (Socket q) = inr (λ e. absurd (grind (e)))
 
 pub stdout_or_not : (t : files-Table) (p fd : ℕ) → Writes t p fd Stdout ⊎ (Writes t p fd Stdout → ⊥)
 stdout_or_not t p fd = elim (named_or_not t p fd) [
@@ -585,3 +588,11 @@ stdout_or_not t p fd = elim (named_or_not t p fd) [
     | inl is ↦ elim (bool_split y.1.write) [
       | inl may ↦ inl (y.0, y.1, y.2, is, may)
       | inr shut ↦ inr (λ f. absurd (grind only (shut, f.4, (names_one t p fd y.0 f.0 y.1 f.1 y.2 f.2).1))) ] ] ]
+
+-- An end of a pipe is no file, and neither is a socket.
+pub no_file_more : (t t' : files-Table) (p fd j : ℕ) (e : files-Open) → Fresh t t' p fd j e → ((k : ℕ) → is_file k e.object ≡ false) → (k : ℕ) → opened t' k ≡ opened t k
+no_file_more t t' p fd j e f none k = opened_same t t' k (λ i. elim (same_or_not i j) [
+  | inl q ↦
+      let old = f.1 in
+      rw (q, f.2, at_set_same t.opens j e (at_bound t.opens j old.1), old.1, none k, old.2) (grind only)
+  | inr ne ↦ rw (f.2, at_set_other t.opens j i e ne) refl ])

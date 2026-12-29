@@ -1,4 +1,4 @@
-//! The system calls of ch5, those on descriptors, files and pipes, sleep, kill, sigprocmask, key_pressed and those about threads, mutexes, semaphores, condition variables and
+//! The system calls of ch5, those on descriptors, files, pipes and sockets, sleep, kill, sigaction, sigprocmask, sigreturn, key_pressed and those about threads, mutexes, semaphores, condition variables and
 //! deadlocks. Each works on the calling process: its memory, its TrapContext page, its records in the process table, its descriptors
 //! and its threads.
 
@@ -11,12 +11,14 @@ use crate::frame::Frames;
 use crate::hal::Hal;
 use crate::keys::{self, Keys, CONSOLE};
 use crate::kernel::Task;
+use crate::net::{self, Net};
 use crate::page_table::PERM_W;
 use crate::pipe::{self, Flow, Ring};
 use crate::process::{self, Family, Waited};
 use crate::queue;
 use crate::sched::{Outcome, Sched};
 use crate::signal::{self, Sent, Signals};
+use crate::socket;
 use crate::space;
 use crate::store::{self, Store};
 use crate::sync::{self, Sync, Wait, EACH};
@@ -26,14 +28,19 @@ use crate::trap::TrapContext;
 ghost { from Rattle.kernel.types use frame-Frames as Allocator };
 ghost { from Rattle.kernel.specs.Space use Space, Lent, Step, TimeVal, OnlyBytes, UserChecked, Intact };
 ghost { from Rattle.kernel.specs.Process use Tree, Reclaimed };
-ghost { from Rattle.kernel.specs.Signal use Catchable, Lethal, Posted, Target, Unsent, Victim, Withholds };
+ghost { from Rattle.kernel.specs.Signal use Catchable, Fate, Lethal, Posted, Returns, Target, Unsent, Victim, Withholds };
+ghost { from Rattle.kernel.specs.Perform use Acts };
 ghost { from Rattle.kernel.specs.Pipe use FromPipe, MakesPipe, Piping, Plumbed, ReadsPipe, Settles, Sizes, ToPipe, WritesPipe, need };
+ghost { from Rattle.kernel.specs.Card use Plugged };
+ghost { from Rattle.kernel.specs.Datagrams use FromSocket, Networking, Socketed, ToSocket, WritesSocket };
+ghost { from Rattle.kernel.specs.Sockets use ReadsSocket, view };
+ghost { from Rattle.kernel.types use socket-Socket as Sock };
 ghost { from Rattle.kernel.types use pipe-Flow as Moves, pipe-Ring as Bytes, sync-Wait as Waiting };
 ghost { from Rattle.fs.specs use octet };
 ghost { from Rattle.kernel.specs.Syscall use Answer, Asked, Barred, Goes, Later, Past, Quiet, Sbrk, Waits };
 ghost { from Rattle.kernel.specs.Input use Hears, Listening };
 ghost { from Rattle.kernel.specs.Screen use Flushes, Painted, screen_at };
-ghost { from Rattle.kernel.specs.Console use OnlyRead, Prints, Shows, on };
+ghost { from Rattle.kernel.specs.Console use OnlyRead, Prints, Shows, on, wired };
 ghost { from Rattle.kernel.specs.Devices use Attends, Pressed, Reading, Takes, Unheard };
 ghost { from Rattle.kernel.types use files-Open as Entry };
 ghost { from Rattle.kernel.specs.Files use Dups, Reads, Standing, Tabled, Writes };
@@ -45,6 +52,7 @@ ghost { from Rattle.kernel.specs.Deadlock use Detects };
 ghost { from Rattle.kernel.specs.Thread use Crewed, Threading, Threads };
 
 pub const SYSCALL_DUP: u64 = 24;
+pub const SYSCALL_CONNECT: u64 = 29;
 pub const SYSCALL_UNLINKAT: u64 = 35;
 pub const SYSCALL_LINKAT: u64 = 37;
 pub const SYSCALL_OPENAT: u64 = 56;
@@ -57,7 +65,9 @@ pub const SYSCALL_EXIT: u64 = 93;
 pub const SYSCALL_SLEEP: u64 = 101;
 pub const SYSCALL_YIELD: u64 = 124;
 pub const SYSCALL_KILL: u64 = 129;
+pub const SYSCALL_SIGACTION: u64 = 134;
 pub const SYSCALL_SIGPROCMASK: u64 = 135;
+pub const SYSCALL_SIGRETURN: u64 = 139;
 pub const SYSCALL_SET_PRIORITY: u64 = 140;
 pub const SYSCALL_GET_TIME: u64 = 169;
 pub const SYSCALL_GETPID: u64 = 172;
@@ -111,7 +121,7 @@ fn status(ok: bool) -> u64
 
 /// Carries out the system call in `ctx`: resumes after the `ecall`, and puts the result in a0 for the
 /// calls that return to the caller. `exit` ends the process if its main thread calls it, and else the caller alone; `yield` returns 0. A `read` or `write` that has to
-/// wait for the console, a pipe or a block of a file leaves the registers and sepc as they are and blocks the thread, which makes the same call again when it is woken.
+/// wait for the console, a pipe, a datagram or a block of a file leaves the registers and sepc as they are and blocks the thread, which makes the same call again when it is woken.
 /// The calls that make a space, replace the task's own or map the screen only leave a request and the registers as they
 /// are: `reap` reads the arguments there and answers once the trap has returned. A call that has to wait blocks the
 /// thread, with its answer, 0, in a0 already.
@@ -140,15 +150,25 @@ pub fn dispatch<H: Hal>(
         × Attends store.old.keys (H-Hal.dev h.old)
         × Listening store.old.queues (H-Hal.dev h.old)
         × Painted store.old.queues (screen_at frames.old.base) (H-Hal.dev h.old)
+        × Socketed store.old.net.live store.old.net.socks store.old.table
+        × Plugged store.old.net (H-Hal.dev h.old).net
     }
     ensures served { Attends store.new.keys (H-Hal.dev h.new) }
     ensures store { Stored store.new family.new.life (H-Hal.dev h.new) × store.new.volume ≡ store.old.volume }
     ensures plumbed { Plumbed store.new.pipes store.new.table }
     ensures listening { Listening store.new.queues (H-Hal.dev h.new) }
-    ensures net { store.new.net ≡ store.old.net × (H-Hal.dev h.new).net ≡ (H-Hal.dev h.old).net }
+    ensures socketed { Socketed store.new.net.live store.new.net.socks store.new.table }
+    ensures plugged { Plugged store.new.net (H-Hal.dev h.new).net }
+    ensures net {
+        (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
+            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+            Networking (λ o. result ≡ o) (λ w. get_elem? sync.new.wait sched.old.thread ≡ Some w) (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root
+                store.old.table store.new.table store.old.net store.new.net (H-Hal.dev h.old) (H-Hal.dev h.new) me id a0 a1 a2
+                ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
+    }
     ensures painted { Painted store.new.queues (screen_at frames.old.base) (H-Hal.dev h.new) }
     ensures files {
-        ((get_elem? ctx.old.x 17 ≡ Some 93) ⊎ ((get_elem? ctx.old.x 17 ≡ Some 129) ⊎ (get_elem? ctx.old.x 17 ≡ Some 135)) → store.new ≡ store.old × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk)
+        ((get_elem? ctx.old.x 17 ≡ Some 93) ⊎ ((get_elem? ctx.old.x 17 ≡ Some 129) ⊎ ((get_elem? ctx.old.x 17 ≡ Some 134) ⊎ (get_elem? ctx.old.x 17 ≡ Some 135))) → store.new ≡ store.old × (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk)
         × ((id a0 a1 a2 a3 r : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 → get_elem? ctx.old.x 11 ≡ Some a1
             → get_elem? ctx.old.x 12 ≡ Some a2 → get_elem? ctx.old.x 13 ≡ Some a3 → get_elem? ctx.new.x 10 ≡ Some r →
             Filing store.old.volume (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root store.old.table store.new.table
@@ -180,7 +200,7 @@ pub fn dispatch<H: Hal>(
             (id ≡ 93 → (sched.old.thread ≡ me → result ≡ types.Exit) × (sched.old.thread ≢ me → result ≡ types.Quit))
             × (id ≡ 124 → result ≡ types.Yield × ctx.new.x ≡ set ctx.old.x 10 0)
             × (Later id → result ≡ types.Resume × ctx.new.x ≡ ctx.old.x)
-            × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 135 → id ≢ 63 → id ≢ 59 → (id ≡ 64 → ToPipe store.old.table me a0 → ⊥) → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
+            × (id ≢ 93 → id ≢ 124 → id ≢ 129 → id ≢ 134 → id ≢ 135 → id ≢ 139 → id ≢ 63 → id ≢ 59 → (id ≡ 64 → ToPipe store.old.table me a0 → ⊥) → (id ≡ 64 → ToSocket store.old.table me a0 → ⊥) → (Later id → ⊥) → (Syncing id → ⊥) → (Threading id → ⊥) →
                  (r : ℕ) × Goes id a0 result × (ctx.new.x ≡ set ctx.old.x 10 r)
                  × Answer (Writes store.old.table me a0 types.Stdout) (ToFile store.old.table me a0) (H-Hal.mem h.old) frames.old (H-Hal.mem h.new) (H-Hal.clock h.old) pid task.old task.new id a0 a1 a2 r)
     }
@@ -194,8 +214,13 @@ pub fn dispatch<H: Hal>(
     }
     ensures signals {
         (id a0 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0 →
-            (id ≢ 129 → id ≢ 135 → signals.new ≡ signals.old)
+            (id ≢ 129 → id ≢ 134 → id ≢ 135 → id ≢ 139 → signals.new ≡ signals.old)
+            × (id ≡ 134 → (a1 a2 : ℕ) → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
+                 Acts (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root signals.old signals.new me (a0 % 2 ^ 32) a1 a2
+                     (Fate signals.new me ctx.old.x ctx.new.x 0 (λ s. result ≡ types.Exit) (result ≡ types.Resume))
+                     (ctx.new.x ≡ set ctx.old.x 10 18446744073709551615 × result ≡ types.Resume))
             × (id ≡ 135 → Withholds signals.old signals.new me a0 ctx.old.x ctx.new.x (λ s. result ≡ types.Exit) (result ≡ types.Resume))
+            × (id ≡ 139 → Returns signals.old signals.new me sched.old.thread ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc × result ≡ types.Resume)
     }
     ensures victim { (j : ℕ) → result ≡ types.Kill j → get_elem? ctx.old.x 17 ≡ Some 129 }
     ensures sync {
@@ -222,12 +247,12 @@ pub fn dispatch<H: Hal>(
     ensures weighs { (p : ℕ) → result ≡ types.Weigh p → 2 ≤ p }
     ensures request { (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → Asked id request.old request.new }
     ensures resume {
-        (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 63 →
-            ((a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 → id ≡ 64 → ToPipe store.old.table me a0 → ⊥) → ctx.new.sepc ≡ ctx.old.sepc + 4
+        (id : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → id ≢ 63 → id ≢ 139 →
+            ((a0 : ℕ) → get_elem? ctx.old.x 10 ≡ Some a0 → id ≡ 64 → ToPipe store.old.table me a0 ⊎ ToSocket store.old.table me a0 → ⊥) → ctx.new.sepc ≡ ctx.old.sepc + 4
     }
     ensures reads {
         (a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some 63 → get_elem? ctx.old.x 10 ≡ Some a0
-            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → (FromPipe store.old.table me a0 → ⊥) →
+            → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 → (FromPipe store.old.table me a0 → ⊥) → (FromSocket store.old.table me a0 → ⊥) →
             Reading (λ o. result ≡ o) (λ w. get_elem? sync.new.wait sched.old.thread ≡ Some w) (Reads store.old.table me a0 types.Stdin) (FromFile store.old.table me a0)
                 (Fetches store.old store.new (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root (H-Hal.dev h.old) (H-Hal.dev h.new) me a0 a1 a2)
                 (H-Hal.mem h.old) (H-Hal.mem h.new) task.old.root store.old.keys store.new.keys (H-Hal.dev h.old) (H-Hal.dev h.new) a1 a2 ctx.old.x ctx.new.x ctx.old.sepc ctx.new.sepc
@@ -251,7 +276,7 @@ pub fn dispatch<H: Hal>(
     ensures dev {
         (id a0 a1 a2 : ℕ) → get_elem? ctx.old.x 17 ≡ Some id → get_elem? ctx.old.x 10 ≡ Some a0
             → get_elem? ctx.old.x 11 ≡ Some a1 → get_elem? ctx.old.x 12 ≡ Some a2 →
-            Shows (Writes store.old.table me a0 types.Stdout) (H-Hal.mem h.old) task.old.root (H-Hal.dev h.old) (H-Hal.dev h.new) id a1 a2 ctx.new.x
+            Shows (Writes store.old.table me a0 types.Stdout) (ToSocket store.old.table me a0) (H-Hal.mem h.old) task.old.root (H-Hal.dev h.old) (H-Hal.dev h.new) id a1 a2 ctx.new.x
     }
     ensures hears {
         get_elem? ctx.old.x 17 ≡ Some 3000 →
@@ -271,8 +296,8 @@ pub fn dispatch<H: Hal>(
 {
     let id = ctx.x[17];
     let (a0, a1, a2, a3) = (ctx.x[10], ctx.x[11], ctx.x[12], ctx.x[13]);
-    if let Some(end) = pipe_end(&store.table, me, id, a0) {
-        let (flow, wait) = transfer(h, &mut store.pipes, &store.table, task, end, a1, a2);
+    if let Some(end) = channel(&store.table, me, id, a0) {
+        let (flow, wait) = transfer(h, &mut store.pipes, &mut store.net, &store.table, task, id, end, a1, a2);
         return settle(sync, sched.thread, ctx, flow, wait);
     }
     if id == SYSCALL_READ {
@@ -287,6 +312,10 @@ pub fn dispatch<H: Hal>(
             return Outcome::Yield;
         }
         SYSCALL_DUP => dup(&mut store.table, me, a0),
+        SYSCALL_CONNECT => match net::connect(&mut store.net, &mut store.table, me, a0 as u32, a1 as u16, a2 as u16) {
+            Some(fd) => fd as u64,
+            None => FAIL,
+        },
         SYSCALL_OPENAT => match store::open(store, h, me, task.root, a1, a2 as u32) {
             Some(fd) => fd as u64,
             None => FAIL,
@@ -313,12 +342,31 @@ pub fn dispatch<H: Hal>(
             Sent::Noted => 0,
             Sent::Refused => FAIL,
         },
+        SYSCALL_SIGACTION => {
+            if !sigaction(h, task, signals, me, a0 as u32, a1, a2) {
+                FAIL
+            } else if signal::doom(signals, me).is_some() {
+                return Outcome::Exit;
+            } else {
+                0
+            }
+        }
         SYSCALL_SIGPROCMASK => {
             let old = signal::hold(signals, me, a0 as u32);
             if signal::doom(signals, me).is_some() {
                 return Outcome::Exit;
             }
             old as u64
+        }
+        SYSCALL_SIGRETURN => {
+            if sched.thread == me {
+                if let Some((x, sepc)) = signal::leave(signals, me) {
+                    ctx.x = x;
+                    ctx.sepc = sepc;
+                    return Outcome::Resume;
+                }
+            }
+            FAIL
         }
         SYSCALL_SET_PRIORITY => {
             if a0 >= 2 && a0 < 1 << 63 {
@@ -373,37 +421,60 @@ pub fn dispatch<H: Hal>(
     Outcome::Resume
 }
 
-/// The end of a pipe that call `id` of process `me` reads or writes with descriptor `fd`, if the call is a read or a write and the descriptor
+/// The end of a pipe or the socket that call `id` of process `me` reads or writes with descriptor `fd`, if the call is a read or a write and the descriptor
 /// is one for that.
-fn pipe_end(table: &Table, me: usize, id: u64, fd: u64) -> Option<Object>
+fn channel(table: &Table, me: usize, id: u64, fd: u64) -> Option<Object>
     requires { ((life : List types.process-Life) × Tabled table.now life) × me < 128 }
     ensures some {
         (x : types.files-Object) → result ≡ Some x →
-            (id ≡ 63 × ((q : ℕ) × x ≡ types.Reader q × Reads table.now me fd x)) ⊎ (id ≡ 64 × ((q : ℕ) × x ≡ types.Writer q × Writes table.now me fd x))
+            (id ≡ 63 × ((q : ℕ) × ((x ≡ types.Reader q) ⊎ (x ≡ types.Socket q)) × Reads table.now me fd x))
+            ⊎ (id ≡ 64 × ((q : ℕ) × ((x ≡ types.Writer q) ⊎ (x ≡ types.Socket q)) × Writes table.now me fd x))
     }
-    ensures none { result ≡ None → (id ≡ 63 → FromPipe table.now me fd → ⊥) × (id ≡ 64 → ToPipe table.now me fd → ⊥) }
+    ensures none {
+        result ≡ None →
+            (id ≡ 63 → (FromPipe table.now me fd → ⊥) × (FromSocket table.now me fd → ⊥)) × (id ≡ 64 → (ToPipe table.now me fd → ⊥) × (ToSocket table.now me fd → ⊥))
+    }
 {
     match id {
         SYSCALL_READ => match files::readable(table, me, fd as usize) {
             Some((_, Object::Reader(q))) => Some(Object::Reader(q)),
+            Some((_, Object::Socket(q))) => Some(Object::Socket(q)),
             _ => None,
         },
         SYSCALL_WRITE => match files::writable(table, me, fd as usize) {
             Some((_, Object::Writer(q))) => Some(Object::Writer(q)),
+            Some((_, Object::Socket(q))) => Some(Object::Socket(q)),
             _ => None,
         },
         _ => None,
     }
 }
 
-/// read or write, of `len` bytes at user address `va`, on the end `end` of a pipe: what it comes to, and what the caller would wait for.
-fn transfer<H: Hal>(h: &mut H, pipes: &mut [Ring; 16], table: &Table, task: &Task, end: Object, va: u64, len: u64) -> (Flow, Wait)
+/// Call `id`, read or write, of `len` bytes at user address `va`, on the end of a pipe or the socket `end`: what it comes to, and what the caller would wait for.
+fn transfer<H: Hal>(
+    h: &mut H,
+    pipes: &mut [Ring; 16],
+    net: &mut Net,
+    table: &Table,
+    task: &Task,
+    id: u64,
+    end: Object,
+    va: u64,
+    len: u64,
+) -> (Flow, Wait)
     requires {
         ((fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old))
-        × Plumbed pipes.old table.now × ((q : ℕ) × q < 16 × ((end ≡ types.Reader q) ⊎ (end ≡ types.Writer q)))
+        × Plumbed pipes.old table.now × Socketed net.old.live net.old.socks table.now × Plugged net.old (H-Hal.dev h.old).net
+        × (((q : ℕ) × q < 16 × ((end ≡ types.Reader q) ⊎ (end ≡ types.Writer q))) ⊎ ((q : ℕ) × (end ≡ types.Socket q) × Standing table.now (types.Socket q)))
     }
     ensures plumbed { Plumbed pipes.new table.now }
-    ensures same { H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures socketed { Socketed net.new.live net.new.socks table.now }
+    ensures plugged { Plugged net.new (H-Hal.dev h.new).net }
+    ensures same { H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (H-Hal.dev h.new).net }
+    ensures apart {
+        (((q : ℕ) → end ≡ types.Socket q → ⊥) → net.new ≡ net.old × H-Hal.dev h.new ≡ H-Hal.dev h.old)
+        × ((q : ℕ) → end ≡ types.Socket q → pipes.new ≡ pipes.old × result.1 ≡ types.Arrival q)
+    }
     ensures step {
         (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
             Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
@@ -417,6 +488,15 @@ fn transfer<H: Hal>(h: &mut H, pipes: &mut [Ring; 16], table: &Table, task: &Tas
             × result.1 ≡ types.Room q (need len) × H-Hal.mem h.new ≡ H-Hal.mem h.old
             × WritesPipe (Standing table.now (types.Reader q)) r r' (H-Hal.mem h.old) task.now.root va len result.0
     }
+    ensures takes {
+        (q : ℕ) → end ≡ types.Socket q → id ≡ 63 → (s : Sock) × (s' : Sock) × get_elem? net.old.socks q ≡ Some s
+            × net.new ≡ record net.old { socks = set net.old.socks q s' } × H-Hal.dev h.new ≡ H-Hal.dev h.old
+            × ReadsSocket (view s) (view s') (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root va len result.0
+    }
+    ensures sends {
+        (q : ℕ) → end ≡ types.Socket q → id ≢ 63 → H-Hal.mem h.new ≡ H-Hal.mem h.old
+            × WritesSocket net.old net.new (H-Hal.mem h.old) task.now.root (H-Hal.dev h.old) (H-Hal.dev h.new) q va len result.0
+    }
 {
     match end {
         Object::Reader(q) => {
@@ -427,11 +507,19 @@ fn transfer<H: Hal>(h: &mut H, pipes: &mut [Ring; 16], table: &Table, task: &Tas
             let open = files::standing(table, Object::Reader(q));
             (pipe::write(&mut pipes[q], h, open, task.root, va, len), Wait::Room(q, pipe::needed(len)))
         }
+        Object::Socket(q) => {
+            let flow = if id == SYSCALL_READ {
+                socket::read(&mut net.socks[q], h, task.root, va, len)
+            } else {
+                net::write(net, h, q, task.root, va, len)
+            };
+            (flow, Wait::Arrival(q))
+        }
         _ => (Flow::Fails, Wait::No),
     }
 }
 
-/// Ends a read, or a write of a pipe, by the thread `me`: with its answer, or by making the thread wait for `wait`. Then the registers and sepc
+/// Ends a read, or a write of a pipe or a socket, by the thread `me`: with its answer, or by making the thread wait for `wait`. Then the registers and sepc
 /// stay as they are, so that the thread makes the same call again when it is woken.
 fn settle(sync: &mut Sync, me: usize, ctx: &mut TrapContext, flow: Flow, wait: Wait) -> Outcome
     requires { me < 192 }
@@ -786,6 +874,36 @@ fn get_time<H: Hal>(h: &mut H, task: &Task, ts: u64) -> u64
 {
     let us = h.time() / (CLOCK_FREQ / 1_000_000);
     status(space::write_user(h, task.root, ts, &two_words(us / 1_000_000, us % 1_000_000)))
+}
+
+/// sigaction: process `me` handles `signal` from now on at the address that stands at user address `new`, and the one at which it did goes to `old`. It
+/// fails if there is a reason in either place or in the signal, and then nothing has changed.
+fn sigaction<H: Hal>(h: &mut H, task: &Task, signals: &mut Signals, me: usize, signal: u32, new: u64, old: u64) -> bool
+    requires {
+        ((fr : Allocator) × Space (H-Hal.mem h.old) fr task.now.root × Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old)) × me < 128
+    }
+    ensures lent { H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr task.now.root → Lent (H-Hal.mem h.old) fr task.now.root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr task.now.root (H-Hal.lent h.old)
+    }
+    ensures acts {
+        Acts (H-Hal.mem h.old) (H-Hal.mem h.new) task.now.root signals.old signals.new me signal new old (result ≡ true) (result ≡ false)
+    }
+    ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
+{
+    if !signal::catchable(signal) {
+        return false;
+    }
+    let Some(handler) = space::read_word(h, task.root, new) else {
+        return false;
+    };
+    if !space::check_user(h, task.root, old, 8, PERM_W) {
+        return false;
+    }
+    let was = signal::act(signals, me, signal, handler);
+    space::write_user(h, task.root, old, &was.to_le_bytes());
+    true
 }
 
 /// The bytes of two u64, one behind the other.

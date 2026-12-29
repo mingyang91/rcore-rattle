@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prove the kernel, fs and log, then check that each mutant fails verification at the goal it names.
 
-Usage: python3 -I scripts/mutants.py [--cold] [--jobs N] [--memory-mb N] [--part I/N] [mutants/NAME.tsv ...]
+Usage: python3 -I scripts/mutants.py [--cold | --proof-elsewhere] [--jobs N] [--memory-mb N] [--part I/N] [mutants/NAME.tsv ...]
        python3 -I scripts/mutants.py --target LABEL TABLE...
 
 A line of a mutants file is: a file of a crate (kernel/..., fs/... or log/...), a sed expression (GNU sed), the goal that
@@ -16,6 +16,10 @@ the ones below; Bazel skips it if nothing that it reads has changed since it las
 a cache for each crate with the command of `bazel run //kernel:kernel.dev`, or that of fs or log. Each mutant then gets its own
 copy of its crate's sources and cache, and the same command checks that crate, so AnTT rechecks only what the mutant
 reaches. With --cold a mutant gets no cache. That takes far longer; use it to compare the two after a change of the toolchain.
+
+With --proof-elsewhere the script leaves out the real proof, so its verdicts count only if `bazel build //kernel` passes
+on the same commit in another job, as in .github/workflows/mutants.yml. Filling the caches still shows that the sources
+without a mutant pass the command that checks the mutants.
 
 With --target, `bazel build LABEL` checks each mutant, in this checkout and one after another: a target above the
 kernel reads what the kernel's own steps write, so a trial of that target alone would not see a mutant of the kernel.
@@ -53,6 +57,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CRATES = ("fs", "log", "kernel")
@@ -255,7 +260,9 @@ def digest(folder: pathlib.Path) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Check that every mutant fails at the goal it names.")
-    parser.add_argument("--cold", action="store_true", help="check each mutant from an empty cache")
+    proof = parser.add_mutually_exclusive_group()
+    proof.add_argument("--cold", action="store_true", help="check each mutant from an empty cache")
+    proof.add_argument("--proof-elsewhere", action="store_true", help="leave `bazel build //kernel` to another job on the same commit")
     parser.add_argument("--jobs", type=int, default=16, help="mutants at once; fewer if the cores or the memory are")
     parser.add_argument("--memory-mb", type=int, help="the cap; by default three quarters of the available memory")
     parser.add_argument("--part", default="1/1", help="I/N: check only each Nth mutant, from the Ith on")
@@ -295,9 +302,11 @@ def main() -> None:
         began = time.monotonic()
         checker = Checker(pathlib.Path(work), cap)
         print(f"{len(mutants)} mutants, {jobs} at once on {CORES} cores, at most {cap >> 20} MB", flush=True)
-        with subprocess.Popen(["bazel", "build", "//kernel"], cwd=ROOT) as proof:
+        if options.proof_elsewhere:
+            print("not proved here: these verdicts count only if `bazel build //kernel` passes on this commit elsewhere", flush=True)
+        with nullcontext() if options.proof_elsewhere else subprocess.Popen(["bazel", "build", "//kernel"], cwd=ROOT) as proof:
             caches = {} if options.cold else {crate: checker.warm(crate) for crate in CRATES}
-        if proof.returncode != 0:
+        if proof and proof.returncode != 0:
             raise SystemExit("the kernel, fs or log is not proved")
         proved = time.monotonic()
         before = [digest(cache) for cache in caches.values()]
@@ -311,8 +320,8 @@ def main() -> None:
         for (file, _, goal, breaks), (verdict, failed) in zip(mutants, results, strict=True):
             print(verdict, file, goal, breaks, " ".join(sorted(failed)), sep="\t", file=lines)
     killed = sum(verdict == "killed" for verdict, _ in results)
-    print(f"{killed} killed of {len(mutants)} mutants; {ended - began:.0f} s, of which {proved - began:.0f} s for the "
-          f"proofs and the caches; rattle took up to {checker.peak >> 20} MB on the caches and the mutants")
+    print(f"{killed} killed of {len(mutants)} mutants; {ended - began:.0f} s, of which {proved - began:.0f} s before "
+          f"the first; rattle took up to {checker.peak >> 20} MB on the caches and the mutants")
     sys.exit(killed != len(mutants))
 
 

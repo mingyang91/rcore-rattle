@@ -1,16 +1,23 @@
-//! Runs the erased kernel/src/net.rt and packet.rt on the host, against a network device that does what QEMU's never does: it says that a frame is shorter than
+//! Runs the erased kernel/src/net.rt and what it uses on the host, against a network device that does what QEMU's never does: it says that a frame is shorter than
 //! the device's own header or longer than its buffer, and it always has another frame for a buffer. scripts/rt2rs-check.sh compiles and runs it.
 
 #![allow(dead_code)]
 
+#[path = "../../target/gen/kernel/files.rs"]
+mod files;
 #[path = "../../target/gen/kernel/net.rs"]
 mod net;
 #[path = "../../target/gen/kernel/packet.rs"]
 mod packet;
+#[path = "../../target/gen/kernel/pipe.rs"]
+mod pipe;
+#[path = "../../target/gen/kernel/socket.rs"]
+mod socket;
 
 /// The part of kernel/src/hal.rt that they use.
 mod hal {
     pub trait Hal {
+        fn read_u8(&self, pa: u64) -> u8;
         fn wire_base(&self) -> u64;
         fn net_register(&mut self, at: u64) -> u32;
         fn set_net_register(&mut self, at: u64, value: u32);
@@ -19,6 +26,32 @@ mod hal {
         fn wire_write(&mut self, at: u64, value: u64);
         fn net_post(&mut self, l: u64, turn: u64, head: u64);
         fn net_done(&mut self, l: u64, turn: u64) -> Option<(u32, u32)>;
+    }
+}
+
+mod page_table {
+    pub const PERM_R: u64 = 1;
+    pub const PERM_W: u64 = 2;
+}
+
+/// The part of kernel/src/space.rt that they use. No program runs here, so nothing calls it.
+mod space {
+    use crate::hal::Hal;
+
+    pub fn check_user<H: Hal>(_: &mut H, _: u64, _: u64, _: u64, _: u64) -> bool {
+        unreachable!()
+    }
+
+    pub fn write_user<H: Hal>(_: &mut H, _: u64, _: u64, _: &[u8]) -> bool {
+        unreachable!()
+    }
+
+    pub fn read_user<H: Hal>(_: &mut H, _: u64, _: u64, _: &mut [u8], _: usize) {
+        unreachable!()
+    }
+
+    pub fn user_pa<H: Hal>(_: &mut H, _: u64, _: u64, _: u64) -> Option<u64> {
+        unreachable!()
     }
 }
 
@@ -56,6 +89,10 @@ impl Card {
 }
 
 impl hal::Hal for Card {
+    fn read_u8(&self, _: u64) -> u8 {
+        unreachable!()
+    }
+
     fn wire_base(&self) -> u64 {
         0x8030_0000
     }

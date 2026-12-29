@@ -20,8 +20,8 @@ ghost { from Rattle.kernel.specs.Pipe use Fits, Ripe, Sized, Sizes, Stirred };
 ghost { from Rattle.kernel.types use pipe-Ring as Bytes };
 
 /// What a thread waits for: nothing, so that it can run; a mutex; a condition variable, after which it needs the mutex; a
-/// semaphore; a time; a byte from the console; bytes in this pipe; room for so many bytes in this pipe; or this sector, which is on its way from the disk. For the two of a pipe, that an end of the pipe is closed
-/// will do as well.
+/// semaphore; a time; a byte from the console; bytes in this pipe; room for so many bytes in this pipe; this sector, which is on its way from the disk; or something that comes for this
+/// socket. For the two of a pipe, that an end of the pipe is closed will do as well, and for a socket, that it is closed.
 #[derive(Clone, Copy)]
 pub enum Wait {
     No,
@@ -33,6 +33,7 @@ pub enum Wait {
     Bytes(usize),
     Room(usize, usize),
     Sector(u64),
+    Arrival(usize),
 }
 
 /// What wakes the eldest thread that waits for it.
@@ -302,7 +303,7 @@ pub fn tick(s: &mut Sync, now: u64)
     }
 }
 
-/// Whether no thread waits for a time, for the console or for the disk, so that none that waits will run again unless another runs first.
+/// Whether no thread waits for a time, for the console, for the disk or for the network, so that none that waits will run again unless another runs first.
 #[total]
 pub fn hopeless(s: &Sync) -> bool
     ensures {
@@ -312,7 +313,7 @@ pub fn hopeless(s: &Sync) -> bool
 {
     let mut i: usize = 0;
     while i < 192 {
-        if let Wait::Until(_) | Wait::Key | Wait::Sector(_) = s.wait[i] {
+        if let Wait::Until(_) | Wait::Key | Wait::Sector(_) | Wait::Arrival(_) = s.wait[i] {
             return false;
         }
         i += 1;
@@ -425,7 +426,7 @@ pub fn park(s: &mut Sync, me: usize, w: Wait)
     s.wait[me] = w;
 }
 
-/// Whether a thread that waits for `w` need not wait any longer, as far as the console, the pipes and the disk go.
+/// Whether a thread that waits for `w` need not wait any longer, as far as the console, the pipes, the disk and the sockets go.
 #[total]
 fn ripe(k: &Store, w: Wait) -> bool
     requires { ((q : ℕ) (r : Bytes) → get_elem? k.now.pipes q ≡ Some r → Fits r) × Sizes w }
@@ -434,6 +435,7 @@ fn ripe(k: &Store, w: Wait) -> bool
     let (q, ready) = match w {
         Wait::Key => return k.keys.count > 0,
         Wait::Sector(b) => return !disk::arrives(&k.driver, b),
+        Wait::Arrival(q) => return k.net.socks[q].count > 0 || !k.net.socks[q].open,
         Wait::Bytes(q) => (q, k.pipes[q].len > 0),
         Wait::Room(q, n) => (q, k.pipes[q].len + n <= SIZE),
         _ => return false,
@@ -441,8 +443,8 @@ fn ripe(k: &Store, w: Wait) -> bool
     ready || !files::standing(&k.table, Object::Reader(q)) || !files::standing(&k.table, Object::Writer(q))
 }
 
-/// Wakes the threads that wait for the console, a pipe or the disk and need not any longer. The kernel calls it at the end of every trap and of every
-/// interrupt, so it does not matter what filled or emptied a pipe, closed an end of one, brought a byte or took in a sector.
+/// Wakes the threads that wait for the console, a pipe, the disk or a socket and need not any longer. The kernel calls it at the end of every trap and of every
+/// interrupt, so it does not matter what filled or emptied a pipe, closed an end of one, brought a byte, took in a sector or gave a socket a datagram.
 #[total]
 pub fn stir(s: &mut Sync, k: &Store)
     requires { ((q : ℕ) (r : Bytes) → get_elem? k.now.pipes q ≡ Some r → Fits r) × Sized s.old.wait }

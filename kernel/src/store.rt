@@ -33,6 +33,7 @@ ghost { from Rattle.kernel.specs.Space use Lent, OnlyBytes, Space, Step, UserChe
 ghost { from Rattle.fs.specs.Write use BadName, Cleared, Created, Freed, Linked, NoEntry, NoInode, Purged, Put, SameMarks, SameStore, Stretched, Unlinked };
 ghost { from Rattle.kernel.specs.Store use Fetching, Leaves, Links, Mounted, Open, Opens, Placed, ReadsFile, Synced, Written, booted, draft, Drafted, Blank, Crammed, Stats, Stored, Unlinks, Unmounted, WritesFile, empties, stat_byte };
 ghost { from Rattle.kernel.specs.Files use At, Closes, Vacated, opened };
+ghost { from Rattle.kernel.specs.Datagrams use Hangs, Socketed };
 
 /// The longest program: exec reads it whole before it lets go of the old one.
 pub const PROGRAM: usize = 1 << 17;
@@ -640,7 +641,7 @@ pub fn write<H: Hal + Drop>(s: &mut Store, h: &mut H, j: usize, k: u32, root: u6
 /// close: takes descriptor `fd` from process `p`, and returns whether it named anything. A file that it had open, and that has neither
 /// a name nor another descriptor, is freed.
 pub fn close<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, fd: usize) -> bool
-    requires { ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old)) × p < 128 }
+    requires { ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old)) × p < 128 × Socketed s.old.net.live s.old.net.socks s.old.table }
     ensures stored {
         ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
     }
@@ -652,13 +653,18 @@ pub fn close<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, fd: usize) -> bo
             × Leaves s.old.volume s.new.table (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk)
     }
     ensures no { result ≡ false → s.new ≡ s.old × H-Hal.dev h.new ≡ H-Hal.dev h.old × ((j : ℕ) → At s.old.table p fd j → ⊥) }
-    ensures queues { s.new.queues ≡ s.old.queues × s.new.net ≡ s.old.net }
+    ensures queues { s.new.queues ≡ s.old.queues × Hangs s.new.table s.old.net s.new.net }
 {
     match files::close(&mut s.table, p, fd) {
         Closed::Bad => return false,
         Closed::Last(Object::File(k)) => {
             release(s, h, k);
             finish(&mut s.driver, &mut s.journal, h);
+        }
+        Closed::Last(Object::Socket(q)) => {
+            if !files::standing(&s.table, Object::Socket(q)) {
+                s.net.socks[q].open = false;
+            }
         }
         _ => {}
     }
@@ -667,7 +673,7 @@ pub fn close<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize, fd: usize) -> bo
 
 /// exit: process `p` closes every descriptor that it has.
 pub fn vacate<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize)
-    requires { ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old)) × p < 128 }
+    requires { ((life : List types.process-Life) × Stored s.old life (H-Hal.dev h.old)) × p < 128 × Socketed s.old.net.live s.old.net.socks s.old.table }
     ensures stored {
         ((life : List types.process-Life) → Stored s.old life (H-Hal.dev h.old) → Stored s.new life (H-Hal.dev h.new)) × s.new.volume ≡ s.old.volume × s.new.pipes ≡ s.old.pipes × s.new.keys ≡ s.old.keys
     }
@@ -676,7 +682,7 @@ pub fn vacate<H: Hal + Drop>(s: &mut Store, h: &mut H, p: usize)
     }
     ensures vacated { Vacated s.old.table s.new.table p }
     ensures leaves { Leaves s.old.volume s.new.table (image (H-Hal.dev h.old).disk) (image (H-Hal.dev h.new).disk) }
-    ensures queues { s.new.queues ≡ s.old.queues × s.new.net ≡ s.old.net }
+    ensures queues { s.new.queues ≡ s.old.queues × Hangs s.new.table s.old.net s.new.net }
 {
     let mut fd: usize = 0;
     while fd < files::DESCRIPTORS {

@@ -1,0 +1,180 @@
+//! UDP sockets (specs/Sockets.antt). A socket is one of 16 entries, and is somebody's as long as a descriptor names it. It keeps the datagrams that nobody has read
+//! yet, 8 at most, and no more than 4096 bytes in all; one for which there is no room is dropped.
+
+use crate::hal::Hal;
+use crate::packet::Datagram;
+use crate::page_table::PERM_W;
+use crate::pipe::{self, Flow, Ring};
+use crate::space;
+
+ghost { from native.List use drop, get_elem?, set, take as leading };
+ghost { from std.List use map, ◌++◌ };
+ghost { from Rattle.kernel.types use frame-Frames as Allocator };
+ghost { from Rattle.kernel.specs.Pipe use Fits, held };
+ghost { from Rattle.kernel.specs.Sockets use ReadsSocket, Same, Sound, Whole, delivered, fresh, hears as heard, view };
+ghost { from Rattle.kernel.specs.Space use Lent, Space, Step };
+
+/// How many sockets there are, and how many datagrams one keeps.
+pub const SOCKETS: usize = 16;
+const KEPT: usize = 8;
+/// All stations.
+const EVERYONE: u64 = 0xffff_ffff_ffff;
+
+/// Datagrams from port `far` of the host `peer` to our port `port`.
+#[derive(Clone, Copy)]
+pub struct Socket {
+    /// Whether a descriptor names it.
+    pub open: bool,
+    pub port: u16,
+    pub peer: u32,
+    pub far: u16,
+    /// The station that frames for the peer go to: the one that its last datagram came from, or all stations as long as none came.
+    pub mac: u64,
+    /// The bytes of the datagrams that wait, one behind the other, and how many each has, the oldest first.
+    pub bytes: Ring,
+    pub sizes: [usize; 8],
+    pub count: usize,
+}
+
+/// Nobody's.
+pub const EMPTY: Socket =
+    Socket { open: false, port: 0, peer: 0, far: 0, mac: 0, bytes: Ring { bytes: [0; 4096], head: 0, len: 0 }, sizes: [0; 8], count: 0 };
+
+/// Whether the datagram `d` is for the socket.
+#[total]
+fn hears(s: &Socket, d: Datagram) -> bool
+    ensures { result ≡ heard (view s.now) d }
+{
+    s.open && s.port == d.dport && s.peer == d.from && s.far == d.sport
+}
+
+/// Puts the datagram `d` of the frame `f` behind those that wait at the socket, which has room for it.
+#[total]
+fn keep(s: &mut Socket, d: Datagram, f: &[u8])
+    requires { Sound s.old × s.old.count < 8 × s.old.bytes.len + d.len ≤ 4096 × d.at + d.len ≤ length f.now }
+    ensures {
+        view s.new ≡ record (view s.old) { inbox = (view s.old).inbox ++ (leading d.len (drop d.at f.now) ∷ []); mac = d.mac } × Sound s.new
+    }
+{
+    let mut i: usize = 0;
+    while i < d.len {
+        pipe::put(&mut s.bytes, f[d.at + i]);
+        i += 1;
+    }
+    s.sizes[s.count] = d.len;
+    s.count += 1;
+    s.mac = d.mac;
+}
+
+/// Gives the datagram `d` of the frame `f` to the socket that it is for, if there is one and that has room.
+#[total]
+pub fn deliver(socks: &mut [Socket; 16], d: Datagram, f: &[u8])
+    requires { Whole socks.old × d.at + d.len ≤ length f.now }
+    ensures { map view socks.new ≡ delivered (map view socks.old) d (leading d.len (drop d.at f.now)) }
+    ensures sound { Whole socks.new }
+{
+    let mut q: usize = 0;
+    while q < SOCKETS {
+        if hears(&socks[q], d) {
+            if socks[q].count < KEPT && socks[q].bytes.len + d.len <= pipe::SIZE {
+                keep(&mut socks[q], d, f);
+            }
+            return;
+        }
+        q += 1;
+    }
+}
+
+/// A socket that is nobody's, unless there is one for the same datagrams already.
+#[total]
+pub fn vacant(socks: &[Socket; 16], peer: u32, port: u16, far: u16) -> Option<usize>
+    ensures some {
+        (q : ℕ) → result ≡ Some q →
+            ((s : types.socket-Socket) × get_elem? socks.now q ≡ Some s × s.open ≡ false)
+            × ((i : ℕ) (s : types.socket-Socket) → get_elem? socks.now i ≡ Some s → Same (view s) peer port far → ⊥)
+    }
+    ensures none {
+        result ≡ None →
+            ((q : ℕ) (s : types.socket-Socket) → get_elem? socks.now q ≡ Some s → s.open ≡ true)
+            ⊎ ((q : ℕ) × (s : types.socket-Socket) × get_elem? socks.now q ≡ Some s × Same (view s) peer port far)
+    }
+{
+    let mut free: Option<usize> = None;
+    let mut q: usize = 0;
+    while q < SOCKETS {
+        if !socks[q].open {
+            free = Some(q);
+        } else if socks[q].peer == peer && socks[q].port == port && socks[q].far == far {
+            return None;
+        }
+        q += 1;
+    }
+    free
+}
+
+/// The socket is for datagrams from port `far` of the host `peer` to our port `port` from here on. Whatever it had is gone.
+#[total]
+pub fn renew(s: &mut Socket, peer: u32, port: u16, far: u16)
+    requires { Sound s.old }
+    ensures { view s.new ≡ fresh peer port far × Sound s.new × s.new.open ≡ true }
+{
+    s.open = true;
+    s.port = port;
+    s.peer = peer;
+    s.far = far;
+    s.mac = EVERYONE;
+    s.bytes.len = 0;
+    s.count = 0;
+}
+
+/// Takes the oldest datagram, which there is, into `bytes`, and returns how long it is.
+#[total]
+fn take(s: &mut Socket, bytes: &mut [u8; 4096]) -> usize
+    requires { Sound s.old × 1 ≤ s.old.count }
+    ensures {
+        result ≤ 4096 × (view s.old).inbox ≡ leading result bytes.new ∷ (view s.new).inbox × view s.new ≡ record (view s.old) { inbox = (view s.new).inbox } × Sound s.new
+    }
+{
+    let size = s.sizes[0];
+    let mut i: usize = 0;
+    while i < size {
+        if let Some(byte) = pipe::take(&mut s.bytes) {
+            bytes[i] = byte;
+        }
+        i += 1;
+    }
+    s.count -= 1;
+    let mut j: usize = 0;
+    while j < s.count {
+        s.sizes[j] = s.sizes[j + 1];
+        j += 1;
+    }
+    size
+}
+
+/// read, of `len` bytes to user address `va`: the oldest datagram, or as much of it as `len` allows; the rest of it is dropped. If there is none, the caller waits.
+/// It makes sure first that user mode may write all of the buffer.
+pub fn read<H: Hal>(s: &mut Socket, h: &mut H, root: u64, va: u64, len: u64) -> Flow
+    requires {
+        Sound s.old × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+    }
+    ensures sound { Sound s.new }
+    ensures reads { ReadsSocket (view s.old) (view s.new) (H-Hal.mem h.old) (H-Hal.mem h.new) root va len result }
+    ensures same { H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old }
+    ensures step {
+        (fr : Allocator) → Space (H-Hal.mem h.old) fr root → Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old) →
+            Step (H-Hal.mem h.old) fr (H-Hal.mem h.new) fr root (H-Hal.lent h.old)
+    }
+{
+    if !space::check_user(h, root, va, len, PERM_W) {
+        return Flow::Fails;
+    }
+    if s.count == 0 {
+        return Flow::Parks;
+    }
+    let mut bytes = [0u8; 4096];
+    let size = take(s, &mut bytes);
+    let n = if len < size as u64 { len as usize } else { size };
+    space::write_user(h, root, va, &bytes[..n]);
+    Flow::Moved(n as u64)
+}

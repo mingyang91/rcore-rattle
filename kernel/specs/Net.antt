@@ -1,11 +1,12 @@
 -- Frames: Ethernet II with ARP, or IPv4 with UDP or TCP. Which the kernel takes, and why it drops the others (`sort`), and what it answers. A frame is the list
 -- of its bytes, without the header of the network device (Wire.antt). Numbers on the wire are big-endian.
 --
--- src/packet.rt computes `sort` and `arp_frame`. So a frame that is dropped has one of the reasons of `Reason`, and one that has none of them is not dropped.
+-- src/packet.rt computes `sort`, `arp_frame` and `udp_frame`. So a frame that is dropped has one of the reasons of `Reason`, and one that has none of them is not
+-- dropped here; what then becomes of a datagram is in Sockets.antt.
 
-from Prim.Native.Nat use suc, zero
+from Prim.Native.Nat use suc
 from native.List use drop, get_elem?, take
-from RattleGenerated.Prelude use List, Some, [], ◌∷◌, cond, eqb, ltb, not, length, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌&&◌, ◌||◌
+from RattleGenerated.Prelude use List, [], ◌∷◌, cond, eqb, ltb, not, length, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌&&◌, ◌||◌
 from std.List use append-nil, append_assoc, ◌++◌
 from std.Path use ap, refl, sym, ◌∙◌
 from Rattle.kernel.specs.Console use byte_in
@@ -96,6 +97,9 @@ sort me f =
   (cond (eqb (be16 f 12) 2048) (sort_ip me f) (Drops Kind)))))
 
 -- The bytes of a number.
+abbrev pub b16 : ℕ → List ℕ
+b16 x = (x / 256 % 256) ∷ (x % 256) ∷ []
+
 abbrev pub b32 : ℕ → List ℕ
 b32 x = (x / 16777216 % 256) ∷ (x / 65536 % 256) ∷ (x / 256 % 256) ∷ (x % 256) ∷ []
 
@@ -106,6 +110,28 @@ b48 x = (x / 1099511627776 % 256) ∷ (x / 4294967296 % 256) ∷ b32 x
 abbrev pub arp_frame : Host → packet-Query → List ℕ
 arp_frame me q =
   b48 q.mac ++ b48 me.mac ++ (8 ∷ 6 ∷ 0 ∷ 1 ∷ 8 ∷ 0 ∷ 6 ∷ 4 ∷ 0 ∷ 2 ∷ []) ++ b48 me.mac ++ b32 me.ip ++ b48 q.mac ++ b32 q.ip
+
+-- What the sender writes in the checksum field when the other words add up to s: never 0, which in UDP says that there is no checksum (RFC 768).
+-- The checksum of an IPv4 header is this too, though RFC 791 has no such rule. Only when the other words add up to a multiple of 65535 is it all ones
+-- instead of 0, and a receiver that adds up all the words and wants all ones (RFC 1071) finds the same either way.
+abbrev pub tick : ℕ → ℕ
+tick s = 65535 - s % 65535
+
+-- The Ethernet header and the IPv4 header of a packet from us to the address `to` at the station `mac`, of protocol `proto` with `len` bytes after
+-- the header: no options, 64 hops to live, and not to be cut in pieces on the way (DF), so that the identification can always be 0 (RFC 6864, 4.1 and 4.3).
+abbrev pub headers : Host → ℕ → ℕ → ℕ → ℕ → List ℕ
+headers me mac to proto len =
+  b48 mac ++ b48 me.mac ++ (8 ∷ 0 ∷ 69 ∷ 0 ∷ []) ++ b16 (20 + len) ++ (0 ∷ 0 ∷ 64 ∷ 0 ∷ 64 ∷ proto ∷ [])
+  ++ b16 (tick (17664 + (20 + len) + 16384 + (16384 + proto) + me.ip / 65536 + me.ip % 65536 + to / 65536 + to % 65536)) ++ b32 me.ip ++ b32 to
+
+-- The frame of a datagram from our port `sport` to the port `dport` there. The checksum is never left out.
+abbrev pub udp_head : Host → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+udp_head me mac to sport dport body =
+  headers me mac to 17 (8 + length body) ++ b16 sport ++ b16 dport ++ b16 (8 + length body)
+  ++ b16 (tick (pseudo me.ip to 17 (8 + length body) + sport + dport + (8 + length body) + sum16 body))
+
+abbrev pub udp_frame : Host → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+udp_frame me mac to sport dport body = udp_head me mac to sport dport body ++ body
 
 -- What the kernel sends for a frame that came, and for some of them, the first first. Nobody listens on a port yet, so only a request for its address has an answer.
 abbrev pub replies : Host → List ℕ → List (List ℕ)
@@ -130,19 +156,9 @@ pub replies_none : (me : Host) → all_replies me [] ≡ []
 unfolding all_replies
 replies_none me = refl
 
--- Every request for its address that came has its answer.
-behind : {A : Type 0} (xs ys : List A) (j : ℕ) → get_elem? (xs ++ ys) (length xs + j) ≡ get_elem? ys j
+pub behind : {A : Type 0} (xs ys : List A) (j : ℕ) → get_elem? (xs ++ ys) (length xs + j) ≡ get_elem? ys j
 behind [] ys j = let e : 0 + j ≡ j = omega in rw (e) refl
 behind (x ∷ xs) ys j = let e : length (x ∷ xs) + j ≡ suc (length xs + j) = omega in rw (e) (behind xs ys j)
-
-pub replied : (me : Host) (fs : List (List ℕ)) (i : ℕ) (f : List ℕ) (q : packet-Query) → get_elem? fs i ≡ Some f → sort me f ≡ Asks q →
-    (j : ℕ) × (get_elem? (all_replies me fs) j ≡ Some (arp_frame me q))
-unfolding all_replies
-replied me [] i f q at asks = absurd (grind (at))
-replied me (g ∷ fs) zero f q at asks =
-  let same : g ≡ f = grind (at) in
-  (0, rw (same, ap (λ z. elim z [ | Asks q ↦ arp_frame me q ∷ [] | _ ↦ [] ]) asks) refl)
-replied me (g ∷ fs) (suc i) f q at asks = let r = replied me fs i f q at asks in (length (replies me g) + r.0, behind (replies me g) (all_replies me fs) r.0 ∙ r.1)
 
 -- What the kernel answers has the length of an ARP frame, and says to the one who asked, as the fields of such a frame (RFC 826): this answers a request (2) for
 -- IPv4 over Ethernet, my MAC and IP address are these, and yours are those.
@@ -151,3 +167,37 @@ pub arp_round : (me : Host) (q : packet-Query) → me.mac < 281474976710656 → 
     (length f ≡ 42) × (be48 f 0 ≡ q.mac) × (be48 f 6 ≡ me.mac) × (be16 f 12 ≡ 2054) × (be16 f 14 ≡ 1) × (be16 f 16 ≡ 2048) × (byte_in f 18 ≡ 6) × (byte_in f 19 ≡ 4)
     × (be16 f 20 ≡ 2) × (be48 f 22 ≡ me.mac) × (be32 f 28 ≡ me.ip) × (be48 f 32 ≡ q.mac) × (be32 f 38 ≡ q.ip)
 arp_round me q m i qm qi = (refl, omega (qm), omega (m), refl, refl, refl, refl, refl, refl, omega (m), omega (i), omega (qm), omega (qi))
+
+-- A frame with these fields is a datagram.
+carried : (me : Host) (f : List ℕ) (n : ℕ) → 42 + n ≤ length f → be48 f 0 ≡ me.mac → byte_in f 6 % 2 ≡ 0 → be16 f 12 ≡ 2048 → byte_in f 14 ≡ 69 → be16 f 16 ≡ 28 + n →
+    sum16 (take 20 (drop 14 f)) % 65535 ≡ 0 → be16 f 20 ≡ 16384 → be32 f 30 ≡ me.ip → be32 f 26 ≢ 0 → be32 f 26 ≢ 4294967295 → be32 f 26 / 268435456 ≢ 14 → be32 f 26 ≢ me.ip →
+    byte_in f 23 ≡ 17 → be16 f 38 ≡ 8 + n → (pseudo (be32 f 26) (be32 f 30) 17 (8 + n) + sum16 (take (8 + n) (drop 34 f))) % 65535 ≡ 0 →
+    sort me f ≡ Carries (record { mac = be48 f 6; from = be32 f 26; sport = be16 f 34; dport = be16 f 36; at = 42; len = n })
+carried me f n long to one kind ver total sum piece ours s0 s1 s2 s3 proto len check = grind
+
+pub take_all : (xs : List ℕ) → take (length xs) xs ≡ xs
+take_all [] = refl
+take_all (x ∷ xs) = ap (λ z. x ∷ z) (take_all xs)
+
+take_past : (hs xs : List ℕ) → take (length hs + length xs) (hs ++ xs) ≡ hs ++ xs
+take_past [] xs = let e : 0 + length xs ≡ length xs = omega in rw (e) (take_all xs)
+take_past (h ∷ hs) xs = let e : length (h ∷ hs) + length xs ≡ suc (length hs + length xs) = omega in rw (e) (ap (λ z. h ∷ z) (take_past hs xs))
+
+-- What the kernel sends as a datagram, the station with that MAC and IP address takes as that datagram, by the same rules by which the kernel takes one: the lengths,
+-- the addresses and the ports are where they should be, and both checksums come out. Our own MAC address must be one of a station, and our IP address that of a host.
+pub udp_round : (me : Host) (mac to sport dport : ℕ) (xs : List ℕ) → me.mac < 281474976710656 → me.mac / 1099511627776 % 2 ≡ 0 → mac < 281474976710656 →
+    me.ip < 4294967296 → me.ip ≢ 0 → me.ip ≢ 4294967295 → me.ip / 268435456 ≢ 14 → me.ip ≢ to → to < 4294967296 → sport < 65536 → dport < 65536 → length xs ≤ 1472 →
+    let f = udp_frame me mac to sport dport xs in
+    (sort (record { mac = mac; ip = to }) f ≡ Carries (record { mac = me.mac; from = me.ip; sport = sport; dport = dport; at = 42; len = length xs }))
+    × (take (length xs) (drop 42 f) ≡ xs) × (length f ≡ 42 + length xs)
+unfolding sum16
+udp_round me mac to sport dport xs m one m' i i0 i1 i2 i3 t s d short =
+  let f = udp_frame me mac to sport dport xs in
+  let from : be32 f 26 ≡ me.ip = omega (i) in
+  let src : be48 f 6 ≡ me.mac = omega (m) in
+  let sp : be16 f 34 ≡ sport = omega (s) in
+  let dp : be16 f 36 ≡ dport = omega (d) in
+  let all : take (8 + length xs) (drop 34 f) ≡ take 8 (drop 34 f) ++ xs = take_past (take 8 (drop 34 f)) xs in
+  let is = carried (record { mac = mac; ip = to }) f (length xs) omega (omega (m')) (omega (one)) refl refl (omega (short)) (omega (short, i, t)) refl (omega (t))
+             (rw (from) i0) (rw (from) i1) (rw (from) i2) (rw (from) i3) refl (omega (short)) (rw (all) (omega (short, i, t, s, d))) in
+  (is ∙ rw (src, from, sp, dp) refl, take_all xs, omega)

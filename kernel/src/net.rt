@@ -9,14 +9,25 @@
 #![dialect(Rust)]
 
 use crate::hal::Hal;
+use crate::files::{self, Object, Table};
 use crate::packet::{self, Sorted};
+use crate::page_table::PERM_R;
+use crate::pipe::Flow;
+use crate::socket::{self, Socket};
+use crate::space;
 
+ghost { from native.List use get_elem? };
 ghost { from std.List use map, ◌++◌ };
 ghost { from Rattle.fs.specs use octet };
+ghost { from Rattle.kernel.types use Alive, frame-Frames as Allocator, process-Life as Life };
 ghost { from Rattle.kernel.specs.Card use Answers, Plugged, Quiet, came, gone, slot, slots, us };
 ghost { from Rattle.kernel.specs.Console use byte_in, wired };
+ghost { from Rattle.kernel.specs.Datagrams use Connects, Socketed, WritesSocket };
+ghost { from Rattle.kernel.specs.Files use Tabled };
 ghost { from Rattle.kernel.specs.Net use replies };
 ghost { from Rattle.kernel.specs.Queue use holds };
+ghost { from Rattle.kernel.specs.Sockets use Whole, admit, view };
+ghost { from Rattle.kernel.specs.Space use Lent, Space };
 ghost { from Rattle.kernel.specs.Wire use Absent, Unwired, Wired };
 
 /// The network device's source at the PLIC, on QEMU's virt machine.
@@ -40,18 +51,23 @@ const WRITE: u64 = 2;
 /// The features that the driver needs: MAC and ANY_LAYOUT.
 const FEATURES: u32 = (1 << 5) + (1 << 27);
 
-/// What the kernel keeps of the device: whether it is there, its MAC address, how many frames the kernel took back, and how many it sent.
+/// What the kernel keeps of the device: whether it is there, its MAC address, how many frames the kernel took back, and how many it sent;
+/// and the sockets.
 #[derive(Drop)]
 pub struct Net {
     pub live: bool,
     pub mac: u64,
     pub popped: u64,
     pub sent: u64,
+    pub socks: [Socket; 16],
 }
+
+/// Named here, so that proofs/Rounds.antt can speak of its value.
+const NOBODYS: Socket = socket::EMPTY;
 
 impl Net {
     /// Before the device is started.
-    pub const EMPTY: Net = Net { live: false, mac: 0, popped: 0, sent: 0 };
+    pub const EMPTY: Net = Net { live: false, mac: 0, popped: 0, sent: 0, socks: [NOBODYS; 16] };
 }
 
 /// Starts the device, in the order that virtio 1.2 asks for (see `disk::start`). It fails if there is no such device in the slot, or it cannot be used.
@@ -126,7 +142,7 @@ pub fn start<H: Hal>(n: &mut Net, h: &mut H)
     ensures plugged { Plugged n.new (H-Hal.dev h.new).net }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
-        × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (H-Hal.dev h.new).net
+        × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (H-Hal.dev h.new).net × n.new.socks ≡ n.old.socks
     }
     ensures fresh { (H-Hal.dev h.new).net.looks ≡ [] × (H-Hal.dev h.new).net.went ≡ [] }
     ensures not { (H-Hal.dev h.new).net.live ≡ false → Absent H-Hal.wire (H-Hal.dev h.new).net.steps }
@@ -188,14 +204,19 @@ fn send<H: Hal>(n: &mut Net, h: &mut H, bytes: &[u8], len: u64)
     while h.net_done(1, turn).is_none() {}
 }
 
-/// Reads the frame in buffer `b`, which came back with the length `len`, and answers it. Whatever the device says, the kernel reads no more than the buffer has.
+/// Reads the frame in buffer `b`, which came back with the length `len`, and answers it, or gives the datagram that it is to its socket. Whatever the device says, the
+/// kernel reads no more than the buffer has.
 fn answer<H: Hal>(n: &mut Net, h: &mut H, b: u64, len: usize)
     requires {
         b < 16 × (H-Hal.dev h.old).net.live ≡ true × Quiet n.old (H-Hal.dev h.old).net × (H-Hal.dev h.old).net.rx.out b ≡ None
         × ((x : ℕ) → (H-Hal.dev h.old).net.rx.out x ≡ None ⊎ (H-Hal.dev h.old).net.rx.out x ≡ slots 16 x)
+        × Whole n.old.socks
     }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
-    ensures quiet { Quiet n.new (H-Hal.dev h.new).net × n.new ≡ record n.old { sent = n.new.sent } }
+    ensures quiet { Quiet n.new (H-Hal.dev h.new).net × n.new ≡ record n.old { sent = n.new.sent; socks = n.new.socks } × Whole n.new.socks }
+    ensures sockets {
+        map view n.new.socks ≡ admit (us n.old) (map view n.old.socks) (came (len, λ a. (H-Hal.dev h.old).net.ram (8192 + 2048 * b + a)))
+    }
     ensures dev {
         (ws : List (ℕ × ℕ × (ℕ → ℕ))) × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (record (H-Hal.dev h.old).net {
             ram = (H-Hal.dev h.new).net.ram; tx = (H-Hal.dev h.new).net.tx; went = (H-Hal.dev h.old).net.went ++ ws })
@@ -210,15 +231,17 @@ fn answer<H: Hal>(n: &mut Net, h: &mut H, b: u64, len: usize)
         bytes[i] = (h.wire_read(FIRST + LENGTH * b + (at - at % 8) as u64) >> (8 * (at % 8))) as u8;
         i += 1;
     }
-    if let Sorted::Asks(query) = packet::sort(n.mac, ADDRESS, &bytes[..size]) {
-        send(n, h, &packet::arp(n.mac, ADDRESS, query), packet::ARP);
+    match packet::sort(n.mac, ADDRESS, &bytes[..size]) {
+        Sorted::Asks(query) => send(n, h, &packet::arp(n.mac, ADDRESS, query), packet::ARP),
+        Sorted::Carries(d) => socket::deliver(&mut n.socks, d, &bytes[..size]),
+        _ => {}
     }
 }
 
 /// Takes back the frames that are done, 16 at most, answers each, and then lends their buffers again.
 pub fn collect<H: Hal>(n: &mut Net, h: &mut H)
-    requires { Plugged n.old (H-Hal.dev h.old).net }
-    ensures plugged { Plugged n.new (H-Hal.dev h.new).net }
+    requires { Plugged n.old (H-Hal.dev h.old).net × Whole n.old.socks }
+    ensures plugged { Plugged n.new (H-Hal.dev h.new).net × Whole n.new.socks }
     ensures same {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
         × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (H-Hal.dev h.new).net
@@ -246,4 +269,45 @@ pub fn collect<H: Hal>(n: &mut Net, h: &mut H)
         lend(h, first + 16 + i as u64, back[i]);
         i += 1;
     }
+}
+
+/// connect: a new descriptor of process `p` for a socket that gets the datagrams from port `far` of the host `peer` to our port `port`. It fails if there is no
+/// device, if the process or the tables have no room, or if there is a socket for the same datagrams already, and then it changes nothing.
+pub fn connect(n: &mut Net, t: &mut Table, p: usize, peer: u32, port: u16, far: u16) -> Option<usize>
+    requires { Socketed n.old.live n.old.socks t.old × ((life : List Life) × Tabled t.old life) × p < 128 }
+    ensures table { (life : List Life) → Tabled t.old life → get_elem? life p ≡ Some Alive → Tabled t.new life }
+    ensures sockets { Socketed n.new.live n.new.socks t.new }
+    ensures connects { Connects n.old n.new t.old t.new p peer port far result }
+{
+    if !n.live {
+        return None;
+    }
+    let (fd, j) = files::room(t, p)?;
+    let q = socket::vacant(&n.socks, peer, port, far)?;
+    socket::renew(&mut n.socks[q], peer, port, far);
+    files::open(t, p, fd, j, Object::Socket(q), true, true);
+    Some(fd)
+}
+
+/// write, of `len` bytes from user address `va`, to socket `q`: sends them to its peer as one datagram, unless they are more than one can have or user mode may
+/// not read them all. Then it sends nothing.
+pub fn write<H: Hal>(n: &mut Net, h: &mut H, q: usize, root: u64, va: u64, len: u64) -> Flow
+    requires {
+        Plugged n.old (H-Hal.dev h.old).net × n.old.live ≡ true × q < 16
+        × ((fr : Allocator) × Space (H-Hal.mem h.old) fr root × Lent (H-Hal.mem h.old) fr root (H-Hal.lent h.old))
+    }
+    ensures plugged { Plugged n.new (H-Hal.dev h.new).net }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures writes { WritesSocket n.old n.new (H-Hal.mem h.old) root (H-Hal.dev h.old) (H-Hal.dev h.new) q va len result }
+{
+    if len > packet::DATA as u64 || !space::check_user(h, root, va, len, PERM_R) {
+        return Flow::Fails;
+    }
+    let size = len as usize;
+    let mut body = [0; packet::DATA];
+    space::read_user(h, root, va, &mut body, size);
+    let to = &n.socks[q];
+    let frame = packet::udp(n.mac, ADDRESS, to.mac, to.peer, to.port, to.far, &body[..size]);
+    send(n, h, &frame, packet::UDP + len);
+    Flow::Moved(len)
 }

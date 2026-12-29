@@ -8,7 +8,7 @@ from native.Nat use add-zero
 from std.List use ◌++◌
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym, ◌∙◌
-from Rattle.kernel.types use Alive, store-Store, pipe-Flow, Moved, Fails, Parks, pipe-Ring, files-Object, files-Open, files-Table, File, Reader, Writer, Stdin, Stdout, process-Life, sync-Sync, sync-Wait, No, Cond, Lock, Sem, Until, Key, Bytes, Room, Sector, Done, Waits, Refused, sched-Outcome, Resume, Block
+from Rattle.kernel.types use Arrival, Socket, socket-Socket, Alive, store-Store, pipe-Flow, Moved, Fails, Parks, pipe-Ring, files-Object, files-Open, files-Table, File, Reader, Writer, Stdin, Stdout, process-Life, sync-Sync, sync-Wait, No, Cond, Lock, Sem, Until, Key, Bytes, Room, Sector, Done, Waits, Refused, sched-Outcome, Resume, Block
 from Rattle.kernel.specs.Blocks use Comes, coming
 from Rattle.kernel.specs.Console use Io, typed, user_span
 from Rattle.kernel.specs.Files use after_row, Fresh, Least, NamedBefore, Names, Reads, Recounted, Shaped, Standing, Tabled, TwoFree, TwoVacant, Writes, holder_of, named_or_not, names_one, recounted_back
@@ -108,6 +108,7 @@ reader_or_not Stdout = inr (λ q e. absurd (grind (e)))
 reader_or_not (File k) = inr (λ q e. absurd (grind (e)))
 reader_or_not (Reader q) = inl (q, refl)
 reader_or_not (Writer q) = inr (λ q e. absurd (grind (e)))
+reader_or_not (Socket q) = inr (λ q e. absurd (grind (e)))
 
 writer_or_not : (x : files-Object) → ((q : ℕ) × (x ≡ Writer q)) ⊎ ((q : ℕ) → x ≡ Writer q → ⊥)
 writer_or_not Stdin = inr (λ q e. absurd (grind (e)))
@@ -115,6 +116,7 @@ writer_or_not Stdout = inr (λ q e. absurd (grind (e)))
 writer_or_not (File k) = inr (λ q e. absurd (grind (e)))
 writer_or_not (Reader q) = inr (λ q e. absurd (grind (e)))
 writer_or_not (Writer q) = inl (q, refl)
+writer_or_not (Socket q) = inr (λ q e. absurd (grind (e)))
 
 pub reader_one : {a b : ℕ} → Reader a ≡ Reader b → a ≡ b
 reader_one e = grind (e)
@@ -178,6 +180,7 @@ Ripe s Key = typed s.keys ≢ []
 Ripe s (Bytes q) = (r : pipe-Ring) × (get_elem? s.pipes q ≡ Some r) × ((held r ≢ []) ⊎ Severed s.table q)
 Ripe s (Room q n) = (r : pipe-Ring) × (get_elem? s.pipes q ≡ Some r) × ((length (held r) + n ≤ 4096) ⊎ Severed s.table q)
 Ripe s (Sector b) = coming s.driver.lines b ≡ false
+Ripe s (Arrival q) = (x : socket-Socket) × (get_elem? s.net.socks q ≡ Some x) × ((1 ≤ x.count) ⊎ (x.open ≡ false))
 Ripe s _ = ⊥
 
 -- stir: each of the entries below k that need not wait any longer does not, and nothing else changes. Those that it wakes make their call again.
@@ -196,7 +199,7 @@ OnDisk _ = ⊥
 
 abbrev pub Parked : store-Store → List sync-Wait → Type 0
 Parked s wait = (i : ℕ) (w : sync-Wait) → get_elem? wait i ≡ Some w →
-  (Ripe s w → OnDisk w) × ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
+  (Ripe s w → OnDisk w) × ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096)) × ((q : ℕ) → w ≡ Arrival q → q < 16)
 
 -- Every sector that a thread waits for is on its way, so that the disk's interrupt will come and wake the thread. This holds at the end of every trap and
 -- of every interrupt. When exec or spawn reads a program and waits for the disk itself, it takes in what else has come, and between that and the
@@ -233,9 +236,11 @@ plumbed_less rs t t' less p = (p.0, λ q s. p.1 q (elim s [
   | inl a ↦ inl (less (Reader q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) a)
   | inr a ↦ inr (less (Writer q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) a) ]))
 
--- While no end is closed, whoever has to wait for a pipe still has to. So it is for dup, openat, pipe, fork and spawn, and nobody need be woken.
-pub parked_more : (s s' : store-Store) (wait : List sync-Wait) → s'.pipes ≡ s.pipes → s'.keys ≡ s.keys → NoNewEnd s'.table s.table → Parked s wait → Parked s' wait
-parked_more s s' wait pipes keys more parked i w at = let p = parked i w at in (back w p.0, p.1, p.2)
+-- While no end is closed and nothing comes for a socket, whoever has to wait still has to. So it is for dup, openat, pipe, connect, fork and spawn, and nobody need be
+-- woken.
+pub parked_more : (s s' : store-Store) (wait : List sync-Wait) → s'.pipes ≡ s.pipes → s'.keys ≡ s.keys → ((q : ℕ) → Ripe s' (Arrival q) → Ripe s (Arrival q)) →
+    NoNewEnd s'.table s.table → Parked s wait → Parked s' wait
+parked_more s s' wait pipes keys calm more parked i w at = let p = parked i w at in (back w p.0, p.1, p.2, p.3)
   where
     cut : (q : ℕ) → Severed s'.table q → Severed s.table q
     cut q x = elim x [
@@ -251,21 +256,23 @@ parked_more s s' wait pipes keys more parked i w at = let p = parked i w at in (
     back (Bytes q) p r = p (r.0, rw (pipes) at r.1, elim r.2 [ | inl some ↦ inl some | inr x ↦ inr (cut q x) ])
     back (Room q n) p r = p (r.0, rw (pipes) at r.1, elim r.2 [ | inl some ↦ inl some | inr x ↦ inr (cut q x) ])
     back (Sector b) p r = tt
+    back (Arrival q) p r = p (calm q r)
 
--- The same if the pipes, the descriptors and the bytes from the console are what they were, whatever became of the files.
-pub parked_on : (s s' : store-Store) (wait : List sync-Wait) → s'.pipes ≡ s.pipes → s'.table ≡ s.table → s'.keys ≡ s.keys → Parked s wait → Parked s' wait
-parked_on s s' wait pipes table keys = parked_more s s' wait pipes keys (rw (table) (λ x _ _ up. up))
+-- The same if the pipes, the sockets, the descriptors and the bytes from the console are what they were, whatever became of the files.
+pub parked_on : (s s' : store-Store) (wait : List sync-Wait) → s'.pipes ≡ s.pipes → s'.table ≡ s.table → s'.keys ≡ s.keys → s'.net ≡ s.net → Parked s wait → Parked s' wait
+parked_on s s' wait pipes table keys net = parked_more s s' wait pipes keys (rw (net) (λ q r. r)) (rw (table) (λ x _ _ up. up))
 
 -- fork and spawn: q had no descriptor and gets a row of them, all of what was open. So the same ends are open, and nobody need be woken.
-pub born_apart : (s s' : store-Store) (life life' : List process-Life) (wait : List sync-Wait) (q : ℕ) (row : List (Option ℕ)) → s'.pipes ≡ s.pipes → s'.keys ≡ s.keys →
+pub born_apart : (s s' : store-Store) (life life' : List process-Life) (wait : List sync-Wait) (q : ℕ) (row : List (Option ℕ)) → s'.pipes ≡ s.pipes → s'.keys ≡ s.keys → s'.net ≡ s.net →
     Tabled s.table life → Tabled s'.table life' → get_elem? life q ≢ Some Alive → s'.table.slots ≡ set s.table.slots q row → Recounted s.table s'.table →
-    NamedBefore s.table s'.table → Shaped s.table → Shaped s'.table → Plumbed s.pipes s.table → Parked s wait → Plumbed s'.pipes s'.table × Parked s' wait
-born_apart s s' life life' wait q row pipes keys old new free slots same before shape shape' plumbed parked =
+    NamedBefore s.table s'.table → Shaped s.table → Shaped s'.table → Plumbed s.pipes s.table → Parked s wait →
+    Plumbed s'.pipes s'.table × Parked s' wait × NoNewEnd s.table s'.table × NoNewEnd s'.table s.table
+born_apart s s' life life' wait q row pipes keys net old new free slots same before shape shape' plumbed parked =
   let t = s.table in
   let t' = s'.table in
-  ( rw (pipes) (plumbed_less s.pipes t t' (standing_before t t' life life' old new shape same before) plumbed)
-  , parked_more s s' wait pipes keys (standing_before t' t life' life new old shape' (recounted_back t t' (shape'.2 ∙ sym shape.2) same)
-      (after_row t t' q row slots (λ fd j at. absurd (free (old.living q fd j at))))) parked )
+  let none = standing_before t t' life life' old new shape same before in
+  let all = standing_before t' t life' life new old shape' (recounted_back t t' (shape'.2 ∙ sym shape.2) same) (after_row t t' q row slots (λ fd j at. absurd (free (old.living q fd j at)))) in
+  (rw (pipes) (plumbed_less s.pipes t t' none plumbed), parked_more s s' wait pipes keys (rw (net) (λ q r. r)) all parked, none, all)
 
 pub none_ripe : (s : store-Store) (wait : List sync-Wait) → Parked s wait → Awake s wait → (i : ℕ) (w : sync-Wait) → get_elem? wait i ≡ Some w → Ripe s w → ⊥
 none_ripe s wait parked awake i w at = go w at (parked i w at).0
@@ -280,6 +287,7 @@ none_ripe s wait parked awake i w at = go w at (parked i w at).0
     go (Bytes q) at p r = p r
     go (Room q n) at p r = p r
     go (Sector b) at p r = absurd (grind (awake i b at, r))
+    go (Arrival q) at p r = p r
 
 -- Nobody waits who need not, so stir changes nothing.
 pub stirred_none : (k : ℕ) (old new : sync-Sync) (s : store-Store) → Parked s old.wait → Awake s old.wait → Stirred k old new s → new ≡ old
@@ -304,6 +312,7 @@ ripe_repeats s Key r = tt
 ripe_repeats s (Bytes q) r = tt
 ripe_repeats s (Room q n) r = tt
 ripe_repeats s (Sector b) r = tt
+ripe_repeats s (Arrival q) r = tt
 ripe_repeats s No r = r
 ripe_repeats s (Until n) r = r
 ripe_repeats s (Lock m) r = r
@@ -321,16 +330,17 @@ NoneBegan old new = (i : ℕ) (w : sync-Wait) → get_elem? new i ≡ Some w →
 pub parked_less : (s : store-Store) (old new : List sync-Wait) → NoneBegan old new → Parked s old → Parked s new
 parked_less s old new none parked i w at = elim (none i w at) [ | inl was ↦ parked i w was | inr dry ↦ clear w dry ]
   where
-    clear : (w : sync-Wait) → (Repeats w → ⊥) → (Ripe s w → OnDisk w) × ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
+    clear : (w : sync-Wait) → (Repeats w → ⊥) → (Ripe s w → OnDisk w) × ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096)) × ((q : ℕ) → w ≡ Arrival q → q < 16)
     clear Key dry = absurd (dry tt)
     clear (Bytes q) dry = absurd (dry tt)
     clear (Room q n) dry = absurd (dry tt)
     clear (Sector b) dry = absurd (dry tt)
-    clear No dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
-    clear (Until n) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
-    clear (Lock m) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
-    clear (Cond c m) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
-    clear (Sem q) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
+    clear (Arrival q) dry = absurd (dry tt)
+    clear No dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)), λ q e. absurd (grind (e)))
+    clear (Until n) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)), λ q e. absurd (grind (e)))
+    clear (Lock m) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)), λ q e. absurd (grind (e)))
+    clear (Cond c m) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)), λ q e. absurd (grind (e)))
+    clear (Sem q) dry = (λ r. r, λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)), λ q e. absurd (grind (e)))
 
 pub awake_less : (s : store-Store) (old new : List sync-Wait) → NoneBegan old new → Awake s old → Awake s new
 awake_less s old new none awake i b at = elim (none i (Sector b) at) [ | inl was ↦ awake i b was | inr dry ↦ absurd (dry tt) ]
@@ -465,7 +475,7 @@ writes_stand t life p fd x old lp shape r = rw (r.3) at (names_stand t life p fd
 
 -- What a thread that waits for a pipe waits for is one of the pipes that there are, and no more room than one has.
 abbrev pub Sizes : sync-Wait → Type 0
-Sizes w = ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096))
+Sizes w = ((q : ℕ) → w ≡ Bytes q → q < 16) × ((q n : ℕ) → w ≡ Room q n → (q < 16) × (n ≤ 4096)) × ((q : ℕ) → w ≡ Arrival q → q < 16)
 
 bytes_one : {a b : ℕ} → Bytes a ≡ Bytes b → a ≡ b
 bytes_one e = grind (e)
@@ -479,10 +489,16 @@ need_few : (n : ℕ) → need n ≤ 4096
 need_few n = elim (need_cases n) [ | inl y ↦ omega (y.0, y.1) | inr y ↦ omega (y.1) ]
 
 pub bytes_sized : (q : ℕ) → q < 16 → Sizes (Bytes q)
-bytes_sized q few = (λ p e. rw (← bytes_one e) few, λ p n e. absurd (grind only (e)))
+bytes_sized q few = (λ p e. rw (← bytes_one e) few, λ p n e. absurd (grind only (e)), λ p e. absurd (grind only (e)))
 
 pub room_sized : (q len : ℕ) → q < 16 → Sizes (Room q (need len))
-room_sized q len few = (λ p e. absurd (grind only (e)), λ p n e. let y = room_one e in rw (← y.0, ← y.1) (few, need_few len))
+room_sized q len few = (λ p e. absurd (grind only (e)), λ p n e. let y = room_one e in rw (← y.0, ← y.1) (few, need_few len), λ p e. absurd (grind only (e)))
+
+arrival_one : {a b : ℕ} → Arrival a ≡ Arrival b → a ≡ b
+arrival_one e = grind (e)
+
+pub arrival_sized : (q : ℕ) → q < 16 → Sizes (Arrival q)
+arrival_sized q few = (λ p e. absurd (grind only (e)), λ p n e. absurd (grind only (e)), λ p e. rw (← arrival_one e) few)
 
 set_back : (l : List pipe-Ring) (i : ℕ) (r : pipe-Ring) → get_elem? l i ≡ Some r → set l i r ≡ l
 set_back [] i r e = refl
@@ -575,21 +591,21 @@ abbrev pub Sized : List sync-Wait → Type 0
 Sized wait = (i : ℕ) (w : sync-Wait) → get_elem? wait i ≡ Some w → Sizes w
 
 pub parked_sized : (s : store-Store) (wait : List sync-Wait) → Parked s wait → Sized wait
-parked_sized s wait parked i w at = let y = parked i w at in (y.1, y.2)
+parked_sized s wait parked i w at = let y = parked i w at in (y.1, y.2, y.3)
 
 pub sized_less : (old new : List sync-Wait) → NoneBegan old new → Sized old → Sized new
 sized_less old new none sized i w at = elim (none i w at) [
   | inl was ↦ sized i w was
-  | inr dry ↦ (λ q e. absurd (dry (subst (λ z. Repeats z) (sym e) tt)), λ q n e. absurd (dry (subst (λ z. Repeats z) (sym e) tt))) ]
+  | inr dry ↦ (λ q e. absurd (dry (subst (λ z. Repeats z) (sym e) tt)), λ q n e. absurd (dry (subst (λ z. Repeats z) (sym e) tt)), λ q e. absurd (dry (subst (λ z. Repeats z) (sym e) tt))) ]
 
 pub parked_put : (s : store-Store) (l : List sync-Wait) (n : ℕ) (x : sync-Wait) → Parked s l → (Ripe s x → OnDisk x) → Sizes x → Parked s (set l n x)
-parked_put s l n x parked dry fits i w at = elim (at_set l n i x at) [ | inl here ↦ rw (here.1) (dry, fits.0, fits.1) | inr far ↦ parked i w far.1 ]
+parked_put s l n x parked dry fits i w at = elim (at_set l n i x at) [ | inl here ↦ rw (here.1) (dry, fits.0, fits.1, fits.2) | inr far ↦ parked i w far.1 ]
 
 pub key_sized : Sizes Key
-key_sized = (λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
+key_sized = (λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)), λ q e. absurd (grind (e)))
 
 pub sector_sized : (b : ℕ) → Sizes (Sector b)
-sector_sized b = (λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)))
+sector_sized b = (λ q e. absurd (grind (e)), λ q n e. absurd (grind (e)), λ q e. absurd (grind (e)))
 
 pub sized_put : (l : List sync-Wait) (n : ℕ) (x : sync-Wait) → Sized l → Sizes x → Sized (set l n x)
 sized_put l n x sized fits i w at = elim (at_set l n i x at) [ | inl here ↦ rw (here.1) fits | inr far ↦ sized i w far.1 ]
@@ -603,13 +619,13 @@ stirred_dry k old new s all sized done i w at =
   let was = has_some old.wait i lt in
   elim (done.2 i was.0 was.1) [
   | inl up ↦ let free : w ≡ No = grind (at, up.2) in
-      rw (free) ((λ r. r), ((λ q e. absurd (grind (e))), (λ q n e. absurd (grind (e)))))
+      rw (free) ((λ r. r), ((λ q e. absurd (grind (e))), (λ q n e. absurd (grind (e))), (λ q e. absurd (grind (e)))))
   | inr stay ↦ let same : was.0 ≡ w = grind (at, stay.1) in
       let not : Ripe s w → ⊥ = elim stay.0 [ | inl far ↦ absurd (omega (far, lt, all)) | inr n ↦ rw (same) at n ] in
       (not, sized i w (rw (same) at was.1)) ]
 
 pub stirred_parked : (k : ℕ) (old new : sync-Sync) (s : store-Store) → length old.wait ≤ k → Sized old.wait → Stirred k old new s → Parked s new.wait
-stirred_parked k old new s all sized done i w at = let y = stirred_dry k old new s all sized done i w at in (λ ripe. absurd (y.0 ripe), y.1.0, y.1.1)
+stirred_parked k old new s all sized done i w at = let y = stirred_dry k old new s all sized done i w at in (λ ripe. absurd (y.0 ripe), y.1.0, y.1.1, y.1.2)
 
 pub stirred_awake : (k : ℕ) (old new : sync-Sync) (s : store-Store) → length old.wait ≤ k → Sized old.wait → Stirred k old new s → Awake s new.wait
 stirred_awake k old new s all sized done i b at = there (coming s.driver.lines b) (stirred_dry k old new s all sized done i (Sector b) at).0
