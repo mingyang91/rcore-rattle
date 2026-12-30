@@ -48,6 +48,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/adisk-report.md`: reads of files that wait for the disk's interrupt.
 - `docs/crash-report.md`: the log, and what a loss of power may leave of one transaction.
 - `docs/crash-steps-report.md`: what it may leave in the middle of a system call.
+- `docs/cut-report.md`: the test that cuts the power at every write and boots what is left.
 - `docs/processes-report.md`: room for 128 processes.
 - `docs/links-report.md`: links, unlinking and `fstat`.
 - `docs/rwfs-report.md`: making, writing and emptying files.

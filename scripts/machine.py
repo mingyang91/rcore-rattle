@@ -1,4 +1,4 @@
-"""A machine that runs in QEMU, with its serial line and a QMP monitor. scripts/input.py, scripts/reads.py, scripts/screen.py, scripts/net.py and scripts/cut.py use it."""
+"""A machine that runs in QEMU, with its serial line and a QMP monitor. scripts/input.py, scripts/reads.py, scripts/screen.py, scripts/net.py, scripts/cut.py and scripts/crash.py use it."""
 
 import json
 import pathlib

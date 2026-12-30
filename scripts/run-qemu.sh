@@ -2,7 +2,7 @@
 # Build the user tests and the kernel, boot it on QEMU's virt machine with the system OpenSBI, and
 # check the serial output with the reference checker's patterns for ch5, ch6, ch7 and ch8.
 #
-# Usage: scripts/run-qemu.sh WORKDIR   (WORKDIR as for scripts/build-user.sh)
+# Usage: scripts/run-qemu.sh WORKDIR [SUBSETS AGAIN]   (WORKDIR as for scripts/build-user.sh, the numbers as for scripts/crash.py)
 # The programs are files of an easy-fs image on the disk (scripts/build-image.sh), and the kernel loads them
 # from there; its initial process is the file ch7b_initproc.
 # As the checker does, it boots once with ch5b_usertest and once with ch5_usertest as the initial
@@ -23,7 +23,9 @@
 # tests/stuck.rs writes over the start of a file, and nothing else may change; it boots twice more. A kernel that cannot write to its disk
 # must stop. A kernel that finds no disk, or one that fails to read, or an image that is broken (scripts/bad-images.py), must say so and
 # stop, and must not have written to the disk. So must one whose disk has no room for a log. One whose log holds a transaction must finish it
-# (scripts/log-images.py). A machine that ends in the middle of a write leaves a disk that the next boot accepts (scripts/cut.py).
+# (scripts/log-images.py). A machine that ends in the middle of a write leaves a disk that the next boot accepts (scripts/cut.py). The disks that a loss of power may
+# leave of tests/crash.rs, without some of the last writes, are made from a record of its writes, and each of them boots (scripts/crash.py). There are too many for all of
+# them, so larger numbers than those that are the default here make a longer run that tries more.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # As scripts/build-kernel.sh does, but before scripts/build-user.sh may fail.
@@ -208,6 +210,8 @@ packed grows
 timeout 180 python3 -I scripts/cut.py "the next write starts at" 100 "$work/qemu-cut-grows.log" "${machine[@]}" "${disk[@]}" -set drive.disk.throttling.iops-write=200
 ran grows
 grep -q "zeros and nothing else" "$work/qemu-grows.log"
+packed crash
+python3 -I scripts/crash.py "${2:-3}" "${3:-8}" "$image" "$work" "${machine[@]}" "${slot[@]}"
 # A log that holds a transaction is finished when the kernel starts, and one whose head is damaged holds none.
 packed args
 cp "$image" "$work/good.img"
