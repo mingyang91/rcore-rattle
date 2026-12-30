@@ -31,7 +31,7 @@ from Rattle.core.crate.declarations use ops-Drop-Members
 from Rattle.core.specs.Lemmas.Lists use at_replicate
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some, same_or_not
 from Rattle.kernel.contracts {𝓁} use
-    hal-Hal-Members, kernel-boot-requires-as-written, kernel-boot-ensures-as-written, kernel-trap-requires-as-written,
+    bus-hush-ensures-as-written, hal-Hal-Members, kernel-boot-requires-as-written, kernel-boot-ensures-as-written, kernel-trap-requires-as-written,
     kernel-trap-ensures-as-written, kernel-reap-requires-as-written, kernel-reap-ensures-as-written, kernel-poll-requires-as-written, kernel-poll-ensures-as-written,
     kernel-interrupt-requires-as-written, kernel-interrupt-ensures-as-written, trampoline-code-ensures-as-written
 from Rattle.kernel.crate.contracts {𝓁} use
@@ -5974,18 +5974,22 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
   -- of, but none for itself, since the allocator's table is too long. So this is said of a kernel object whose scheduler,
   -- process table, descriptor table, block cache, threads and waits are those of `Sched::EMPTY`, `Family::EMPTY`, `Table::EMPTY`,
   -- `Cache::EMPTY`, `Crew::EMPTY` and `Sync::EMPTY`, whose driver is `Driver::RESTING`, whose log is `Journal::EMPTY`, whose pipes each are `NO_BYTES` (src/store.rt), whose sockets each are `NOBODYS` (src/net.rt), whose bytes from the console are
-  -- `Keys::EMPTY`, and which has no request. The kernel has heard of no interrupt before.
-  pub boot_ready : (k k' : kernel-Kernel) (h h' : H) (mc : hal-Machine) → sched-impl-Sched-EMPTY-ensures-as-written g o k.sched →
+  -- `Keys::EMPTY`, and which has no request. h0 is the machine before the glue calls `bus::hush`, with every device untouched, and h the machine right after, which is
+  -- how `boot` must find it. The kernel has claimed no interrupt before.
+  pub boot_ready : (k k' : kernel-Kernel) (h0 h h' : H) (mc : hal-Machine) → bus-hush-ensures-as-written H I g o (both h0 h) tt → sched-impl-Sched-EMPTY-ensures-as-written g o k.sched →
       process-impl-Family-EMPTY-ensures-as-written g o k.family → files-impl-Table-EMPTY-ensures-as-written g o k.store.table → k.request ≡ Nothing →
-      sync-impl-Sync-EMPTY-ensures-as-written g o k.sync → thread-impl-Crew-EMPTY-ensures-as-written g o k.crew → I.lent h ≡ None →
-      UserMode mc.user_sstatus → disk-impl-Driver-RESTING-ensures-as-written g o k.store.driver → store-NO_BLOCKS-ensures-as-written g o k.store.cache → store-NO_ENTRIES-ensures-as-written g o k.store.journal → Untried (I.dev h).disk →
+      sync-impl-Sync-EMPTY-ensures-as-written g o k.sync → thread-impl-Crew-EMPTY-ensures-as-written g o k.crew → I.lent h0 ≡ None →
+      UserMode mc.user_sstatus → disk-impl-Driver-RESTING-ensures-as-written g o k.store.driver → store-NO_BLOCKS-ensures-as-written g o k.store.cache → store-NO_ENTRIES-ensures-as-written g o k.store.journal → Untried (I.dev h0).disk →
       ((q : ℕ) (r : pipe-Ring) → get_elem? k.store.pipes q ≡ Some r → store-NO_BYTES-ensures-as-written g o r) →
-      keys-impl-Keys-EMPTY-ensures-as-written g o k.store.keys → ((n : ℕ) → ((I.dev h).claimed n ≡ false) × ((I.dev h).heeded n ≡ false)) →
-      queue-impl-Queues-EMPTY-ensures-as-written g o k.store.queues → ((q : ℕ) → q < 3 → Asleep ((I.dev h).queues q)) → ((I.dev h).panel.linked ≡ false) × ((I.dev h).panel.told ≡ []) →
+      keys-impl-Keys-EMPTY-ensures-as-written g o k.store.keys → ((n : ℕ) → (I.dev h0).claimed n ≡ false) →
+      queue-impl-Queues-EMPTY-ensures-as-written g o k.store.queues → ((q : ℕ) → q < 3 → Asleep ((I.dev h0).queues q)) → ((I.dev h0).panel.linked ≡ false) × ((I.dev h0).panel.told ≡ []) →
       (k.store.net.live ≡ false) × (k.store.net.popped ≡ 0) × (k.store.net.sent ≡ 0) →
-      ((q : ℕ) (s : socket-Socket) → get_elem? k.store.net.socks q ≡ Some s → net-NOBODYS-ensures-as-written g o s) → Unwired (I.dev h).net → BootNeeds (both k k') (both h h') mc
+      ((q : ℕ) (s : socket-Socket) → get_elem? k.store.net.socks q ≡ Some s → net-NOBODYS-ensures-as-written g o s) → Unwired (I.dev h0).net → BootNeeds (both k k') (both h h') mc
   unfolding replicate Rattle.kernel.specs.Sockets.total
-  boot_ready k k' h h' mc sched family table quiet sync crew free user driver cache journal untried pipes keys plic queues asleep dark net socks unwired =
+  boot_ready k k' h0 h h' mc hushed sched family table quiet sync crew free user driver cache journal untried pipes keys unclaimed queues sleeps blank net socks off =
+    let same = hushed.5 in
+    let asleep : (q : ℕ) → q < 3 → Asleep ((I.dev h).queues q) = λ q lt. rw (ap (λ z. z.queues) same) (sleeps q lt) in
+    let dark : ((I.dev h).panel.linked ≡ false) × ((I.dev h).panel.told ≡ []) = rw (ap (λ z. z.panel) same) blank in
     let status : k.sched.status ≡ replicate 192 Exited = rw (sched) refl in
     let live : k.sched.live ≡ replicate 128 false = rw (sched) refl in
     let prio : k.sched.prio ≡ replicate 192 16 = rw (sched) refl in
@@ -6025,24 +6029,25 @@ mod _ (H : Type 0) (I : hal-Hal-Members H) (D : ops-Drop-Members {𝓁, 𝓁} H)
         , λ i x up e. let gone = exited i (every_one 192 i 0 x (rw (pass) at e)).0 in absurd (elim up [ | inl a ↦ grind (a, gone) | inr a ↦ grind (a, gone) ])
         , λ i x b e. absurd (grind (b, exited i (every_one 192 i 0 x (rw (pass) at e)).0)) )
       , λ t lo hi alive. absurd (alive (exited t hi)) )
-    , dead, free, user, λ i l e. (every_one 128 i Free l (rw (life) at e)).1, λ i lt. exited i (omega (lt)), quiet, sleepless
+    , dead, hushed.1 ∙ free, user, λ i l e. (every_one 128 i Free l (rw (life) at e)).1, λ i lt. exited i (omega (lt)), quiet, sleepless
     , (λ t n e. (every_one 192 t 0 n (rw (tid) at e)).1, λ p s e. absurd (grind ((every_one 128 p None (Some s) (rw (seat) at e)).1))), unused.0, unused.1
     , ( λ q r e. let head : r.head ≡ 0 = rw (pipes q r e) refl in let len : r.len ≡ 0 = rw (pipes q r e) refl in rw (head, len) (omega, omega)
       , λ q s. absurd (elim s [ | inl a ↦ no_end (Reader q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) a | inr a ↦ no_end (Writer q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) a ]) )
-    , untried
+    , rw (ap (λ z. z.disk) same) untried
     , (driver, λ i e. absurd (grind ((every_one 16 i false true (rw (cache) at e)).1)), rw (journal) refl)
-    , plic, (rw (keys) refl, rw (keys) refl, rw (keys) refl)
+    , λ n. (ap (λ z. z.claimed n) same ∙ unclaimed n, hushed.3 n), (rw (keys) refl, rw (keys) refl, rw (keys) refl)
     , asleep
     , λ q lt. let a = asleep q (omega (lt)) in
         (rw (queues, a.1) (at_replicate 2 q false lt), rw (queues, a.2) (at_replicate 2 q 0 lt), rw (queues, a.3) (at_replicate 2 q 0 lt))
-    , (dark.0, dark.1, rw (queues) refl, rw (queues) refl), net, unwired
+    , (dark.0, dark.1, rw (queues) refl, rw (queues) refl), net, rw (ap (λ z. z.net) same) off
     , ( λ q s e.
           let on : s.open ≡ false = rw (socks q s e) refl in
           ( rw (socks q s e) ((omega, omega), omega, length-replicate {A = ℕ} 8 0, omega, refl, omega, omega, refl)
           , λ up. absurd (grind only (on, up)), λ up. absurd (no_end (Socket q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) up), λ up. absurd (grind only (on, up)) )
       , λ q up. absurd (no_end (Socket q) (λ e. absurd (grind (e))) (λ e. absurd (grind (e))) up)
       , ( λ i j s u ati _ _ r. absurd (let off : s.open ≡ false = rw (socks i s ati) refl in grind only (r.0, off))
-        , λ i a l y ati on _ _. absurd (let off : l.open ≡ false = rw (socks i l ati) refl in grind only (on, off)) ) ) )
+        , λ i a l y ati on _ _. absurd (let off : l.open ≡ false = rw (socks i l ati) refl in grind only (on, off)) ) )
+    , hushed.2, hushed.4 )
     where
       first : (j : ℕ) → (j ≡ 0) ⊎ ((j ≡ 1) ⊎ (2 ≤ j))
       first j = omega

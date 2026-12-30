@@ -62,29 +62,29 @@ fn wake<H: Hal>(h: &mut H, q: u64) -> bool
     ensures woken { result ≡ true → Woken (kind q) (H-Hal.share q) ((H-Hal.dev h.new).queues q).steps }
 {
     let kind = if q == 2 { 16 } else { 18 };
-    if h.queue_register(q, 0) != 0x7472_6976 || h.queue_register(q, 4) != 1 || h.queue_register(q, 8) != kind {
+    if crate::bus::read(h, q + 1, 0) != 0x7472_6976 || crate::bus::read(h, q + 1, 4) != 1 || crate::bus::read(h, q + 1, 8) != kind {
         return false;
     }
-    let base = h.page_base(q);
-    h.set_queue_register(q, 0x70, 0);
-    if h.queue_register(q, 0x70) != 0 {
+    let base = h.shared_base(q + 1);
+    crate::bus::write(h, q + 1, 0x70, 0);
+    if crate::bus::read(h, q + 1, 0x70) != 0 {
         return false;
     }
-    h.set_queue_register(q, 0x70, 1);
-    h.set_queue_register(q, 0x70, 3);
-    h.set_queue_register(q, 0x14, 0);
-    let offered = h.queue_register(q, 0x10);
-    h.set_queue_register(q, 0x24, 0);
-    h.set_queue_register(q, 0x20, (offered >> ANY_LAYOUT) % 2 * (1 << ANY_LAYOUT));
-    h.set_queue_register(q, 0x28, 4096);
-    h.set_queue_register(q, 0x30, 0);
-    if h.queue_register(q, 0x40) != 0 || h.queue_register(q, 0x34) < 64 {
+    crate::bus::write(h, q + 1, 0x70, 1);
+    crate::bus::write(h, q + 1, 0x70, 3);
+    crate::bus::write(h, q + 1, 0x14, 0);
+    let offered = crate::bus::read(h, q + 1, 0x10);
+    crate::bus::write(h, q + 1, 0x24, 0);
+    crate::bus::write(h, q + 1, 0x20, (offered >> ANY_LAYOUT) % 2 * (1 << ANY_LAYOUT));
+    crate::bus::write(h, q + 1, 0x28, 4096);
+    crate::bus::write(h, q + 1, 0x30, 0);
+    if crate::bus::read(h, q + 1, 0x40) != 0 || crate::bus::read(h, q + 1, 0x34) < 64 {
         return false;
     }
-    h.set_queue_register(q, 0x38, 64);
-    h.set_queue_register(q, 0x3c, 512);
-    h.set_queue_register(q, 0x40, (base / 4096) as u32);
-    h.set_queue_register(q, 0x70, 7);
+    crate::bus::write(h, q + 1, 0x38, 64);
+    crate::bus::write(h, q + 1, 0x3c, 512);
+    crate::bus::write(h, q + 1, 0x40, (base / 4096) as u32);
+    crate::bus::write(h, q + 1, 0x70, 7);
     true
 }
 
@@ -100,15 +100,16 @@ fn give<H: Hal>(s: &mut Queues, h: &mut H, q: usize, b: u64)
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures dev {
         H-Hal.dev h.new ≡ at_queue (H-Hal.dev h.old) q (record ((H-Hal.dev h.old).queues q) {
-            ram = ((H-Hal.dev h.new).queues q).ram; since = ((H-Hal.dev h.new).queues q).since; queued = ((H-Hal.dev h.old).queues q).queued + 1;
+            ram = ((H-Hal.dev h.new).queues q).ram; ring = ((H-Hal.dev h.new).queues q).ring; since = ((H-Hal.dev h.new).queues q).since;
+            queued = ((H-Hal.dev h.old).queues q).queued + 1; told = ((H-Hal.dev h.old).queues q).queued + 1;
             out = holds ((H-Hal.dev h.old).queues q).out b (Some (ear b)) })
     }
 {
-    let base = h.page_base(q as u64);
-    h.page_write(q as u64, 16 * b, base + FIRST + EVENT * b);
-    h.page_write(q as u64, 16 * b + 8, EVENT + (WRITE << 32));
+    let base = h.shared_base(q as u64 + 1);
+    h.shared_write(q as u64 + 1, 16 * b, base + FIRST + EVENT * b);
+    h.shared_write(q as u64 + 1, 16 * b + 8, EVENT + (WRITE << 32));
     let turn = s.queued[q];
-    h.post(q as u64, turn, b);
+    crate::bus::post(h, q as u64, turn, b);
     s.queued[q] = turn + 1;
 }
 
@@ -150,9 +151,9 @@ fn take<H: Hal>(s: &mut Queues, h: &mut H, q: usize) -> Option<u64>
         return None;
     }
     let turn = s.popped[q];
-    let b = h.done(q as u64, turn)? as u64;
+    let b = crate::bus::done(h, q as u64, turn)? as u64;
     s.popped[q] = turn + 1;
-    let word = h.page_read(q as u64, FIRST + EVENT * b);
+    let word = h.shared_read(q as u64 + 1, FIRST + EVENT * b);
     give(s, h, q, b);
     Some(word % (1 << 16) * (1 << 48) + (word >> 16) % (1 << 16) * (1 << 32) + (word >> 32))
 }
@@ -191,26 +192,27 @@ fn tell<H: Hal>(s: &mut Queues, h: &mut H, words: &[u64]) -> u32
     }
     ensures queue {
         ((H-Hal.dev h.new).queues 2).live ≡ true × ((H-Hal.dev h.new).queues 2).steps ≡ ((H-Hal.dev h.old).queues 2).steps
+        × ((H-Hal.dev h.new).queues 2).told ≡ ((H-Hal.dev h.new).queues 2).queued
     }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × OnDisplay (H-Hal.dev h.old) (H-Hal.dev h.new) }
     ensures did { Did ⊤ cmd result (H-Hal.mem h.old) (H-Hal.dev h.old).panel (H-Hal.dev h.new).panel }
 {
-    let base = h.page_base(2);
+    let base = h.shared_base(3);
     let mut i = 0;
     while i < words.len() {
-        h.page_write(2, FIRST + 8 * i as u64, words[i]);
+        h.shared_write(3, FIRST + 8 * i as u64, words[i]);
         i += 1;
     }
-    h.page_write(2, 0, base + FIRST);
-    h.page_write(2, 8, 8 * words.len() as u64 + NEXT);
-    h.page_write(2, 16, base + ANSWER);
-    h.page_write(2, 24, HEADER + (WRITE << 32));
+    h.shared_write(3, 0, base + FIRST);
+    h.shared_write(3, 8, 8 * words.len() as u64 + NEXT);
+    h.shared_write(3, 16, base + ANSWER);
+    h.shared_write(3, 24, HEADER + (WRITE << 32));
     let turn = s.turn;
-    h.post(2, turn, 0);
+    crate::bus::post(h, 2, turn, 0);
     s.turn = turn + 1;
     loop {
-        if h.done(2, turn).is_some() {
-            return h.page_read(2, ANSWER) as u32;
+        if crate::bus::done(h, 2, turn).is_some() {
+            return h.shared_read(3, ANSWER) as u32;
         }
     }
 }

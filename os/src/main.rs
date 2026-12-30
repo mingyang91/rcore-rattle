@@ -138,7 +138,9 @@ extern "C" fn rust_main(hart: usize) -> ! {
     }
     // The PLIC's registers that the platform and KernelMap name are those of this hart's S-mode (TRUST.md A34).
     assert!(hart == 0, "the kernel runs on hart 0 alone");
-    platform::hush();
+    // The PLIC tells of no source from here on, whatever the firmware left. kernel::boot needs what this call promises of the PLIC, and up to there nothing below
+    // reaches a device or calls the HAL.
+    kernel::bus::hush(platform());
     // The trampoline's code must fill its page from the start: stvec in user mode is TRAMPOLINE,
     // and trap_return computes __restore's address from __alltraps.
     assert!(code(__alltraps) == addr(&strampoline), "__alltraps is not at the trampoline's start");

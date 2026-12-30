@@ -16,6 +16,8 @@ from Rattle.kernel.specs.Datagrams use Socketed, socketed_admitted
 from Rattle.kernel.specs.Pipe use Settles, settles_as
 from Rattle.kernel.specs.Sockets use Whole, admit_all, view
 from Rattle.kernel.specs.Virtio use Disk, model
+from Rattle.kernel.specs.Wire use Nic
+from Rattle.kernel.specs.Bus use due, paid
 from Rattle.kernel.specs.Space use OnlyBytes, UserAt, UserByte, bool_split
 
 -- What holds between two calls. The kernel hears of the network device, source 4, the disk, source 8, and the console, source 10, and of nothing else. No interrupt is claimed but perhaps the console's, and
@@ -28,6 +30,10 @@ Attends k io =
 unfoldable pub gave : List ℕ → List (Option ℕ)
 gave [] = []
 gave (x ∷ xs) = Some x ∷ gave xs
+
+-- The network device once the kernel has answered its interrupt: the reading of InterruptStatus is used up, and a look is owed.
+abbrev pub acknowledged : Nic → Nic
+acknowledged d = record d { status = None; owed = due }
 
 -- An external interrupt, from what the kernel keeps and the devices before it to those after it. The kernel claims one source, and serves it.
 -- * None is left: nothing changes.
@@ -47,7 +53,8 @@ Serves s s' old new =
        × (new.disk.sectors ≡ old.disk.sectors) × (model new.disk ≡ model old.disk) × (new.disk.capacity ≡ old.disk.capacity) × (new.disk.refused 0 ≡ old.disk.refused 0)
        × (new ≡ completed (on (noted (claiming old 8) (Acked old.disk.asked)) new.disk) 8))
         ⊎ ((s' ≡ record s { net = s'.net }) × (new ≡ completed (wired (noted (claiming old 4) (Seen (length old.net.looks))) new.net) 4)
-           × (old.net.live ≡ true → Answers s.net s'.net old.net new.net) × (old.net.live ≡ false → (s' ≡ s) × (new.net ≡ old.net)))))
+           × (old.net.live ≡ true → Answers s.net s'.net (acknowledged old.net) new.net × (new.net.owed ≡ paid))
+           × (old.net.live ≡ false → (s' ≡ s) × (new.net ≡ acknowledged old.net)))))
 
 -- A read makes room, so if the kernel had left the console's interrupt claimed for want of room, it completes it now.
 abbrev pub Eased : keys-Keys → Io → Io → Type 0
@@ -124,7 +131,7 @@ served_socketed s s' t old new done whole was = elim done [
       | inl disk ↦ rw (disk.0) was
       | inr card ↦ elim (bool_split old.net.live) [
         | inl live ↦
-            let a = card.2 live in
+            let a = (card.2 live).0 in
             rw (a.0) (socketed_admitted s.net.live s.net.socks s'.net.socks t (us s.net) (map framed a.2.0) (ap (λ z. z.0) a.2.5) whole was)
         | inr dead ↦ rw ((card.3 dead).0) was ] ] ] ]
 
@@ -146,18 +153,19 @@ pub serves_net : (s s' : store-Store) (old new : Io) → Serves s s' old new →
       × (map view s'.net.socks ≡ (admit_all (us s.net) (map view s.net.socks) fs).0)
 unfolding admit_all
 serves_net s s' old new done = elim done [
-  | inl none ↦ still (ap (λ z. z.net) none.0) (ap (λ z. z.net) none.1)
+  | inl none ↦ still (ap (λ z. z.net) none.0) (ap (λ z. z.net.looks) none.1) (ap (λ z. z.net.went) none.1)
   | inr r ↦ elim r [
-    | inl some ↦ still (ap (λ z. z.net) some.0) (elim some.1.2 [ | inl all ↦ ap (λ z. z.net) all.1 | inr full ↦ ap (λ z. z.net) full.1 ])
+    | inl some ↦ still (ap (λ z. z.net) some.0) (elim some.1.2 [ | inl all ↦ ap (λ z. z.net.looks) all.1 | inr full ↦ ap (λ z. z.net.looks) full.1 ])
+        (elim some.1.2 [ | inl all ↦ ap (λ z. z.net.went) all.1 | inr full ↦ ap (λ z. z.net.went) full.1 ])
     | inr l ↦ elim l [
-      | inl disk ↦ still (ap (λ z. z.net) disk.0) (ap (λ z. z.net) disk.8)
+      | inl disk ↦ still (ap (λ z. z.net) disk.0) (ap (λ z. z.net.looks) disk.8) (ap (λ z. z.net.went) disk.8)
       | inr card ↦ elim (bool_split old.net.live) [
-        | inl on ↦ answers_come s.net s'.net old.net new.net (card.2 on)
-        | inr off ↦ let e = card.3 off in still (ap (λ z. z.net) e.0) e.1 ] ] ] ]
+        | inl on ↦ answers_come s.net s'.net (acknowledged old.net) new.net (card.2 on).0
+        | inr off ↦ let e = card.3 off in still (ap (λ z. z.net) e.0) (ap (λ z. z.looks) e.1) (ap (λ z. z.went) e.1) ] ] ] ]
   where
-    still : s'.net ≡ s.net → new.net ≡ old.net → (fs : List (List ℕ)) × Frames old.net new.net fs × (us s'.net ≡ us s.net) × (map gone new.net.went ≡ map gone old.net.went ++ (admit_all (us s.net) (map view s.net.socks) fs).1)
+    still : s'.net ≡ s.net → new.net.looks ≡ old.net.looks → new.net.went ≡ old.net.went → (fs : List (List ℕ)) × Frames old.net new.net fs × (us s'.net ≡ us s.net) × (map gone new.net.went ≡ map gone old.net.went ++ (admit_all (us s.net) (map view s.net.socks) fs).1)
       × (map view s'.net.socks ≡ (admit_all (us s.net) (map view s.net.socks) fs).0)
-    still n d = ([], rw (d) (sym (append-nil (map framed (taken old.net.looks)))), rw (n) refl, rw (d) (sym (append-nil (map gone old.net.went))), rw (n) refl)
+    still n l w = ([], rw (l) (sym (append-nil (map framed (taken old.net.looks)))), rw (n) refl, rw (w) (sym (append-nil (map gone old.net.went))), rw (n) refl)
 
 -- The bytes among what the console answered, the oldest first.
 unfoldable pub came : List (Option ℕ) → List ℕ

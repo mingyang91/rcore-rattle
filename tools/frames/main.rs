@@ -1,9 +1,14 @@
 //! Runs the erased kernel/src/net.rt and what it uses on the host, against a network device that does what QEMU's never does: it says that a frame is shorter than
 //! the device's own header or longer than its buffer, and it always has another frame for a buffer. Then the numbers
-//! that a test on QEMU meets only by chance: our own that start again, and a checksum of 0. scripts/rt2rs-check.sh compiles and runs it.
+//! that a test on QEMU meets only by chance: our own that start again, and a checksum of 0. And the capacity of a disk that changes while the kernel reads it.
+//! scripts/rt2rs-check.sh compiles and runs it.
 
 #![allow(dead_code)]
 
+#[path = "../../target/gen/kernel/bus.rs"]
+mod bus;
+#[path = "../../target/gen/kernel/config.rs"]
+mod config;
 #[path = "../../target/gen/kernel/files.rs"]
 mod files;
 #[path = "../../target/gen/kernel/net.rs"]
@@ -15,19 +20,25 @@ mod pipe;
 #[path = "../../target/gen/kernel/socket.rs"]
 mod socket;
 
-/// The part of kernel/src/hal.rt that they use.
+/// The part of kernel/src/hal.rt that they use. A device here has only the methods that are called.
 mod hal {
     pub trait Hal {
-        fn read_u8(&self, pa: u64) -> u8;
-        fn wire_base(&self) -> u64;
-        fn net_register(&mut self, at: u64) -> u32;
-        fn set_net_register(&mut self, at: u64, value: u32);
-        fn net_mac(&mut self) -> u64;
-        fn wire_read(&mut self, at: u64) -> u64;
-        fn wire_write(&mut self, at: u64, value: u64);
-        fn net_post(&mut self, l: u64, turn: u64, head: u64);
-        fn net_done(&mut self, l: u64, turn: u64) -> Option<(u32, u32)>;
-        fn time(&mut self) -> u64;
+        fn read_u8(&self, _: u64) -> u8 { unreachable!() }
+        fn shared_base(&self, _: u64) -> u64 { unreachable!() }
+        fn fence(&mut self);
+        fn shared_read(&mut self, _: u64, _: u64) -> u64 { unreachable!() }
+        fn shared_write(&mut self, _: u64, _: u64, _: u64) { unreachable!() }
+        fn ring_write16(&mut self, _: u64, _: u64, _: u16) { unreachable!() }
+        fn ring_read16(&mut self, _: u64, _: u64) -> u16 { unreachable!() }
+        fn ring_read32(&mut self, _: u64, _: u64) -> u32 { unreachable!() }
+        fn register(&mut self, _: u64, _: u64) -> u32 { unreachable!() }
+        fn set_register(&mut self, _: u64, _: u64, _: u32) { unreachable!() }
+        fn config_byte(&mut self, _: u64, _: u64) -> u8 { unreachable!() }
+        fn disk_size(&mut self, _: u64) -> u32 { unreachable!() }
+        fn plic(&mut self, _: u64) -> u32 { unreachable!() }
+        fn set_plic(&mut self, _: u64, _: u32) { unreachable!() }
+        fn set_uart_interrupts(&mut self, _: u8) { unreachable!() }
+        fn time(&mut self) -> u64 { unreachable!() }
     }
 }
 
@@ -57,6 +68,13 @@ mod space {
     }
 }
 
+/// Where the kernel is told that the shared memory lies, and the device's address.
+const BASE: u64 = 0x8030_0000;
+const MAC: u64 = 0x5254_0012_3456;
+/// A lane's page, and in it the index of the available ring, before its entries, and that of the used ring.
+const LANE: usize = 4096;
+const AVAILABLE: usize = 258;
+const USED: usize = 514;
 const BUFFERS: usize = 8192;
 const LENGTH: usize = 2048;
 /// The device's header, and how long a request is with it.
@@ -65,6 +83,8 @@ const REQUEST: usize = HEADER + 42;
 
 struct Card {
     area: Vec<u8>,
+    /// How many requests of each lane the device has read from the available ring.
+    taken: [u16; 2],
     /// The buffers that the device has, the first one lent in front.
     lent: Vec<u64>,
     /// The length that the device gives with every frame, and how many it still has.
@@ -88,18 +108,68 @@ impl Card {
         assert!(at < BUFFERS || !self.lent.contains(&((at - BUFFERS) as u64 / LENGTH as u64)), "the kernel touches a buffer that is on loan");
         &mut self.area[at..at + 8]
     }
+
+    /// The number of N bytes at offset `at`.
+    fn number<const N: usize>(&self, at: usize) -> u64 {
+        self.area[at..at + N].iter().rev().fold(0, |sum, byte| sum << 8 | *byte as u64)
+    }
+
+    /// The memory that descriptor `head` of lane `l` names: where it starts, and how long it is.
+    fn described(&self, l: usize, head: u64) -> (usize, usize) {
+        let at = LANE * l + 16 * head as usize;
+        ((self.number::<8>(at) - BASE) as usize, self.number::<4>(at + 8) as usize)
+    }
+
+    /// The device has done the request of lane `l` that starts at descriptor `head`.
+    fn give(&mut self, l: usize, head: u64, length: u32) {
+        let index = self.number::<2>(LANE * l + USED) as u16;
+        let entry = LANE * l + USED + 2 + 8 * (index as usize % 16);
+        self.area[entry..entry + 4].copy_from_slice(&(head as u32).to_le_bytes());
+        self.area[entry + 4..entry + 8].copy_from_slice(&length.to_le_bytes());
+        self.area[LANE * l + USED..][..2].copy_from_slice(&index.wrapping_add(1).to_le_bytes());
+    }
 }
 
 impl hal::Hal for Card {
-    fn read_u8(&self, _: u64) -> u8 {
-        unreachable!()
+    fn shared_base(&self, _: u64) -> u64 {
+        BASE
     }
 
-    fn wire_base(&self) -> u64 {
-        0x8030_0000
+    fn fence(&mut self) {}
+
+    fn shared_read(&mut self, _: u64, at: u64) -> u64 {
+        u64::from_le_bytes(self.word(at).try_into().unwrap())
     }
 
-    fn net_register(&mut self, at: u64) -> u32 {
+    fn shared_write(&mut self, _: u64, at: u64, value: u64) {
+        self.word(at).copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn ring_write16(&mut self, _: u64, at: u64, value: u16) {
+        self.area[at as usize..][..2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Before the kernel sees the index of the used ring of lane 0, the device writes its next frame.
+    fn ring_read16(&mut self, _: u64, at: u64) -> u16 {
+        if at as usize == USED && self.frames > 0 && !self.lent.is_empty() {
+            self.frames -= 1;
+            self.given += 1;
+            let b = self.lent.remove(0);
+            let (from, room) = self.described(0, b);
+            assert_eq!((from, room), (BUFFERS + LENGTH * b as usize, LENGTH));
+            // The whole buffer is written, whatever the length says: behind the request there are other bytes.
+            self.area[from..from + room].fill(0xa5);
+            self.area[from..from + REQUEST].copy_from_slice(&request());
+            self.give(0, b, self.length);
+        }
+        self.number::<2>(at as usize) as u16
+    }
+
+    fn ring_read32(&mut self, _: u64, at: u64) -> u32 {
+        self.number::<4>(at as usize) as u32
+    }
+
+    fn register(&mut self, _: u64, at: u64) -> u32 {
         match at {
             0 => 0x7472_6976,
             4 | 8 => 1,
@@ -109,49 +179,77 @@ impl hal::Hal for Card {
         }
     }
 
-    fn set_net_register(&mut self, _: u64, _: u32) {}
-
-    fn net_mac(&mut self) -> u64 {
-        0x5254_0012_3456
-    }
-
-    fn wire_read(&mut self, at: u64) -> u64 {
-        u64::from_le_bytes(self.word(at).try_into().unwrap())
-    }
-
-    fn wire_write(&mut self, at: u64, value: u64) {
-        self.word(at).copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn net_post(&mut self, l: u64, _: u64, head: u64) {
-        if l == 0 {
-            self.lent.push(head);
-        } else {
-            let length = self.wire_read(4096 + 8) as usize;
-            self.sent.push(self.area[6144..6144 + length].to_vec());
+    /// The device looks at its queues only when it is told to.
+    fn set_register(&mut self, _: u64, at: u64, value: u32) {
+        let l = value as usize;
+        while at == 0x50 && self.taken[l] as u64 != self.number::<2>(LANE * l + AVAILABLE) {
+            let head = self.number::<2>(LANE * l + AVAILABLE + 2 + 2 * (self.taken[l] as usize % 16));
+            self.taken[l] = self.taken[l].wrapping_add(1);
+            if l == 0 {
+                self.lent.push(head);
+            } else {
+                let (from, length) = self.described(l, head);
+                self.sent.push(self.area[from..from + length].to_vec());
+                self.give(l, head, 0);
+            }
         }
+    }
+
+    fn config_byte(&mut self, _: u64, at: u64) -> u8 {
+        MAC.to_be_bytes()[2 + at as usize - 0x100]
     }
 
     fn time(&mut self) -> u64 {
         0
     }
+}
 
-    fn net_done(&mut self, l: u64, _: u64) -> Option<(u32, u32)> {
-        if l == 1 {
-            return Some((0, 0));
-        }
-        if self.frames == 0 || self.lent.is_empty() {
-            return None;
-        }
-        self.frames -= 1;
-        self.given += 1;
-        let b = self.lent.remove(0);
-        // The whole buffer is written, whatever the length says: behind the request there are other bytes.
-        let from = BUFFERS + LENGTH * b as usize;
-        self.area[from..from + LENGTH].fill(0xa5);
-        self.area[from..from + REQUEST].copy_from_slice(&request());
-        Some((b as u32, self.length))
+/// A disk whose capacity changes: what each round of the two halves reads, low and high, the last for ever, and every access that the kernel made.
+struct Disk {
+    rounds: Vec<(u32, u32)>,
+    did: Vec<u64>,
+}
+
+const FENCE: u64 = 0;
+
+impl hal::Hal for Disk {
+    fn fence(&mut self) {
+        self.did.push(FENCE);
     }
+
+    fn disk_size(&mut self, at: u64) -> u32 {
+        let reads = self.did.iter().filter(|&&a| a != FENCE).count();
+        self.did.push(at);
+        let (low, high) = self.rounds[(reads / 2).min(self.rounds.len() - 1)];
+        if at == 0x100 { low } else { high }
+    }
+}
+
+/// The capacity is what two rounds in a row read, both halves of it, and both rounds are of this call.
+fn capacities() {
+    let mut never: Vec<_> = (0..1000).map(|i| (i % 2, 7)).collect();
+    never.push((9, 9));
+    for (rounds, count, low, high) in [
+        (vec![(5, 1)], 2, 5, 1),
+        // The first round reads 0, which is no reason to believe it.
+        (vec![(0, 0), (1, 0)], 3, 1, 0),
+        (vec![(1, 0), (2, 0)], 3, 2, 0),
+        (vec![(5, 1), (5, 2)], 3, 5, 2),
+        (vec![(5, 1), (6, 1)], 3, 6, 1),
+        (vec![(1, 2), (2, 1)], 3, 2, 1),
+        (vec![(1, 0), (2, 0), (1, 0)], 4, 1, 0),
+        (vec![(3, 0), (4, 1), (3, 1), (4, 0), (3, 0)], 6, 3, 0),
+        (never, 1002, 9, 9),
+    ] {
+        let mut disk = Disk { rounds, did: vec![] };
+        assert_eq!(bus::capacity(&mut disk), low as u64 | (high as u64) << 32, "the capacity after {count} rounds");
+        assert_eq!(disk.did, [FENCE, 0x100, FENCE, FENCE, 0x104, FENCE].repeat(count), "the accesses of {count} rounds");
+    }
+    // The next call reads two rounds of its own, and does not compare its first with what the call before found.
+    let mut disk = Disk { rounds: vec![(7, 0)], did: vec![] };
+    assert_eq!(bus::capacity(&mut disk), 7);
+    (disk.rounds, disk.did) = (vec![(7, 0), (8, 0)], vec![]);
+    assert_eq!((bus::capacity(&mut disk), disk.did.len()), (8, 18));
 }
 
 /// A checksum that comes out as 0 is sent as 0 in TCP (RFC 9293, 3.1), and as all ones in UDP, where 0 says that there is none (RFC 768). In the second case
@@ -176,14 +274,20 @@ fn checksums() {
 
 fn main() {
     checksums();
-    let mut card = Card { area: vec![0; 40960], lent: vec![], length: 0, frames: 0, given: 0, sent: vec![] };
+    capacities();
+    let mut card = Card { area: vec![0; 40960], taken: [0; 2], lent: vec![], length: 0, frames: 0, given: 0, sent: vec![] };
     let mut net = net::Net::EMPTY;
     net::start(&mut net, &mut card);
     assert_eq!(card.lent.len(), 16);
     // A frame has an answer if it is a whole request, and the kernel reads no more than the buffer has.
     for length in [0, 1, 9, 10, 11, 23, 24, 43, 51, 52, 53, 70, 1524, 2047, 2048, 2049, 4096, 65536, u32::MAX] {
         // One frame, as many as there are buffers, and more than that, which take one interrupt for each 16.
-        for (frames, rounds) in [(1, vec![1]), (16, vec![16]), (40, vec![16, 16, 8])] {
+        let mut runs = vec![(1, vec![1]), (16, vec![16]), (40, vec![16, 16, 8])];
+        if length as usize == REQUEST {
+            // The indices of the rings of both lanes have 16 bits, and start again from 0.
+            runs.push((65536, vec![16; 4096]));
+        }
+        for (frames, rounds) in runs {
             (card.length, card.frames) = (length, frames);
             for round in rounds {
                 (card.given, card.sent) = (0, vec![]);
@@ -195,6 +299,7 @@ fn main() {
                     assert_eq!(answer.len(), REQUEST);
                     assert_eq!(answer[..HEADER], [0; HEADER]);
                     assert_eq!(answer[HEADER..HEADER + 6], request()[HEADER + 6..HEADER + 12]);
+                    assert_eq!(answer[HEADER + 6..HEADER + 12], MAC.to_be_bytes()[2..]);
                 }
             }
         }
@@ -207,5 +312,5 @@ fn main() {
         let g = packet::Segment { mac: 0, from: 0, sport: 0, dport: 80, seq: 1, ack, flags: 16, window: 0, at: 0, len: 1 };
         assert_eq!((socket::take_in(&mut s, g, &[7]), s.bytes.len), (true, taken), "a byte that comes with an ACK of {ack} after {bytes} bytes");
     }
-    println!("frames: lengths that QEMU does not give, more frames than buffers, numbers that start again, and checksums of 0");
+    println!("frames: lengths that QEMU does not give, more frames than buffers, indices and numbers that start again, checksums of 0, and a capacity that changes");
 }

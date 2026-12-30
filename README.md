@@ -45,6 +45,7 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
 - `docs/net-report.md`: the network device, the frames that the kernel takes, and its answers to ARP requests.
 - `docs/udp-report.md`: UDP sockets: `connect`, and `read` and `write` on them.
 - `docs/tcp-report.md`: TCP connections: `listen` and `accept`, what a connection does with a segment, and what is missing from RFC 9293.
+- `docs/fence-report.md`: the order of the accesses to a device and the fences between them, and what is left to the glue.
 - `docs/adisk-report.md`: reads of files that wait for the disk's interrupt.
 - `docs/crash-report.md`: the log, and what a loss of power may leave of one transaction.
 - `docs/crash-steps-report.md`: what it may leave in the middle of a system call.

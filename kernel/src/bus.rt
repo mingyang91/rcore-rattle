@@ -1,0 +1,412 @@
+//! Every access to a device, in the order in which the hart makes it, and every fence between two of them. The platform does one access at a time
+//! (`Hal`; its `claim` and `complete` have fences of their own), and these functions put them together: the registers of a slot, the
+//! three steps that publish a request, the look at a used ring and the entry behind it, the answer to an interrupt, the network device's address, and
+//! the PLIC.
+
+use crate::config::PAGE_SIZE;
+use crate::hal::Hal;
+
+ghost { from native.Bits use test_bit };
+ghost { from std.List use ◌++◌ };
+ghost { from Rattle.kernel.specs.Paging use store };
+ghost { from Rattle.kernel.specs.Console use flag, on, queue, wired };
+ghost { from Rattle.kernel.specs.Virtio use Ask, Busy, Filled, Offered, Torn, given_back, lend, model };
+ghost { from Rattle.log.specs use Sure };
+ghost { from Rattle.kernel.specs.Queue use Chain, Command, Did, Panel, Postable, Says, back, lent as posted };
+ghost { from Rattle.kernel.specs.Wire use Left, Ready as Goes, lane, returned, sent as went, with_lane };
+ghost { from Rattle.kernel.specs.Bus use Agreed, Gets, Hushed, Puts, Readable, answered, due, enables, got, hears, pays, priority, put, sized, threshold, told };
+
+/// The slots of the network device and the disk; queue q has slot q + 1.
+pub const NET: u64 = 0;
+pub const DISK: u64 = 4;
+/// The registers QueueNotify, InterruptStatus and InterruptACK (virtio 1.2, 4.2.2), and the events that the last two name: no other bit may be written.
+const NOTIFY: u64 = 0x50;
+const INTERRUPT_STATUS: u64 = 0x60;
+const INTERRUPT_ACK: u64 = 0x64;
+const INTERRUPT_EVENTS: u32 = 3;
+/// The registers of the PLIC (PLIC specification, "Memory Map"). Context 1 is the S-mode of hart 0 (TRUST.md A34).
+const PRIORITIES: u64 = 0x0c00_0000;
+const ENABLES: u64 = 0x0c00_2080;
+const THRESHOLD: u64 = 0x0c20_1000;
+/// The UART's bit for a byte that has come (16550), and the console's source.
+const UART_RECEIVES: u8 = 1;
+const CONSOLE: u32 = 10;
+
+// ---- the registers of a slot ------------------------------------------------------------------------------------------------------------------
+
+/// Reads the register at offset `at` of slot k, with a fence before and after.
+pub fn read<H: Hal>(h: &mut H, k: u64, at: u64) -> u32
+    requires { Gets k at }
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.writes h.new ≡ H-Hal.writes h.old
+        × H-Hal.dev h.new ≡ got (H-Hal.dev h.old) k at result × H-Hal.fenced h.new ≡ true
+    }
+{
+    h.fence();
+    let value = h.register(k, at);
+    h.fence();
+    value
+}
+
+/// Writes it, likewise.
+pub fn write<H: Hal>(h: &mut H, k: u64, at: u64, value: u32)
+    requires { Puts H-Hal.dma H-Hal.share H-Hal.wire (H-Hal.dev h.old) true k at value }
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.writes h.new ≡ H-Hal.writes h.old
+        × H-Hal.dev h.new ≡ put (H-Hal.dev h.old) k at value × H-Hal.fenced h.new ≡ true
+    }
+{
+    h.fence();
+    h.set_register(k, at, value);
+    h.fence();
+}
+
+// ---- the disk's queue, a step at a time: `disk::submit` and `disk::finish` have the fences between them ------------------------------------------
+
+/// Writes `head` to the entry of the available ring for request number `turn`, which the device has read already.
+pub fn offer<H: Hal>(h: &mut H, turn: u64, head: u64)
+    requires { turn ≡ (H-Hal.dev h.old).disk.queued × turn < (H-Hal.dev h.old).disk.popped + 16 × head < 16 }
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.writes h.new ≡ H-Hal.writes h.old
+        × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (record (H-Hal.dev h.old).disk { ring = store (H-Hal.dev h.old).disk.ring (turn % 16) head })
+    }
+{
+    h.ring_write16(DISK, 260 + 2 * (turn % 16), head as u16);
+}
+
+/// Writes `turn` to the index of the available ring, after a fence. From here on the device may serve the request, whether or not
+/// it is notified, so this is where the loan begins.
+pub fn publish<H: Hal>(h: &mut H, turn: u64)
+    requires {
+        turn ≡ (H-Hal.dev h.old).disk.queued + 1 × H-Hal.fenced h.old ≡ true × (H-Hal.dev h.old).disk.live ≡ true
+        × ((q : Ask) × Offered H-Hal.dma (H-Hal.dev h.old).disk q)
+        × ((q : Ask) → Offered H-Hal.dma (H-Hal.dev h.old).disk q → q.write ≡ true →
+             Sure ((H-Hal.dev h.old).disk.capacity - 64) (model (lend (H-Hal.dev h.old).disk q (H-Hal.dev h.old).disk.sectors)))
+    }
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.writes h.new ≡ H-Hal.writes h.old
+        × ((q : Ask) → Offered H-Hal.dma (H-Hal.dev h.old).disk q →
+             (s : ℕ → ℕ → ℕ) × Torn (H-Hal.dev h.old).disk q s × (H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (lend (H-Hal.dev h.old).disk q s)))
+    }
+{
+    h.ring_write16(DISK, 258, (turn % 65536) as u16);
+}
+
+/// Tells the disk to look at its queue (QueueNotify), after a fence. Without it the device may never look. From here on it knows of every
+/// request that was published (`told`).
+pub fn notify<H: Hal>(h: &mut H)
+    requires { H-Hal.fenced h.old ≡ true × (H-Hal.dev h.old).disk.live ≡ true }
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.writes h.new ≡ H-Hal.writes h.old
+        × H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (record (H-Hal.dev h.old).disk { told = (H-Hal.dev h.old).disk.queued })
+    }
+{
+    h.set_register(DISK, NOTIFY, 0);
+}
+
+/// The index of the disk's used ring: how many requests the device has finished, modulo 2^16. The look pays what an acknowledgement owes if a fence
+/// came just before it, and only then.
+pub fn used<H: Hal>(h: &mut H) -> u16
+    requires { (H-Hal.dev h.old).disk.popped ≤ (H-Hal.dev h.old).disk.queued }
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.writes h.new ≡ H-Hal.writes h.old
+        × ((n : ℕ) × (result ≡ n % 65536) × ((H-Hal.dev h.old).disk.popped ≤ n) × (n ≤ (H-Hal.dev h.old).disk.queued)
+           × ((H-Hal.dev h.old).disk.popped < n → Busy (H-Hal.dev h.old).disk)
+           × (H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (record (H-Hal.dev h.old).disk {
+                ready = n; asked = (H-Hal.dev h.old).disk.asked + 1; owed = pays (H-Hal.dev h.old).disk.owed (H-Hal.fenced h.old) })))
+    }
+{
+    h.ring_read16(DISK, 4098)
+}
+
+/// The first descriptor of the request that the disk finished as number `turn`, after a fence that came after the look. The loan of its memory ends.
+pub fn used_elem<H: Hal>(h: &mut H, turn: u64) -> u32
+    requires {
+        turn ≡ (H-Hal.dev h.old).disk.popped × turn < (H-Hal.dev h.old).disk.ready × H-Hal.fenced h.old ≡ true × Busy (H-Hal.dev h.old).disk
+    }
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.writes h.new ≡ H-Hal.writes h.old
+        × ((q : Ask) × (ram : ℕ → ℕ) × (s : ℕ → ℕ → ℕ) × ((H-Hal.dev h.old).disk.out result ≡ Some q) × Filled (H-Hal.dev h.old).disk q ram s
+           × (H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (given_back (H-Hal.dev h.old).disk result q ram s)))
+    }
+{
+    h.ring_read32(DISK, 4100 + 8 * (turn % 16))
+}
+
+/// Reads a word of the disk's area, with a fence after it, so that the read is no access that a later write of the ring's index would have to wait for.
+pub fn dma_read<H: Hal>(h: &mut H, at: u64) -> u64
+    requires { Readable (H-Hal.dev h.old) 4 at }
+    ensures {
+        result ≡ (H-Hal.dev h.old).disk.ram at × H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
+        × H-Hal.writes h.new ≡ H-Hal.writes h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old × H-Hal.fenced h.new ≡ true
+    }
+{
+    let value = h.shared_read(DISK, at);
+    h.fence();
+    value
+}
+
+// ---- a queue of the keyboard, the mouse or the display ----------------------------------------------------------------------------------------
+
+/// Publishes request number `turn` of queue q, whose first descriptor is `head`: the entry of the available ring, a fence, the ring's index, a fence,
+/// and the notification. The memory of the request is on loan from the index on, and the device knows of it at the end.
+pub fn post<H: Hal>(h: &mut H, q: u64, turn: u64, head: u64)
+    requires {
+        q < 3 × turn ≡ ((H-Hal.dev h.old).queues q).queued × turn < ((H-Hal.dev h.old).queues q).popped + 64 × ((H-Hal.dev h.old).queues q).live ≡ true
+        × ((c : Chain) × Postable (H-Hal.share q) ((H-Hal.dev h.old).queues q) head c
+           × (q ≡ 2 → turn ≡ ((H-Hal.dev h.old).queues q).popped × 24 ≤ c.room × ((cmd : Command) × Says ((H-Hal.dev h.old).queues q).ram c cmd)))
+    }
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.writes h.new ≡ H-Hal.writes h.old
+        × ((c : Chain) × Postable (H-Hal.share q) ((H-Hal.dev h.old).queues q) head c
+           × (H-Hal.dev h.new ≡ queue (H-Hal.dev h.old) q (record (posted ((H-Hal.dev h.old).queues q) head c (H-Hal.writes h.old)) {
+                ring = store ((H-Hal.dev h.old).queues q).ring (turn % 64) head; told = turn + 1 })))
+    }
+{
+    h.ring_write16(q + 1, 1028 + 2 * (turn % 64), head as u16);
+    h.fence();
+    assert!(turn < u64::MAX, "a queue has had 2^64 requests");
+    h.ring_write16(q + 1, 1026, ((turn + 1) % 65536) as u16);
+    h.fence();
+    h.set_register(q + 1, NOTIFY, 0);
+}
+
+/// Looks once whether the device of queue q has done request number `turn`, and returns its first descriptor if so, with a fence between the look and
+/// the entry. The loan ends. The look itself takes no fence.
+pub fn done<H: Hal>(h: &mut H, q: u64, turn: u64) -> Option<u32>
+    requires { q < 3 × turn ≡ ((H-Hal.dev h.old).queues q).popped × turn < ((H-Hal.dev h.old).queues q).queued × ((H-Hal.dev h.old).queues q).queued ≤ turn + 64 }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.writes h.new ≡ H-Hal.writes h.old }
+    ensures none {
+        result ≡ None → H-Hal.dev h.new ≡ queue (H-Hal.dev h.old) q (record ((H-Hal.dev h.old).queues q) {
+            ready = turn; looks = ((H-Hal.dev h.old).queues q).looks ++ (None ∷ []) })
+    }
+    ensures some {
+        (x : ℕ) → result ≡ Some x →
+            (c : Chain) × (ram : ℕ → ℕ) × (panel : Panel) × (n : ℕ) × (((H-Hal.dev h.old).queues q).out x ≡ Some c)
+            × (H-Hal.dev h.new ≡ record (queue (H-Hal.dev h.old) q (record (back ((H-Hal.dev h.old).queues q) x c ram) { ready = n })) { panel = panel })
+            × (q ≢ 2 → panel ≡ (H-Hal.dev h.old).panel)
+            × (q ≡ 2 → (cmd : Command) → Says ((H-Hal.dev h.old).queues q).ram c cmd →
+                 Did (H-Hal.writes h.old ≡ ((H-Hal.dev h.old).queues q).since) cmd (ram c.to % 2 ^ 32) (H-Hal.mem h.old) (H-Hal.dev h.old).panel panel)
+    }
+{
+    let index = h.ring_read16(q + 1, 1538);
+    if index == (turn % 65536) as u16 {
+        return None;
+    }
+    h.fence();
+    let id = h.ring_read32(q + 1, 1540 + 8 * (turn % 64));
+    assert!(id < 64, "a device returned a descriptor that its queue does not have");
+    Some(id)
+}
+
+// ---- a lane of the network device --------------------------------------------------------------------------------------------------------------
+
+/// Publishes request number `turn` of lane `l`, whose descriptor is `head`, as `post` does. A frame that is sent is on record from the index on.
+pub fn net_post<H: Hal>(h: &mut H, l: u64, turn: u64, head: u64)
+    requires {
+        l < 2 × turn ≡ (lane (H-Hal.dev h.old).net l).queued × turn < (lane (H-Hal.dev h.old).net l).popped + 16 × (H-Hal.dev h.old).net.live ≡ true
+        × ((c : Chain) × Goes H-Hal.wire (H-Hal.dev h.old).net l head c)
+    }
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.writes h.new ≡ H-Hal.writes h.old
+        × ((c : Chain) × Goes H-Hal.wire (H-Hal.dev h.old).net l head c
+           × (H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (with_lane (went (H-Hal.dev h.old).net l head c) l
+                (record (lane (went (H-Hal.dev h.old).net l head c) l) {
+                    ring = store (lane (H-Hal.dev h.old).net l).ring (turn % 16) head; told = turn + 1 }))))
+    }
+{
+    h.ring_write16(NET, PAGE_SIZE * l + 260 + 2 * (turn % 16), head as u16);
+    h.fence();
+    assert!(turn < u64::MAX, "a queue has had 2^64 requests");
+    h.ring_write16(NET, PAGE_SIZE * l + 258, ((turn + 1) % 65536) as u16);
+    h.fence();
+    h.set_register(NET, NOTIFY, l as u32);
+}
+
+/// Looks once whether the device has done request number `turn` of lane `l`, and returns its descriptor and the length that the device gives (virtio
+/// 1.2, 2.7.8): the look, and if there is something a fence, the id and the length. The one fence is for both, and the loan ends with the
+/// length. A look at lane 0 pays what an acknowledgement owes if a fence came just before this call, and only then.
+pub fn net_done<H: Hal>(h: &mut H, l: u64, turn: u64) -> Option<(u32, u32)>
+    requires {
+        l < 2 × turn ≡ (lane (H-Hal.dev h.old).net l).popped × turn < (lane (H-Hal.dev h.old).net l).queued
+        × (lane (H-Hal.dev h.old).net l).queued ≤ turn + 16 × (lane (H-Hal.dev h.old).net l).taking ≡ None
+    }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.writes h.new ≡ H-Hal.writes h.old }
+    ensures owed { (H-Hal.dev h.new).net.owed ≡ cond (eqb l 0) (pays (H-Hal.dev h.old).net.owed (H-Hal.fenced h.old)) (H-Hal.dev h.old).net.owed }
+    ensures none {
+        result ≡ None → H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (record (with_lane (H-Hal.dev h.old).net l (record (lane (H-Hal.dev h.old).net l) { ready = turn })) {
+            looks = cond (eqb l 0) ((H-Hal.dev h.old).net.looks ++ (None ∷ [])) (H-Hal.dev h.old).net.looks; owed = (H-Hal.dev h.new).net.owed })
+    }
+    ensures some {
+        (x n : ℕ) → result ≡ Some (x, n) →
+            (c : Chain) × (ram : ℕ → ℕ) × (r : ℕ) × ((lane (H-Hal.dev h.old).net l).out x ≡ Some c) × Left (H-Hal.dev h.old).net l c ram
+            × (H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (record (with_lane (returned (H-Hal.dev h.old).net l x c n ram) l
+                 (record (lane (returned (H-Hal.dev h.old).net l x c n ram) l) { ready = r })) { owed = (H-Hal.dev h.new).net.owed }))
+    }
+{
+    let index = h.ring_read16(NET, PAGE_SIZE * l + 514);
+    if index == (turn % 65536) as u16 {
+        return None;
+    }
+    h.fence();
+    let id = h.ring_read32(NET, PAGE_SIZE * l + 516 + 8 * (turn % 16));
+    let length = h.ring_read32(NET, PAGE_SIZE * l + 520 + 8 * (turn % 16));
+    assert!(id < 16, "the network device returned a descriptor that its queue does not have");
+    Some((id, length))
+}
+
+/// One round of reading the disk's `capacity` (virtio 1.2, 5.2.4), which is at 0x100 with the legacy interface: the low half and then the high half, each
+/// read between two fences. What it returns is what the two reads make, which need not be the capacity.
+fn size<H: Hal>(h: &mut H) -> u64
+    requires { (H-Hal.dev h.old).disk.live ≡ true }
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.dev h.new ≡ H-Hal.dev h.old × H-Hal.fenced h.new ≡ true
+        × ((lo hi : ℕ) × (lo < 4294967296) × (hi < 4294967296) × (result ≡ lo + 4294967296 * hi)
+           × (H-Hal.sizes h.new ≡ sized (sized (H-Hal.sizes h.old) 256 lo) 260 hi))
+        × Agreed (H-Hal.sizes h.new) (H-Hal.dev h.old).disk.capacity
+    }
+{
+    h.fence();
+    let low = h.disk_size(0x100);
+    h.fence();
+    h.fence();
+    let high = h.disk_size(0x104);
+    h.fence();
+    low as u64 + ((high as u64) << 32)
+}
+
+/// How many sectors of 512 bytes the disk has. The legacy interface has nothing that says whether the two halves belong together, so it reads round
+/// after round until one is the same as the one before it, and returns that: at least two rounds. It does not return while the rounds keep differing.
+pub fn capacity<H: Hal>(h: &mut H) -> u64
+    requires { (H-Hal.dev h.old).disk.live ≡ true }
+    ensures {
+        result ≡ (H-Hal.dev h.old).disk.capacity × H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
+        × H-Hal.dev h.new ≡ H-Hal.dev h.old × H-Hal.fenced h.new ≡ true
+    }
+{
+    let mut last = size(h);
+    loop {
+        let now = size(h);
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+}
+
+/// The MAC address of the network device, its first byte in the highest place: the six bytes of its configuration (virtio 1.2, 5.1.4), which is at
+/// 0x100 with the legacy interface (4.2.4), each read after a fence, and a fence after the last.
+pub fn mac<H: Hal>(h: &mut H) -> u64
+    requires { (H-Hal.dev h.old).net.live ≡ true }
+    ensures {
+        result ≡ (H-Hal.dev h.old).net.mac × result < 2 ^ 48 × H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
+        × H-Hal.dev h.new ≡ H-Hal.dev h.old × H-Hal.fenced h.new ≡ true
+    }
+{
+    let mut mac = 0;
+    let mut i = 0;
+    while i < 6 {
+        h.fence();
+        mac = mac << 8 | h.config_byte(NET, 0x100 + i) as u64;
+        i += 1;
+    }
+    h.fence();
+    mac
+}
+
+// ---- the answer to an interrupt ----------------------------------------------------------------------------------------------------------------
+
+/// Tells the disk that its interrupt is seen: reads InterruptStatus and writes the events that it names to InterruptACK (virtio 1.2, 4.2.2), each
+/// access between two fences. The interrupts of what the disk finishes from here on come again (TRUST.md, A51). A look at the used ring is owed
+/// from here on, and the fence at the end is the one that lets the very next access pay it.
+pub fn disk_ack<H: Hal>(h: &mut H)
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.fenced h.new ≡ true
+        × H-Hal.dev h.new ≡ answered (H-Hal.dev h.old) 4
+    }
+{
+    let events = read(h, DISK, INTERRUPT_STATUS) & INTERRUPT_EVENTS;
+    h.fence();
+    h.set_register(DISK, INTERRUPT_ACK, events);
+    h.fence();
+}
+
+/// Tells the network device that its interrupt is seen, as `disk_ack` does for the disk, whether or not the device serves its queues.
+pub fn net_ack<H: Hal>(h: &mut H)
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × H-Hal.fenced h.new ≡ true
+        × H-Hal.dev h.new ≡ answered (H-Hal.dev h.old) 0
+    }
+{
+    let events = read(h, NET, INTERRUPT_STATUS) & INTERRUPT_EVENTS;
+    h.set_register(NET, INTERRUPT_ACK, events);
+    h.fence();
+}
+
+// ---- the PLIC ----------------------------------------------------------------------------------------------------------------------------------
+
+/// Has the PLIC tell this hart's S-mode of no source, whatever the firmware left: the three words of enable bits are cleared, each write between
+/// two fences. Nothing is asked of the registers before, and all three words are 0 afterwards. The glue calls it before `boot`, whose premises about the
+/// PLIC are what this promises.
+pub fn hush<H: Hal>(h: &mut H)
+    ensures {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old × Hushed (H-Hal.dev h.new).plic
+        × ((n : ℕ) → (H-Hal.dev h.new).heeded n ≡ false)
+        × ((n : ℕ) → (H-Hal.dev h.new).heeded n ≡ hears (H-Hal.dev h.new).plic n)
+        × H-Hal.dev h.new ≡ record (H-Hal.dev h.old) { plic = (H-Hal.dev h.new).plic; heeded = (H-Hal.dev h.new).heeded }
+    }
+{
+    let mut word = 0;
+    while word < 3 {
+        h.fence();
+        h.set_plic(ENABLES + 4 * word, 0);
+        h.fence();
+        word += 1;
+    }
+}
+
+/// Has the PLIC tell this hart's S-mode of the interrupts of `source`: its priority is 1, its enable bit is set beside those that are set already, and
+/// the threshold is 0 (PLIC specification, "Interrupt Priorities", "Interrupt Enables", "Priority Thresholds"); every access between two fences. For the
+/// console the UART is told to interrupt while it has a byte and for no other cause, after a fence and with one after it. No other source may be
+/// claimed that might not before: no other enable bit and no other priority changes, and the two further words of enable bits are not written.
+pub fn heed<H: Hal>(h: &mut H, source: u32)
+    requires {
+        (source ≡ 4 ⊎ (source ≡ 8 ⊎ source ≡ 10))
+        × test_bit ((H-Hal.dev h.old).plic enables) 0 ≡ false
+        × ((n : ℕ) → (H-Hal.dev h.old).heeded n ≡ hears (H-Hal.dev h.old).plic n)
+    }
+    ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
+    ensures heeds { (n : ℕ) → (H-Hal.dev h.new).heeded n ≡ flag (H-Hal.dev h.old).heeded source true n }
+    ensures calm {
+        (H-Hal.dev h.new).plic threshold ≡ 0 × (H-Hal.dev h.new).plic (priority source) ≡ 1 × test_bit ((H-Hal.dev h.new).plic enables) 0 ≡ false
+        × ((n : ℕ) → (H-Hal.dev h.new).heeded n ≡ hears (H-Hal.dev h.new).plic n)
+    }
+    ensures kept {
+        (H-Hal.dev h.new).plic (enables + 4) ≡ (H-Hal.dev h.old).plic (enables + 4) × (H-Hal.dev h.new).plic (enables + 8) ≡ (H-Hal.dev h.old).plic (enables + 8)
+        × ((n : ℕ) → n < 32 → test_bit ((H-Hal.dev h.new).plic enables) n ≡ cond (eqb n source) true (test_bit ((H-Hal.dev h.old).plic enables) n))
+        × ((s : ℕ) → s < 32 → s ≢ source → (H-Hal.dev h.new).plic (priority s) ≡ (H-Hal.dev h.old).plic (priority s))
+    }
+    ensures uart {
+        (source ≡ 10 → (H-Hal.dev h.new).ier ≡ 1) × (source ≢ 10 → (H-Hal.dev h.new).ier ≡ (H-Hal.dev h.old).ier) × H-Hal.fenced h.new ≡ true
+    }
+    ensures rest {
+        H-Hal.dev h.new ≡ record (H-Hal.dev h.old) { plic = (H-Hal.dev h.new).plic; ier = (H-Hal.dev h.new).ier; heeded = (H-Hal.dev h.new).heeded }
+    }
+{
+    h.fence();
+    h.set_plic(PRIORITIES + 4 * source as u64, 1);
+    h.fence();
+    h.fence();
+    let enabled = h.plic(ENABLES);
+    h.fence();
+    h.fence();
+    h.set_plic(ENABLES, enabled | 1 << source);
+    h.fence();
+    h.fence();
+    h.set_plic(THRESHOLD, 0);
+    h.fence();
+    if source == CONSOLE {
+        h.set_uart_interrupts(UART_RECEIVES);
+        h.fence();
+    }
+}

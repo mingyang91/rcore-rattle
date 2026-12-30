@@ -45,7 +45,7 @@ Tied v d =
   × ((h : ℕ) (q : Ask) → d.out h ≡ Some q → (s : ℕ) × (j : disk-Job) × (s < 5) × (h ≡ 3 * s) × Has v.jobs s j × (q ≡ ask j.write j.flush s j.sector j.buffer))
   × ((s : ℕ) (j : disk-Job) → Has v.jobs s j → (d.out (3 * s) ≡ Some (ask j.write j.flush s j.sector j.buffer)) × (j.buffer < 16))
   × ((s s' : ℕ) (j j' : disk-Job) → Has v.jobs s j → Has v.jobs s' j' → j.buffer ≡ j'.buffer → s ≡ s')
-  × (d.queued ≡ d.popped + busy v.jobs)
+  × (d.queued ≡ d.popped + busy v.jobs) × (d.told ≡ d.queued)
 
 -- The memory of slot s that is no buffer.
 abbrev pub Mine : ℕ → ℕ → Type 0
@@ -126,13 +126,15 @@ pub record Rest (H : Type 0) : Type 0 where
   pub platform : H
   pub driver : disk-Driver
   pub heeded : ℕ → Bool
+  pub plic : ℕ → ℕ
+  pub ier : ℕ
   pub claimed : ℕ → Bool
   pub notices : List Notice
 
 abbrev pub rest : (H : Type 0) → (ℕ → ℕ) → Option ℕ → Io → H → disk-Driver → Rest H
 rest H m l io h v = record {
   mem = m; lent = l; timer = io.timer; console = io.console; input = io.input; queues = io.queues; panel = io.panel; net = io.net; capacity = io.disk.capacity; platform = h; driver = v;
-  heeded = io.heeded; claimed = io.claimed; notices = io.notices }
+  heeded = io.heeded; plic = io.plic; ier = io.ier; claimed = io.claimed; notices = io.notices }
 
 -- So a commit of the log over this disk leaves memory, the lent frame, all that is not the disk, and the size of the disk alone.
 pub settle_spares : (H : Type 0) (m m' : ℕ → ℕ) (l l' : Option ℕ) (old new : Io) (h h' : H) (v v' : disk-Driver) (c c' : ℕ) (j j' : Journal) (s s' : Model) →
@@ -215,19 +217,19 @@ resting_idle (suc (suc (suc zero))) j at = grind (at)
 resting_idle (suc (suc (suc (suc zero)))) j at = grind (at)
 resting_idle (suc (suc (suc (suc (suc s))))) j at = absurd (grind (at))
 
-pub tied_resting : (d : Disk) → d.queued ≡ 0 → d.popped ≡ 0 → ((h : ℕ) → d.out h ≡ None) → Tied resting d
-tied_resting d q p none =
+pub tied_resting : (d : Disk) → d.queued ≡ 0 → d.popped ≡ 0 → ((h : ℕ) → d.out h ≡ None) → d.told ≡ 0 → Tied resting d
+tied_resting d q p none told =
   ( sym q, sym p, omega (q, p), λ h r e. absurd (grind (e, none h))
   , λ s j has. absurd (grind (has.1, resting_idle s j has.0))
   , λ s s' j j' has _ _. absurd (grind (has.1, resting_idle s j has.0))
-  , rw (q, p, busy_none resting.jobs resting_idle) refl )
+  , rw (q, p, busy_none resting.jobs resting_idle) refl, told ∙ sym q )
 
 -- submit: slot s gets a request.
 pub tied_lent : (v v' : disk-Driver) (d d' : Disk) (w fl : Bool) (s n b : ℕ) (j : disk-Job) → Tied v d → s < 5 → get_elem? v.jobs s ≡ Some j → j.busy ≡ false →
     b < 16 → ((s' : ℕ) (j' : disk-Job) → Has v.jobs s' j' → j'.buffer ≢ b) →
     v'.jobs ≡ set v.jobs s (job w fl n b) → v'.queued ≡ v.queued + 1 → v'.popped ≡ v.popped →
-    d'.queued ≡ d.queued + 1 → d'.popped ≡ d.popped → ((h : ℕ) → d'.out h ≡ put d.out (3 * s) (Some (ask w fl s n b)) h) → Tied v' d'
-tied_lent v v' d d' w fl s n b j tie ls at idle lb free ej eq ep dq dp eo =
+    d'.queued ≡ d.queued + 1 → d'.popped ≡ d.popped → ((h : ℕ) → d'.out h ≡ put d.out (3 * s) (Some (ask w fl s n b)) h) → d'.told ≡ d'.queued → Tied v' d'
+tied_lent v v' d d' w fl s n b j tie ls at idle lb free ej eq ep dq dp eo told =
   let was : (s' : ℕ) (j' : disk-Job) → Has v'.jobs s' j' → ((s' ≡ s) × (j' ≡ job w fl n b)) ⊎ ((s' ≢ s) × Has v.jobs s' j') = λ s' j' has.
     elim (at_set v.jobs s s' (job w fl n b) (rw (ej) at has.0)) [
     | inl m ↦ inl (m.0, m.1)
@@ -255,13 +257,13 @@ tied_lent v v' d d' w fl s n b j tie ls at idle lb free ej eq ep dq dp eo =
   , let c = busy_set v.jobs s j (job w fl n b) at in
     let none : tally j.busy ≡ 0 = grind (idle) in
     let c' : busy (set v.jobs s (job w fl n b)) ≡ busy v.jobs + 1 = omega (c, none) in
-    rw (ej, dq, dp, c') (omega (tie.6)) )
+    rw (ej, dq, dp, c') (omega (tie.6)), told )
 
 -- finish: slot s gives its request back.
 pub tied_back : (v v' : disk-Driver) (d d' : Disk) (s : ℕ) (j x : disk-Job) → Tied v d → Has v.jobs s j → x.busy ≡ false →
     v'.jobs ≡ set v.jobs s x → v'.queued ≡ v.queued → v'.popped ≡ v.popped + 1 →
-    d'.queued ≡ d.queued → d'.popped ≡ d.popped + 1 → d.popped < d.queued → ((h : ℕ) → d'.out h ≡ put d.out (3 * s) None h) → Tied v' d'
-tied_back v v' d d' s j x tie at idle ej eq ep dq dp more eo =
+    d'.queued ≡ d.queued → d'.popped ≡ d.popped + 1 → d.popped < d.queued → ((h : ℕ) → d'.out h ≡ put d.out (3 * s) None h) → d'.told ≡ d.told → Tied v' d'
+tied_back v v' d d' s j x tie at idle ej eq ep dq dp more eo told =
   let was : (s' : ℕ) (j' : disk-Job) → Has v'.jobs s' j' → (s' ≢ s) × Has v.jobs s' j' = λ s' j' has.
     elim (at_set v.jobs s s' x (rw (ej) at has.0)) [
     | inl m ↦ absurd (grind (m.1, has.1, idle))
@@ -282,11 +284,11 @@ tied_back v v' d d' s j x tie at idle ej eq ep dq dp more eo =
     let one : tally j.busy ≡ 1 = grind (at.1) in
     let none : tally x.busy ≡ 0 = grind (idle) in
     let c' : busy (set v.jobs s x) + 1 ≡ busy v.jobs = omega (c, one, none) in
-    rw (ej, dq, dp) (omega (tie.6, c')) )
+    rw (ej, dq, dp) (omega (tie.6, c')), told ∙ (tie.7 ∙ sym dq) )
 
 -- submit: the disk's state when the request is ready, and after it is published.
 abbrev pub described : Disk → (ℕ → ℕ) → ℕ → Disk
-described d ram s = record d { ram = ram; ring = store d.ring (d.queued % 16) (3 * s); fenced = true }
+described d ram s = record d { ram = ram; ring = store d.ring (d.queued % 16) (3 * s) }
 
 -- No job has the buffer b, nor the sector n unless it and the new request both read. The new one writes if w, and is a flush if fl, and
 -- no write is on its way together with a flush.

@@ -43,6 +43,7 @@ ghost { from Rattle.kernel.specs.Isolation use Inv, Live, LentCurrent, Untouched
 ghost { from Rattle.kernel.types use kernel-Task as TaskState };
 ghost { from native.List use get_elem?, set, take };
 ghost { from Rattle.kernel.specs.Console use Logs, LogsBeside, OnlyRead, Shows, on, wired };
+ghost { from Rattle.kernel.specs.Bus use Hushed, Tuned, hears };
 ghost { from Rattle.kernel.specs.Card use Plugged };
 ghost { from Rattle.kernel.specs.Datagrams use FromSocket, Hangs, Networking, Socketed, ToSocket };
 ghost { from Rattle.kernel.specs.Sockets use Whole };
@@ -170,7 +171,8 @@ fn arm_timer<H: Hal>(h: &mut H) -> u64
 
 /// Builds the kernel's address space and starts the initial process. Runs with paging off; the glue then
 /// switches to the kernel's address space. The glue calls it on `Kernel::EMPTY`, whose tasks are not
-/// live, with no TrapContext page lent (TRUST.md A3), and on a disk that nobody has touched (A24). It starts that,
+/// live, with no TrapContext page lent (TRUST.md A3), on a disk that nobody has touched (A24), and with the PLIC as `bus::hush` leaves it, which the glue
+/// calls before, with nothing in between that reaches a device. It starts the disk,
 /// checks that it has a sound easy-fs image, and frees the files on it that have no name. The kernel stops if it has none, or if that has no
 /// program for the initial process. The 1000 frames after
 /// the image are the screen, black, and the allocator then has every frame between them and the end of memory, if they end in the 128 MiB from 2^31 on. The
@@ -189,6 +191,7 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
         × ((q : ℕ) → q < 3 → Asleep ((H-Hal.dev h.old).queues q)) × Tracks k.old.store.queues (H-Hal.dev h.old)
         × Dark k.old.store.queues (H-Hal.dev h.old) × (k.old.store.net.live ≡ false × k.old.store.net.popped ≡ 0 × k.old.store.net.sent ≡ 0) × Unwired (H-Hal.dev h.old).net
         × Socketed k.old.store.net.live k.old.store.net.socks k.old.store.table
+        × Hushed (H-Hal.dev h.old).plic × ((n : ℕ) → (H-Hal.dev h.old).heeded n ≡ hears (H-Hal.dev h.old).plic n)
     }
     ensures { Resumable k.new.sched result × result ≡ types.Run 0 }
     ensures store { Stored k.new.store k.new.family.life (H-Hal.dev h.new) }
@@ -209,8 +212,12 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     ensures breaks { Breaks k.new.sched.live k.new.tasks }
     ensures pace { get_elem? k.new.sched.prio 0 ≡ Some 16 × get_elem? k.new.sched.pass 0 ≡ Some k.new.sched.floor }
     ensures dev {
-        (glue : H) × (io : specs.console.Io) × LogsBeside (specs.console.heeding (specs.console.heeding (specs.console.heeding (H-Hal.dev h.old) 10) 8) 4) io
+        (glue : H) × (io : specs.console.Io) × LogsBeside (record (specs.console.heeding (specs.console.heeding (specs.console.heeding (H-Hal.dev h.old) 10) 8) 4) {
+                plic = (H-Hal.dev h.new).plic; ier = (H-Hal.dev h.new).ier }) io
         × H-Hal.dev h.new ≡ specs.console.due (record io { queues = (H-Hal.dev h.new).queues; panel = (H-Hal.dev h.new).panel; net = (H-Hal.dev h.new).net }) (H-Hal.clock glue + 100000)
+    }
+    ensures tuned {
+        Tuned (H-Hal.dev h.new).plic × (H-Hal.dev h.new).ier ≡ 1 × ((n : ℕ) → (H-Hal.dev h.new).heeded n ≡ hears (H-Hal.dev h.new).plic n)
     }
     ensures listening { Listening k.new.store.queues (H-Hal.dev h.new) }
     ensures inputs {
@@ -238,9 +245,9 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
             × Runs (H-Hal.mem h.new) t d m.user_sstatus
     }
 {
-    h.heed(keys::CONSOLE);
-    h.heed(disk::SOURCE);
-    h.heed(net::SOURCE);
+    crate::bus::heed(h, keys::CONSOLE);
+    crate::bus::heed(h, disk::SOURCE);
+    crate::bus::heed(h, net::SOURCE);
     let sectors = store::start(&mut k.store, h);
     Message::new().text(b"[kernel] Hello, world! Sectors of the disk: ").hex(sectors).send(h);
     k.machine = m;
@@ -890,13 +897,13 @@ fn serve<H: Hal>(s: &mut Store, h: &mut H)
         return;
     }
     if source == disk::SOURCE {
-        h.disk_ack();
+        crate::bus::disk_ack(h);
         disk::collect(&mut s.driver, h);
         h.complete(source);
         return;
     }
     if source == net::SOURCE {
-        h.net_ack();
+        crate::bus::net_ack(h);
         net::collect(&mut s.net, h);
         h.complete(source);
         return;
