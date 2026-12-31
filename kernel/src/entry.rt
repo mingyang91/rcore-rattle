@@ -57,12 +57,12 @@ pub fn decode(scause: u64) -> Cause
 }
 
 /// One trap from user mode, whose `scause` and `stval` these are. An external interrupt is served, and the thread that ran goes on. For any other trap, the
-/// TrapContext of the current process is taken out of its page, `trap` handles the trap on it, it is put back, and `reap` finishes what the trap began. Then,
+/// TrapContext of the current process is lent, in its page, `trap` handles the trap on it, the borrow ends, and `reap` finishes what the trap began. Then,
 /// while no thread can run, the hart waits (`resume`).
 /// `once` says which of the two ways was taken, and with which cause: `trap` and `interrupt` record that they ran, each requires the stage that only `depart`
 /// leaves, and there is one `Departure` at most to return. So one of them ran, once, and it is the one that `scause` asks for.
 /// It also says on what `trap` ran: the TrapContext that it was given, of which `Came::Trap` holds a snapshot, is what the page of the process that ran held
-/// when `handle` was called, all 37 words of it. So a write to these words before `take` does not pass. No clause says so of the rest of the platform between
+/// when `handle` was called, all 37 words of it. So a write to these words before `lend` does not pass. No clause says so of the rest of the platform between
 /// the call of `handle` and that of `trap`: user memory, the other pages and the devices only have to meet what `trap` requires.
 /// `serves` says that an external interrupt is served as `interrupt` serves it, from the devices as they were and to those that are left: `Serves` notes no
 /// wait, and `Hal::wait` notes one, so the hart did not wait on this way.
@@ -103,9 +103,8 @@ pub fn handle<H: Hal + Drop>(k: &mut Kernel, h: &mut H, scause: u64, stval: u64)
     } else {
         let cause = decode(scause);
         let pa = kernel::current_trap_frame(k);
-        let mut ctx = h.take(pa);
-        let next = kernel::trap(k, h, &mut ctx, cause, stval);
-        h.give(pa, &ctx);
+        let (ctx, rest) = h.lend(pa);
+        let next = kernel::trap(k, rest, ctx, cause, stval);
         let at = kernel::reap(k, h, next);
         settle(k, h, next, at)
     }

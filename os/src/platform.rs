@@ -134,27 +134,14 @@ impl Hal for Platform {
         unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE as usize) }
     }
 
-    fn trap_context(&mut self, pa: u64) -> &mut TrapContext {
-        self.check(pa, PAGE_SIZE, PAGE_SIZE);
-        // SAFETY: check() keeps the page inside the frames; the kernel's contract keeps it off the
-        // lent frame (TRUST.md A4); the reference borrows the platform, so no other HAL access
-        // reaches the page while it lives.
-        unsafe { &mut *(pa as *mut TrapContext) }
-    }
-
-    fn take(&mut self, pa: u64) -> TrapContext {
+    fn lend(&mut self, pa: u64) -> (&mut TrapContext, &mut Self) {
         self.check(pa, PAGE_SIZE, PAGE_SIZE);
         // SAFETY: check() keeps the page inside the frames, and aligned. The allocator has zeroed it, load_task, exec or fork has written the TrapContext
-        // in it, and the trampoline has written it since. It is words alone, so any values make one, and it has no Drop, so it may be copied. No reference
-        // covers the page: one from trap_context would borrow the platform.
-        unsafe { (pa as *const TrapContext).read() }
-    }
-
-    fn give(&mut self, pa: u64, ctx: &TrapContext) {
-        self.check(pa, PAGE_SIZE, PAGE_SIZE);
-        // SAFETY: check() and the page are as in take. ctx is not in the page: it is a local of entry::handle on the kernel stack, which is in the image's
-        // BSS, and check() keeps the page behind the image. Nor could it come from trap_context, whose reference borrows the platform.
-        unsafe { (pa as *mut TrapContext).copy_from_nonoverlapping(ctx, 1) }
+        // in it, and the trampoline has written it since. It is words alone, so any values make one. Nothing else reaches the page while ctx lives: this
+        // borrow leaves only the platform that goes with ctx, and the kernel's contract keeps every access through that one off the lent frame, and lends
+        // no second one (TRUST.md A4). The kernel object, the stack and what the devices share are in the image, before the frames.
+        let ctx = unsafe { &mut *(pa as *mut TrapContext) };
+        (ctx, self)
     }
 
     fn wait(&mut self) {
