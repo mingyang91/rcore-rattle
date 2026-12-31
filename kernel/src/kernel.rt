@@ -1,9 +1,14 @@
-//! The kernel object, which holds all of the kernel's state, and the five entry points that the
-//! glue calls: `boot` once, then `trap` and `reap` for each trap, `interrupt` for each external interrupt, and `poll` while no thread can run.
+//! The kernel object, which holds all of the kernel's state, and its entry points, which `entry.rt` calls: `boot` once, then `trap` and `reap` for each
+//! trap, `interrupt` for each external interrupt from user mode, `wake` and then `poll` while no thread can run, and `depart` before a thread goes on.
+//! Each of them requires the `stage` that the one before it left, and writes its own. The field is private, so nothing outside this file can write it: the
+//! order of the calls is what these contracts allow, and no other.
 
 #![dialect(Rust)]
 
+use ::core::cell::Seen;
+
 use crate::config::{ARGS_SIZE, CLOCK_FREQ, MAX_ARGS, MEMORY_END, PAGE_SIZE, TICKS_PER_SEC};
+use crate::departure::Departure;
 use crate::disk;
 use crate::files;
 use crate::frame::Frames;
@@ -62,6 +67,7 @@ ghost { from Rattle.kernel.specs.Files use At, Follows, Reads, Standard, Tabled,
 ghost { from Rattle.kernel.specs.Store use Fetches, Filing, FromFile, Leaves, Mounted, Paced, Stored, Through, ToFile, Unmounted, Unwritten, booted };
 ghost { from Rattle.fs.specs.Store use Image as DiskImage };
 ghost { from Rattle.fs.specs.Write use OneByOne, Purged };
+ghost { from Rattle.kernel.specs.Dispatch use Page };
 
 /// A task's memory.
 #[derive(Clone, Copy)]
@@ -72,6 +78,36 @@ pub struct Task {
     pub trap_frame: u64,
     pub heap_bottom: u64,
     pub brk: u64,
+}
+
+/// Where the kernel is between two of its entry points. Each of them requires one of these and leaves another, so they can only be called in this
+/// order: `boot`; then, as long as the kernel runs, `wake` and `poll` in turns while the stage is `Rested(Wait)`, `depart` when it is `Rested(Run(_))`, and after
+/// that either `trap` and `reap` or `interrupt` alone.
+#[derive(Clone, Copy)]
+pub enum Stage {
+    /// `boot` has not run.
+    Cold,
+    /// `depart` has run: a thread of this process is in user mode, or on its way there or back.
+    User(usize),
+    /// `trap` has returned this, and `reap` has not run yet.
+    Trapped(Next),
+    /// This is what happens next: `boot`, `reap` or `poll` said so, or `interrupt`, which goes back to the thread that ran.
+    Rested(Next),
+    /// The hart has waited and `wake` has served what there was; `poll` has not run yet.
+    Roused,
+}
+
+/// How the hart last left user mode, as the entry point that it came to recorded it. Only contracts read it, so rustc finds the fields of `Trap`
+/// unused.
+#[allow(dead_code)]
+#[derive(Clone)]
+enum Came {
+    /// It has not been there.
+    Never,
+    /// `trap` ran, with this cause and this `stval`, and it was given this TrapContext.
+    Trap(Cause, u64, Seen<TrapContext>),
+    /// `interrupt` ran.
+    External,
 }
 
 /// Entry i of `family`, `tasks` and `signals`, of `sched.live` and of `crew.seat` is about the same process, and entry i of the other lists in `sched`,
@@ -89,6 +125,45 @@ pub struct Kernel {
     pub store: Store,
     pub kernel_root: u64,
     pub machine: Machine,
+    /// Only the entry points in this file write these three.
+    stage: Stage,
+    came: Came,
+    /// What the last `trap` left, for `reap` to find in the page. At run time it is a tag of one byte.
+    filed: Option<Filed>,
+}
+
+/// The frame of the TrapContext page that was lent to `trap`, and the TrapContext as `trap` left it. Both are snapshots (`Seen`), which take no space and
+/// which only contracts read, so rustc finds these fields unused: `reap` requires that the page holds this TrapContext, every register of it.
+#[allow(dead_code)]
+pub struct Filed {
+    page: Seen<u64>,
+    left: Seen<TrapContext>,
+}
+
+/// The platform as it was when the kernel last said who runs: `reap`, `interrupt` and `poll` each end by making one, and `fresh` makes the first. It is a
+/// snapshot (`Seen`), which takes no space and which only contracts read. The field is private, so nothing outside this file can make one: `depart` takes
+/// it, the `Departure` holds it, and the dispatch ensures that the platform that it leaves is this one (`entry.rt`).
+#[allow(dead_code)]
+#[derive(Drop)]
+pub struct Moment<H> {
+    at: Seen<H>,
+}
+
+/// The platform as it is.
+fn moment<H>(h: &H) -> Moment<H>
+    ensures { result.at.1 ≡ h.now }
+{
+    Moment { at: Seen::of(h) }
+}
+
+/// The platform as `boot` left it, for the first `depart`. The stage is the one that `boot` leaves, and the hart has not been in user mode, so after the
+/// first trap or interrupt nothing can call this again: from then on a `Moment` comes from `reap`, `interrupt` or `poll` alone. Only the contract reads `k`.
+#[allow(unused_variables)]
+pub fn fresh<H>(k: &Kernel, h: &H) -> Moment<H>
+    requires { (n : types.sched-Next) × k.now.stage ≡ types.Rested n × k.now.came ≡ types.Never }
+    ensures { result.at.1 ≡ h.now }
+{
+    moment(h)
 }
 
 const NO_TASK: Task = Task { root: 0, trap_frame: 0, heap_bottom: 0, brk: 0 };
@@ -128,6 +203,9 @@ impl Kernel {
             trap_handler: 0,
             user_sstatus: 0,
         },
+        stage: Stage::Cold,
+        came: Came::Never,
+        filed: None,
     };
 }
 
@@ -138,11 +216,17 @@ pub fn kernel_satp(k: &Kernel) -> u64
     page_table::token(k.kernel_root)
 }
 
-/// The `satp` value of task `task`'s address space.
-pub fn satp(k: &Kernel, task: usize) -> u64
-    ensures { (t : TaskState) → get_elem? k.now.tasks task ≡ Some t → result ≡ specs.paging.satp t.root }
+/// The last entry before user mode: `task` is the process that the last of `boot`, `reap`, `interrupt` and `poll` named, and the result has the `satp` value of
+/// its address space. Nothing but a trap or an external interrupt from user mode may come to the kernel after this. `at` is the platform as the one that
+/// named `task` left it, and the result keeps it.
+pub fn depart<H>(k: &mut Kernel, task: usize, at: Moment<H>) -> Departure<H>
+    requires stage { k.old.stage ≡ types.Rested (types.Run task) }
+    ensures stage { k.new ≡ record k.old { stage = types.User task } }
+    ensures { (t : TaskState) → get_elem? k.old.tasks task ≡ Some t → result.satp ≡ specs.paging.satp t.root }
+    ensures left { result.left ≡ at }
 {
-    page_table::token(k.tasks[task].root)
+    k.stage = Stage::User(task);
+    Departure::to(page_table::token(k.tasks[task].root), at)
 }
 
 /// The physical address of the current task's TrapContext page.
@@ -244,6 +328,8 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
             (d : List ℕ) × FileAt k.new.store.volume (image (H-Hal.dev h.new).disk) types.kernel-INITPROC d
             × Runs (H-Hal.mem h.new) t d m.user_sstatus
     }
+    requires stage { k.old.stage ≡ types.Cold }
+    ensures stage { k.new.stage ≡ types.Rested result × k.new.came ≡ k.old.came }
 {
     crate::bus::heed(h, keys::CONSOLE);
     crate::bus::heed(h, disk::SOURCE);
@@ -272,7 +358,9 @@ pub fn boot<H: Hal>(k: &mut Kernel, h: &mut H, m: Machine) -> Next
     queue::link(&mut k.store.queues, h, screen * PAGE_SIZE);
     net::start(&mut k.store.net, h);
     arm_timer(h);
-    sched::start(&mut k.sched)
+    let next = sched::start(&mut k.sched);
+    k.stage = Stage::Rested(next);
+    next
 }
 
 /// Loads the ELF image in the first `length` bytes of `store.program` into entry `i`, whose task then is ready and enters
@@ -313,6 +401,7 @@ fn load_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, length: usize, sstatus
     ensures reason { result ≡ false → LoadFails (take length k.old.store.program) (free k.old.frames) }
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
+    ensures gate { k.new.stage ≡ k.old.stage × k.new.came ≡ k.old.came }
 {
     let Some(image) = loader::load(h, &mut k.frames, &k.store.program[..length], &k.machine) else {
         return false;
@@ -354,8 +443,8 @@ fn enter<H: Hal>(h: &mut H, image: &Image, sp: u64, argc: u64, argv: u64, sstatu
 /// exec: replaces the space of the live task `i` by the one that the ELF image in the first `size` bytes of
 /// `store.program` describes, and frees the old one. It builds the new space first, so if that fails, the task and every other are as
 /// they were. The `argc` arguments that `argv` leads to in the old space go on the new stack while both spaces are there. No page is
-/// lent: the caller is `reap`, after the trap that asked has returned, since the old space holds the TrapContext page that the trap
-/// borrows. The page's sstatus carries over.
+/// lent: the caller is `reap`, after the trap that asked has returned, since the old space holds the TrapContext page that is
+/// lent during the trap. The page's sstatus carries over.
 fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, size: usize, argv: u64, argc: usize) -> bool
     ensures pool { k.new.frames.base ≡ k.old.frames.base × k.new.frames.count ≡ k.old.frames.count }
     requires {
@@ -386,6 +475,7 @@ fn replace_task<H: Hal>(k: &mut Kernel, h: &mut H, i: usize, size: usize, argv: 
     ensures reason { result ≡ false → LoadFails (take size k.old.store.program) (free k.old.frames) }
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
+    ensures gate { k.new.stage ≡ k.old.stage × k.new.came ≡ k.old.came }
 {
     let old = k.tasks[i];
     let sstatus = h.read_u64(old.trap_frame * PAGE_SIZE + 256);
@@ -452,7 +542,14 @@ fn end_process<H: Hal>(h: &mut H, store: &mut Store, family: &mut Family, crew: 
     sync::end(sync, p, home);
 }
 
-/// Handles a trap of the current thread, whose process's TrapContext page `ctx` the glue lends in place, and
+/// The frame of the current process's TrapContext page, as a snapshot.
+fn page_of(k: &Kernel) -> Seen<u64>
+    ensures { (t : TaskState) → get_elem? k.now.tasks k.now.sched.current ≡ Some t → result.1 ≡ t.trap_frame }
+{
+    Seen::of(&k.tasks[k.sched.current].trap_frame)
+}
+
+/// Handles a trap of the current thread, whose process's TrapContext `ctx` `entry::handle` has taken out of its page, and
 /// names the process to run next. The memory of a process that has ended is freed by `reap`, after this returns, and
 /// `reap` carries out what fork, exec and spawn ask, and puts the registers of the thread that runs next into its process's page, or has
 /// it enter a handler (`seat`).
@@ -462,7 +559,7 @@ fn end_process<H: Hal>(h: &mut H, store: &mut Store, family: &mut Family, crew: 
 /// trap touches it, so no process can put off the next one. A yield or an exit does not set it either: the
 /// task that runs next gets what is left of the slice, and is charged a whole stride all the same.
 /// The HAL's `lent` frame is that page, so no access through the HAL reaches it while `ctx` lives.
-/// The glue gives the invariant and the lent frame (TRUST.md A3), and relies on `ctx`'s kernel fields.
+/// `entry::handle` gives the invariant and the lent frame, and puts `ctx` back into the page afterwards, whose kernel fields the trampoline relies on.
 pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cause, stval: u64) -> Next
     requires {
         AtTrap k.old.sched × Inv (H-Hal.mem h.old) k.old × LentCurrent (H-Hal.lent h.old) k.old × Entry (H-Hal.mem h.old) k.old
@@ -728,9 +825,18 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
         (m : ℕ → ℕ) → ((a : ℕ) → a / 4096 ≢ t.trap_frame → m a ≡ H-Hal.mem h.new a) →
         Saved UserMode m k.new.kernel_root k.new.machine.kernel_stack_top k.new.machine.trap_handler t.trap_frame → NoLeak m k.new
     }
+    requires stage { k.old.stage ≡ types.User k.old.sched.current }
+    ensures stage { k.new.stage ≡ types.Trapped result × ((s : _) × k.new.came ≡ types.Trap cause stval s × s.1 ≡ ctx.old) }
+    requires page { (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t → Page (H-Hal.mem h.old) t.trap_frame ctx.old }
+    ensures filed {
+        (t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t →
+            (f : types.kernel-Filed) × k.new.filed ≡ Some f × f.page.1 ≡ t.trap_frame × f.left.1 ≡ ctx.new
+    }
 {
     let current = k.sched.current;
     let thread = k.sched.thread;
+    let page = page_of(k);
+    let given = Seen::of(ctx);
     let (id, a0, a1) = (ctx.x[17], ctx.x[10], ctx.x[11]);
     let outcome = match cause {
         Cause::UserEcall => {
@@ -780,7 +886,11 @@ pub fn trap<H: Hal>(k: &mut Kernel, h: &mut H, ctx: &mut TrapContext, cause: Cau
     sync::stir(&mut k.sync, &k.store);
     sched::rouse(&mut k.sched, &k.sync.wait);
     let next = sched::switch(&mut k.sched, outcome);
-    verdict(&k.sync, next)
+    let said = verdict(&k.sync, next);
+    k.came = Came::Trap(cause, stval, given);
+    k.filed = Some(Filed { page, left: Seen::of(ctx) });
+    k.stage = Stage::Trapped(said);
+    said
 }
 
 /// `next` is what the scheduler says, which knows whether a thread runs, but not what the others wait for. If none runs, one may only if the
@@ -795,21 +905,20 @@ fn verdict(s: &Sync, next: Next) -> Next
 }
 
 /// When no thread runs, because all that have not exited wait: wakes those whose time has come, and names the process that runs
-/// next, if there is one. The glue calls it after the hart has waited for an interrupt and `interrupt` has served what there was, with no page
-/// lent (TRUST.md A3).
-pub fn poll<H: Hal>(k: &mut Kernel, h: &mut H) -> Next
+/// next, if there is one. It follows `wake`, which has waited for an interrupt and served what there was, with no page lent.
+pub fn poll<H: Hal>(k: &mut Kernel, h: &mut H) -> (Next, Moment<H>)
     requires {
         AtRest k.old.sched × Inv (H-Hal.mem h.old) k.old × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old × Procs k.old
         × k.old.request ≡ types.Nothing × NoLeak (H-Hal.mem h.old) k.old × Breaks k.old.sched.live k.old.tasks
     }
-    ensures { Resumable k.new.sched result }
-    ensures hopes { Hopes k.new result }
+    ensures { Resumable k.new.sched result.0 }
+    ensures hopes { Hopes k.new result.0 }
     ensures seat {
-        ((n : ℕ) → result ≡ types.Run n → (t : TaskState) × (mid : ℕ → ℕ) × get_elem? k.old.tasks n ≡ Some t
+        ((n : ℕ) → result.0 ≡ types.Run n → (t : TaskState) × (mid : ℕ → ℕ) × get_elem? k.old.tasks n ≡ Some t
            × Sat (H-Hal.mem h.old) mid t.trap_frame k.old.crew k.new.crew n k.new.sched.thread
            × Delivers mid (H-Hal.mem h.new) t.trap_frame k.old.signals k.new.signals n k.new.sched.thread)
-        × (((n : ℕ) → result ≢ types.Run n) → H-Hal.mem h.new ≡ H-Hal.mem h.old × k.new.crew ≡ k.old.crew × k.new.signals ≡ k.old.signals)
-        × ((n : ℕ) → result ≡ types.Run n → Seated k.new)
+        × (((n : ℕ) → result.0 ≢ types.Run n) → H-Hal.mem h.new ≡ H-Hal.mem h.old × k.new.crew ≡ k.old.crew × k.new.signals ≡ k.old.signals)
+        × ((n : ℕ) → result.0 ≡ types.Run n → Seated k.new)
     }
     ensures disk { (H-Hal.dev h.new).disk ≡ (H-Hal.dev h.old).disk }
     ensures still {
@@ -835,9 +944,12 @@ pub fn poll<H: Hal>(k: &mut Kernel, h: &mut H) -> Next
     ensures sync {
         Ticked 192 k.old.sync k.new.sync (H-Hal.clock h.old)
         × (mid : types.sched-Sched) × RousedTo 192 k.old.sched mid k.new.sync.wait
-        × (pick : types.sched-Next) × Passed mid.status mid k.new.sched pick × ((result ≡ pick) ⊎ (pick ≡ types.Wait × result ≡ types.Stuck))
+        × (pick : types.sched-Next) × Passed mid.status mid k.new.sched pick × ((result.0 ≡ pick) ⊎ (pick ≡ types.Wait × result.0 ≡ types.Stuck))
     }
     ensures procs { Procs k.new × k.new.request ≡ types.Nothing × (Awake k.old.store k.old.sync.wait → Awake k.new.store k.new.sync.wait) }
+    requires stage { k.old.stage ≡ types.Roused }
+    ensures stage { k.new.stage ≡ types.Rested result.0 × k.new.came ≡ k.old.came }
+    ensures leaves { result.1.at.1 ≡ h.new }
 {
     let now = arm_timer(h);
     sync::tick(&mut k.sync, now);
@@ -847,21 +959,21 @@ pub fn poll<H: Hal>(k: &mut Kernel, h: &mut H) -> Next
     if let Next::Run(p) = next {
         seat(k, h, p);
     }
-    next
+    k.stage = Stage::Rested(next);
+    (next, moment(h))
 }
 
-/// An external interrupt, from user mode or while no thread runs: serves one source, and wakes those whose wait is over. The glue calls it for a
-/// trap from user mode with that cause, when `__alltraps` has filed the registers and no page is lent, and then goes back to the same thread: it
-/// calls neither `trap` nor `reap`. While no thread runs, it calls it after the hart has waited, whatever for, and before `poll`
-/// (TRUST.md A3). Other sources that wait bring the hart back here at once.
-pub fn interrupt<H: Hal>(k: &mut Kernel, h: &mut H)
+/// An external interrupt from user mode: serves one source, and wakes those whose wait is over. `__alltraps` has filed the registers of the thread that ran,
+/// and no page is lent (TRUST.md A3). That thread did not call the kernel, so it goes on: the stage that this leaves admits `depart` for its process and
+/// nothing else, neither `trap` nor `reap` nor a second call of this. Other sources that wait bring the hart back here at once.
+pub fn interrupt<H: Hal>(k: &mut Kernel, h: &mut H) -> Moment<H>
     requires {
         (AtTrap k.old.sched ⊎ AtRest k.old.sched) × Procs k.old × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
         × Attends k.old.store.keys (H-Hal.dev h.old) × Plugged k.old.store.net (H-Hal.dev h.old).net
     }
     ensures still {
         H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
-        × k.new ≡ record k.old { sched = k.new.sched; sync = k.new.sync; store = k.new.store }
+        × k.new ≡ record k.old { sched = k.new.sched; sync = k.new.sync; store = k.new.store; stage = k.new.stage; came = k.new.came }
     }
     ensures stays {
         (AtTrap k.old.sched → AtTrap k.new.sched) × (AtRest k.old.sched → AtRest k.new.sched)
@@ -873,10 +985,48 @@ pub fn interrupt<H: Hal>(k: &mut Kernel, h: &mut H)
     ensures plugged { Plugged k.new.store.net (H-Hal.dev h.new).net }
     ensures wakes { Stirred 192 k.old.sync k.new.sync k.new.store × RousedTo 192 k.old.sched k.new.sched k.new.sync.wait }
     ensures procs { Procs k.new × Awake k.new.store k.new.sync.wait }
+    requires stage { k.old.stage ≡ types.User k.old.sched.current }
+    ensures stage { k.new.stage ≡ types.Rested (types.Run k.new.sched.current) × k.new.came ≡ types.External }
+    ensures leaves { result.at.1 ≡ h.new }
 {
     serve(&mut k.store, h);
     sync::stir(&mut k.sync, &k.store);
     sched::rouse(&mut k.sched, &k.sync.wait);
+    k.came = Came::External;
+    k.stage = Stage::Rested(Next::Run(k.sched.current));
+    moment(h)
+}
+
+/// While no thread can run: waits for an interrupt, whatever for, then serves one source as `interrupt` does, and wakes those whose wait is over. The wait is
+/// in here, so that there is one, and only one, before each look at the PLIC and before each `poll`, which alone may follow. No page is lent.
+/// `serves` says so: what is done to the devices is what `interrupt` does to them once one wait is noted, and `Serves` notes none.
+pub fn wake<H: Hal>(k: &mut Kernel, h: &mut H)
+    requires {
+        (AtTrap k.old.sched ⊎ AtRest k.old.sched) × Procs k.old × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
+        × Attends k.old.store.keys (H-Hal.dev h.old) × Plugged k.old.store.net (H-Hal.dev h.old).net
+    }
+    ensures still {
+        H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old
+        × k.new ≡ record k.old { sched = k.new.sched; sync = k.new.sync; store = k.new.store; stage = k.new.stage }
+    }
+    ensures stays {
+        (AtTrap k.old.sched → AtTrap k.new.sched) × (AtRest k.old.sched → AtRest k.new.sched)
+        × ((t : ℕ) → get_elem? k.new.sched.status t ≡ Some types.Exited → get_elem? k.old.sched.status t ≡ Some types.Exited)
+    }
+    ensures serves { Serves k.old.store k.new.store (specs.console.noted (H-Hal.dev h.old) specs.console.Waited) (H-Hal.dev h.new) }
+    ensures stored { Stored k.new.store k.new.family.life (H-Hal.dev h.new) × Attends k.new.store.keys (H-Hal.dev h.new) }
+    ensures queues { k.new.store.queues ≡ k.old.store.queues × (H-Hal.dev h.new).queues ≡ (H-Hal.dev h.old).queues × (H-Hal.dev h.new).panel ≡ (H-Hal.dev h.old).panel }
+    ensures plugged { Plugged k.new.store.net (H-Hal.dev h.new).net }
+    ensures wakes { Stirred 192 k.old.sync k.new.sync k.new.store × RousedTo 192 k.old.sched k.new.sched k.new.sync.wait }
+    ensures procs { Procs k.new × Awake k.new.store k.new.sync.wait }
+    requires stage { k.old.stage ≡ types.Rested types.Wait }
+    ensures stage { k.new.stage ≡ types.Roused }
+{
+    h.wait();
+    serve(&mut k.store, h);
+    sync::stir(&mut k.sync, &k.store);
+    sched::rouse(&mut k.sched, &k.sync.wait);
+    k.stage = Stage::Roused;
 }
 
 /// Claims one source, and serves it. The console gives all that it has, or as much as there is room for; then its interrupt stays claimed, and the
@@ -920,11 +1070,10 @@ fn serve<H: Hal>(s: &mut Store, h: &mut H)
 
 /// Finishes the last trap, now that no borrow of the task's TrapContext page is left, so no page is lent.
 /// It frees the memory of the task that exited, or carries out the fork, exec or spawn that the current
-/// task asked for, which it then resumes with the answer in a0. `next` is what that trap returned. The
-/// glue gives these premises (TRUST.md A3). A signal that waits for the main thread of the process that runs next is delivered here (`seat`), but not
+/// task asked for, which it then resumes with the answer in a0. `next` is what that trap returned: the stage
+/// holds it, so no other value can be passed. The caller gives the other premises (TRUST.md A3). A signal that waits for the main thread of the process that runs next is delivered here (`seat`), but not
 /// when there was a call to carry out: then it waits for the next trap.
-pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
-    ghost next: { types.sched-Next }
+pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H, next: Next) -> Moment<H>
     requires {
         Picked k.old.sched next × LiveUnlessExited k.old.sched × Reapable k.old.sched × Inv (H-Hal.mem h.old) k.old
         × H-Hal.lent h.old ≡ None × Entry (H-Hal.mem h.old) k.old × Swept k.old.sched × Procs k.old
@@ -985,7 +1134,12 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
         × (k.old.request ≡ types.Screen → k.old.sched.reaping ≢ Some 0 → H-Hal.dev h.new ≡ H-Hal.dev h.old)
         × (k.old.sched.reaping ≡ Some 0 → Logs (H-Hal.dev h.old) (H-Hal.dev h.new))
     }
+    requires stage { k.old.stage ≡ types.Trapped next }
+    requires filed { (f : types.kernel-Filed) × k.old.filed ≡ Some f × Page (H-Hal.mem h.old) f.page.1 f.left.1 }
+    ensures stage { k.new.stage ≡ types.Rested next × k.new.came ≡ k.old.came }
+    ensures leaves { result.at.1 ≡ h.new }
 {
+    k.stage = Stage::Rested(next);
     bury(k, h);
     let request = k.request;
     k.request = Request::Nothing;
@@ -993,11 +1147,12 @@ pub fn reap<H: Hal>(k: &mut Kernel, h: &mut H)
         if let Some(p) = sched::runner(&k.sched) {
             seat(k, h, p);
         }
-        return;
+        return moment(h);
     }
     let result = perform(k, h, request);
     let context = k.tasks[k.sched.current].trap_frame;
     h.write_u64(context * PAGE_SIZE + 80, result);
+    moment(h)
 }
 
 /// Gives the thread that runs next the seat of its process `p`, and has it enter a handler if a signal waits for it. Of all memory it writes only the
@@ -1051,6 +1206,7 @@ fn bury<H: Hal>(k: &mut Kernel, h: &mut H)
         (k.old.sched.reaping ≢ Some 0 → H-Hal.dev h.new ≡ H-Hal.dev h.old)
         × (k.old.sched.reaping ≡ Some 0 → Logs (H-Hal.dev h.old) (H-Hal.dev h.new))
     }
+    ensures gate { k.new.stage ≡ k.old.stage × k.new.came ≡ k.old.came }
 {
     if let Some(task) = sched::reap(&mut k.sched) {
         page_table::destroy(h, &mut k.frames, k.tasks[task].root);
@@ -1086,6 +1242,7 @@ fn perform<H: Hal>(k: &mut Kernel, h: &mut H, request: Request) -> u64
     }
     ensures queues { k.new.store.queues ≡ k.old.store.queues × k.new.store.net ≡ k.old.store.net }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
+    ensures gate { k.new.stage ≡ k.old.stage × k.new.came ≡ k.old.came }
 {
     match request {
         Request::Nothing => FAIL,
@@ -1136,6 +1293,7 @@ fn fork<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures dev { H-Hal.dev h.new ≡ H-Hal.dev h.old }
     ensures queues { k.new.store.queues ≡ k.old.store.queues × k.new.store.net ≡ k.old.store.net }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
+    ensures gate { k.new.stage ≡ k.old.stage × k.new.came ≡ k.old.came }
 {
     let me = k.sched.current;
     if !thread::alone(&k.crew, &k.sched.home, me) {
@@ -1193,6 +1351,7 @@ fn spawn<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures dev { OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
     ensures queues { k.new.store.queues ≡ k.old.store.queues × k.new.store.net ≡ k.old.store.net }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
+    ensures gate { k.new.stage ≡ k.old.stage × k.new.came ≡ k.old.came }
 {
     let me = k.sched.current;
     let Some(i) = process::room(&k.family) else {
@@ -1249,6 +1408,7 @@ fn exec<H: Hal>(k: &mut Kernel, h: &mut H) -> u64
     ensures dev { OnlyRead (H-Hal.dev h.old) (H-Hal.dev h.new) }
     ensures queues { k.new.store.queues ≡ k.old.store.queues × k.new.store.net ≡ k.old.store.net }
     ensures screen { Aside k.old.frames (H-Hal.mem h.old) (H-Hal.mem h.new) }
+    ensures gate { k.new.stage ≡ k.old.stage × k.new.came ≡ k.old.came }
 {
     if !thread::alone(&k.crew, &k.sched.home, k.sched.current) {
         return FAIL;

@@ -1,0 +1,175 @@
+//! What the kernel does with one trap from user mode, from the two CSRs that say why the hart trapped to the address space that it enters next, and what it
+//! does while no thread can run. The glue reads the CSRs, calls `handle`, and does what the result says; after `boot` it calls `resume`. Every step between
+//! is here, and is a call of an entry point of `kernel.rt`, whose contracts admit one order of these calls and no other.
+//!
+//! This file is in plain Rattle, and has to stay so: there a value without `Drop`, such as a `Departure` (`departure.rt`), cannot be let go, which the Rust
+//! dialect allows.
+
+use crate::hal::Hal;
+use crate::departure::Departure;
+use crate::kernel::{self, Kernel, Moment};
+use crate::sched::Next;
+use crate::trap::Cause;
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.kernel.types use kernel-Task as TaskState };
+ghost { from Rattle.kernel.specs use AtTrap, AtRest, Procs, Seated };
+ghost { from Rattle.kernel.specs.Account use NoLeak, Breaks };
+ghost { from Rattle.kernel.specs.Isolation use Inv, Entry };
+ghost { from Rattle.kernel.specs.Dispatch use Page };
+ghost { from Rattle.kernel.specs.Store use Stored };
+ghost { from Rattle.kernel.specs.Devices use Attends, Serves };
+ghost { from Rattle.kernel.specs.Input use Listening };
+ghost { from Rattle.kernel.specs.Screen use Painted, screen_at };
+ghost { from Rattle.kernel.specs.Card use Plugged };
+ghost { from Rattle.kernel.specs.Dispatch use Decodes };
+
+/// `scause` of an external interrupt, and of the timer's: bit 63 says that it is an interrupt (RISC-V privileged specification, the scause table).
+pub const EXTERNAL: u64 = 1 << 63 | 9;
+const TIMER: u64 = 1 << 63 | 5;
+
+/// What the glue does after `handle` or `resume`.
+pub enum Then<H> {
+    /// Enters user mode in this address space. `depart` made it, so the stage is `User`, and it holds the platform as the kernel left it when it named the
+    /// process to enter.
+    Enter(Departure<H>),
+    /// Reports that no thread will ever run again, and shuts down as a failure.
+    Hang,
+    /// Shuts down: the initial process has exited.
+    Halt,
+}
+
+/// The cause of a trap from user mode that is no external interrupt.
+pub fn decode(scause: u64) -> Cause
+    ensures { Decodes scause result }
+{
+    if scause == TIMER {
+        Cause::Timer
+    } else if scause == 8 {
+        Cause::UserEcall
+    } else if scause == 2 {
+        Cause::IllegalInstruction
+    } else if scause == 1 || scause == 5 || scause == 7 || scause == 12 || scause == 13 || scause == 15 {
+        Cause::PageFault
+    } else {
+        Cause::Other
+    }
+}
+
+/// One trap from user mode, whose `scause` and `stval` these are. An external interrupt is served, and the thread that ran goes on. For any other trap, the
+/// TrapContext of the current process is taken out of its page, `trap` handles the trap on it, it is put back, and `reap` finishes what the trap began. Then,
+/// while no thread can run, the hart waits (`resume`).
+/// `once` says which of the two ways was taken, and with which cause: `trap` and `interrupt` record that they ran, each requires the stage that only `depart`
+/// leaves, and there is one `Departure` at most to return. So one of them ran, once, and it is the one that `scause` asks for.
+/// It also says on what `trap` ran: the TrapContext that it was given, of which `Came::Trap` holds a snapshot, is what the page of the process that ran held
+/// when `handle` was called, all 37 words of it. So a write to these words before `take` does not pass. No clause says so of the rest of the platform between
+/// the call of `handle` and that of `trap`: user memory, the other pages and the devices only have to meet what `trap` requires.
+/// `serves` says that an external interrupt is served as `interrupt` serves it, from the devices as they were and to those that are left: `Serves` notes no
+/// wait, and `Hal::wait` notes one, so the hart did not wait on this way.
+/// `kept` says that when a thread is to run, the platform is left as the last of `reap`, `interrupt` and `poll` left it, which named the process to enter:
+/// its memory, every TrapContext page in it, and its devices. Only they make a `Moment`, and `settle` requires that nothing was done to the platform since.
+/// `calm` says that after an external interrupt the memory is the one that the trap came with.
+/// The glue gives the premises: they are those of `trap`, but for the page, which is not lent yet (TRUST.md A3).
+pub fn handle<H: Hal + Drop>(k: &mut Kernel, h: &mut H, scause: u64, stval: u64) -> Then<H>
+    requires stage { k.old.stage ≡ types.User k.old.sched.current × H-Hal.lent h.old ≡ None }
+    requires {
+        AtTrap k.old.sched × Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old
+        × Procs k.old × k.old.request ≡ types.Nothing × NoLeak (H-Hal.mem h.old) k.old
+        × Breaks k.old.sched.live k.old.tasks × Seated k.old × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
+        × Attends k.old.store.keys (H-Hal.dev h.old)
+        × Listening k.old.store.queues (H-Hal.dev h.old)
+        × Painted k.old.store.queues (screen_at k.old.frames.base) (H-Hal.dev h.old)
+        × Plugged k.old.store.net (H-Hal.dev h.old).net
+        × ((t : TaskState) × get_elem? k.old.tasks k.old.sched.current ≡ Some t) × 1000 ≤ k.old.frames.base
+    }
+    ensures once {
+        (scause ≡ 9223372036854775817 → k.new.came ≡ types.External)
+        × (scause ≢ 9223372036854775817 → (c : types.trap-Cause) × (s : _) × Decodes scause c × k.new.came ≡ types.Trap c stval s
+            × ((t : TaskState) → get_elem? k.old.tasks k.old.sched.current ≡ Some t → Page (H-Hal.mem h.old) t.trap_frame s.1))
+    }
+    ensures serves { scause ≡ 9223372036854775817 → Serves k.old.store k.new.store (H-Hal.dev h.old) (H-Hal.dev h.new) }
+    ensures calm { scause ≡ 9223372036854775817 → H-Hal.mem h.new ≡ H-Hal.mem h.old }
+    ensures kept { (d : _) → result ≡ types.Enter d → d.left.at.1 ≡ h.new }
+    ensures left {
+        ((d : _) → result ≡ types.Enter d →
+            (i : ℕ) × k.new.stage ≡ types.User i × ((t : TaskState) → get_elem? k.new.tasks i ≡ Some t → d.satp ≡ specs.paging.satp t.root))
+        × (result ≡ types.Hang → k.new.stage ≡ types.Rested types.Stuck) × (result ≡ types.Halt → k.new.stage ≡ types.Rested types.Shutdown)
+        × H-Hal.lent h.new ≡ None
+    }
+{
+    if scause == EXTERNAL {
+        let at = kernel::interrupt(k, h);
+        settle(k, h, Next::Run(kernel::current(k)), at)
+    } else {
+        let cause = decode(scause);
+        let pa = kernel::current_trap_frame(k);
+        let mut ctx = h.take(pa);
+        let next = kernel::trap(k, h, &mut ctx, cause, stval);
+        h.give(pa, &ctx);
+        let at = kernel::reap(k, h, next);
+        settle(k, h, next, at)
+    }
+}
+
+/// What the glue calls after `boot`, once: does what `next` says (`settle`), from the platform as `boot` left it.
+pub fn resume<H: Hal + Drop>(k: &mut Kernel, h: &mut H, next: Next) -> Then<H>
+    requires stage { k.old.stage ≡ types.Rested next × k.old.came ≡ types.Never × H-Hal.lent h.old ≡ None }
+    requires idle {
+        next ≡ types.Wait →
+            AtRest k.old.sched × Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × Procs k.old × k.old.request ≡ types.Nothing
+            × NoLeak (H-Hal.mem h.old) k.old × Breaks k.old.sched.live k.old.tasks × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
+            × Attends k.old.store.keys (H-Hal.dev h.old) × Plugged k.old.store.net (H-Hal.dev h.old).net
+    }
+    ensures runs { (i : ℕ) → next ≡ types.Run i → h.new ≡ h.old × k.new ≡ record k.old { stage = types.User i } }
+    ensures kept { (d : _) → result ≡ types.Enter d → d.left.at.1 ≡ h.new }
+    ensures left {
+        ((d : _) → result ≡ types.Enter d →
+            (i : ℕ) × k.new.stage ≡ types.User i × ((t : TaskState) → get_elem? k.new.tasks i ≡ Some t → d.satp ≡ specs.paging.satp t.root))
+        × (result ≡ types.Hang → k.new.stage ≡ types.Rested types.Stuck) × (result ≡ types.Halt → k.new.stage ≡ types.Rested types.Shutdown)
+        × H-Hal.lent h.new ≡ None
+    }
+{
+    let at = kernel::fresh(k, h);
+    settle(k, h, next, at)
+}
+
+/// Does what `next` says, which is what the last of `boot`, `reap`, `interrupt` and `poll` left in the stage: leaves for user mode, or shuts down, or, while no
+/// thread can run, waits for an interrupt, serves it and asks again who runs (`wake`, `poll`), any number of times.
+/// `at` is the platform as that last one left it, and it is the platform still (`since`): nothing was done to it between.
+/// When a thread is to run, it leaves at once: the platform is as it was, and of the kernel only the stage changes (`runs`). Whenever a thread is to run,
+/// the platform is left as the last of them left it, the `poll` that named the process after a wait included (`kept`).
+fn settle<H: Hal + Drop>(k: &mut Kernel, h: &mut H, next: Next, at: Moment<H>) -> Then<H>
+    requires stage { k.old.stage ≡ types.Rested next × H-Hal.lent h.old ≡ None }
+    requires since { at.at.1 ≡ h.old }
+    requires idle {
+        next ≡ types.Wait →
+            AtRest k.old.sched × Inv (H-Hal.mem h.old) k.old × Entry (H-Hal.mem h.old) k.old × Procs k.old × k.old.request ≡ types.Nothing
+            × NoLeak (H-Hal.mem h.old) k.old × Breaks k.old.sched.live k.old.tasks × Stored k.old.store k.old.family.life (H-Hal.dev h.old)
+            × Attends k.old.store.keys (H-Hal.dev h.old) × Plugged k.old.store.net (H-Hal.dev h.old).net
+    }
+    ensures came { k.new.came ≡ k.old.came }
+    ensures runs { (i : ℕ) → next ≡ types.Run i → h.new ≡ h.old × k.new ≡ record k.old { stage = types.User i } }
+    ensures kept { (d : _) → result ≡ types.Enter d → d.left.at.1 ≡ h.new }
+    ensures left {
+        ((d : _) → result ≡ types.Enter d →
+            (i : ℕ) × k.new.stage ≡ types.User i × ((t : TaskState) → get_elem? k.new.tasks i ≡ Some t → d.satp ≡ specs.paging.satp t.root))
+        × (result ≡ types.Hang → k.new.stage ≡ types.Rested types.Stuck) × (result ≡ types.Halt → k.new.stage ≡ types.Rested types.Shutdown)
+        × H-Hal.lent h.new ≡ None
+    }
+{
+    let mut next = next;
+    let mut at = at;
+    loop {
+        match next {
+            Next::Run(task) => return Then::Enter(kernel::depart(k, task, at)),
+            Next::Wait => {
+                kernel::wake(k, h);
+                let (named, left) = kernel::poll(k, h);
+                next = named;
+                at = left;
+            }
+            Next::Stuck => return Then::Hang,
+            Next::Shutdown => return Then::Halt,
+        }
+    }
+}

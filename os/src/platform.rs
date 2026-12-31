@@ -142,6 +142,28 @@ impl Hal for Platform {
         unsafe { &mut *(pa as *mut TrapContext) }
     }
 
+    fn take(&mut self, pa: u64) -> TrapContext {
+        self.check(pa, PAGE_SIZE, PAGE_SIZE);
+        // SAFETY: check() keeps the page inside the frames, and aligned. The allocator has zeroed it, load_task, exec or fork has written the TrapContext
+        // in it, and the trampoline has written it since. It is words alone, so any values make one, and it has no Drop, so it may be copied. No reference
+        // covers the page: one from trap_context would borrow the platform.
+        unsafe { (pa as *const TrapContext).read() }
+    }
+
+    fn give(&mut self, pa: u64, ctx: &TrapContext) {
+        self.check(pa, PAGE_SIZE, PAGE_SIZE);
+        // SAFETY: check() and the page are as in take. ctx is not in the page: it is a local of entry::handle on the kernel stack, which is in the image's
+        // BSS, and check() keeps the page behind the image. Nor could it come from trap_context, whose reference borrows the platform.
+        unsafe { (pa as *mut TrapContext).copy_from_nonoverlapping(ctx, 1) }
+    }
+
+    fn wait(&mut self) {
+        // SAFETY: wfi changes no memory and no register. It returns once the timer interrupt or an external one is pending,
+        // which sie enables, although sstatus.SIE is clear, so the hart does not trap. boot, and every timer interrupt
+        // and poll since, set the timer.
+        unsafe { asm!("wfi", options(nomem, nostack)) };
+    }
+
     // From here to `set_uart_interrupts` most methods are one volatile access of the width that their type has, and no more. What may be accessed when, and every
     // fence between two of them, is in the contracts of these methods and in kernel/src/bus.rt. The exceptions are `shared_base` and `disk_begin`, which make no
     // access, and `fence`. `claim` and `complete`, after them, are one access each with a fence of their own before and after it.

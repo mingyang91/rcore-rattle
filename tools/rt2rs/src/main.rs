@@ -24,6 +24,14 @@
 //! - `Drop` in a `#[derive(..)]`, with one comma beside it, or the whole attribute if it derives
 //!   only `Drop`, and `+ Drop` at the end of a type parameter's bounds in the list `<..>` of a `fn`
 //!   or an `impl`: Rust types may be dropped without it.
+//! One item is replaced: `use ::core::cell::Seen;`, by the type in src/seen.rs. Rattle's `Seen<T>` is a
+//! snapshot for contracts, a `PhantomData<*mut T>`, and Rust's `core` has no such type. Every use of the
+//! name stays as it is, so `Seen::of(&e)` still evaluates `e` and borrows it. The path has to start with `::`,
+//! since `core::..` may be a module of the crate. Another `use` of it that starts with `::core` is refused:
+//! a rename, a list, a glob of `cell`, a `pub` or an attribute. Any other path to it is left, and rustc finds no such type,
+//! with one exception: in an inner scope, a glob through a relative path or an alias, such as `use core::cell::*;`, which something else needs too, in a
+//! module that has a `Seen` of its own with an `of`. There rustc takes the module's type. No source here has such a glob or such a type.
+//! Each such item makes a type of its own, private as the import is; rustc refuses to mix two of them.
 //! Any other use of `ghost` is refused, as is an annotation that does not have one of these forms.
 
 use std::process::ExitCode;
@@ -204,7 +212,7 @@ fn annotations(tokens: &[Token]) -> Result<Vec<(usize, usize)>, String> {
         } else if is(tokens, at, Kind::Ident, "impl") {
             model_impl(tokens, at)?
         } else if is(tokens, at, Kind::Ident, "use") {
-            model_use(tokens, at)
+            model_use(tokens, at).or(seen_use(tokens, at)?)
         } else if is(tokens, at, Kind::Ident, "derive") && punct(tokens, at + 1, "(") && at >= 2 && punct(tokens, at - 1, "[") {
             derive_drop(tokens, at)?
         } else if drops.contains(&at) {
@@ -304,6 +312,34 @@ fn model_use(tokens: &[Token], at: usize) -> Option<(usize, usize)> {
     path.ends_with(&["marker", ":", ":", "Model"]).then_some((at, end + 1))
 }
 
+/// What stands for `use ::core::cell::Seen;`.
+const SEEN: &str = include_str!("seen.rs");
+
+/// The one form in which a file may import it, up to its `;`.
+const SEEN_IMPORT: [&str; 10] = ["use", ":", ":", "core", ":", ":", "cell", ":", ":", "Seen"];
+
+/// That import, at `at`. Any other `use ::core..` that brings `Seen` in is refused, since rustc would not refuse each of them: a false `cfg` hides
+/// the import from it, and a glob need not hold a `Seen`.
+fn seen_use(tokens: &[Token], at: usize) -> Result<Option<(usize, usize)>, String> {
+    let item: Vec<&str> = tokens[at..].iter().map(|t| t.text.as_str()).take_while(|&text| text != ";").collect();
+    let has = |word| item.contains(&word);
+    if !item.starts_with(&SEEN_IMPORT[..4]) || !has("cell") || !(has("Seen") || has("*")) {
+        return Ok(None);
+    }
+    // An outer attribute or a `pub` before it would belong to the first item of seen.rs alone. So it comes first, or after an item, `{` or an inner attribute.
+    let first = at == 0 || [";", "{", "}"].iter().any(|end| punct(tokens, at - 1, end));
+    let after_inner = (1..at).any(|i| punct(tokens, i - 1, "!") && group_end(tokens, i) == Ok(at));
+    if item != SEEN_IMPORT || !punct(tokens, at + item.len(), ";") || !(first || after_inner) {
+        return Err(format!("`Seen` at byte {} is not imported by `use ::core::cell::Seen;` alone", tokens[at].start));
+    }
+    Ok(Some((at, at + item.len() + 1)))
+}
+
+/// What stands in the generated file for the annotation `[first, past)`: nothing, but for `Seen`.
+fn stands_for(tokens: &[Token], first: usize, past: usize) -> &'static str {
+    if is(tokens, first, Kind::Ident, "use") && is(tokens, past - 2, Kind::Ident, "Seen") { SEEN.trim_end() } else { "" }
+}
+
 /// `Drop` in the list of `#[derive(..)]` at `at`.
 fn derive_drop(tokens: &[Token], at: usize) -> Result<Option<(usize, usize)>, String> {
     let close = group_end(tokens, at + 1)? - 1;
@@ -331,9 +367,10 @@ fn erase(source: &str, tokens: &[Token], spans: &[(usize, usize)]) -> String {
     for &(first, past) in spans {
         let mut start = tokens[first].start;
         let mut end = tokens[past - 1].end;
+        let instead = stands_for(tokens, first, past);
         let line_start = source[..start].rfind('\n').map_or(0, |n| n + 1);
         let line_end = source[end..].find('\n').map_or(source.len(), |n| end + n);
-        if source[line_start..start].trim().is_empty() && source[end..line_end].trim().is_empty() {
+        if instead.is_empty() && source[line_start..start].trim().is_empty() && source[end..line_end].trim().is_empty() {
             start = line_start;
             end = (line_end + 1).min(source.len());
         } else if source[end..].trim_start_matches([' ', '\t']).starts_with(';') {
@@ -341,6 +378,7 @@ fn erase(source: &str, tokens: &[Token], spans: &[(usize, usize)]) -> String {
             start = kept.max(source[..start].trim_end().len());
         }
         out.push_str(&source[kept..start.max(kept)]);
+        out.push_str(instead);
         if out.ends_with(['(', '[', '<']) {
             end += source[end..].len() - source[end..].trim_start_matches([' ', '\t']).len();
         }
@@ -361,6 +399,7 @@ fn without_annotations(tokens: &[Token], spans: &[(usize, usize)]) -> Vec<(Kind,
     let mut at = 0;
     for &(first, past) in spans {
         left.extend(tokens[at..first].iter().map(|t| (t.kind.clone(), t.text.clone())));
+        left.extend(lex(stands_for(tokens, first, past)).unwrap().into_iter().map(|t| (t.kind, t.text)));
         at = past;
     }
     left.extend(tokens[at..].iter().map(|t| (t.kind.clone(), t.text.clone())));
@@ -492,6 +531,89 @@ mod tests {
         assert_eq!(erased("#[derive(Drop)]\nstruct A;\n"), "struct A;\n");
         assert_eq!(erased("#[derive(Clone, Drop)]\nstruct B;\n"), "#[derive(Clone)]\nstruct B;\n");
         assert_eq!(erased("#[derive(Drop, Clone)]\nstruct C;\n"), "#[derive(Clone)]\nstruct C;\n");
+    }
+
+    mod seen {
+        include!("seen.rs");
+
+        #[test]
+        fn evaluates_its_argument_and_keeps_nothing() {
+            let calls = core::cell::Cell::new(0);
+            let made = || {
+                calls.set(calls.get() + 1);
+                String::from("x")
+            };
+            let mut owned = String::from("y");
+            let first = (Seen::of(&made()), Seen::of(&owned));
+            owned.push('z');
+            assert_eq!((calls.get(), owned.as_str()), (1, "yz"));
+            let _again = first.0.clone();
+            assert!(std::panic::catch_unwind(|| Seen::of(&[1, 2][std::hint::black_box(2)])).is_err());
+            assert_eq!((size_of::<Seen<String>>(), align_of::<Seen<u64>>(), size_of::<Option<(Seen<u64>, Seen<String>)>>()), (0, 1, 1));
+            assert!(!std::mem::needs_drop::<Seen<String>>());
+            fn shared<T: Send + Sync>(_: T) {}
+            shared(Seen::of(&(&raw const owned)));
+        }
+    }
+
+    /// The errors of rustc when it compiles the erased file as a library.
+    fn errors(name: &str, source: &str) -> Vec<String> {
+        let file = std::env::temp_dir().join(format!("rt2rs-{}-{name}.rs", std::process::id()));
+        std::fs::write(&file, erased(source)).unwrap();
+        let result = std::process::Command::new("rustc").args(["--edition", "2024", "--crate-type", "lib", "--emit", "metadata", "-D", "warnings", "-o"])
+            .args([&file.with_extension("rmeta"), &file]).output().unwrap();
+        let _ = (std::fs::remove_file(&file), std::fs::remove_file(file.with_extension("rmeta")));
+        let said = String::from_utf8(result.stderr).unwrap();
+        let errors: Vec<String> = said.lines().filter(|l| l.starts_with("error") && !l.starts_with("error: aborting")).map(String::from).collect();
+        assert_eq!(result.status.success(), errors.is_empty(), "{name}: {said}");
+        errors
+    }
+
+    #[test]
+    fn replaces_the_import_of_seen() {
+        let source = "#![dialect(Rust)]\n\nuse ::core::cell::Seen;\nuse a::B;\nfn f(x: u8) -> Seen<u8> { Seen::of(&g(x)) }\n";
+        assert_eq!(erased(source), format!("\n{}\nuse a::B;\nfn f(x: u8) -> Seen<u8> {{ Seen::of(&g(x)) }}\n", SEEN.trim_end()));
+        assert!(erased("#![allow(unused)] use ::core::cell::Seen;").starts_with("#![allow(unused)] /// Stands"));
+        let tokens = lex(source).unwrap();
+        let words = |t: Vec<Token>| t.into_iter().map(|t| (t.kind, t.text)).collect::<Vec<_>>();
+        assert_eq!(without_annotations(&tokens, &annotations(&tokens).unwrap()), words(lex(&erased(source)).unwrap()));
+        assert_eq!(errors("used", "use ::core::cell::Seen;\npub struct S { a: Seen<u64>, b: Option<Seen<S>> }\npub fn f(s: &S) -> S { S { a: Seen::of(&1), b: Some(Seen::of(s)) } }\npub fn g(s: &S) -> bool { let _ = s.a.clone(); s.b.is_some() }"), [""; 0]);
+        assert_eq!(errors("unused", "use ::core::cell::Seen;\npub struct S(#[allow(dead_code)] Option<Seen<u8>>);"), [""; 0]);
+        assert_eq!(errors("places", "pub mod a {\n use ::core::cell::Seen;\n pub struct A(#[allow(dead_code)] Seen<u8>);\n}\npub fn f() {\n use ::core::cell::Seen;\n let _ = Seen::of(&1);\n}\nuse ::core::cell::Seen;\npub struct B(#[allow(dead_code)] Seen<u8>);"), [""; 0]);
+    }
+
+    #[test]
+    fn keeps_other_types_named_seen() {
+        for (name, source) in [
+            ("own", "pub struct Seen<T>(pub T);\npub fn f(x: u8) -> Seen<u8> { Seen(x) }"),
+            ("local", "pub mod core { pub mod cell { pub struct Seen; } }\npub use self::core::cell::Seen;"),
+            ("shadow", "pub mod core { pub mod cell { pub struct Seen; } }\npub mod a { use super::core;\n use core::cell::Seen;\n pub fn f() -> Seen { Seen } }"),
+            ("other", "pub mod a { pub struct Seen; }\npub use a::Seen;\npub use ::core::cell::Cell;"),
+            ("text", "// use ::core::cell::Seen;\npub const S: &str = \"use ::core::cell::Seen;\";"),
+        ] {
+            assert_eq!(erased(source), source);
+            assert_eq!(errors(name, source), [""; 0], "{name}");
+        }
+    }
+
+    #[test]
+    fn refuses_other_imports_of_seen() {
+        for source in ["use ::core::cell::Seen as S;", "use ::core::cell::{Cell, Seen};", "use ::core::cell::Seen::X;", "use ::core::{cell::Seen};",
+                       "use ::core::cell::*;", "pub use ::core::cell::Seen;", "pub(crate) use ::core::cell::Seen;", "pub(in a::b) use ::core::cell::Seen;",
+                       "#[cfg(a)] use ::core::cell::Seen;", "#[cfg(a)] #[allow(b)] use ::core::cell::Seen;", "#![a] #[derive(b)] use ::core::cell::Seen;",
+                       "#[cfg(a)] use ::core::cell::Seen as S;", "use ::core::cell::Seen", "use ::core::cell::Seen use a;", "use ::core::cell Seen;"] {
+            assert!(annotations(&lex(source).unwrap()).is_err(), "{source}");
+        }
+        for (name, error, source) in [
+            ("path", "error[E0425]", "pub struct S(pub ::core::cell::Seen<u8>);"),
+            ("relative", "error[E0432]", "use core::cell::Seen;\npub struct S(Seen<u8>);"),
+            ("moved", "error[E0382]", "use ::core::cell::Seen;\npub fn f() { let a = Seen::of(&1); let _b = a; let _c = a; }"),
+            ("variance", "error: lifetime may not live long enough", "use ::core::cell::Seen;\nstruct S<'a>(Seen<&'a u8>);\npub fn f<'a>() { fn g<'a>(s: S<'static>) -> S<'a> { s } let _: fn(S<'static>) -> S<'a> = g; }"),
+            ("mixed", "error[E0308]", "mod a { use ::core::cell::Seen;\n pub struct A(Seen<u8>);\n impl A { pub fn set(&mut self, s: Seen<u8>) { self.0 = s; } } }\nuse ::core::cell::Seen;\npub fn f(a: &mut a::A) { a.set(Seen::of(&1)); }"),
+        ] {
+            let found = errors(name, source);
+            assert!(found.len() == 1 && found[0].starts_with(error), "{name}: {found:?}");
+        }
     }
 
     #[test]
