@@ -1,0 +1,422 @@
+-- The steps of the drivers (src/bus.rt), one access to a device at a time.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Bus ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Prim.Native.Nat use bit_and, bit_or, suc, zero
+from native.Bits use bit_and-two-pow-sub-one, mul-two-pow-bit_or, one-test_bit, test_bit, test_bit-bit_or, test_bit-two-pow, test_bit_of_lt-two-pow, two-pow-lt-two-pow, zero-test_bit
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.kernel.specs.Paging use store
+from Rattle.kernel.specs.Console use Io, flag, heeding, queue, wired
+from Rattle.kernel.specs.Virtio use Filling, Put, Started, Step, Word
+from Rattle.kernel.specs.Queue use Cell, Chain, Kept, Onward, Postable, Queue, Woken, Written, kind, lent
+from Rattle.kernel.specs.Wire use Filling as Arriving, Lent, Nic, Spot, Onto, Ready, Wired, lane, sent, with_lane
+from Rattle.kernel.specs.Bus use Agreed, Hushed, Round, due, pays, enables, extent, hears, place, plic_set, priority, sized, threshold, told, word
+from Rattle.kernel.crate.needs use
+    bus-post-returns-goal, bus-net_post-ring_write16-requires-goal, bus-net_post-ring_write16-2-requires-goal, bus-net_post-set_register-requires-goal, bus-net_post-returns-goal,
+    bus-mac-config_byte-requires-goal, bus-mac-loop-i-init-goal, bus-mac-loop-i-preserved-goal, bus-mac-returns-goal,
+    bus-disk_ack-set_register-requires-goal, bus-net_ack-set_register-requires-goal,
+    bus-hush-loop-word-init-goal, bus-hush-loop-word-preserved-goal, bus-hush-returns-goal, bus-hush-set_plic-requires-goal,
+    bus-heed-set_plic-requires-goal, bus-heed-set_plic-2-requires-goal, bus-heed-returns-clause-heeds-goal, bus-heed-returns-clause-calm-goal,
+    bus-heed-returns-clause-kept-goal, bus-heed-returns-clause-uart-goal,
+    bus-capacity-loop-now-init-goal, bus-capacity-loop-now-preserved-goal, bus-capacity-returns-then-now-last-goal
+
+-- A second look finds the acknowledgement paid or spoilt already, and leaves it so.
+pub paid_once : (o o' : ℕ) (f f' : Bool) → ((o' ≡ o) × (f' ≡ f)) ⊎ (o' ≡ pays o f) → pays o' f' ≡ pays o f
+paid_once o o' f f' was = elim was [ | inl first ↦ rw (first.0, first.1) refl | inr later ↦ rw (later) (elim (same_or_not o due) [ | inl e ↦ rw (e) (twice f) | inr ne ↦ grind (ne) ]) ]
+  where
+    twice : (f : Bool) → pays (pays due f) f' ≡ pays due f
+    twice true = refl
+    twice false = refl
+
+-- The memory of slot q + 1 is the page of queue q, and no more.
+pub page_of : (dma : ℕ) (share : ℕ → ℕ) (wire q : ℕ) → q < 3 → (place dma share wire (q + 1) ≡ share q) × (extent (q + 1) ≡ 4096)
+page_of dma share wire q lt = (grind (lt), grind (lt))
+
+-- boot: what the PLIC tells the kernel of after the three `heed`s.
+pub attentive : (old b c d : Io) → ((n : ℕ) → old.heeded n ≡ false) →
+    b ≡ record old { plic = b.plic; ier = b.ier; heeded = b.heeded } → ((n : ℕ) → b.heeded n ≡ flag old.heeded 10 true n) →
+    c ≡ record b { plic = c.plic; ier = c.ier; heeded = c.heeded } → ((n : ℕ) → c.heeded n ≡ flag b.heeded 8 true n) →
+    d ≡ record c { plic = d.plic; ier = d.ier; heeded = d.heeded } → ((n : ℕ) → d.heeded n ≡ flag c.heeded 4 true n) →
+    d ≡ record (heeding (heeding (heeding old 10) 8) 4) { plic = d.plic; ier = d.ier }
+attentive old b c d was eb hb ec hc ed hd =
+  let all : d.heeded ≡ (heeding (heeding (heeding old 10) 8) 4).heeded = fun_ext (λ n. grind (was n, hb n, hc n, hd n)) in
+  let set : Io → Io = λ z. record z { plic = d.plic; ier = d.ier; heeded = d.heeded } in
+  ed ∙ (ap set ec ∙ (ap set eb ∙ ap (λ z. record old { plic = d.plic; ier = d.ier; heeded = z }) all))
+
+-- post: the three writes one after the other.
+abbrev marked_queue : Queue → ℕ → Queue
+marked_queue d head = record d { ring = store d.ring (d.queued % 64) head }
+
+queue_posted : (page q head w : ℕ) (io a b new : Io) → q < 3 → a ≡ queue io q (marked_queue (io.queues q) head) →
+    ((c : Chain) × Postable page (a.queues q) ((a.queues q).ring ((a.queues q).queued % 64)) c
+       × (b ≡ queue a q (lent (a.queues q) ((a.queues q).ring ((a.queues q).queued % 64)) c w))) →
+    new ≡ told b (q + 1) 0 →
+    (c : Chain) × Postable page (io.queues q) head c
+      × (new ≡ queue io q (record (lent (io.queues q) head c w) { ring = store (io.queues q).ring ((io.queues q).queued % 64) head; told = (io.queues q).queued + 1 }))
+queue_posted page q head w io a b new lt one two three =
+  let d = io.queues q in
+  let here : a.queues q ≡ marked_queue d head = grind (one) in
+  let is : store d.ring (d.queued % 64) head (d.queued % 64) ≡ head = grind in
+  let t = rw (here, is) at two in
+  (t.0, t.1, grind (three, t.2, one, lt))
+
+pub bus-post-returns {𝓁} : bus-post-returns-goal {𝓁}
+bus-post-returns gen known =
+  let q = known.args.q in let lt = known.requires.0 in
+  let one = known.fence.ensures.value.3 ∙ (known.ring_write16.ensures.value.3.2 q refl lt).1 (λ e. absurd (omega (e))) in
+  let two = (known.ring_write16-2.ensures.value.3.2 q refl lt).0 refl in
+  let all = queue_posted (gen.H-Hal.share q) q known.args.head _ (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.borrow-fence.new) (gen.H-Hal.dev known.borrow-ring_write16-2.new)
+      (gen.H-Hal.dev known.args.h.new) lt one two (known.set_register.ensures.value.3 ∙ ap (λ z. told z (q + 1) 0) known.fence-2.ensures.value.3) in
+  ( grind, grind, grind, (all.0, all.1, rw (known.requires.1) (all.2 ∙ grind)) )
+
+-- net_post likewise, lane by lane.
+abbrev marked_lane : Nic → ℕ → ℕ → Nic
+marked_lane d l head = with_lane d l (record (lane d l) { ring = store (lane d l).ring ((lane d l).queued % 16) head })
+
+lane_ready : (wire l head : ℕ) (d : Nic) (c : Chain) → l < 2 → Ready wire d l head c →
+    Ready wire (marked_lane d l head) l ((lane (marked_lane d l head) l).ring ((lane (marked_lane d l head) l).queued % 16)) c
+lane_ready wire zero head d c lt ready = let is : store d.rx.ring (d.rx.queued % 16) head (d.rx.queued % 16) ≡ head = grind in rw (is) ready
+lane_ready wire (suc zero) head d c lt ready = let is : store d.tx.ring (d.tx.queued % 16) head (d.tx.queued % 16) ≡ head = grind in rw (is) ready
+lane_ready wire (suc (suc l)) head d c lt ready = absurd (omega (lt))
+
+lane_posted : (wire l turn head : ℕ) (io a b new : Io) → l < 2 → turn ≡ (lane io.net l).queued → a ≡ wired io (marked_lane io.net l head) →
+    ((c : Chain) × Ready wire a.net l ((lane a.net l).ring ((lane a.net l).queued % 16)) c × (b ≡ wired a (sent a.net l ((lane a.net l).ring ((lane a.net l).queued % 16)) c))) →
+    new ≡ told b 0 l →
+    (c : Chain) × Ready wire io.net l head c
+      × (new ≡ wired io (with_lane (sent io.net l head c) l (record (lane (sent io.net l head c) l) {
+            ring = store (lane io.net l).ring (turn % 16) head; told = turn + 1 })))
+lane_posted wire zero turn head io a b new lt at one two three =
+  let is : store io.net.rx.ring (io.net.rx.queued % 16) head (io.net.rx.queued % 16) ≡ head = grind in
+  let t = rw (one, is) at two in (t.0, t.1, rw (three, t.2, at) refl)
+lane_posted wire (suc zero) turn head io a b new lt at one two three =
+  let is : store io.net.tx.ring (io.net.tx.queued % 16) head (io.net.tx.queued % 16) ≡ head = grind in
+  let t = rw (one, is) at two in (t.0, t.1, rw (three, t.2, at) refl)
+lane_posted wire (suc (suc l)) turn head io a b new lt at one two three = absurd (omega (lt))
+
+-- Neither starts the device or stops it.
+marked_live : (d : Nic) (l head : ℕ) → (marked_lane d l head).live ≡ d.live
+marked_live d zero head = refl
+marked_live d (suc l) head = grind
+
+sent_live : (d : Nic) (l h : ℕ) (c : Chain) → (sent d l h c).live ≡ d.live
+sent_live d zero h c = refl
+sent_live d (suc l) h c = grind
+
+pub bus-net_post-ring_write16-requires {𝓁} : bus-net_post-ring_write16-requires-goal {𝓁}
+bus-net_post-ring_write16-requires gen known =
+  let w = known.requires in
+  ( omega
+  , λ _. (known.args.l, 260 + 2 * (known.args.turn % 16), w.0, omega, inl (rw (w.1) refl, rw (← w.1) w.2, w.4.1.0.0))
+  , λ e. absurd (omega (e)), λ q e _. absurd (omega (e)) )
+
+pub bus-net_post-ring_write16-2-requires {𝓁} : bus-net_post-ring_write16-2-requires-goal {𝓁}
+bus-net_post-ring_write16-2-requires gen known =
+  let w = known.requires in let l = known.args.l in let d = (gen.H-Hal.dev known.args.h.old).net in
+  let one : (gen.H-Hal.dev known.borrow-fence.new).net ≡ marked_lane d l known.args.head =
+    ap (λ z. z.net) (known.fence.ensures.value.3 ∙ (known.ring_write16.ensures.value.3.0 refl l (260 + 2 * (known.args.turn % 16)) w.0 omega omega).1 (λ e. absurd (omega (e)))) in
+  ( omega
+  , λ _. ( l, 258, w.0, refl
+         , inr (refl, known.fence.ensures.value.4, rw (one) grind, rw (one) (rw (w.1) grind), (w.4.0, rw (one) (lane_ready gen.H-Hal.wire l known.args.head d w.4.0 w.0 w.4.1))) )
+  , λ e. absurd (omega (e)), λ q e _. absurd (omega (e)) )
+
+pub bus-net_post-set_register-requires {𝓁} : bus-net_post-set_register-requires-goal {𝓁}
+bus-net_post-set_register-requires gen known =
+  let w = known.requires in let l = known.args.l in let d = (gen.H-Hal.dev known.args.h.old).net in
+  let one = known.fence.ensures.value.3 ∙ (known.ring_write16.ensures.value.3.0 refl l (260 + 2 * (known.args.turn % 16)) w.0 omega omega).1 (λ e. absurd (omega (e))) in
+  let two = (known.ring_write16-2.ensures.value.3.0 refl l 258 w.0 omega refl).0 refl in
+  let live : (gen.H-Hal.dev known.borrow-fence-2.new).net.live ≡ true =
+    ap (λ z. z.net.live) (known.fence-2.ensures.value.3 ∙ two.2) ∙ (sent_live (gen.H-Hal.dev known.borrow-fence.new).net l _ two.0 ∙ (ap (λ z. z.net.live) one ∙ (marked_live d l known.args.head ∙ w.3))) in
+  ( omega, refl, omega, known.fence-2.ensures.value.4, λ _. (live, λ _. w.0, λ ne. absurd (ne refl))
+  , λ e. absurd (omega (e)), λ ne. absurd (ne refl) )
+
+pub bus-net_post-returns {𝓁} : bus-net_post-returns-goal {𝓁}
+bus-net_post-returns gen known =
+  let w = known.requires in let l = known.args.l in
+  let one = known.fence.ensures.value.3 ∙ (known.ring_write16.ensures.value.3.0 refl l (260 + 2 * (known.args.turn % 16)) w.0 omega omega).1 (λ e. absurd (omega (e))) in
+  let two = (known.ring_write16-2.ensures.value.3.0 refl l 258 w.0 omega refl).0 refl in
+  let all = lane_posted gen.H-Hal.wire l known.args.turn known.args.head (gen.H-Hal.dev known.args.h.old) (gen.H-Hal.dev known.borrow-fence.new) (gen.H-Hal.dev known.borrow-ring_write16-2.new)
+      (gen.H-Hal.dev known.args.h.new) w.0 w.1 one two (known.set_register.ensures.value.3 ∙ ap (λ z. told z 0 l) known.fence-2.ensures.value.3) in
+  ( grind, grind, grind, all )
+
+-- The two events of InterruptStatus are its two lowest bits.
+low_two : (n : ℕ) → bit_and n 3 ≡ n % 4
+low_two n = bit_and-two-pow-sub-one 2 n
+
+pub bus-disk_ack-set_register-requires {𝓁} : bus-disk_ack-set_register-requires-goal {𝓁}
+bus-disk_ack-set_register-requires gen known =
+  ( omega, refl, omega, known.fence.ensures.value.4, λ e. absurd (omega (e))
+  , λ _. (inr refl, (known.read.result, ap (λ z. z.disk.status) (known.fence.ensures.value.3 ∙ known.read.ensures.value.3), known.events.is ∙ low_two known.read.result))
+  , λ _ ne. absurd (ne refl) )
+
+pub bus-net_ack-set_register-requires {𝓁} : bus-net_ack-set_register-requires-goal {𝓁}
+bus-net_ack-set_register-requires gen known =
+  ( omega, refl, omega, known.read.ensures.value.4, λ e. absurd (omega (e))
+  , λ _. (inl refl, (known.read.result, ap (λ z. z.net.status) known.read.ensures.value.3, known.events.is ∙ low_two known.read.result))
+  , λ _ ne. absurd (ne refl) )
+
+-- One byte more of an address.
+byte_more : (m i : ℕ) → i < 6 → (m / 256 ^ (6 - i) % 256 ^ i) * 256 + m / 256 ^ (261 - (256 + i)) % 256 ≡ m / 256 ^ (6 - (i + 1)) % 256 ^ (i + 1)
+byte_more m zero lt = omega
+byte_more m (suc zero) lt = omega
+byte_more m (suc (suc zero)) lt = omega
+byte_more m (suc (suc (suc zero))) lt = omega
+byte_more m (suc (suc (suc (suc zero)))) lt = omega
+byte_more m (suc (suc (suc (suc (suc zero))))) lt = omega
+byte_more m (suc (suc (suc (suc (suc (suc i)))))) lt = absurd (omega (lt))
+
+byte_room : (m i : ℕ) → i < 6 → m / 256 ^ (6 - i) % 256 ^ i < 2 ^ 40
+byte_room m zero lt = omega
+byte_room m (suc zero) lt = omega
+byte_room m (suc (suc zero)) lt = omega
+byte_room m (suc (suc (suc zero))) lt = omega
+byte_room m (suc (suc (suc (suc zero)))) lt = omega
+byte_room m (suc (suc (suc (suc (suc zero))))) lt = omega
+byte_room m (suc (suc (suc (suc (suc (suc i)))))) lt = absurd (omega (lt))
+
+pub bus-mac-config_byte-requires {𝓁} : bus-mac-config_byte-requires-goal {𝓁}
+bus-mac-config_byte-requires gen known =
+  (refl, omega, omega (known.loop-i-test.is), ap (λ z. z.net.live) (known.fence.ensures.value.3 ∙ known.loop-i.invariant.3) ∙ known.requires, known.fence.ensures.value.4)
+
+pub bus-mac-loop-i-init {𝓁} : bus-mac-loop-i-init-goal {𝓁}
+bus-mac-loop-i-init gen known = (omega, refl, refl, refl, omega, λ e. absurd (omega (e)))
+
+pub bus-mac-loop-i-preserved {𝓁} : bus-mac-loop-i-preserved-goal {𝓁}
+bus-mac-loop-i-preserved gen known =
+  let inv = known.loop-i.invariant in let e = known.config_byte.ensures.value in let f = known.fence.ensures.value in
+  let i = known.loop-i.i in let m = (gen.H-Hal.dev known.args.h.old).net.mac in let lt = known.loop-i-test.is in
+  let same : gen.H-Hal.dev known.borrow-fence.new ≡ gen.H-Hal.dev known.args.h.old = f.3 ∙ inv.3 in
+  let room : known.loop-i.mac < 2 ^ 40 = rw (inv.4) (byte_room m i lt) in
+  let whole : known.loop-i.mac * 2 ^ 8 % 2 ^ 64 ≡ known.loop-i.mac * 2 ^ 8 = omega (room) in
+  let joined : known.mac.result ≡ known.loop-i.mac * 256 + known.config_byte.result =
+    known.mac.is ∙ (rw (whole) (mul-two-pow-bit_or 8 known.loop-i.mac known.config_byte.result known.config_byte.range)) in
+  let byte : known.config_byte.result ≡ m / 256 ^ (261 - (256 + i)) % 256 = rw (same) at e.0 in
+  ( omega (known.i.is, lt), e.2 ∙ (f.0 ∙ inv.1), e.3 ∙ (f.1 ∙ inv.2), e.5 ∙ same
+  , rw (known.i.is) (joined ∙ (rw (inv.4, byte) (byte_more m i lt))), λ _. rw (same) at e.1 )
+
+pub bus-mac-returns {𝓁} : bus-mac-returns-goal {𝓁}
+bus-mac-returns gen known =
+  let inv = known.loop-i.invariant in let f = known.fence-2.ensures.value in
+  let all : known.loop-i.i ≡ 6 = omega (inv.0, known.loop-i-test.is) in
+  let small = inv.5 (omega (all)) in
+  let is : known.loop-i.mac ≡ (gen.H-Hal.dev known.args.h.old).net.mac = rw (all) at inv.4 ∙ omega (small) in
+  (is, rw (is) small, f.0 ∙ inv.1, f.1 ∙ inv.2, f.3 ∙ inv.3, f.4)
+
+-- No enable bit is set in any of the three words, so nothing is heard.
+deaf : (p : ℕ → ℕ) (n : ℕ) → Hushed p → hears p n ≡ false
+deaf p n none =
+  let which : (96 ≤ n) ⊎ ((n / 32 ≡ 0) ⊎ ((n / 32 ≡ 1) ⊎ (n / 32 ≡ 2))) = omega in
+  elim which [
+  | inl far ↦ grind (far)
+  | inr near ↦
+      let clear : p (word n) ≡ 0 = elim near [ | inl z ↦ rw (z) none.0 | inr more ↦ elim more [ | inl z ↦ rw (z) none.1 | inr z ↦ rw (z) none.2 ] ] in
+      rw (clear, zero-test_bit (n % 32)) grind ]
+
+pub bus-hush-set_plic-requires {𝓁} : bus-hush-set_plic-requires-goal {𝓁}
+bus-hush-set_plic-requires gen known =
+  let w = known.loop-word.word in
+  let which : (w ≡ 0) ⊎ ((w ≡ 1) ⊎ (w ≡ 2)) = omega (known.loop-word-test.is) in
+  ( elim which [
+    | inl z ↦ inr (inl (omega (z), zero-test_bit 0))
+    | inr more ↦ elim more [ | inl z ↦ inr (inr (inl (omega (z), refl))) | inr z ↦ inr (inr (inr (inl (omega (z), refl)))) ] ]
+  , known.fence.ensures.value.4 )
+
+pub bus-hush-loop-word-init {𝓁} : bus-hush-loop-word-init-goal {𝓁}
+bus-hush-loop-word-init gen known = (omega, refl, refl, refl, λ e. absurd (omega (e)), λ e. absurd (omega (e)), λ e. absurd (omega (e)))
+
+pub bus-hush-loop-word-preserved {𝓁} : bus-hush-loop-word-preserved-goal {𝓁}
+bus-hush-loop-word-preserved gen known =
+  let inv = known.loop-word.invariant in let w = known.loop-word.word in
+  let f = known.fence.ensures.value in let e = known.set_plic.ensures.value in let g = known.fence-2.ensures.value in
+  let old = gen.H-Hal.dev known.loop-word.h in let new = gen.H-Hal.dev known.borrow-fence-2.new in
+  let now : new ≡ record old { plic = store old.plic (enables + 4 * w) 0; heeded = hears (store old.plic (enables + 4 * w) 0) } = g.3 ∙ (e.2 ∙ rw (f.3) refl) in
+  let first : store old.plic (enables + 4 * w) 0 enables ≡ 0 =
+    let which : (w ≡ 0) ⊎ (0 < w) = omega in elim which [ | inl z ↦ rw (z) grind | inr more ↦ grind ((inv.4 more).0, more) ] in
+  let second : 0 < w → store old.plic (enables + 4 * w) 0 (enables + 4) ≡ 0 = λ lt.
+    let which : (w ≡ 1) ⊎ (1 < w) = omega (lt) in elim which [ | inl z ↦ rw (z) grind | inr more ↦ grind (inv.5 more, more) ] in
+  let third : 1 < w → store old.plic (enables + 4 * w) 0 (enables + 8) ≡ 0 = λ lt.
+    let is : w ≡ 2 = omega (lt, known.loop-word-test.is) in rw (is) grind in
+  ( omega (known.word.is, known.loop-word-test.is), g.0 ∙ (e.0 ∙ (f.0 ∙ inv.1)), g.1 ∙ (e.1 ∙ (f.1 ∙ inv.2)), rw (now) (grind (inv.3))
+  , λ _. rw (now) (first, λ n. refl), λ lt. rw (now) (second (omega (lt, known.word.is))), λ lt. rw (now) (third (omega (lt, known.word.is))) )
+
+pub bus-hush-returns {𝓁} : bus-hush-returns-goal {𝓁}
+bus-hush-returns gen known =
+  let inv = known.loop-word.invariant in let past : 2 < known.loop-word.word = omega (known.loop-word-test.is) in
+  let on = inv.4 (omega (past)) in
+  let none : Hushed (gen.H-Hal.dev known.loop-word.h).plic = (on.0, inv.5 (omega (past)), inv.6 past) in
+  rw (known.end-h) (inv.1, inv.2, none, λ n. on.1 n ∙ deaf (gen.H-Hal.dev known.loop-word.h).plic n none, on.1, inv.3)
+
+-- heed: the registers after the three writes, if the enable bits read as e.
+abbrev settled : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+settled p s e = store (store (store p (priority s) 1) enables (bit_or e (1 * 2 ^ s % 2 ^ 32))) threshold 0
+
+-- A write elsewhere.
+missed : (p : ℕ → ℕ) (a v b : ℕ) → b ≢ a → store p a v b ≡ p b
+missed p a v b ne = grind (ne)
+
+at_enables : (p : ℕ → ℕ) (s e : ℕ) → settled p s e enables ≡ bit_or e (1 * 2 ^ s % 2 ^ 32)
+at_enables p s e = grind
+
+untouched : (p : ℕ → ℕ) (s e b : ℕ) → b ≢ priority s → b ≢ enables → b ≢ threshold → settled p s e b ≡ p b
+untouched p s e b one two three =
+  missed (store (store p (priority s) 1) enables (bit_or e (1 * 2 ^ s % 2 ^ 32))) threshold 0 b three
+  ∙ (missed (store p (priority s) 1) enables (bit_or e (1 * 2 ^ s % 2 ^ 32)) b two ∙ missed p (priority s) 1 b one)
+
+at_priority : (p : ℕ → ℕ) (s e : ℕ) → s < 32 → settled p s e (priority s) ≡ 1
+at_priority p s e small =
+  missed (store (store p (priority s) 1) enables (bit_or e (1 * 2 ^ s % 2 ^ 32))) threshold 0 (priority s) (λ is. omega (is, small))
+  ∙ (missed (store p (priority s) 1) enables (bit_or e (1 * 2 ^ s % 2 ^ 32)) (priority s) (λ is. omega (is, small)) ∙ grind)
+
+-- The enable bits: one more.
+bit_more : (e s n : ℕ) → s < 32 → test_bit (bit_or e (1 * 2 ^ s % 2 ^ 32)) n ≡ cond (eqb n s) true (test_bit e n)
+bit_more e s n small =
+  let bit : 1 * 2 ^ s % 2 ^ 32 ≡ 2 ^ s = let less = two-pow-lt-two-pow s 32 small in omega (less) in
+  let more : test_bit (bit_or e (1 * 2 ^ s % 2 ^ 32)) n ≡ (test_bit e n || eqb n s) = rw (bit, test_bit-bit_or e (2 ^ s) n, test_bit-two-pow s n) refl in
+  grind (more)
+
+-- What the registers say of source n then: all but s are as they were.
+heard_more : (p : ℕ → ℕ) (s e n : ℕ) → 0 < s → s < 32 → e ≡ p enables → hears (settled p s e) n ≡ flag (hears p) s true n
+heard_more p s e n pos small read =
+  let which : (96 ≤ n) ⊎ (n < 96) = omega in
+  elim which [
+  | inl far ↦ let ne : n ≢ s = λ is. omega (is, far, small) in grind (far, ne)
+  | inr near ↦ elim (same_or_not n s) [
+    | inl same ↦
+        let low : n / 32 ≡ 0 = omega (same, small) in let itself : n % 32 ≡ n = omega (same, small) in
+        let one : settled p s e (priority n) ≡ 1 = rw (same) (at_priority p s e small) in
+        let bit : test_bit (settled p s e (word n)) (n % 32) ≡ true = rw (low, itself, at_enables p s e, bit_more e s n small, same) grind in
+        let some : 0 < n = omega (same, pos) in grind only (one, bit, some, near, same)
+    | inr ne ↦
+        let kept : settled p s e (priority n) ≡ p (priority n) =
+          untouched p s e (priority n) (λ is. ne (omega (is))) (λ is. omega (is, near)) (λ is. omega (is, near)) in
+        let half : (n / 32 ≡ 0) ⊎ (0 < n / 32) = omega in
+        let bit : test_bit (settled p s e (word n)) (n % 32) ≡ test_bit (p (word n)) (n % 32) = elim half [
+          | inl low ↦ let itself : n % 32 ≡ n = omega (low) in rw (low, itself, at_enables p s e, bit_more e s n small, read) (grind (ne))
+          | inr high ↦ rw (untouched p s e (word n) (λ is. omega (is, small)) (λ is. omega (is, high)) (λ is. omega (is, near))) refl ] in
+        rw (kept, bit) (grind (ne)) ] ]
+
+-- boot: the three sources one after the other, from no enable bit at all.
+pub three_bits : (n : ℕ) → cond (eqb n 4) true (cond (eqb n 8) true (cond (eqb n 10) true (test_bit 0 n))) ≡ (eqb n 4 || eqb n 8 || eqb n 10)
+three_bits n = rw (zero-test_bit n) grind
+
+pub none_first : (p : ℕ → ℕ) → Hushed p → test_bit (p enables) 0 ≡ false
+none_first p none = rw (none.0) (zero-test_bit 0)
+
+-- The three writes one after the other, with the fences between them. Each promise of `heed` goes through them by itself, so that a wrong step
+-- shows as the promise that it breaks.
+three_writes : (s e : ℕ) {old f a f2 f3 r f4 f5 b f6 f7 c f8 : Io} → s < 32 → f ≡ old → a ≡ plic_set f (priority s) 1 → f2 ≡ a → f3 ≡ f2 →
+    e ≡ f3.plic enables → r ≡ f3 → f4 ≡ r → f5 ≡ f4 → b ≡ plic_set f5 enables (bit_or e (1 * 2 ^ s % 2 ^ 32)) → f6 ≡ b → f7 ≡ f6 → c ≡ plic_set f7 threshold 0 → f8 ≡ c →
+    (e ≡ old.plic enables) × (f8 ≡ record old { plic = settled old.plic s e; heeded = hears (settled old.plic s e) })
+three_writes s e {old} small one a two three read r four five b six seven c eight =
+  ( read ∙ (rw (three, two, a, one) (missed old.plic (priority s) 1 enables (λ is. omega (is, small))))
+  , rw (eight, c, seven, six, b, five, four, r, three, two, a, one) refl )
+
+-- Sources 4, 8 and 10 are among the first 32.
+one_of : (s : ℕ) → (s ≡ 4 ⊎ (s ≡ 8 ⊎ s ≡ 10)) → (0 < s) × (s < 32)
+one_of s which = elim which [ | inl x ↦ (omega (x), omega (x)) | inr r ↦ elim r [ | inl x ↦ (omega (x), omega (x)) | inr x ↦ (omega (x), omega (x)) ] ]
+
+pub bus-heed-set_plic-requires {𝓁} : bus-heed-set_plic-requires-goal {𝓁}
+bus-heed-set_plic-requires gen known =
+  let s = known.args.source in
+  let small = one_of s known.requires.0 in
+  (inl (s, small.0, small.1, refl, omega), known.fence.ensures.value.4)
+
+pub bus-heed-set_plic-2-requires {𝓁} : bus-heed-set_plic-2-requires-goal {𝓁}
+bus-heed-set_plic-2-requires gen known =
+  let w = known.requires in let s = known.args.source in let old = gen.H-Hal.dev known.args.h.old in let e = known.plic-enabled in
+  let small = one_of s w.0 in
+  let one : gen.H-Hal.dev known.borrow-fence-2.new ≡ record old { plic = store old.plic (priority s) 1; heeded = hears (store old.plic (priority s) 1) } =
+    known.fence-2.ensures.value.3 ∙ (known.set_plic.ensures.value.2 ∙ rw (known.fence.ensures.value.3) refl) in
+  let read : e.result ≡ old.plic enables =
+    e.ensures.value.0 ∙ (rw (known.fence-3.ensures.value.3, one) (missed old.plic (priority s) 1 enables (λ is. omega (is, small.1)))) in
+  let ne : 0 ≢ s = λ is. omega (is, small.0) in
+  (inr (inl (refl, bit_more e.result s 0 small.1 ∙ rw (read, w.1) (grind (ne)))), known.fence-5.ensures.value.4)
+
+pub bus-heed-returns-clause-heeds {𝓁} : bus-heed-returns-clause-heeds-goal {𝓁}
+bus-heed-returns-clause-heeds gen known n =
+  let w = known.requires in let s = known.args.source in let old = gen.H-Hal.dev known.args.h.old in let e = known.plic-enabled.result in let small = one_of s w.0 in
+  let did = three_writes s e small.1 known.fence.ensures.value.3 known.set_plic.ensures.value.2 known.fence-2.ensures.value.3 known.fence-3.ensures.value.3
+      known.plic-enabled.ensures.value.0 known.plic-enabled.ensures.value.3 known.fence-4.ensures.value.3 known.fence-5.ensures.value.3 known.set_plic-2.ensures.value.2
+      known.fence-6.ensures.value.3 known.fence-7.ensures.value.3 known.set_plic-3.ensures.value.2 known.fence-8.ensures.value.3 in
+  let was : flag (hears old.plic) s true n ≡ flag old.heeded s true n = rw (w.2 n) refl in
+  let all = heard_more old.plic s e n small.0 small.1 did.0 ∙ was in
+  elim known.if-source-eq10.branch [
+  | inl way ↦ rw (way.fence-then-source-eq10.ensures.value.3, way.set_uart_interrupts.ensures.value.2, did.1) all
+  | inr way ↦ rw (way.end-h, did.1) all ]
+
+pub bus-heed-returns-clause-calm {𝓁} : bus-heed-returns-clause-calm-goal {𝓁}
+bus-heed-returns-clause-calm gen known =
+  let w = known.requires in let s = known.args.source in let old = gen.H-Hal.dev known.args.h.old in let e = known.plic-enabled.result in let small = one_of s w.0 in
+  let did = three_writes s e small.1 known.fence.ensures.value.3 known.set_plic.ensures.value.2 known.fence-2.ensures.value.3 known.fence-3.ensures.value.3
+      known.plic-enabled.ensures.value.0 known.plic-enabled.ensures.value.3 known.fence-4.ensures.value.3 known.fence-5.ensures.value.3 known.set_plic-2.ensures.value.2
+      known.fence-6.ensures.value.3 known.fence-7.ensures.value.3 known.set_plic-3.ensures.value.2 known.fence-8.ensures.value.3 in
+  let ne : 0 ≢ s = λ is. omega (is, small.0) in let p = settled old.plic s e in
+  let all : (p threshold ≡ 0) × (p (priority s) ≡ 1) × (test_bit (p enables) 0 ≡ false) × ((n : ℕ) → hears p n ≡ hears p n) =
+    (grind, at_priority old.plic s e small.1, rw (at_enables old.plic s e) (bit_more e s 0 small.1 ∙ rw (did.0, w.1) (grind (ne))), λ n. refl) in
+  elim known.if-source-eq10.branch [
+  | inl way ↦ rw (way.fence-then-source-eq10.ensures.value.3, way.set_uart_interrupts.ensures.value.2, did.1) all
+  | inr way ↦ rw (way.end-h, did.1) all ]
+
+pub bus-heed-returns-clause-kept {𝓁} : bus-heed-returns-clause-kept-goal {𝓁}
+bus-heed-returns-clause-kept gen known =
+  let w = known.requires in let s = known.args.source in let old = gen.H-Hal.dev known.args.h.old in let e = known.plic-enabled.result in let small = one_of s w.0 in
+  let did = three_writes s e small.1 known.fence.ensures.value.3 known.set_plic.ensures.value.2 known.fence-2.ensures.value.3 known.fence-3.ensures.value.3
+      known.plic-enabled.ensures.value.0 known.plic-enabled.ensures.value.3 known.fence-4.ensures.value.3 known.fence-5.ensures.value.3 known.set_plic-2.ensures.value.2
+      known.fence-6.ensures.value.3 known.fence-7.ensures.value.3 known.set_plic-3.ensures.value.2 known.fence-8.ensures.value.3 in
+  let p = settled old.plic s e in
+  let all : (p (enables + 4) ≡ old.plic (enables + 4)) × (p (enables + 8) ≡ old.plic (enables + 8))
+      × ((n : ℕ) → n < 32 → test_bit (p enables) n ≡ cond (eqb n s) true (test_bit (old.plic enables) n))
+      × ((t : ℕ) → t < 32 → t ≢ s → p (priority t) ≡ old.plic (priority t)) =
+    ( untouched old.plic s e (enables + 4) (λ is. omega (is, small.1)) (λ is. omega (is)) (λ is. omega (is))
+    , untouched old.plic s e (enables + 8) (λ is. omega (is, small.1)) (λ is. omega (is)) (λ is. omega (is))
+    , λ n lt. rw (at_enables old.plic s e) (bit_more e s n small.1 ∙ rw (did.0) refl)
+    , λ t lt ne. untouched old.plic s e (priority t) (λ is. ne (omega (is))) (λ is. omega (is, lt)) (λ is. omega (is, lt)) ) in
+  elim known.if-source-eq10.branch [
+  | inl way ↦ rw (way.fence-then-source-eq10.ensures.value.3, way.set_uart_interrupts.ensures.value.2, did.1) all
+  | inr way ↦ rw (way.end-h, did.1) all ]
+
+pub bus-heed-returns-clause-uart {𝓁} : bus-heed-returns-clause-uart-goal {𝓁}
+bus-heed-returns-clause-uart gen known =
+  let w = known.requires in let s = known.args.source in let old = gen.H-Hal.dev known.args.h.old in let e = known.plic-enabled.result in let small = one_of s w.0 in
+  let did = three_writes s e small.1 known.fence.ensures.value.3 known.set_plic.ensures.value.2 known.fence-2.ensures.value.3 known.fence-3.ensures.value.3
+      known.plic-enabled.ensures.value.0 known.plic-enabled.ensures.value.3 known.fence-4.ensures.value.3 known.fence-5.ensures.value.3 known.set_plic-2.ensures.value.2
+      known.fence-6.ensures.value.3 known.fence-7.ensures.value.3 known.set_plic-3.ensures.value.2 known.fence-8.ensures.value.3 in
+  elim known.if-source-eq10.branch [
+  | inl way ↦
+      ( λ _. rw (way.fence-then-source-eq10.ensures.value.3, way.set_uart_interrupts.ensures.value.2) refl, λ ne. absurd (ne way.if-source-eq10.is)
+      , way.fence-then-source-eq10.ensures.value.4 )
+  | inr way ↦ (λ is. absurd (way.if-source-eq10.is is), λ _. rw (way.end-h, did.1) refl, rw (way.end-h) known.fence-8.ensures.value.4) ]
+
+-- capacity: the round that was read just now, after whatever was read before.
+rounded : (xs xs' : List (ℕ × ℕ)) (v : ℕ) → ((lo hi : ℕ) × (lo < 4294967296) × (hi < 4294967296) × (v ≡ lo + 4294967296 * hi) × (xs' ≡ sized (sized xs 256 lo) 260 hi)) → Round xs' v
+rounded xs xs' v r = (xs, r.0, r.1, r.2, r.3, r.4, r.5)
+
+-- Two rounds one after the other that make the same number read the same halves, so the device's promise is about them.
+twice_read : (xs xs' : List (ℕ × ℕ)) (v c : ℕ) → Round xs v → ((lo hi : ℕ) × (lo < 4294967296) × (hi < 4294967296) × (v ≡ lo + 4294967296 * hi) × (xs' ≡ sized (sized xs 256 lo) 260 hi)) →
+    Agreed xs' c → v ≡ c
+twice_read xs xs' v c a b agreed =
+  let low : b.0 ≡ a.1 = omega (a.3, a.4, a.5, b.2, b.3, b.4) in
+  let high : b.1 ≡ a.2 = omega (a.3, a.4, a.5, b.2, b.3, b.4) in
+  let all : xs' ≡ sized (sized (sized (sized a.0 256 a.1) 260 a.2) 256 a.1) 260 a.2 = b.5 ∙ rw (low, high, a.6) refl in
+  a.5 ∙ agreed a.0 a.1 a.2 all
+
+pub bus-capacity-loop-now-init {𝓁} : bus-capacity-loop-now-init-goal {𝓁}
+bus-capacity-loop-now-init gen known =
+  let e = known.size-last.ensures.value in
+  (e.0, e.1, e.2, rounded (gen.H-Hal.sizes known.args.h.old) (gen.H-Hal.sizes known.borrow-size.new) known.size-last.result e.4)
+
+pub bus-capacity-loop-now-preserved {𝓁} : bus-capacity-loop-now-preserved-goal {𝓁}
+bus-capacity-loop-now-preserved gen known =
+  let inv = known.loop-now.invariant in let e = known.size-now.ensures.value in
+  (e.0 ∙ inv.0, e.1 ∙ inv.1, e.2 ∙ inv.2, rounded (gen.H-Hal.sizes known.loop-now.h) (gen.H-Hal.sizes known.borrow-size-2.new) known.size-now.result e.4)
+
+pub bus-capacity-returns-then-now-last {𝓁} : bus-capacity-returns-then-now-last-goal {𝓁}
+bus-capacity-returns-then-now-last gen known =
+  let inv = known.loop-now.invariant in let e = known.size-now.ensures.value in
+  let same : known.size-now.result ≡ known.loop-now.last = omega (known.if-now-last.is) in
+  let is = twice_read (gen.H-Hal.sizes known.loop-now.h) (gen.H-Hal.sizes known.borrow-size-2.new) known.size-now.result (gen.H-Hal.dev known.loop-now.h).disk.capacity (rw (same) inv.3) e.4 e.5 in
+  rw (known.end-h) (is ∙ ap (λ z. z.disk.capacity) inv.2, e.0 ∙ inv.0, e.1 ∙ inv.1, e.2 ∙ inv.2, e.3)

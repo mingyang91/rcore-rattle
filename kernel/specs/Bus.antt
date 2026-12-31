@@ -1,0 +1,350 @@
+-- What one access to a device does: a register of one of the five virtio-mmio slots, a word of the memory that a device shares with the kernel, a
+-- cell of a ring in it, or a register of the PLIC. The glue does each of these as one volatile access and nothing else (TRUST.md T4), so their order,
+-- and the `fence iorw, iorw` that one of them takes just before it, is in the kernel's own code, where these contracts check it. Two things are not
+-- here, and their fences are the glue's: `claim` and `complete` of the PLIC.
+--
+-- Slot k: 0 is the network device (Wire.antt), 1, 2 and 3 are the keyboard, the mouse and the display (Queue.antt), 4 is the disk (Virtio.antt). The
+-- registers of slot k are the page at 0x1000_4000 + 4096 * k, and its shared memory is `place dma share wire k`.
+--
+-- The HAL's `fenced` says that no access went through the HAL since the last fence. `f` below is its value before the access. An access that needs
+-- the fence takes `f ≡ true`; one whose effect depends on it (`pays`) takes whichever value it has.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use test_bit
+from std.List use ◌++◌
+from Rattle.log.specs use Sure
+from Rattle.kernel.specs.Paging use store
+from Rattle.kernel.specs.Console use Acked, Io, Seen, noted, on, queue, wired
+from Rattle.kernel.specs.Virtio use Ask, Busy, Disk, Filled, Filling, Got, Held, Next, Offered, Put, Started, Step, Torn, Word, given_back, lend, model
+from Rattle.kernel.specs.Queue use Cell, Chain, Command, Did, Kept, Onward, Panel, Postable, Queue, Says, Woken, Written, back, kind, lent
+from Rattle.kernel.specs.Wire use Filling as Arriving, Lane, Lent as Away, Left, Nic, Onto, Ready, Spot, Wired, lane, returned, sent, with_lane
+
+-- Where the memory that slot k shares with the kernel is.
+abbrev pub place : ℕ → (ℕ → ℕ) → ℕ → ℕ → ℕ
+place dma share wire k = cond (eqb k 0) wire (cond (eqb k 4) dma (share (k - 1)))
+
+-- How much of it there is: 40 KiB, a page, 16 KiB.
+abbrev pub extent : ℕ → ℕ
+extent k = cond (eqb k 0) 40960 (cond (eqb k 4) 16384 4096)
+
+-- ---- what an acknowledgement owes ----------------------------------------------------------------------------------------------------------
+
+-- `owed` of a device: nothing; a look at the used ring that a fence separates from the write of InterruptACK; or nothing that a later look
+-- can pay, since the first look after the write came with no fence before it and may have missed what the device finished meanwhile.
+abbrev pub paid : ℕ
+paid = 0
+
+abbrev pub due : ℕ
+due = 1
+
+abbrev pub spoilt : ℕ
+spoilt = 2
+
+-- The kernel looked. Only the first look after the acknowledgement counts, and only if a fence came just before it.
+abbrev pub pays : ℕ → Bool → ℕ
+pays o f = cond (eqb o due) (cond f paid spoilt) o
+
+-- ---- the registers of a slot -----------------------------------------------------------------------------------------------------------------
+
+abbrev pub steps_of : Io → ℕ → List Step
+steps_of io k = cond (eqb k 0) io.net.steps (cond (eqb k 4) io.disk.steps (io.queues (k - 1)).steps)
+
+abbrev pub live_of : Io → ℕ → Bool
+live_of io k = cond (eqb k 0) io.net.live (cond (eqb k 4) io.disk.live (io.queues (k - 1)).live)
+
+abbrev pub with_steps : Io → ℕ → List Step → Bool → Io
+with_steps io k s b =
+  cond (eqb k 0) (wired io (record io.net { steps = s; live = b }))
+    (cond (eqb k 4) (on io (record io.disk { steps = s; live = b })) (queue io (k - 1) (record (io.queues (k - 1)) { steps = s; live = b })))
+
+-- Only the disk and the network device interrupt, so only they have an InterruptStatus that the kernel reads.
+abbrev pub status_of : Io → ℕ → Option ℕ
+status_of io k = cond (eqb k 0) io.net.status (cond (eqb k 4) io.disk.status None)
+
+abbrev pub with_status : Io → ℕ → Option ℕ → Io
+with_status io k s = cond (eqb k 0) (wired io (record io.net { status = s })) (cond (eqb k 4) (on io (record io.disk { status = s })) io)
+
+-- The kernel may read the register at offset `at` of slot k: any of them, but InterruptStatus (96) only of a device that interrupts.
+abbrev pub Gets : ℕ → ℕ → Type 0
+Gets k at = (k < 5) × (at % 4 ≡ 0) × (at < 256) × (at ≡ 96 → (k ≡ 0) ⊎ (k ≡ 4))
+
+-- It read x there. InterruptStatus is kept until it is answered; every other read is one of the steps.
+abbrev pub got : Io → ℕ → ℕ → ℕ → Io
+got io k at x = cond (eqb at 96) (with_status io k (Some x)) (with_steps io k (steps_of io k ++ (Got at x ∷ [])) (live_of io k))
+
+-- A write that starts the device: it does not serve its queue yet, the write is the next step of those that start it, and the last of them
+-- only comes after all the others. So no queue lies anywhere but in the memory that the slot shares (TRUST.md A15, A29, A57).
+abbrev pub Starts : ℕ → (ℕ → ℕ) → ℕ → Io → ℕ → ℕ → ℕ → Type 0
+Starts dma share wire io k at v =
+  (live_of io k ≡ false)
+  × (k ≡ 0 → Onto wire io.net.steps (Put at v) × (at ≡ 112 → v ≡ 7 → Wired wire (io.net.steps ++ (Put at v ∷ []))))
+  × (k ≡ 4 → Next dma io.disk.steps (Put at v) × (at ≡ 112 → v ≡ 7 → Started dma (io.disk.steps ++ (Put at v ∷ []))))
+  × ((q : ℕ) → k ≡ q + 1 → q < 3 →
+       Onward (kind q) (share q) (io.queues q).steps (Put at v) × (at ≡ 112 → v ≡ 7 → Woken (kind q) (share q) ((io.queues q).steps ++ (Put at v ∷ []))))
+
+-- QueueNotify (80): the device serves its queues (virtio 1.2, 3.1.1), and v is one of them.
+abbrev pub Tells : Io → ℕ → ℕ → Type 0
+Tells io k v = (live_of io k ≡ true) × (k ≡ 0 → v < 2) × (k ≢ 0 → v ≡ 0)
+
+-- InterruptACK (100): the two events of what InterruptStatus read as last, and that reading has not been answered yet (4.2.2.2: no other bit
+-- may be written). The device need not serve its queues: the kernel answers the network device's interrupt whether or not there is one.
+abbrev pub Answers : Io → ℕ → ℕ → Type 0
+Answers io k v = ((k ≡ 0) ⊎ (k ≡ 4)) × ((s : ℕ) × (status_of io k ≡ Some s) × (v ≡ s % 4))
+
+-- The kernel may write v to the register at offset `at` of slot k. Each of the three kinds of write takes a fence just before it.
+abbrev pub Puts : ℕ → (ℕ → ℕ) → ℕ → Io → Bool → ℕ → ℕ → ℕ → Type 0
+Puts dma share wire io f k at v =
+  (k < 5) × (at % 4 ≡ 0) × (at < 256) × (f ≡ true)
+  × (at ≡ 80 → Tells io k v) × (at ≡ 100 → Answers io k v) × (at ≢ 80 → at ≢ 100 → Starts dma share wire io k at v)
+
+-- The device knows of every request that queue v of slot k has.
+abbrev pub told : Io → ℕ → ℕ → Io
+told io k v =
+  cond (eqb k 0) (wired io (with_lane io.net v (record (lane io.net v) { told = (lane io.net v).queued })))
+    (cond (eqb k 4) (on io (record io.disk { told = io.disk.queued }))
+       (queue io (k - 1) (record (io.queues (k - 1)) { told = (io.queues (k - 1)).queued })))
+
+-- The interrupt is answered: the reading is used up, a look is owed, and the notice says how often the kernel had looked by then.
+abbrev pub answered : Io → ℕ → Io
+answered io k =
+  cond (eqb k 0) (noted (wired io (record io.net { status = None; owed = due })) (Seen (length io.net.looks)))
+    (noted (on io (record io.disk { status = None; owed = due })) (Acked io.disk.asked))
+
+abbrev pub put : Io → ℕ → ℕ → ℕ → Io
+put io k at v = cond (eqb at 80) (told io k v) (cond (eqb at 100) (answered io k) (with_steps io k (steps_of io k ++ (Put at v ∷ [])) (eqb at 112 && eqb v 7)))
+
+-- A byte of the device's configuration: only the six of the network device's MAC address, once it is valid (TRUST.md A58).
+abbrev pub Configured : Io → Bool → ℕ → ℕ → Type 0
+Configured io f k at = (k ≡ 0) × (256 ≤ at) × (at < 262) × (io.net.live ≡ true) × (f ≡ true)
+
+abbrev pub mac_byte : ℕ → ℕ → ℕ
+mac_byte mac at = mac / 256 ^ (261 - at) % 256
+
+-- ---- the disk's capacity -----------------------------------------------------------------------------------------------------------------------
+
+-- The disk's `capacity` is 64 bits at offset 256 of its configuration, which the kernel reads as two halves of 32 bits, the low one first. The legacy
+-- interface has nothing that says whether two halves belong together (virtio 1.2, 4.2.4: no ConfigGeneration), and no single read is said to be
+-- right. The HAL's `sizes` is what the reads returned, the offset and the value of each, the oldest first: those since the last call of a method
+-- other than a read of a half and `fence`, so they came one after the other with nothing else between them.
+
+-- One more read.
+abbrev pub sized : List (ℕ × ℕ) → ℕ → ℕ → List (ℕ × ℕ)
+sized xs at v = xs ++ ((at, v) ∷ [])
+
+-- What the device promises, and all that it promises (TRUST.md A21): if the last four reads were the low half, the high half, and both again, and each
+-- half read the same twice, then that is the capacity. The reads before them (`ys`) do not matter. That two rounds in a row are enough, and that
+-- the value is the capacity for good, is an assumption about the device; that the kernel has made such rounds is proved.
+abbrev pub Agreed : List (ℕ × ℕ) → ℕ → Type 0
+Agreed xs c = (ys : List (ℕ × ℕ)) (lo hi : ℕ) → xs ≡ sized (sized (sized (sized ys 256 lo) 260 hi) 256 lo) 260 hi → lo + 4294967296 * hi ≡ c
+
+-- The last two reads were one round: the low half, and then the high half. `v` is what the two make.
+abbrev pub Round : List (ℕ × ℕ) → ℕ → Type 0
+Round xs v = (ys : List (ℕ × ℕ)) × (lo hi : ℕ) × (lo < 4294967296) × (hi < 4294967296) × (v ≡ lo + 4294967296 * hi) × (xs ≡ sized (sized ys 256 lo) 260 hi)
+
+-- ---- the words of the shared memory outside the rings ----------------------------------------------------------------------------------------
+
+abbrev pub ram_of : Io → ℕ → ℕ → ℕ
+ram_of io k = cond (eqb k 0) io.net.ram (cond (eqb k 4) io.disk.ram (io.queues (k - 1)).ram)
+
+-- The device is not writing the word.
+abbrev pub Readable : Io → ℕ → ℕ → Type 0
+Readable io k at =
+  (k < 5)
+  × (k ≡ 0 → Spot at × (Arriving io.net at → ⊥))
+  × (k ≡ 4 → Word at × (Filling io.disk.out at → ⊥))
+  × ((q : ℕ) → k ≡ q + 1 → q < 3 → Cell at × (Written (io.queues q).out at → ⊥))
+
+-- No part of the word is on loan, not even for the device to read.
+abbrev pub Writable : Io → ℕ → ℕ → Type 0
+Writable io k at =
+  (k < 5)
+  × (k ≡ 0 → Spot at × (Away io.net at → ⊥))
+  × (k ≡ 4 → Word at × (Held io.disk.out at → ⊥))
+  × ((q : ℕ) → k ≡ q + 1 → q < 3 → Cell at × (Kept (io.queues q).out at → ⊥))
+
+abbrev pub wrote : Io → ℕ → ℕ → ℕ → Io
+wrote io k at v =
+  cond (eqb k 0) (wired io (record io.net { ram = store io.net.ram at v }))
+    (cond (eqb k 4) (on io (record io.disk { ram = store io.disk.ram at v })) (queue io (k - 1) (record (io.queues (k - 1)) { ram = store (io.queues (k - 1)).ram at v })))
+
+-- ---- the available ring: an entry, and then the index -----------------------------------------------------------------------------------------
+
+-- The disk's ring is at 256, with 16 entries. The entry for the next request may be written once the device has read what was there (it is at most 16
+-- requests behind). The index may be written after a fence, to one more than it was, if the entry names a request that may go.
+abbrev pub DiskMarks : ℕ → Disk → Bool → ℕ → ℕ → Type 0
+DiskMarks dma d f at v =
+  ((at ≡ 260 + 2 * (d.queued % 16)) × (d.queued < d.popped + 16) × (v < 16))
+  ⊎ ((at ≡ 258) × (f ≡ true) × (d.live ≡ true) × (v ≡ (d.queued + 1) % 65536)
+     × ((q : Ask) × Offered dma d q)
+     × ((q : Ask) → Offered dma d q → q.write ≡ true → Sure (d.capacity - 64) (model (lend d q d.sectors))))
+
+-- From the write of the index on the device may serve the request, whether or not it is notified, so this is where the loan begins.
+abbrev pub DiskMarked : ℕ → Io → ℕ → ℕ → Io → Type 0
+DiskMarked dma io at v io' =
+  (at ≡ 258 → (q : Ask) → Offered dma io.disk q → (s : ℕ → ℕ → ℕ) × Torn io.disk q s × (io' ≡ on io (lend io.disk q s)))
+  × (at ≢ 258 → io' ≡ on io (record io.disk { ring = store io.disk.ring (io.disk.queued % 16) v }))
+
+-- The ring of queue q is at 1024, with 64 entries. The display gets one command at a time, and room for the header of its answer.
+abbrev pub QueueMarks : ℕ → ℕ → Queue → Bool → ℕ → ℕ → Type 0
+QueueMarks page q d f at v =
+  ((at ≡ 1028 + 2 * (d.queued % 64)) × (d.queued < d.popped + 64) × (v < 64))
+  ⊎ ((at ≡ 1026) × (f ≡ true) × (d.live ≡ true) × (v ≡ (d.queued + 1) % 65536)
+     × ((c : Chain) × Postable page d (d.ring (d.queued % 64)) c
+        × (q ≡ 2 → (d.queued ≡ d.popped) × (24 ≤ c.room) × ((cmd : Command) × Says d.ram c cmd))))
+
+-- `w` is the HAL's `writes` then: what the display copies is known only if memory is not written before the request comes back.
+abbrev pub QueueMarked : ℕ → Io → ℕ → ℕ → ℕ → ℕ → Io → Type 0
+QueueMarked page io q w at v io' =
+  (at ≡ 1026 → (c : Chain) × Postable page (io.queues q) ((io.queues q).ring ((io.queues q).queued % 64)) c
+                × (io' ≡ queue io q (lent (io.queues q) ((io.queues q).ring ((io.queues q).queued % 64)) c w)))
+  × (at ≢ 1026 → io' ≡ queue io q (record (io.queues q) { ring = store (io.queues q).ring ((io.queues q).queued % 64) v }))
+
+-- The ring of lane l is at 256 of the lane's page, with 16 entries. `r` is the offset in that page.
+abbrev pub LaneMarks : ℕ → Nic → ℕ → Bool → ℕ → ℕ → Type 0
+LaneMarks wire d l f r v =
+  ((r ≡ 260 + 2 * ((lane d l).queued % 16)) × ((lane d l).queued < (lane d l).popped + 16) × (v < 16))
+  ⊎ ((r ≡ 258) × (f ≡ true) × (d.live ≡ true) × (v ≡ ((lane d l).queued + 1) % 65536)
+     × ((c : Chain) × Ready wire d l ((lane d l).ring ((lane d l).queued % 16)) c))
+
+abbrev pub LaneMarked : ℕ → Io → ℕ → ℕ → ℕ → Io → Type 0
+LaneMarked wire io l r v io' =
+  (r ≡ 258 → (c : Chain) × Ready wire io.net l ((lane io.net l).ring ((lane io.net l).queued % 16)) c
+              × (io' ≡ wired io (sent io.net l ((lane io.net l).ring ((lane io.net l).queued % 16)) c)))
+  × (r ≢ 258 → io' ≡ wired io (with_lane io.net l (record (lane io.net l) { ring = store (lane io.net l).ring ((lane io.net l).queued % 16) v })))
+
+-- The kernel may write the 16 bits v at offset `at` of slot k's shared memory: a cell of an available ring.
+abbrev pub Marks : ℕ → (ℕ → ℕ) → ℕ → Io → Bool → ℕ → ℕ → ℕ → Type 0
+Marks dma share wire io f k at v =
+  (k < 5)
+  × (k ≡ 0 → (l r : ℕ) × (l < 2) × (at ≡ 4096 * l + r) × LaneMarks wire io.net l f r v)
+  × (k ≡ 4 → DiskMarks dma io.disk f at v)
+  × ((q : ℕ) → k ≡ q + 1 → q < 3 → QueueMarks (share q) q (io.queues q) f at v)
+
+abbrev pub Marked : ℕ → (ℕ → ℕ) → ℕ → Io → ℕ → ℕ → ℕ → ℕ → Io → Type 0
+Marked dma share wire io w k at v io' =
+  (k ≡ 0 → (l r : ℕ) → l < 2 → r < 4096 → at ≡ 4096 * l + r → LaneMarked wire io l r v io')
+  × (k ≡ 4 → DiskMarked dma io at v io')
+  × ((q : ℕ) → k ≡ q + 1 → q < 3 → QueueMarked (share q) io q w at v io')
+
+-- ---- the used ring: its index ------------------------------------------------------------------------------------------------------------------
+
+-- The kernel may read the index of a used ring, at any time and with no fence: the disk's ring is at 4096, a queue's at 1536, a lane's at 512 of its page.
+abbrev pub Looks : Io → ℕ → ℕ → Type 0
+Looks io k at =
+  (k < 5)
+  × (k ≡ 0 → (l : ℕ) × (l < 2) × (at ≡ 4096 * l + 514) × ((lane io.net l).popped ≤ (lane io.net l).queued))
+  × (k ≡ 4 → (at ≡ 4098) × (io.disk.popped ≤ io.disk.queued))
+  × ((q : ℕ) → k ≡ q + 1 → q < 3 → (at ≡ 1538) × ((io.queues q).popped ≤ (io.queues q).queued))
+
+-- It read x: the device has finished n requests, no fewer than the kernel took back and no more than it published, and x is n modulo 2^16. A look that
+-- finds nothing new is on record at once (`looks`); one that finds something is on record when the request is taken back. A look at the disk's ring
+-- or at the receive queue pays what an acknowledgement owes, if a fence came just before it (`pays`).
+abbrev pub Looked : Io → Bool → ℕ → ℕ → ℕ → Io → Type 0
+Looked io f k at x io' =
+  (k ≡ 0 → (l : ℕ) → l < 2 → at ≡ 4096 * l + 514 →
+     (n : ℕ) × (x ≡ n % 65536) × ((lane io.net l).popped ≤ n) × (n ≤ (lane io.net l).queued)
+     × (io' ≡ wired io (record (with_lane io.net l (record (lane io.net l) { ready = n })) {
+          looks = cond (eqb l 0 && eqb n io.net.rx.popped) (io.net.looks ++ (None ∷ [])) io.net.looks;
+          owed = cond (eqb l 0) (pays io.net.owed f) io.net.owed })))
+  × (k ≡ 4 →
+       (n : ℕ) × (x ≡ n % 65536) × (io.disk.popped ≤ n) × (n ≤ io.disk.queued) × (io.disk.popped < n → Busy io.disk)
+       × (io' ≡ on io (record io.disk { ready = n; asked = io.disk.asked + 1; owed = pays io.disk.owed f })))
+  × ((q : ℕ) → k ≡ q + 1 → q < 3 →
+       (n : ℕ) × (x ≡ n % 65536) × ((io.queues q).popped ≤ n) × (n ≤ (io.queues q).queued)
+       × (io' ≡ queue io q (record (io.queues q) {
+            ready = n; looks = cond (eqb n (io.queues q).popped) ((io.queues q).looks ++ (None ∷ [])) (io.queues q).looks })))
+
+-- ---- the used ring: an entry -------------------------------------------------------------------------------------------------------------------
+
+-- The kernel may read 32 bits at offset `at` of slot k's shared memory: the id in entry number `popped` of a used ring, after a fence, if the index
+-- that it read says that the entry is there; or, for a lane, the length beside an id that it has read. The second read takes no fence of its own:
+-- the device wrote both before the index, and the fence before the id orders the read of the index before both (TRUST.md A22).
+abbrev pub Takes : Io → Bool → ℕ → ℕ → Type 0
+Takes io f k at =
+  (k < 5)
+  × (k ≡ 0 → (l : ℕ) × (l < 2)
+       × (((at ≡ 4096 * l + 516 + 8 * ((lane io.net l).popped % 16)) × (f ≡ true) × ((lane io.net l).popped < (lane io.net l).ready)
+           × ((lane io.net l).taking ≡ None))
+          ⊎ ((at ≡ 4096 * l + 520 + 8 * ((lane io.net l).popped % 16)) × ((h : ℕ) × ((lane io.net l).taking ≡ Some h)))))
+  × (k ≡ 4 → (at ≡ 4100 + 8 * (io.disk.popped % 16)) × (f ≡ true) × (io.disk.popped < io.disk.ready) × Busy io.disk)
+  × ((q : ℕ) → k ≡ q + 1 → q < 3 → (at ≡ 1540 + 8 * ((io.queues q).popped % 64)) × (f ≡ true) × ((io.queues q).popped < (io.queues q).ready))
+
+-- It read x. For the disk and a queue x is the first descriptor of a request on loan, and the loan ends. For a lane the id only says which request
+-- it is (`taking`), and the loan ends with the length, once. `m` and `w` are the HAL's `mem` and `writes` then, which say what the display did.
+abbrev pub Taken : Io → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Io → Type 0
+Taken io m w k at x io' =
+  (k ≡ 0 → (l : ℕ) → l < 2 →
+     (at ≡ 4096 * l + 516 + 8 * ((lane io.net l).popped % 16) →
+        (c : Chain) × ((lane io.net l).out x ≡ Some c) × (io' ≡ wired io (with_lane io.net l (record (lane io.net l) { taking = Some x }))))
+     × (at ≡ 4096 * l + 520 + 8 * ((lane io.net l).popped % 16) → (h : ℕ) → (lane io.net l).taking ≡ Some h →
+        (c : Chain) × (ram : ℕ → ℕ) × ((lane io.net l).out h ≡ Some c) × Left io.net l c ram × (io' ≡ wired io (returned io.net l h c x ram))))
+  × (k ≡ 4 →
+       (q : Ask) × (ram : ℕ → ℕ) × (s : ℕ → ℕ → ℕ) × (io.disk.out x ≡ Some q) × Filled io.disk q ram s × (io' ≡ on io (given_back io.disk x q ram s)))
+  × ((q : ℕ) → k ≡ q + 1 → q < 3 →
+       (c : Chain) × (ram : ℕ → ℕ) × (panel : Panel) × ((io.queues q).out x ≡ Some c)
+       × (io' ≡ record (queue io q (back (io.queues q) x c ram)) { panel = panel })
+       × (q ≢ 2 → panel ≡ io.panel)
+       × (q ≡ 2 → (cmd : Command) → Says (io.queues q).ram c cmd → Did (w ≡ (io.queues q).since) cmd (ram c.to % 2 ^ 32) m io.panel panel))
+
+-- ---- the PLIC ----------------------------------------------------------------------------------------------------------------------------------
+
+-- The registers of the PLIC that the kernel uses, by their addresses (PLIC specification, "Memory Map"): the priority of source s, the three words of
+-- enable bits of the sources 0 to 95 for the S-mode of hart 0, and that context's threshold. `Io`'s `plic` is what each holds, whatever the firmware
+-- left there: nothing is said of it before the kernel writes.
+abbrev pub priority : ℕ → ℕ
+priority s = 201326592 + 4 * s
+
+abbrev pub enables : ℕ
+enables = 201334912
+
+abbrev pub threshold : ℕ
+threshold = 203427840
+
+-- The word that has the enable bit of source s, which is bit s % 32 of it ("Interrupt Enables").
+abbrev pub word : ℕ → ℕ
+word s = enables + 4 * (s / 32)
+
+-- A claim may return source s: no more than that, an upper bound. Its priority is not 0 ("Interrupt Priorities": 0 is "never interrupt") and its enable
+-- bit is set. Neither the threshold nor the device is asked. The threshold decides whether the hart is interrupted, and a claim returns the highest
+-- pending source that is enabled whatever the threshold is ("Interrupt Claim Process"). A request that the gateway has passed on stays pending when
+-- the device takes it back ("Interrupt Gateways"), so what the UART's IER says now does not tell whether source 10 is pending: the firmware may have
+-- left a request, and the UART has other causes than a byte.
+--
+-- That s is one of the sources 1 to 95 is this platform's: QEMU's virt machine has 96 sources (VIRT_IRQCHIP_NUM_SOURCES, "riscv,ndev" 95 in its device
+-- tree), so three words of enable bits (TRUST.md A34). The specification allows up to 1023.
+abbrev pub hears : (ℕ → ℕ) → ℕ → Bool
+hears p s = not (eqb s 0) && ltb s 96 && not (eqb (p (priority s)) 0) && test_bit (p (word s)) (s % 32)
+
+-- The registers that the kernel may read there: the priorities of the sources below 32, the three words of enable bits and the threshold.
+abbrev pub Plic : ℕ → Type 0
+Plic at = ((s : ℕ) × (s < 32) × (at ≡ priority s)) ⊎ ((at ≡ enables) ⊎ ((at ≡ enables + 4) ⊎ ((at ≡ enables + 8) ⊎ (at ≡ threshold))))
+
+-- What it may write to them: only values for which `plic` is what the register holds afterwards on this platform. The fields are WARL, and how many
+-- levels of priority there are is the platform's: QEMU's PLIC for virt has 7, so it keeps a priority of 0 or 1 and a threshold of 0. Source 0 does not
+-- exist ("Interrupt Identifiers"), so its priority is not written and its enable bit, bit 0 of the first word, stays clear; the other bits of the three
+-- words are those of sources that this platform has. The two further words are only cleared.
+abbrev pub Sets : ℕ → ℕ → Type 0
+Sets at v =
+  ((s : ℕ) × (0 < s) × (s < 32) × (at ≡ priority s) × (v ≤ 1))
+  ⊎ (((at ≡ enables) × (test_bit v 0 ≡ false))
+     ⊎ (((at ≡ enables + 4) × (v ≡ 0)) ⊎ (((at ≡ enables + 8) × (v ≡ 0)) ⊎ ((at ≡ threshold) × (v ≡ 0)))))
+
+-- No enable bit of this context is set, so a claim returns no source, whatever the priorities and the threshold are.
+abbrev pub Hushed : (ℕ → ℕ) → Type 0
+Hushed p = (p enables ≡ 0) × (p (enables + 4) ≡ 0) × (p (enables + 8) ≡ 0)
+
+-- The registers as `boot` leaves them: the enable bits of the network device, the disk and the console and no other, their priorities 1, and the
+-- threshold 0, which is below those priorities. This is what the registers hold; whether and when an interrupt comes is not said here.
+abbrev pub Tuned : (ℕ → ℕ) → Type 0
+Tuned p =
+  (p threshold ≡ 0) × (p (enables + 4) ≡ 0) × (p (enables + 8) ≡ 0)
+  × ((n : ℕ) → n < 32 → test_bit (p enables) n ≡ (eqb n 4 || eqb n 8 || eqb n 10))
+  × (p (priority 4) ≡ 1) × (p (priority 8) ≡ 1) × (p (priority 10) ≡ 1)
+
+abbrev pub plic_set : Io → ℕ → ℕ → Io
+plic_set io at v = record io { plic = store io.plic at v; heeded = hears (store io.plic at v) }
+
+-- The UART's interrupt enable register (16550: IER). What it holds says which of the UART's causes raise source 10 from here on; it does not change
+-- what a claim may return.
+abbrev pub ier_set : Io → ℕ → Io
+ier_set io v = record io { ier = v }

@@ -11,6 +11,7 @@ ghost { from native.List use get_elem?, set };
 ghost { from Rattle.kernel.specs.Virtio use Untried, logged, model };
 ghost { from Rattle.kernel.specs.Blocks use Allowed, Buffer, Comes, Driven, Has, Lands, Mine, Stopped, Tied, Unclaimed, Unlined, answered, ask, asked, coming, on_line };
 ghost { from Rattle.kernel.specs.Console use OnlyRead, on };
+ghost { from Rattle.kernel.specs.Bus use pays };
 ghost { from Rattle.kernel.types use disk-Job as Request, disk-Line as Row, disk-State as Is };
 ghost { from std.List use ◌++◌ };
 
@@ -95,23 +96,23 @@ fn describe<H: Hal>(h: &mut H, s: u64, write: bool, flush: bool, sector: u64, bu
     }
     ensures same { H-Hal.mem h.new ≡ H-Hal.mem h.old × H-Hal.lent h.new ≡ H-Hal.lent h.old }
     ensures dev {
-        (ram : ℕ → ℕ) × (H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (record (H-Hal.dev h.old).disk { ram = ram; fenced = false }))
+        (ram : ℕ → ℕ) × (H-Hal.dev h.new ≡ on (H-Hal.dev h.old) (record (H-Hal.dev h.old).disk { ram = ram }))
         × ((a : ℕ) → (Mine s a → ⊥) → ram a ≡ (H-Hal.dev h.old).disk.ram a)
         × specs.virtio.Placed H-Hal.dma ram (3 * s) (ask write flush s sector buffer)
     }
 {
-    let base = h.dma_base();
+    let base = h.shared_base(4);
     let first = 48 * s;
     let (kind, flags) = if write { (1, 1) } else { (0, 3) };
     let (kind, next) = if flush { (4, 3 * s + 2) } else { (kind, 3 * s + 1) };
-    h.dma_write(first, base + 512 + 16 * s);
-    h.dma_write(first + 8, 16 + (1 << 32) + (next << 48));
-    h.dma_write(first + 16, base + 8192 + 512 * buffer);
-    h.dma_write(first + 24, 512 + (flags << 32) + ((3 * s + 2) << 48));
-    h.dma_write(first + 32, base + 4352 + 8 * s);
-    h.dma_write(first + 40, 1 + (2 << 32));
-    h.dma_write(512 + 16 * s, kind);
-    h.dma_write(512 + 16 * s + 8, sector);
+    h.shared_write(4, first, base + 512 + 16 * s);
+    h.shared_write(4, first + 8, 16 + (1 << 32) + (next << 48));
+    h.shared_write(4, first + 16, base + 8192 + 512 * buffer);
+    h.shared_write(4, first + 24, 512 + (flags << 32) + ((3 * s + 2) << 48));
+    h.shared_write(4, first + 32, base + 4352 + 8 * s);
+    h.shared_write(4, first + 40, 1 + (2 << 32));
+    h.shared_write(4, 512 + 16 * s, kind);
+    h.shared_write(4, 512 + 16 * s + 8, sector);
 }
 
 /// Asks the disk to read `sector` into `buffer`, or to write it from there, or to flush, through slot `s`. It fails, and does nothing, if
@@ -143,11 +144,11 @@ pub fn submit<H: Hal>(v: &mut Driver, h: &mut H, s: usize, write: bool, flush: b
         return false;
     }
     describe(h, s as u64, write, flush, sector, buffer);
-    h.offer(v.queued, 3 * s as u64);
+    crate::bus::offer(h, v.queued, 3 * s as u64);
     h.fence();
-    h.publish(v.queued + 1);
+    crate::bus::publish(h, v.queued + 1);
     h.fence();
-    h.notify();
+    crate::bus::notify(h);
     v.queued += 1;
     v.jobs[s] = Job { busy: true, write, flush, sector, buffer };
     true
@@ -164,6 +165,7 @@ pub fn finish<H: Hal>(v: &mut Driver, h: &mut H) -> Option<(usize, bool)>
         × (H-Hal.dev h.new).disk.live ≡ (H-Hal.dev h.old).disk.live × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity
         × (H-Hal.dev h.new).disk.asked ≡ (H-Hal.dev h.old).disk.asked + 1
     }
+    ensures owed { (H-Hal.dev h.new).disk.owed ≡ pays (H-Hal.dev h.old).disk.owed (H-Hal.fenced h.old) }
     ensures none {
         result ≡ None → v.new ≡ v.old × (H-Hal.dev h.new).disk.ready ≡ (H-Hal.dev h.new).disk.popped × (H-Hal.dev h.new).disk.ram ≡ (H-Hal.dev h.old).disk.ram
             × (H-Hal.dev h.new).disk.sectors ≡ (H-Hal.dev h.old).disk.sectors × (H-Hal.dev h.new).disk.refused ≡ (H-Hal.dev h.old).disk.refused
@@ -180,14 +182,14 @@ pub fn finish<H: Hal>(v: &mut Driver, h: &mut H) -> Option<(usize, bool)>
             × (model (H-Hal.dev h.new).disk ≡ answered (model (H-Hal.dev h.old).disk) j.flush ok)
     }
 {
-    if h.used() == v.popped as u16 {
+    if crate::bus::used(h) == v.popped as u16 {
         return None;
     }
     h.fence();
-    let s = h.used_elem(v.popped) as usize / 3;
+    let s = crate::bus::used_elem(h, v.popped) as usize / 3;
     v.popped += 1;
     v.jobs[s].busy = false;
-    let status = h.dma_read(4352 + 8 * s as u64);
+    let status = crate::bus::dma_read(h, 4352 + 8 * s as u64);
     Some((s, status % 256 == 0))
 }
 
@@ -251,6 +253,7 @@ pub fn collect<H: Hal>(v: &mut Driver, h: &mut H)
         (H-Hal.dev h.new).disk.ready ≡ (H-Hal.dev h.new).disk.popped × (H-Hal.dev h.old).disk.asked < (H-Hal.dev h.new).disk.asked
         × (H-Hal.dev h.new).disk.capacity ≡ (H-Hal.dev h.old).disk.capacity × (H-Hal.dev h.new).disk.refused 0 ≡ (H-Hal.dev h.old).disk.refused 0
     }
+    ensures owed { (H-Hal.dev h.new).disk.owed ≡ pays (H-Hal.dev h.old).disk.owed (H-Hal.fenced h.old) }
 {
     while let Some((s, ok)) = finish(v, h) {
         land(v, s, ok);
@@ -296,7 +299,7 @@ pub fn take<H: Hal>(v: &mut Driver, h: &mut H, sector: u64, buffer: &mut [u64; 6
                 State::Full => {
                     let mut w: usize = 0;
                     while w < 64 {
-                        buffer[w] = h.dma_read(8192 + 512 * (i as u64 + 1) + 8 * w as u64);
+                        buffer[w] = crate::bus::dma_read(h, 8192 + 512 * (i as u64 + 1) + 8 * w as u64);
                         w += 1;
                     }
                     v.lines[i].state = State::Empty;
@@ -415,31 +418,31 @@ pub fn start<H: Hal>(h: &mut H) -> bool
     ensures live { result ≡ true → (H-Hal.dev h.new).disk.live ≡ true × Tied specs.blocks.resting (H-Hal.dev h.new).disk }
     ensures not { result ≡ false → specs.virtio.Unfit H-Hal.dma (H-Hal.dev h.new).disk.steps }
 {
-    if h.disk_register(0) != 0x7472_6976 || h.disk_register(4) != 1 || h.disk_register(8) != 2 {
+    if crate::bus::read(h, 4, 0) != 0x7472_6976 || crate::bus::read(h, 4, 4) != 1 || crate::bus::read(h, 4, 8) != 2 {
         return false;
     }
-    let base = h.dma_base();
-    h.set_disk_register(0x70, 0);
-    if h.disk_register(0x70) != 0 {
+    let base = h.shared_base(4);
+    crate::bus::write(h, 4, 0x70, 0);
+    if crate::bus::read(h, 4, 0x70) != 0 {
         return false;
     }
-    h.set_disk_register(0x70, 1);
-    h.set_disk_register(0x70, 3);
-    h.set_disk_register(0x14, 0);
-    let offered = h.disk_register(0x10);
+    crate::bus::write(h, 4, 0x70, 1);
+    crate::bus::write(h, 4, 0x70, 3);
+    crate::bus::write(h, 4, 0x14, 0);
+    let offered = crate::bus::read(h, 4, 0x10);
     if (offered >> FLUSH) % 2 == 0 {
         return false;
     }
-    h.set_disk_register(0x24, 0);
-    h.set_disk_register(0x20, (offered >> RO) % 2 * (1 << RO) + (1 << FLUSH) + (offered >> ANY_LAYOUT) % 2 * (1 << ANY_LAYOUT));
-    h.set_disk_register(0x28, 4096);
-    h.set_disk_register(0x30, 0);
-    if h.disk_register(0x40) != 0 || h.disk_register(0x34) < 16 {
+    crate::bus::write(h, 4, 0x24, 0);
+    crate::bus::write(h, 4, 0x20, (offered >> RO) % 2 * (1 << RO) + (1 << FLUSH) + (offered >> ANY_LAYOUT) % 2 * (1 << ANY_LAYOUT));
+    crate::bus::write(h, 4, 0x28, 4096);
+    crate::bus::write(h, 4, 0x30, 0);
+    if crate::bus::read(h, 4, 0x40) != 0 || crate::bus::read(h, 4, 0x34) < 16 {
         return false;
     }
-    h.set_disk_register(0x38, 16);
-    h.set_disk_register(0x3c, 4096);
-    h.set_disk_register(0x40, (base / 4096) as u32);
-    h.set_disk_register(0x70, 7);
+    crate::bus::write(h, 4, 0x38, 16);
+    crate::bus::write(h, 4, 0x3c, 4096);
+    crate::bus::write(h, 4, 0x40, (base / 4096) as u32);
+    crate::bus::write(h, 4, 0x70, 7);
     true
 }

@@ -1,6 +1,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+from Rattle.kernel.crate.given use bus-capacity-given, bus-hush-given, bus-mac-given
+from Rattle.kernel.specs.Bus use Round, enables, hears as plic_hears, pays
 from Rattle.kernel.crate.given use blocks-read-given, blocks-impl-Medium-for-Device-a-H-write-given, disk-claimed-given, disk-transfer-given
 from Rattle.kernel.crate.given use net-answer-given, net-collect-given, net-send-given, net-start-given, net-word-given, net-write-given, packet-join-given, packet-sum-given
 from Rattle.kernel.crate.given use
@@ -499,7 +501,9 @@ disk-collect gen = record {
   loop-v = λ now.
     Driven now.v.old (gen.H-Hal.dev now.h.old).disk × Lands now.args.v.old now.v.old
     × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
-    × Landed (gen.H-Hal.dev now.args.h.old) (gen.H-Hal.dev now.h.old);
+    × Landed (gen.H-Hal.dev now.args.h.old) (gen.H-Hal.dev now.h.old)
+    × ((((gen.H-Hal.dev now.h.old).disk.owed ≡ (gen.H-Hal.dev now.args.h.old).disk.owed) × (gen.H-Hal.fenced now.h.old ≡ gen.H-Hal.fenced now.args.h.old))
+       ⊎ ((gen.H-Hal.dev now.h.old).disk.owed ≡ pays (gen.H-Hal.dev now.args.h.old).disk.owed (gen.H-Hal.fenced now.args.h.old)));
 }
 
 abbrev pub disk-arrives {𝓁} : disk-arrives-given {𝓁, _}
@@ -541,6 +545,35 @@ disk-forget gen = record {
     × ((k : ℕ) (l : disk-Line) → k < now.i → get_elem? now.v.old.lines k ≡ Some l → l.state ≢ Empty → l.sector ≢ now.args.sector);
 }
 
+-- mac: the first i of the six bytes, the highest first.
+abbrev pub bus-mac {𝓁} : (generics : _) → bus-mac-given {𝓁, _} generics
+bus-mac gen = record {
+  loop-i = λ now.
+    let old = now.args.h.old in let mac = (gen.H-Hal.dev old).net.mac in
+    (now.i ≤ 6) × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent old) × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev old)
+    × (now.mac ≡ mac / 256 ^ (6 - now.i) % 256 ^ now.i) × (0 < now.i → mac < 2 ^ 48);
+}
+
+-- capacity: the last two reads were the round that `last` is, and the machine is as it was. Nothing is kept of the rounds before it.
+abbrev pub bus-capacity {𝓁} : (generics : _) → bus-capacity-given {𝓁, _} generics
+bus-capacity gen = record {
+  loop-now = λ now.
+    let old = now.args.h.old in
+    (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent old) × (gen.H-Hal.dev now.h.old ≡ gen.H-Hal.dev old)
+    × Round (gen.H-Hal.sizes now.h.old) now.last;
+}
+
+-- hush: the words that are cleared so far, and after the first write `heeded` is what the registers say.
+abbrev pub bus-hush {𝓁} : (generics : _) → bus-hush-given {𝓁, _} generics
+bus-hush gen = record {
+  loop-word = λ now.
+    let old = gen.H-Hal.dev now.args.h.old in let d = gen.H-Hal.dev now.h.old in
+    (now.word ≤ 3) × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
+    × (d ≡ record old { plic = d.plic; heeded = d.heeded })
+    × (0 < now.word → (d.plic enables ≡ 0) × ((n : ℕ) → d.heeded n ≡ plic_hears d.plic n))
+    × (1 < now.word → d.plic (enables + 4) ≡ 0) × (2 < now.word → d.plic (enables + 8) ≡ 0);
+}
+
 -- blocks::Device: the words copied so far, out of buffer 0 of the DMA area or into it.
 abbrev pub blocks-read {𝓁} : (generics : _) → blocks-read-given {𝓁, _} generics
 blocks-read gen = record {
@@ -556,7 +589,7 @@ blocks-impl-Medium-for-Device-a-H-write gen = record {
     let was = (gen.H-Hal.dev now.self-initial.old.h.old) in
     let is = (gen.H-Hal.dev now.self.old.h.old) in
     (gen.H-Hal.mem now.self.old.h.old ≡ gen.H-Hal.mem now.self-initial.old.h.old) × (gen.H-Hal.lent now.self.old.h.old ≡ gen.H-Hal.lent now.self-initial.old.h.old)
-    × (is ≡ on was (record was.disk { ram = is.disk.ram; fenced = is.disk.fenced })) × (now.self.old.v ≡ now.self-initial.old.v)
+    × (is ≡ on was (record was.disk { ram = is.disk.ram })) × (now.self.old.v ≡ now.self-initial.old.v)
     × (now.self.old.h.new ≡ now.self-initial.old.h.new)
     × ((w : ℕ) → w < now.i → get_elem? now.args.buffer.now w ≡ Some (is.disk.ram (8192 + 8 * w)))
     × ((a : ℕ) → (Buffer 0 a → ⊥) → is.disk.ram a ≡ was.disk.ram a);
@@ -1014,7 +1047,7 @@ queue-attach gen = record {
     (now.b ≤ 64) × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × (io ≡ at_queue old now.args.q d) × (d.live ≡ true) × ((x : ℕ) → d.out x ≡ ears now.b x) × (d.queued ≡ now.b) × (d.popped ≡ 0) × (d.looks ≡ [])
     × Tracks now.s.old io × Woken (kind now.args.q) (gen.H-Hal.share now.args.q) d.steps
-    × (now.s.old.linked ≡ now.args.s.old.linked) × (now.s.old.turn ≡ now.args.s.old.turn);
+    × (now.s.old.linked ≡ now.args.s.old.linked) × (now.s.old.turn ≡ now.args.s.old.turn) × (d.told ≡ d.queued);
 }
 
 -- left: the frames below i are counted.
@@ -1053,7 +1086,7 @@ queue-tell gen ghosts = record {
     (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × (io ≡ at_queue old 2 d) × (d.live ≡ true) × (d.steps ≡ (old.queues 2).steps) × (d.popped ≡ now.args.s.old.turn) × (d.queued ≡ now.args.s.old.turn + 1)
     × ((x : ℕ) → d.out x ≡ holds (λ _. None) 0 (Some (order (length now.args.words.now))) x) × (gen.H-Hal.writes now.h.old ≡ d.since)
-    × ((j w : ℕ) → get_elem? now.args.words.now j ≡ Some w → d.ram (2560 + 8 * j) ≡ w);
+    × ((j w : ℕ) → get_elem? now.args.words.now j ≡ Some w → d.ram (2560 + 8 * j) ≡ w) × (d.told ≡ d.queued);
 }
 
 abbrev pub queue-link {𝓁} : (generics : _) → queue-link-given {𝓁} generics
@@ -1083,7 +1116,8 @@ net-start gen = record {
     (now.b ≤ 16) × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × (gen.H-Hal.dev now.h.old ≡ wired old d) × (d.live ≡ true) × (now.n.old.mac ≡ d.mac) × (d.mac < 2 ^ 48)
     × (d.rx.queued ≡ now.b) × (d.rx.popped ≡ 0) × ((x : ℕ) → d.rx.out x ≡ slots now.b x)
-    × (d.tx.queued ≡ 0) × (d.tx.popped ≡ 0) × ((x : ℕ) → d.tx.out x ≡ None) × (d.looks ≡ []) × (d.went ≡ []) × Wired gen.H-Hal.wire d.steps × (now.n.old.socks ≡ now.args.n.old.socks);
+    × (d.tx.queued ≡ 0) × (d.tx.popped ≡ 0) × ((x : ℕ) → d.tx.out x ≡ None) × (d.looks ≡ []) × (d.went ≡ []) × Wired gen.H-Hal.wire d.steps × (now.n.old.socks ≡ now.args.n.old.socks)
+    × (d.rx.told ≡ d.rx.queued) × (d.rx.taking ≡ None) × (d.tx.told ≡ 0) × (d.tx.taking ≡ None);
 }
 
 -- send: the first i bytes are where the device reads them; then the request is out, and nothing else is.
@@ -1099,7 +1133,8 @@ net-send gen = record {
     (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × (d.tx.queued ≡ now.turn + 1) × (d.tx.popped ≡ now.turn) × ((x : ℕ) → x ≢ 0 → d.tx.out x ≡ None)
     × ((ram : ℕ → ℕ) × (gen.H-Hal.dev now.h.old ≡ wired old (record old.net { ram = d.ram; tx = d.tx; went = old.net.went ++ ((6144, now.args.len, ram) ∷ []) }))
-       × ((k : ℕ) → k < now.args.len → byte ram (6144 + k) ≡ byte_in now.bytes.now k));
+       × ((k : ℕ) → k < now.args.len → byte ram (6144 + k) ≡ byte_in now.bytes.now k))
+    × (d.tx.told ≡ d.tx.queued) × (d.tx.taking ≡ None);
 }
 
 -- answer: the first i bytes of the frame are read.
@@ -1132,16 +1167,18 @@ net-collect gen = record {
   loop-count = λ now.
     let old = gen.H-Hal.dev now.args.h.old in let d = (gen.H-Hal.dev now.h.old).net in
     (now.count ≤ 16) × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
-    × (gen.H-Hal.dev now.h.old ≡ wired old d) × (d ≡ record old.net { ram = d.ram; rx = d.rx; tx = d.tx; looks = d.looks; went = d.went })
+    × (gen.H-Hal.dev now.h.old ≡ wired old d) × (d ≡ record old.net { ram = d.ram; rx = d.rx; tx = d.tx; looks = d.looks; went = d.went; owed = d.owed })
     × (now.n.old ≡ record now.args.n.old { sent = now.n.old.sent; socks = now.n.old.socks }) × Quiet now.n.old d
     × (d.rx.popped ≡ now.first + now.count) × (d.rx.queued ≡ now.first + 16) × Back now.back 0 now.count d.rx.out
     × ((fs : List (ℕ × (ℕ → ℕ))) × (ws : List (ℕ × ℕ × (ℕ → ℕ))) × (length fs ≡ now.count) × (d.looks ≡ old.net.looks ++ map Some fs)
        × (d.went ≡ old.net.went ++ ws)
        × ((map sock_view now.n.old.socks, map gone ws) ≡ admit_all (us now.args.n.old) (map sock_view now.args.n.old.socks) (map frame_in fs)))
-    × Whole now.n.old.socks;
+    × Whole now.n.old.socks × (d.rx.told ≡ d.rx.queued) × (d.rx.taking ≡ None)
+    × (now.count ≡ 0 → (d.owed ≡ old.net.owed) × (gen.H-Hal.fenced now.h.old ≡ gen.H-Hal.fenced now.args.h.old)) × (0 < now.count → d.owed ≡ pays old.net.owed (gen.H-Hal.fenced now.args.h.old));
   loop-i = λ now.
     let old = gen.H-Hal.dev now.args.h.old in let d = (gen.H-Hal.dev now.h.old).net in
     (now.i ≤ now.count) × (gen.H-Hal.mem now.h.old ≡ gen.H-Hal.mem now.args.h.old) × (gen.H-Hal.lent now.h.old ≡ gen.H-Hal.lent now.args.h.old)
     × (gen.H-Hal.dev now.h.old ≡ wired old d) × Answers now.args.n.old now.n.old old.net d × Quiet now.n.old d
-    × (d.rx.popped ≡ now.first + now.count) × (d.rx.queued ≡ now.first + 16 + now.i) × Back now.back now.i now.count d.rx.out × Whole now.n.old.socks;
+    × (d.rx.popped ≡ now.first + now.count) × (d.rx.queued ≡ now.first + 16 + now.i) × Back now.back now.i now.count d.rx.out × Whole now.n.old.socks
+    × (d.rx.told ≡ d.rx.queued) × (d.rx.taking ≡ None) × (d.owed ≡ pays old.net.owed (gen.H-Hal.fenced now.args.h.old));
 }

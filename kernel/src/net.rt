@@ -30,6 +30,7 @@ ghost { from Rattle.kernel.specs.Queue use holds };
 ghost { from Rattle.kernel.specs.Sockets use Rivals, Sound, Whole, admit, view };
 ghost { from Rattle.kernel.specs.Space use Lent, Space };
 ghost { from Rattle.kernel.specs.Wire use Absent, Unwired, Wired };
+ghost { from Rattle.kernel.specs.Bus use pays };
 
 /// The network device's source at the PLIC, on QEMU's virt machine.
 pub const SOURCE: u32 = 4;
@@ -81,39 +82,39 @@ fn wake<H: Hal>(h: &mut H) -> bool
     ensures not { result ≡ false → Absent H-Hal.wire (H-Hal.dev h.new).net.steps }
     ensures woken { result ≡ true → Wired H-Hal.wire (H-Hal.dev h.new).net.steps }
 {
-    if h.net_register(0) != 0x7472_6976 || h.net_register(4) != 1 || h.net_register(8) != 1 {
+    if crate::bus::read(h, 0, 0) != 0x7472_6976 || crate::bus::read(h, 0, 4) != 1 || crate::bus::read(h, 0, 8) != 1 {
         return false;
     }
-    let base = h.wire_base();
-    h.set_net_register(0x70, 0);
-    if h.net_register(0x70) != 0 {
+    let base = h.shared_base(0);
+    crate::bus::write(h, 0, 0x70, 0);
+    if crate::bus::read(h, 0, 0x70) != 0 {
         return false;
     }
-    h.set_net_register(0x70, 1);
-    h.set_net_register(0x70, 3);
-    h.set_net_register(0x14, 0);
-    let offered = h.net_register(0x10);
+    crate::bus::write(h, 0, 0x70, 1);
+    crate::bus::write(h, 0, 0x70, 3);
+    crate::bus::write(h, 0, 0x14, 0);
+    let offered = crate::bus::read(h, 0, 0x10);
     if (offered >> 5) % 2 == 0 || (offered >> 27) % 2 == 0 {
         return false;
     }
-    h.set_net_register(0x24, 0);
-    h.set_net_register(0x20, FEATURES);
-    h.set_net_register(0x28, 4096);
-    h.set_net_register(0x30, 0);
-    if h.net_register(0x40) != 0 || h.net_register(0x34) < 16 {
+    crate::bus::write(h, 0, 0x24, 0);
+    crate::bus::write(h, 0, 0x20, FEATURES);
+    crate::bus::write(h, 0, 0x28, 4096);
+    crate::bus::write(h, 0, 0x30, 0);
+    if crate::bus::read(h, 0, 0x40) != 0 || crate::bus::read(h, 0, 0x34) < 16 {
         return false;
     }
-    h.set_net_register(0x38, 16);
-    h.set_net_register(0x3c, 512);
-    h.set_net_register(0x40, (base / 4096) as u32);
-    h.set_net_register(0x30, 1);
-    if h.net_register(0x40) != 0 || h.net_register(0x34) < 16 {
+    crate::bus::write(h, 0, 0x38, 16);
+    crate::bus::write(h, 0, 0x3c, 512);
+    crate::bus::write(h, 0, 0x40, (base / 4096) as u32);
+    crate::bus::write(h, 0, 0x30, 1);
+    if crate::bus::read(h, 0, 0x40) != 0 || crate::bus::read(h, 0, 0x34) < 16 {
         return false;
     }
-    h.set_net_register(0x38, 16);
-    h.set_net_register(0x3c, 512);
-    h.set_net_register(0x40, (base / 4096 + 1) as u32);
-    h.set_net_register(0x70, 7);
+    crate::bus::write(h, 0, 0x38, 16);
+    crate::bus::write(h, 0, 0x3c, 512);
+    crate::bus::write(h, 0, 0x40, (base / 4096 + 1) as u32);
+    crate::bus::write(h, 0, 0x70, 7);
     true
 }
 
@@ -128,13 +129,14 @@ fn lend<H: Hal>(h: &mut H, turn: u64, b: u64)
     ensures dev {
         H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (record (H-Hal.dev h.old).net {
             ram = (H-Hal.dev h.new).net.ram;
-            rx = record (H-Hal.dev h.old).net.rx { queued = turn + 1; out = holds (H-Hal.dev h.old).net.rx.out b (Some (slot b)) } })
+            rx = record (H-Hal.dev h.old).net.rx {
+                ring = (H-Hal.dev h.new).net.rx.ring; queued = turn + 1; told = turn + 1; out = holds (H-Hal.dev h.old).net.rx.out b (Some (slot b)) } })
     }
 {
-    let base = h.wire_base();
-    h.wire_write(16 * b, base + FIRST + LENGTH * b);
-    h.wire_write(16 * b + 8, LENGTH + (WRITE << 32));
-    h.net_post(0, turn, b);
+    let base = h.shared_base(0);
+    h.shared_write(0, 16 * b, base + FIRST + LENGTH * b);
+    h.shared_write(0, 16 * b + 8, LENGTH + (WRITE << 32));
+    crate::bus::net_post(h, 0, turn, b);
 }
 
 /// Starts the device and lends it all buffers, or finds that it is not there.
@@ -153,7 +155,7 @@ pub fn start<H: Hal>(n: &mut Net, h: &mut H)
         return;
     }
     n.live = true;
-    n.mac = h.net_mac();
+    n.mac = crate::bus::mac(h);
     let mut b = 0;
     while b < BUFFERS {
         lend(h, b, b);
@@ -191,18 +193,18 @@ fn send<H: Hal>(n: &mut Net, h: &mut H, bytes: &[u8], len: u64)
         × ((i : ℕ) → i < len → specs.paging.byte ram (6144 + i) ≡ byte_in bytes.now i)
     }
 {
-    let base = h.wire_base();
+    let base = h.shared_base(0);
     let mut i = 0;
     while i < bytes.len() {
-        h.wire_write(FRAME + i as u64, word(bytes, i));
+        h.shared_write(0, FRAME + i as u64, word(bytes, i));
         i += 8;
     }
-    h.wire_write(LANE, base + FRAME);
-    h.wire_write(LANE + 8, len);
+    h.shared_write(0, LANE, base + FRAME);
+    h.shared_write(0, LANE + 8, len);
     let turn = n.sent;
-    h.net_post(1, turn, 0);
+    crate::bus::net_post(h, 1, turn, 0);
     n.sent = turn + 1;
-    while h.net_done(1, turn).is_none() {}
+    while crate::bus::net_done(h, 1, turn).is_none() {}
 }
 
 /// Sends a segment of the connection `q` that says `m` and has the bytes of `body`.
@@ -250,7 +252,7 @@ fn answer<H: Hal>(n: &mut Net, h: &mut H, b: u64, len: usize)
     let mut i = 0;
     while i < size {
         let at = HEADER + i;
-        bytes[i] = (h.wire_read(FIRST + LENGTH * b + (at - at % 8) as u64) >> (8 * (at % 8))) as u8;
+        bytes[i] = (h.shared_read(0, FIRST + LENGTH * b + (at - at % 8) as u64) >> (8 * (at % 8))) as u8;
         i += 1;
     }
     match packet::sort(n.mac, ADDRESS, &bytes[..size]) {
@@ -279,7 +281,8 @@ pub fn collect<H: Hal>(n: &mut Net, h: &mut H)
         × H-Hal.dev h.new ≡ wired (H-Hal.dev h.old) (H-Hal.dev h.new).net
     }
     ensures answers { (H-Hal.dev h.old).net.live ≡ true → Answers n.old n.new (H-Hal.dev h.old).net (H-Hal.dev h.new).net }
-    ensures none { (H-Hal.dev h.old).net.live ≡ false → n.new ≡ n.old × (H-Hal.dev h.new).net ≡ (H-Hal.dev h.old).net }
+    ensures none { (H-Hal.dev h.old).net.live ≡ false → n.new ≡ n.old × (H-Hal.dev h.new).net ≡ (H-Hal.dev h.old).net × H-Hal.fenced h.new ≡ H-Hal.fenced h.old }
+    ensures owed { (H-Hal.dev h.old).net.live ≡ true → (H-Hal.dev h.new).net.owed ≡ pays (H-Hal.dev h.old).net.owed (H-Hal.fenced h.old) }
 {
     if !n.live {
         return;
@@ -288,7 +291,7 @@ pub fn collect<H: Hal>(n: &mut Net, h: &mut H)
     let mut back = [0; 16];
     let mut count = 0;
     while count < 16 {
-        let Some((b, len)) = h.net_done(0, first + count as u64) else {
+        let Some((b, len)) = crate::bus::net_done(h, 0, first + count as u64) else {
             break;
         };
         back[count] = b as u64;

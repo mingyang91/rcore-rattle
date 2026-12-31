@@ -81,8 +81,12 @@ pub record Disk : Type 0 where
   -- serves the queue since then (`Started`).
   pub steps : List Step
   pub live : Bool
-  -- A fence came after the last access to the area, so the device sees everything before it before anything after it.
-  pub fenced : Bool
+  -- Of how many of the requests that it published the kernel has told the device (QueueNotify).
+  pub told : ℕ
+  -- What InterruptStatus read as, from the read until the write of InterruptACK that answers it.
+  pub status : Option ℕ
+  -- What an acknowledgement owes (`paid`, `due`, `spoilt`).
+  pub owed : ℕ
 
 abbrev pub Within : ℕ → ℕ → ℕ → Type 0
 Within lo n a = (lo ≤ a) × (a < lo + n)
@@ -146,7 +150,7 @@ block ram a j = cond (leb (j + 1) 64) (ram (a + 8 * j)) 0
 -- A write is pending from the moment it is published: the device may have done it at any time from then on.
 abbrev pub lend : Disk → Ask → (ℕ → ℕ → ℕ) → Disk
 lend d q s = record d {
-  queued = d.queued + 1; out = put d.out (d.ring (d.queued % 16)) (Some q); fenced = false; sectors = s;
+  queued = d.queued + 1; out = put d.out (d.ring (d.queued % 16)) (Some q); sectors = s;
   pending = cond q.write (d.pending ++ ((q.sector, block d.ram q.place) ∷ [])) d.pending;
   trace = cond q.write (d.trace ++ (Write q.sector (block d.ram q.place) ∷ [])) d.trace }
 
@@ -178,7 +182,7 @@ logged r h n ok x = cond (eqb x h && not ok) (r x ++ (n ∷ [])) (r x)
 
 abbrev pub given_back : Disk → ℕ → Ask → (ℕ → ℕ) → (ℕ → ℕ → ℕ) → Disk
 given_back d h q ram s = record d {
-  ram = ram; popped = d.popped + 1; out = put d.out h None; fenced = false; sectors = s;
+  ram = ram; popped = d.popped + 1; out = put d.out h None; sectors = s;
   refused = logged d.refused h q.sector (eqb (ram q.status % 256) 0);
   stable = cond (q.flush && eqb (ram q.status % 256) 0) (view d.stable d.pending) d.stable;
   pending = cond (q.flush && eqb (ram q.status % 256) 0) [] d.pending;
@@ -235,7 +239,7 @@ Faithful d = (n j : ℕ) → j < 64 → d.sectors n j ≡ view d.stable d.pendin
 abbrev pub Untried : Disk → Type 0
 Untried d =
   (d.steps ≡ []) × (d.live ≡ false) × (d.queued ≡ 0) × (d.ready ≡ 0) × (d.popped ≡ 0) × ((h : ℕ) → d.out h ≡ None)
-  × (d.pending ≡ []) × Faithful d
+  × (d.pending ≡ []) × Faithful d × (d.told ≡ 0) × (d.status ≡ None) × (d.owed ≡ 0)
 
 -- Lemmas.
 
