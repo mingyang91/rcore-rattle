@@ -12,7 +12,7 @@
 #   WORKDIR/check/         the checker's patterns, one file for each chapter
 # It builds this repository's own tests, tests/*.rs, beside them, and udp and tcp_simplehttp, two programs of ch9. The first repository has neither them nor
 # the functions connect, listen and accept that they call: the programs come from the tutorial's own repository, which WORKDIR/tutorial is a clone of, and the functions are
-# added here.
+# added here. One part of ch7b_sig_tests is changed so that a child cannot end before its parent has sent it a signal.
 # As the checker does, every "OK" and "passed" in the tests and patterns gets a random suffix, so
 # that a kernel cannot print them itself.
 set -euo pipefail
@@ -61,6 +61,41 @@ pub fn listen(port: u16) -> isize {
 pub fn accept(fd: usize) -> isize {
     syscall(31, [fd, 0, 0])
 }
+END
+# A child of this test may run to its end before its parent calls kill, if the timer interrupts the parent in or just after fork. The kill then fails, as a zombie gets
+# no signals, and the zombie, which nobody waits for, goes to the initial process, the test itself, which takes its exit code for that of the next part. Here the child
+# waits for the end of a pipe, which comes when the parent has sent the signal, or has ended. Without an exact match the patch fails, and so does this script.
+patch -s -F0 "$build/src/bin/ch7b_sig_tests.rs" <<'END'
+--- ch7b_sig_tests.rs
++++ ch7b_sig_tests.rs
+@@ -34,19 +34,27 @@
+ }
+ 
+ fn user_sig_test_multiprocsignals() {
++    let mut pipe_fd = [0usize; 2];
++    if pipe(&mut pipe_fd) < 0 {
++        panic!("Pipe failed!");
++    }
+     let pid = fork();
+     if pid == 0 {
++        close(pipe_fd[1]);
+         let mut new = SignalAction::default();
+         let mut old = SignalAction::default();
+         new.handler = func as usize;
+         if sigaction(SIGUSR1, Some(&new), Some(&mut old)) < 0 {
+             panic!("Sigaction failed!");
+         }
++        read(pipe_fd[0], &mut [0u8; 1]);
+     } else {
++        close(pipe_fd[0]);
+         if kill(pid as usize, SIGUSR1) < 0 {
+             println!("Kill failed!");
+             exit(1);
+         }
++        close(pipe_fd[1]);
+         let mut exit_code = 0;
+         wait(&mut exit_code);
+     }
 END
 cp tests/*.rs "$build/src/bin/"
 cp -r "$work/checker/vendor/user-vendor" "$build/vendor"
