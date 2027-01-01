@@ -5,6 +5,7 @@ use crate::trap::TrapContext;
 
 ghost { from native.List use get_elem? };
 ghost { from Rattle.kernel.specs.Paging use store };
+ghost { from Rattle.kernel.specs.Dispatch use Page };
 ghost { from Rattle.kernel.specs.Console use on };
 ghost { from Rattle.log.specs use Sure };
 ghost { from Rattle.kernel.specs.Virtio use begun };
@@ -36,15 +37,14 @@ pub struct Machine {
 
 /// The platform. Its ghost member `mem` is the frames after the kernel image as the kernel sees
 /// them: the u64 at each 8-aligned physical address there; the contracts use no other address. Its
-/// ghost member `lent` is the frame whose TrapContext the glue has lent to `kernel::trap` as a
-/// `&mut TrapContext`, if any. Every method that reaches memory by physical address or frame number
-/// requires that it does not touch that frame, so the kernel never reaches through the HAL what the
-/// borrow covers. These contracts are what the glue promises (TRUST.md A4).
+/// ghost member `lent` is the frame whose TrapContext `lend` has given out, while that borrow lasts: `kernel::trap` works on the page itself,
+/// and `mem` does not follow what it writes there until the borrow ends. Every method that reaches memory by physical address or frame number
+/// requires that it does not touch that frame, so the reference is the only way to the page. These contracts are what the glue promises (TRUST.md A4).
 pub trait Hal {
     ghost mem: { Self → ℕ → ℕ };
     ghost lent: { Self → Option ℕ };
     /// How often the memory of `mem` was written to, through the HAL or by a program. Only `fence` and the accesses to a device speak of it: a method that does not may
-    /// have written. What the kernel writes through the borrow of `lent` is not counted: it is in that frame, which the allocator gave to a task, so it is no part of the
+    /// have written. What is written through the reference of `lend` goes to the `lent` frame alone, which the allocator gave to a task, so that is no part of the
     /// screen, whose frames the allocator never has. Only the display's copy of the screen depends on this count (`Did`, specs/Queue.antt).
     ghost writes: { Self → ℕ };
     /// No access went through the HAL since the last `fence`: no method was called. Only `fence` says that it holds afterwards, and a method whose
@@ -100,18 +100,24 @@ pub trait Hal {
     fn zero_page(&mut self, ppn: u64)
         requires { lent self.old ≢ Some ppn }
         ensures { mem self.new ≡ specs.paging.clear (mem self.old) ppn × lent self.new ≡ lent self.old × dev self.new ≡ dev self.old };
-    /// The TrapContext in the page at `pa`. While the result is borrowed, only that frame changes;
-    /// when the borrow ends, the page holds the result's fields at their offsets (src/trampoline.rt).
-    fn trap_context(&mut self, pa: u64) -> &mut TrapContext
-        requires { lent self.old ≢ Some (pa / 4096) }
-        ensures {
-            ((a : ℕ) → a / 4096 ≢ pa / 4096 → mem self.new a ≡ mem self.old a) × lent self.new ≡ lent self.old
-            × mem self.new (pa + 256) ≡ result.new.sstatus × mem self.new (pa + 272) ≡ result.new.kernel_satp
-            × mem self.new (pa + 280) ≡ result.new.kernel_sp × mem self.new (pa + 288) ≡ result.new.trap_handler
-            × mem self.new (pa + 264) ≡ result.new.sepc
-            × ((j : ℕ) → j < 32 → get_elem? result.new.x j ≡ Some (mem self.new (pa + 8 * j)))
-            × dev self.new ≡ dev self.old
+    /// Lends the TrapContext in the page at `pa`, in place, together with the platform. While the two are borrowed the page is the `lent` frame, so no access
+    /// through the HAL reaches it, and no other page can be lent. When the borrow ends, the page holds what the reference left, nothing is lent, and all else is
+    /// as the lent platform left it.
+    fn lend(&mut self, pa: u64) -> (&mut TrapContext, &mut Self)
+        requires { lent self.old ≡ None × pa % 4096 ≡ 0 }
+        ensures lends {
+            mem result.1.old ≡ mem self.old × lent result.1.old ≡ Some (pa / 4096) × dev result.1.old ≡ dev self.old
+            × Page (mem self.old) (pa / 4096) result.0.old
+        }
+        ensures ends {
+            lent self.new ≡ None × dev self.new ≡ dev result.1.new × Page (mem self.new) (pa / 4096) result.0.new
+            × ((a : ℕ) → a / 4096 ≢ pa / 4096 → mem self.new a ≡ mem result.1.new a)
         };
+    /// Waits until an interrupt is pending (`wfi`), and takes none. Memory stays as it is, and so does what the kernel knows of the devices: one of them may
+    /// have written meanwhile, which the kernel learns when it asks (TRUST.md A32, A52, A62). The call is noted where the claims are, so the contracts of
+    /// the kernel can say how often it was made, and before which claim. That is about the calls: nothing is said of how long the hart waits, or that it does.
+    fn wait(&mut self)
+        ensures { mem self.new ≡ mem self.old × lent self.new ≡ lent self.old × dev self.new ≡ specs.console.noted (dev self.old) specs.console.Waited };
     /// The memory that the devices share with the kernel lies in the kernel image, and `mem` does not cover it: the disk's DMA area of 16 KiB at `dma`
     /// (specs/Virtio.antt), the page of queue q at `share q` (specs/Queue.antt), and the network device's 40 KiB at `wire` (specs/Wire.antt). Their
     /// ghost state is in `dev`. Slot k is 0 for the network device, 1 to 3 for the keyboard, the mouse and the display, and 4 for the disk

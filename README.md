@@ -19,7 +19,8 @@ produce the Rust that is deployed, and the kernel boots on `qemu-system-riscv64 
   to end. The model and the theorems about it are a translation from Lean, which the build fetches by its hash from
   `rcore-rattle-sail`.
 - `tests/`: user programs of our own, for what the reference tests leave out (`scripts/run-qemu.sh`).
-- `mutants/`: changes that must fail verification (`scripts/mutants.py`).
+- `mutants/`: changes that must fail verification (`scripts/mutants.py`), and in `mutants/refused/` wrong uses of a borrow that the borrow checker
+  must refuse (`scripts/refused.py`).
 - `.github/workflows/`: on every PR and on main, CI checks the proofs, erases and compiles the kernel,
   boots it on QEMU, compares its trampoline with the proved tables, proves the trampoline on Sail's model and counts the budget; on main it also runs every mutant.
 - `tools/trampoline-asm`, `scripts/check-trampoline.py`: print the trampoline's assembly from the proved tables, and

@@ -1,7 +1,6 @@
 //! The platform glue: the only hand-written Rust (TRUST.md T4). It holds the one global pointer
-//! to the kernel object, boots the kernel, and turns each trap into calls of `kernel::trap` and
-//! `kernel::reap`, or of `kernel::interrupt` alone if a device asks for the kernel, followed by a return to user mode. While no task can
-//! run, it waits for interrupts and calls `kernel::interrupt` and `kernel::poll` after each.
+//! to the kernel object, boots the kernel and calls `entry::resume`, and calls `entry::handle` once for each trap from user mode. Then it does what the
+//! result says: it returns to user mode, or it reports and shuts down.
 
 #![no_std]
 #![no_main]
@@ -12,10 +11,9 @@ mod sbi;
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 use kernel::config::{PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE};
+use kernel::entry::{self, Then};
 use kernel::hal::Machine;
 use kernel::kernel::{self as k, Kernel};
-use kernel::sched::Next;
-use kernel::trap::{Cause, TrapContext};
 use platform::Platform;
 
 global_asm!(include_str!("entry.S"));
@@ -39,8 +37,6 @@ const SSTATUS_SPIE: u64 = 1 << 5;
 const SSTATUS_UXL_64: u64 = 2 << 32;
 const SIE_STIE: u64 = 1 << 5;
 const SIE_SEIE: u64 = 1 << 9;
-/// scause for an external interrupt of S-mode, which the PLIC raises.
-const EXTERNAL: u64 = 1 << 63 | 9;
 
 /// The sstatus that tasks run with, built from zero, so no bit comes from the firmware. UXL 2: user
 /// mode runs 64-bit. SPIE set, which sret copies into SIE (user mode takes S-mode interrupts either
@@ -170,7 +166,7 @@ extern "C" fn rust_main(hart: usize) -> ! {
     // SAFETY: satp is the kernel's address space (kernel_satp's contract), which maps the kernel
     // image and all frames to themselves (KernelMap, TRUST.md A2), so the code keeps running after
     // the switch. sie enables the timer interrupt and the external one, and no other, whatever the firmware left there; they trap
-    // only in user mode, since sstatus.SIE stays clear in S-mode, where they only end the wfi in run. The first sfence.vma orders
+    // only in user mode, since sstatus.SIE stays clear in S-mode, where they only end the wfi in Platform::wait. The first sfence.vma orders
     // boot's writes to the page tables before the hart reads them. Reading satp back shows
     // that the hart took Sv39: a mode it lacks leaves satp as it was (TRUST.md A10).
     let taken: u64;
@@ -180,33 +176,21 @@ extern "C" fn rust_main(hart: usize) -> ! {
         asm!("csrw sie, {}", in(reg) SIE_STIE | SIE_SEIE);
     }
     assert!(taken == satp, "the hart does not take Sv39 paging");
-    run(next)
+    leave(entry::resume(kernel(), platform(), next))
 }
 
-/// Returns to user mode in the task that `next` names, once there is one, or shuts down: when the initial process has exited, or, as a
-/// failure, when no thread will ever run again.
-fn run(mut next: Next) -> ! {
-    loop {
-        match next {
-            Next::Run(task) => trap_return(k::satp(kernel(), task)),
-            Next::Wait => {
-                // SAFETY: wfi changes no memory and no register. It returns once the timer interrupt or an external one is pending,
-                // which sie enables, although sstatus.SIE is clear, so the hart does not trap. boot, and every timer interrupt
-                // and poll since, set the timer.
-                unsafe { asm!("wfi", options(nomem, nostack)) };
-                // No page is lent: kernel::trap has returned, if one ran (TRUST.md A3). Whatever ended the wfi, the PLIC is asked: it says
-                // if there is nothing.
-                k::interrupt(kernel(), platform());
-                next = k::poll(kernel(), platform());
-            }
-            Next::Stuck => {
-                let _ = writeln!(Console, "[kernel] every thread waits for another; nothing can run");
-                sbi::shutdown(true)
-            }
-            Next::Shutdown => {
-                let _ = writeln!(Console, "[kernel] kernel stack used at most {} bytes", stack_used());
-                sbi::shutdown(false)
-            }
+/// Does what `entry::resume` or `entry::handle` says: returns to user mode, or shuts down: when the initial process has exited, or, as a failure, when no
+/// thread will ever run again.
+fn leave(then: Then<Platform>) -> ! {
+    match then {
+        Then::Enter(departure) => trap_return(departure.satp()),
+        Then::Hang => {
+            let _ = writeln!(Console, "[kernel] every thread waits for another; nothing can run");
+            sbi::shutdown(true)
+        }
+        Then::Halt => {
+            let _ = writeln!(Console, "[kernel] kernel stack used at most {} bytes", stack_used());
+            sbi::shutdown(false)
         }
     }
 }
@@ -222,37 +206,10 @@ extern "C" fn trap_handler() -> ! {
         asm!("csrr {}, scause", out(reg) scause, options(nomem, nostack));
         asm!("csrr {}, stval", out(reg) stval, options(nomem, nostack));
     }
-    if scause == EXTERNAL {
-        // The thread that runs did not call the kernel, so it goes on. Its registers are in its TrapContext page, which is not lent and to
-        // which no reference is made (TRUST.md A3).
-        k::interrupt(kernel(), platform());
-        run(Next::Run(k::current(kernel())));
-    }
-    let cause = decode(scause);
-    let frame = k::current_trap_frame(kernel());
-    // SAFETY: the current task's TrapContext page (current_trap_frame's contract): a page-aligned
-    // frame after the kernel image and below MEMORY_END (specs.isolation.Inv), which the kernel's
-    // address space maps to itself, writable (KernelMap), that load_task or fork initialized, and no Rust
-    // reference points into it. While kernel::trap runs it is the HAL's lent frame (TRUST.md A3),
-    // every HAL method that reaches memory by physical address or frame number requires another
-    // frame (A4), traps do not nest (A1, A2) and only the boot hart runs (A9). ctx is not used
-    // after kernel::trap.
-    let ctx = unsafe { &mut *(frame as *mut TrapContext) };
-    let next = k::trap(kernel(), platform(), ctx, cause, stval);
-    k::reap(kernel(), platform());
-    run(next)
-}
-
-/// The cause of a trap from user mode that is no external interrupt (RISC-V privileged specification, the scause table).
-fn decode(scause: u64) -> Cause {
-    let interrupt = scause >> 63 == 1;
-    match (interrupt, scause & !(1 << 63)) {
-        (true, 5) => Cause::Timer,
-        (false, 8) => Cause::UserEcall,
-        (false, 2) => Cause::IllegalInstruction,
-        (false, 1 | 5 | 7 | 12 | 13 | 15) => Cause::PageFault,
-        _ => Cause::Other,
-    }
+    // What entry::handle requires is what the last return to user mode left (TRUST.md A3). That was by the Departure of a Then::Enter, so by the contracts of
+    // entry::resume and entry::handle the stage is User and no page is lent. The rest, such as Inv and Entry, is what the last boot, reap, poll or interrupt ensured, and
+    // the trampoline and user mode keep it (handle_ready in kernel/proofs/Rounds.antt). Of the two CSRs it requires nothing: that they are this trap's is for this function to see to.
+    leave(entry::handle(kernel(), platform(), scause, stval))
 }
 
 /// Switches to the task's address space at the trampoline's __restore, which restores the task's
@@ -262,8 +219,8 @@ fn decode(scause: u64) -> Cause {
 fn trap_return(satp: u64) -> ! {
     let restore = code(__restore) - code(__alltraps) + TRAMPOLINE;
     // SAFETY: __restore is mapped at the same address in the kernel's and every live task's address
-    // space, and the task that run resumes is live (Resumable; specs.isolation.Inv: KernelMap and
-    // Home, TRUST.md A2). a0 to a2 are what its theorem asks for (specs.trampoline.Enters).
+    // space, and satp is that of a live task (the contracts of entry::resume and entry::handle; Resumable; specs.isolation.Inv:
+    // KernelMap and Home, TRUST.md A2). a0 to a2 are what its theorem asks for (specs.trampoline.Enters).
     // __restore points stvec at the trampoline itself. fence.i makes the loaded user code visible to
     // instruction fetch. An sc ends any reservation of the hart, whether it succeeds or fails; if it succeeds, it writes
     // 0 to SCRATCH, which is aligned, in the BSS, and so mapped writable (KernelMap), and which no reference points to.

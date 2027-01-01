@@ -5,13 +5,13 @@
 -- and of every interrupt, and wakes those whose condition holds.
 
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, cond, eqb, false, length, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌||◌
-from std.List use map, append-nil, append_assoc, ◌++◌
+from std.List use map, append-nil, append_assoc, append_cancel_left, ◌++◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
 from Rattle.kernel.types use files-Table, keys-Keys, pipe-Flow, Moved, Fails, Parks, sched-Outcome, Block, Resume, store-Store, sync-Wait, Key, Sector, disk-Driver
 from Rattle.kernel.specs.Blocks use Lands, lands_same
 from Rattle.kernel.specs.Card use Answers, Frames, answers_come, came as framed, gone, taken, us
-from Rattle.kernel.specs.Console use Io, Acked, Claimed, Seen, claiming, completed, noted, on, typed, wired
+from Rattle.kernel.specs.Console use Io, Notice, Acked, Claimed, Finished, Seen, Waited, claiming, completed, noted, on, typed, wired
 from Rattle.kernel.specs.Datagrams use Socketed, socketed_admitted
 from Rattle.kernel.specs.Pipe use Settles, settles_as
 from Rattle.kernel.specs.Sockets use Whole, admit_all, view
@@ -55,6 +55,44 @@ Serves s s' old new =
         ⊎ ((s' ≡ record s { net = s'.net }) × (new ≡ completed (wired (noted (claiming old 4) (Seen (length old.net.looks))) new.net) 4)
            × (old.net.live ≡ true → Answers s.net s'.net (acknowledged old.net) new.net × (new.net.owed ≡ paid))
            × (old.net.live ≡ false → (s' ≡ s) × (new.net ≡ acknowledged old.net)))))
+
+-- An external interrupt notes its claim first, right after what was noted before it.
+pub serves_claims : (s s' : store-Store) (old new : Io) → Serves s s' old new → (c : ℕ) × (more : List Notice) × (new.notices ≡ old.notices ++ (Claimed c ∷ more))
+serves_claims s s' old new done = elim done [
+  | inl none ↦ (0, [], ap (λ z. z.notices) none.1)
+  | inr r ↦ elim r [
+    | inl some ↦ elim some.1.2 [
+      | inl all ↦ (10, Finished 10 ∷ [], ap (λ z. z.notices) all.1 ∙ append_assoc old.notices (Claimed 10 ∷ []) (Finished 10 ∷ []))
+      | inr full ↦ (10, [], ap (λ z. z.notices) full.1) ]
+    | inr l ↦ elim l [
+      | inl disk ↦
+          ( 8, Acked old.disk.asked ∷ Finished 8 ∷ []
+          , ap (λ z. z.notices) disk.8 ∙ append_assoc (old.notices ++ (Claimed 8 ∷ [])) (Acked old.disk.asked ∷ []) (Finished 8 ∷ [])
+            ∙ append_assoc old.notices (Claimed 8 ∷ []) (Acked old.disk.asked ∷ Finished 8 ∷ []) )
+      | inr card ↦
+          ( 4, Seen (length old.net.looks) ∷ Finished 4 ∷ []
+          , ap (λ z. z.notices) card.1 ∙ append_assoc (old.notices ++ (Claimed 4 ∷ [])) (Seen (length old.net.looks) ∷ []) (Finished 4 ∷ [])
+            ∙ append_assoc old.notices (Claimed 4 ∷ []) (Seen (length old.net.looks) ∷ Finished 4 ∷ []) ) ] ] ]
+
+-- So the devices that an interrupt was served from are known from those that it leaves: they are not both some devices and the same after one more wait
+-- (`Hal::wait`). `wake` serves from the devices after one wait, and `interrupt` from those that it finds (src/kernel.rt), so neither can do as the other.
+pub serves_apart : (s s' t t' : store-Store) (old new : Io) → Serves s s' old new → Serves t t' (noted old Waited) new → ⊥
+serves_apart s s' t t' old new a b =
+  let x = serves_claims s s' old new a in
+  let y = serves_claims t t' (noted old Waited) new b in
+  let e : old.notices ++ (Claimed x.0 ∷ x.1) ≡ old.notices ++ (Waited ∷ Claimed y.0 ∷ y.1) =
+    sym x.2 ∙ y.2 ∙ append_assoc old.notices (Waited ∷ []) (Claimed y.0 ∷ y.1) in
+  absurd (grind (append_cancel_left old.notices (Claimed x.0 ∷ x.1) (Waited ∷ Claimed y.0 ∷ y.1) e))
+
+-- Nor is a wait that is noted after an interrupt was served one that was noted before it.
+pub serves_before : (s s' t t' : store-Store) (old mid : Io) → Serves s s' old mid → Serves t t' (noted old Waited) (noted mid Waited) → ⊥
+serves_before s s' t t' old mid a b =
+  let x = serves_claims s s' old mid a in
+  let y = serves_claims t t' (noted old Waited) (noted mid Waited) b in
+  let e : old.notices ++ (Claimed x.0 ∷ (x.1 ++ (Waited ∷ []))) ≡ old.notices ++ (Waited ∷ Claimed y.0 ∷ y.1) =
+    sym (append_assoc old.notices (Claimed x.0 ∷ x.1) (Waited ∷ [])) ∙ ap (λ z. z ++ (Waited ∷ [])) (sym x.2) ∙ y.2
+    ∙ append_assoc old.notices (Waited ∷ []) (Claimed y.0 ∷ y.1) in
+  absurd (grind (append_cancel_left old.notices (Claimed x.0 ∷ (x.1 ++ (Waited ∷ []))) (Waited ∷ Claimed y.0 ∷ y.1) e))
 
 -- A read makes room, so if the kernel had left the console's interrupt claimed for want of room, it completes it now.
 abbrev pub Eased : keys-Keys → Io → Io → Type 0

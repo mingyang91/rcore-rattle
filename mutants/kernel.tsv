@@ -38,8 +38,8 @@ kernel/src/syscall.rt	s/    status(space::write_user(h, task.root, ts, &two_word
 kernel/src/loader.rt	s/space::floor(TRAMPOLINE), R + W)/space::floor(TRAMPOLINE), R + W + U)/;s/if perm != R + W {/if perm != R + W + U {/	loader-fill-returns-clause-trap	the TrapContext page is mapped for user mode
 kernel/src/kernel.rt	s/^            let now = arm_timer(h);/&\n            h.write_u64(k.tasks[current].trap_frame * PAGE_SIZE, 0);/	kernel-trap-write_u64-requires	the trap writes the lent TrapContext page through the HAL
 kernel/src/kernel.rt	s/&mut k.tasks\[current\], &mut k.family/\&mut k.tasks[(current + 1) % 128], \&mut k.family/	kernel-trap-dispatch-outcome-requires	a system call works on another task's space
-kernel/src/kernel.rt	s/h.trap_context(image.trap_frame \* PAGE_SIZE)/h.trap_context((image.trap_frame + 1) * PAGE_SIZE)/	kernel-enter-returns-clause-only	a new task's context goes to another frame's page
-kernel/src/kernel.rt	s/load_task(k, h, 0, length, m.user_sstatus)/load_task(k, h, 1, length, m.user_sstatus)/	kernel-boot-start-2-requires	the initial process is loaded into entry 1
+kernel/src/kernel.rt	s/h.lend(image.trap_frame \* PAGE_SIZE)/h.lend((image.trap_frame + 1) * PAGE_SIZE)/	kernel-enter-returns-clause-only	a new task's context goes to another frame's page
+kernel/src/kernel.rt	s/load_task(k, h, 0, length, m.user_sstatus)/load_task(k, h, 1, length, m.user_sstatus)/	kernel-boot-start-next-requires	the initial process is loaded into entry 1
 kernel/src/kernel.rt	s/destroy(h, &mut k.frames, k.tasks\[task\].root)/destroy(h, \&mut k.frames, k.tasks[k.sched.current].root)/	kernel-bury-returns-clause-isolated	reap frees the space of the task that runs next
 kernel/src/loader.rt	/if stack_top > USER_END {/,+2d	loader-fill-returns-clause-nouser	the user stack is not kept below the end of user memory
 kernel/src/space.rt	s/floor(TRAMPOLINE), frame, R + X)/floor(TRAMPOLINE), frame, R + X + U)/	space-map_trampoline-returns-clause-nouser	the trampoline is mapped for user mode
@@ -70,7 +70,7 @@ kernel/src/kernel.rt	s/        kernel_sp: m.kernel_stack_top,/        kernel_sp:
 kernel/src/kernel.rt	s/        kernel_satp,$/        kernel_satp: 0,/	kernel-enter-returns-clause-saved	a new task gets no kernel address space
 kernel/src/kernel.rt	s/        k.tasks\[task\] = NO_TASK;/        k.tasks[task] = NO_TASK;\n        h.write_u64(k.tasks[k.sched.current].trap_frame * PAGE_SIZE + 256, 256);/	kernel-bury-returns-clause-memory	reap writes the next task's TrapContext page
 kernel/src/kernel.rt	/^fn load_task/,/^}/s/^    enter(/    if i > 0 { h.write_u64(k.tasks[0].trap_frame * PAGE_SIZE + 280, 0); }\n&/	joined_here	loading a task overwrites task 0's kernel stack field
-kernel/src/kernel.rt	s/    page_table::token(k.tasks\[task\].root)/    page_table::token(k.tasks[0].root)/	kernel-satp-returns	satp names task 0's space
+kernel/src/kernel.rt	s/token(k.tasks\[task\].root), at)/token(k.tasks[0].root), at)/	kernel-depart-returns-clause-unnamed-2	depart enters task 0's space
 kernel/src/kernel.rt	s/    k.tasks\[k.sched.current\].trap_frame \* PAGE_SIZE/    k.tasks[0].trap_frame * PAGE_SIZE/	kernel-current_trap_frame-returns	current_trap_frame names task 0's page
 kernel/src/kernel.rt	s/    page_table::token(k.kernel_root)$/    page_table::token(k.kernel_root + 1)/	kernel-kernel_satp-returns	kernel_satp names the wrong root
 kernel/src/space.rt	s/    let frame = floor(m.strampoline);/    let frame = floor(m.strampoline) + 1;/	space-map_trampoline-returns-clause-trampoline	the trampoline page maps the wrong frame
@@ -234,22 +234,22 @@ kernel/src/kernel.rt	s/^    let next = sched::switch(&mut k.sched, outcome);$/  
 kernel/src/kernel.rt	s/^        Outcome::Exit => \(end_process(.*)\),$/        Outcome::Exit => {\n            \1;\n            k.frames.free(k.tasks[current].trap_frame);\n        }/	kernel-trap-returns-clause-isolated	the TrapContext page of a process that exits is freed while the trap still borrows it
 kernel/src/kernel.rt	s/^            \(syscall::dispatch(.*)\)$/            let outcome = \1;\n            if ctx.x[17] == 93 \&\& current != 0 {\n                h.write_u64(k.tasks[k.family.parent[current]].trap_frame * PAGE_SIZE + 80, a0 as u32 as u64);\n            }\n            outcome/	kernel-trap-returns-clause-bytes	a process that exits leaves its code in a0 of its parent, whatever that was doing
 kernel/src/kernel.rt	s/^            \(syscall::dispatch(.*)\)$/            let outcome = \1;\n            if ctx.x[17] == 169 {\n                let _ = k.frames.alloc(h);\n            }\n            outcome/	kernel-trap-returns-clause-frames	each get_time takes a frame that nobody owns
-kernel/src/kernel.rt	s/^    h.write_u64(context \* PAGE_SIZE + 80, result);/&\n    if let Request::Exec = request {\n        if result == 0 {\n            h.write_u64(context * PAGE_SIZE + 272, satp(k, k.sched.current));\n        }\n    }/	kernel-reap-returns-clause-entry	after exec the next trap stays in the task's address space
+kernel/src/kernel.rt	s/^    h.write_u64(context \* PAGE_SIZE + 80, result);/&\n    if let Request::Exec = request {\n        if result == 0 {\n            h.write_u64(context * PAGE_SIZE + 272, page_table::token(k.tasks[k.sched.current].root));\n        }\n    }/	kernel-reap-returns-clause-entry	after exec the next trap stays in the task's address space
 kernel/src/kernel.rt	s/^    h.write_u64(context \* PAGE_SIZE + 80, result);/&\n    if result == FAIL {\n        k.frames.free(context);\n    }/	kernel-reap-returns-clause-isolated	a fork, exec or spawn that fails frees the caller's TrapContext page
 kernel/src/kernel.rt	s/^    h.write_u64(context \* PAGE_SIZE + 80, result);/&\n    if result == FAIL {\n        k.request = request;\n    }/	kernel-reap-returns-clause-procs	a request that fails is carried out again after the next trap, for whichever process runs then
 kernel/src/kernel.rt	s/^    let context = k.tasks\[k.sched.current\].trap_frame;/    let _ = k.frames.alloc(h);\n&/	kernel-reap-returns-clause-frames	each fork, exec or spawn takes a frame that nobody owns
-kernel/src/kernel.rt	s/^    sched::start(&mut k.sched)$/    sched::start(\&mut k.sched);\n    k.sched.reaping = Some(0);\n    Next::Run(0)/	kernel-boot-returns	the first reap frees the initial process while it runs
+kernel/src/kernel.rt	s/^    let next = sched::start(&mut k.sched);$/&\n    k.sched.reaping = Some(0);/	kernel-boot-returns	the first reap frees the initial process while it runs
 kernel/src/kernel.rt	s/^    process::plant(&mut k.family);/&\n    k.frames.init(m.ekernel.div_ceil(PAGE_SIZE), MEMORY_END \/ PAGE_SIZE);/	kernel-boot-returns-clause-isolated	boot hands out again the frames of the page tables and of the initial process
 kernel/src/kernel.rt	s/^    process::plant(&mut k.family);/&\n    k.machine.trap_handler += 4;/	kernel-boot-returns-clause-entry	the traps of every program loaded after boot are taken for traps from kernel mode
 kernel/src/kernel.rt	s/^    process::plant(&mut k.family);/&\n    k.family.next_pid = 1;/	kernel-boot-returns-clause-procs	the first child has the pid of the initial process
 kernel/src/kernel.rt	s/^    match space::kernel_space(/    let _ = k.frames.alloc(h);\n&/	kernel-boot-returns-clause-frames	boot takes a frame that nobody owns
-kernel/src/kernel.rt	s/^    sched::start(&mut k.sched)$/    sched::start(\&mut k.sched);\n    k.sched.prio[0] = 2;\n    Next::Run(0)/	kernel-boot-returns-clause-pace	the initial process runs an eighth as often as the others
+kernel/src/kernel.rt	s/^    let next = sched::start(&mut k.sched);$/&\n    k.sched.prio[0] = 2;/	kernel-boot-returns-clause-pace	the initial process runs an eighth as often as the others
 kernel/src/kernel.rt	s/^    arm_timer(h);$//	kernel-boot-returns-clause-dev	boot sets no timer, so nothing stops a first process that spins
 # Parts of clauses that could go without any line above noticing. With only its part made weaker, the kernel still
 # proves, and the line no longer fails at its goal.
 kernel/src/kernel.rt	s/^    k.machine = m;/&\n    k.machine.trap_handler += 4;/	kernel-boot-returns-clause-isolated	boot keeps another trap handler than the glue gave, so every trap is taken for one from kernel mode
 kernel/src/kernel.rt	s/^    process::plant(&mut k.family);/&\n    k.request = Request::Fork;/	kernel-boot-returns-clause-procs	boot leaves a request, so the initial process is forked without asking
-kernel/src/kernel.rt	s/^    sched::start(&mut k.sched)$/    sched::start(\&mut k.sched);\n    k.sched.pass[0] = k.sched.floor.wrapping_add(1 << 60);\n    Next::Run(0)/	kernel-boot-returns-clause-pace	the initial process waits until every other has had its share many times over
+kernel/src/kernel.rt	s/^    let next = sched::start(&mut k.sched);$/&\n    k.sched.pass[0] = k.sched.floor.wrapping_add(1 << 60);/	kernel-boot-returns-clause-pace	the initial process waits until every other has had its share many times over
 kernel/src/kernel.rt	s/^    let current = k.sched.current;$/    if let Cause::Timer = cause {\n        k.request = Request::Fork;\n        return Next::Run(k.sched.current);\n    }\n&/	kernel-trap-returns-in-Timer-clause-request	a timer interrupt forks the process that it stops
 kernel/src/kernel.rt	s/^    if let Request::Nothing = request {/&\n        let other = k.tasks[1];\n        k.tasks[1] = k.tasks[2];\n        k.tasks[2] = other;/	kernel-reap-returns-in-Nothing-clause-others	reap without a request swaps the spaces of two processes
 # Bits of a task's sstatus. SPP has a line above, and SIE, FS and VS have lines in trampoline.tsv. Nothing here notices
@@ -320,9 +320,9 @@ kernel/src/sched.rt	s/^        prio: \[DEFAULT_PRIORITY; 192\],/        prio: [1
 kernel/src/process.rt	s/life: \[Life::Free; 128\]/life: [Life::Zombie; 128]/	boot_ready	the process table starts full
 # Contracts that would no longer be enough for the next call, or for what Rounds.antt concludes. Each has a true
 # sentence in the place of the one that it lacks.
-kernel/src/kernel.rt	/^pub fn trap/,/^{/s/ctx.new.sstatus ≡ ctx.old.sstatus/k.old.request ≡ k.old.request/	reap_ready	trap does not promise to keep the task's sstatus, which decides the mode that it returns to
+kernel/src/kernel.rt	/^pub fn trap/,/^{/s/ctx.new.sstatus ≡ ctx.old.sstatus/k.old.request ≡ k.old.request/	reap_may	trap does not promise to keep the task's sstatus, which decides the mode that it returns to
 kernel/src/kernel.rt	/^pub fn reap/,/^{/s/ensures entry {.*}$/ensures entry { k.old.request ≡ k.old.request }/	step_rests	reap does not promise that a new program's traps enter the kernel
-kernel/src/kernel.rt	s/ → NoLeak m k.new$/ → m ≡ m/	reap_ready	trap does not promise that every frame has an owner, which reap requires
+kernel/src/kernel.rt	s/ → NoLeak m k.new$/ → m ≡ m/	reap_may	trap does not promise that every frame has an owner, which reap requires
 kernel/src/kernel.rt	/^pub fn trap/,/^{/s/(id ≡ 93 → k.old.sched.thread ≡ k.old.sched.current → Left .* (a0 % 2 ^ 32))$/(id ≡ 93 → id ≡ 93)/	exit_leaves	trap does not promise to record the exit code of a process that calls exit
 kernel/src/kernel.rt	/^pub fn reap/,/^{/s/ensures frames {.*}$/ensures frames { k.old.request ≡ k.old.request }/	step_rests	reap does not promise that every frame has an owner, which trap requires
 kernel/src/kernel.rt	/^pub fn reap/,/^{/s/k.new.request ≡ types.Nothing × /k.old.request ≡ k.old.request × /	step_rests	reap does not promise that no request is left, which trap requires
@@ -344,7 +344,7 @@ kernel/src/kernel.rt	/^pub fn boot/,/^}/s/^    arm_timer(h);/&\n    k.sync.wait[
 kernel/src/sync.rt	s/if t <= now {/if t < now {/	sync-tick-loop-i-preserved	a task wakes one tick of the clock too late
 kernel/src/kernel.rt	/^pub fn trap/,/^}/s/^    sched::rouse(.*$//	kernel-trap-returns-clause-fate	after a trap, a task whose time has come never gets ready
 kernel/src/kernel.rt	/^pub fn poll/,/^}/s/^    sched::rouse(.*$//	kernel-poll-returns-clause-sync	after a poll, a task whose time has come never gets ready
-kernel/src/kernel.rt	s/^    sched::start(&mut k.sched)$/    k.sched.status[0] = sched::Status::Blocked;\n    k.sched.current = 0;\n    k.sched.floor = 0;\n    k.sched.pass[0] = 0;\n    k.sync.wait[0] = sync::Wait::Until(u64::MAX);\n    Next::Wait/	kernel-boot-returns	the initial process sleeps for ever before it has run
+kernel/src/kernel.rt	s/^    let next = sched::start(&mut k.sched);$/    k.sched.status[0] = sched::Status::Blocked;\n    k.sched.current = 0;\n    k.sched.floor = 0;\n    k.sched.pass[0] = 0;\n    k.sync.wait[0] = sync::Wait::Until(u64::MAX);\n    let next = Next::Wait;/	kernel-boot-returns	the initial process sleeps for ever before it has run
 kernel/src/sched.rt	s/(Status::Blocked, Wait::No)/(Status::Blocked, _)/	sched-rouse-loop-i-preserved	a task that still waits is made ready
 kernel/src/sched.rt	s/^            s.pass\[i\] = s.floor.wrapping_add(s.pass\[i\]);//	sched-rouse-loop-i-preserved	a task that wakes keeps its distance from the floor as its pass
 kernel/src/sched.rt	s/^            s.pass\[thread\] = lead(.*$//	sched-switch-returns	a thread that waits keeps its pass, which falls behind as the floor moves on
@@ -437,7 +437,7 @@ kernel/src/thread.rt	s/^    c.seat\[p\] = Some(t);//	thread-sit-returns-clause-s
 kernel/src/kernel.rt	s/k.tasks\[p\].trap_frame, p, k.sched.thread)/k.tasks[0].trap_frame, p, k.sched.thread)/	kernel-seat-returns-clause-sat	the registers of the thread that runs next go to the page of the initial process
 kernel/src/kernel.rt	/^pub fn poll/,/^}/s/^        seat(k, h, p);//	kernel-poll-returns-clause-seat	the hart wakes up and runs a thread with another one's registers
 kernel/src/kernel.rt	/^pub fn reap/,/^}/s/^            seat(k, h, p);//	kernel-reap-returns-in-Nothing-clause-seat	a thread runs with the registers of the one that ran before it
-kernel/src/kernel.rt	/^pub fn trap</,/^}/s/^    verdict(&k.sync, next)$/    if let Cause::Timer = cause {\n        k.crew.sepc[128] = 0;\n    }\n&/	kernel-trap-returns-clause-crew	a timer interrupt moves the pc of a thread that waits
+kernel/src/kernel.rt	/^pub fn trap</,/^}/s/^    let said = verdict(&k.sync, next);$/    if let Cause::Timer = cause {\n        k.crew.sepc[128] = 0;\n    }\n&/	kernel-trap-returns-clause-crew	a timer interrupt moves the pc of a thread that waits
 kernel/src/sched.rt	s/^            s.current = home_of(&s.home, next);/            s.current = next % 128;/	sched-turn-returns	the thread that runs next runs in the space of another process
 # fork and exec with threads, and what boot leaves.
 kernel/src/kernel.rt	/^fn fork/,/^}/s/if !thread::alone(.*{$/if false {/	kernel-fork-returns-clause-done	fork copies the space of a process whose other threads run on in it
@@ -495,7 +495,7 @@ kernel/src/syscall.rt	/^fn answered(/,/^}/s/sync::Answer::Refused => Some(FAIL)/
 kernel/src/kernel.rt	s/^            sync::abandon(&mut k.sync, thread);//	after_here	a mutex still names a thread that has exited
 kernel/src/kernel.rt	s/if sync::hopeless(s) { Next::Stuck } else { Next::Wait }/Next::Stuck/	kernel-verdict-returns	the kernel gives up although a thread sleeps
 kernel/src/kernel.rt	s/if sync::hopeless(s) { Next::Stuck } else { Next::Wait }/Next::Wait/	kernel-verdict-returns	the hart waits for ever for the clock or the console to wake a thread, and none waits for them
-kernel/src/kernel.rt	/^pub fn trap/,/^}/s/^    verdict(&k.sync, next)$/    next/	kernel-trap-returns-clause-hopes	after a trap, the hart waits for ever for the clock to wake a thread
+kernel/src/kernel.rt	/^pub fn trap/,/^}/s/^    let said = verdict(&k.sync, next);$/    let said = next;/	kernel-trap-returns-clause-hopes	after a trap, the hart waits for ever for the clock to wake a thread
 kernel/src/kernel.rt	/^pub fn poll/,/^}/s/^    let next = verdict(&k.sync, picked);/    let next = picked;/	kernel-poll-returns-clause-hopes	after a poll, the hart waits for ever for the clock to wake a thread
 kernel/src/kernel.rt	s/^    process::plant(&mut k.family);/&\n    k.sync.locks[0] = 1;/	kernel-boot-returns-clause-tables	the initial process starts with a mutex that it has not created
 kernel/src/sync.rt	s/sems: \[0; 128\]/sems: [1; 128]/	boot_ready	every process has a semaphore that it has not created
@@ -553,7 +553,7 @@ kernel/src/syscall.rt	/SYSCALL_CONDVAR_WAIT => match synchronize/,/^        }/s/
 kernel/src/kernel.rt	/^pub fn trap/,/^}/s/^        _ => {}$/        Outcome::Resume if ctx.x[10] == u64::MAX - 0xdeac => ctx.x[10] = 0,\n&/	kernel-trap-returns-clause-detects	a mutex_lock that would wait for ever says that it has the mutex
 # What Rounds.antt needs of the contracts to say that condvar_wait returns with the mutex, and that Stuck is for good.
 kernel/src/kernel.rt	/^pub fn trap/,/^{/s/^    ensures hopes { Hopes k.new result }$/    ensures hopes { k.new.kernel_root ≡ k.old.kernel_root }/	stuck_dead	trap does not promise that a kernel that gives up has nothing to wait for
-kernel/src/kernel.rt	/^pub fn poll/,/^{/s/^    ensures hopes { Hopes k.new result }$/    ensures hopes { k.new.kernel_root ≡ k.old.kernel_root }/	poll_dead	poll does not promise that a thread waits for a time when it says so
+kernel/src/kernel.rt	/^pub fn poll/,/^{/s/^    ensures hopes { Hopes k.new result.0 }$/    ensures hopes { k.new.kernel_root ≡ k.old.kernel_root }/	poll_dead	poll does not promise that a thread waits for a time when it says so
 kernel/src/kernel.rt	/^pub fn trap/,/^{/s/(mid : SyncState) × Abandoned 1024 k.old.sync mid k.old.sched.thread × Stirred 192 mid k.new.sync k.new.store))$/k.new.kernel_root ≡ k.old.kernel_root))/	step_sync	trap does not promise that the exit of a thread leaves the others waiting
 kernel/src/kernel.rt	/^pub fn reap/,/^{/s/ × k.new.request ≡ types.Nothing × k.new.sync ≡ k.old.sync }/ × k.new.request ≡ types.Nothing × k.new.kernel_root ≡ k.old.kernel_root }/	step_rests	reap does not promise to leave alone who holds and waits for what
 # What the theorems of Waiting.antt need of the relations that src/sync.rt ensures.
@@ -607,7 +607,7 @@ kernel/src/store.rt	/^pub fn vacate</,/^}/s/^}/    s.table.opens[2].write = true
 kernel/src/syscall.rt	s/=> write(h, store, me, task, a0, a1, a2),/=> FAIL,/	syscall-dispatch-returns-clause-answer	write is not carried out and fails
 kernel/src/files.rt	s/^        opens\[STDIN\] = Open { object: Object::Stdin, refs: 1,/        opens[STDIN] = Open { object: Object::Stdin, refs: 0,/	boot_ready	the entry of standard input counts as free from the start
 kernel/src/kernel.rt	/^pub fn boot/,/^{/s/ensures store {.*}$/ensures store { k.old.request ≡ k.old.request }/	boots	boot does not promise `Stored`, which trap requires
-kernel/src/kernel.rt	/^pub fn trap/,/^{/s/ensures store {.*}$/ensures store { k.old.request ≡ k.old.request }/	reap_ready	trap does not promise `Stored`, which reap requires
+kernel/src/kernel.rt	/^pub fn trap/,/^{/s/ensures store {.*}$/ensures store { k.old.request ≡ k.old.request }/	reap_may	trap does not promise `Stored`, which reap requires
 kernel/src/kernel.rt	/^pub fn reap/,/^{/s/ensures store {.*}$/ensures store { k.old.request ≡ k.old.request }/	step_rests	reap does not promise `Stored`, which trap requires
 kernel/src/kernel.rt	/^pub fn reap/,/^{/s/ensures store { \(Stored .*\) × \(k.new.store.volume .*\) }$/ensures store { (next ≢ types.Shutdown → \1) × \2 }/	after_stored	reap does not promise `Stored` when the machine is about to stop, which no later call requires
 kernel/src/kernel.rt	/^pub fn poll/,/^}/s/^    let picked = sched::choose(&mut k.sched);$/    store::vacate(\&mut k.store, h, 0);\n&/	kernel-poll-returns-clause-store	poll closes the initial process's descriptors
